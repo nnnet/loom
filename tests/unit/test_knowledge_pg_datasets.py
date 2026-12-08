@@ -193,7 +193,7 @@ def test_a_catalog_row_round_trips_through_postgres_json_to_the_millisecond() ->
     )
     pending = repo.dataset_row(None, **{**fields, "approved_at": None})
     for row in (approved, pending):
-        back = pg_datasets._decode(json.loads(json.dumps(pg_datasets._encode(row))))
+        back = pg_datasets._decode(json.loads(json.dumps(pg_datasets.encode_row(row))))
         assert back == row
         assert all(
             row[c] is None or row[c].microsecond % 1000 == 0 for c in pg_datasets.TIME_COLUMNS

@@ -29,14 +29,15 @@ def add_parser(sub: Any) -> None:
     mode.add_argument(
         "--precopy",
         action="store_true",
-        help="copy every scope changed since its last copy into Postgres and verify it; "
-        "online and repeatable; it writes only its marker and pass event to "
-        "ClickHouse",
+        help="copy every scope, and every org's refusals, changed since its last copy into "
+        "Postgres and verify it; online and repeatable; it writes only its marker and pass "
+        "event to ClickHouse",
     )
     mode.add_argument(
         "--status",
         action="store_true",
-        help="print the scopes changed since their last copy and the window they predict",
+        help="print the scopes and orgs' refusals changed since their last copy and the "
+        "window they predict",
     )
     p.add_argument(
         "--threads",
@@ -154,10 +155,18 @@ async def _precopy(ch: Any, args: argparse.Namespace) -> int:
     await mover.record_pass(ch, report)
     changed = ", ".join(f"{t} {n}" for t, n in report.changed.items())
     print(
-        f"pre-copy: {report.scopes} scopes copied and verified ({changed} changed, "
-        f"{report.deferred} left for the next pass while their server could hold erased rows), "
-        f"{report.rows} rows in {report.seconds:.1f} s ({report.rate:.0f} rows/s copied); "
-        f"estimated size {estimate / 1e9:.2f} GB"
+        f"pre-copy: {report.scopes} scopes and {report.orgs} orgs' refusals copied and "
+        f"verified ({changed} changed, {report.deferred} scopes left for the next pass "
+        f"while their server could hold erased rows), {report.rows} rows sent in "
+        f"{report.seconds:.1f} s ({report.rate:.0f} rows/s copied), {report.added} "
+        f"refusals new to Postgres; estimated size {estimate / 1e9:.2f} GB"
+    )
+    skipped = ", ".join(f"{t} {n}" for t, n in report.skipped.items() if n) or "none"
+    print(
+        f"not copied: {report.left_out} deleted document heads an erasure reached; rows "
+        f"Postgres cannot store: {skipped}; refusals read with text Postgres cannot store in "
+        f"a column no match reads, stored as '-' if new: {report.replaced}; orgs whose name "
+        f"Postgres cannot store, whose refusals are skipped: {report.unstorable_orgs}"
     )
     return 0
 
@@ -171,10 +180,13 @@ async def _status(ch: Any, args: argparse.Namespace) -> int:
         ch, args.threads, str(ch_authority["deployment_id"]), args.fingerprint_timeout
     )
     for table, n in state.changed.items():
-        print(f"{table}: {n} scopes changed since their last copy")
-    print(f"rows in the changed scopes: {state.rows}")
+        unit = "orgs" if mover.FINGERPRINTED[table].org_unit else "scopes"
+        print(f"{table}: {n} {unit} changed since their last copy")
+    print(f"rows in the changed scopes and orgs: {state.rows}")
     if state.unstorable:
         print(f"scopes Postgres cannot store, which a pass refuses: {state.unstorable!r}")
+    if state.unstorable_orgs:
+        print(f"orgs Postgres cannot store, whose refusals a pass skips: {state.unstorable_orgs!r}")
     print(f"fingerprint pass: {state.fingerprint_seconds:.1f} s")
     if state.predicted_seconds is None:
         print("predicted window: unknown until a pre-copy pass has copied rows")

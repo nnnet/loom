@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -1488,3 +1488,35 @@ async def test_a_pending_copy_still_gets_its_map(
     await _run()
     assert written == [("dst", URI, 1, "Weekly")]
     assert "taken back" not in real_copy["events"]
+
+
+async def test_the_source_s_tombstone_does_not_read_as_an_erasure_s_stamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the move's delete of its source takes the version before the stamp:
+    with a second boundary between the two, the tombstone is stamped after its
+    version's second, which is how `loom authority migrate` reads an erasure's stamp."""
+    from server.cli import authority_mover
+
+    # Each read of the clock moves it 2 us, across a second boundary after the first.
+    ticks = iter(range(999_999_000, 1_000_100_000, 2_000))
+
+    def now() -> datetime:
+        return datetime(2030, 1, 1) + timedelta(microseconds=next(ticks) // 1000)
+
+    def time_ns() -> int:
+        return int(datetime(2030, 1, 1, tzinfo=UTC).timestamp()) * 10**9 + next(ticks)
+
+    inserted: list[Any] = []
+
+    async def insert_one(row: Any, **_: Any) -> None:
+        inserted.append(row)
+
+    monkeypatch.setattr(move, "naive_utc_now", now)
+    monkeypatch.setattr(documents_repo.time, "time_ns", time_ns)
+    monkeypatch.setattr(documents_repo, "insert_one", insert_one)
+    await move._delete_source(_doc("src"))
+    (row,) = inserted
+    assert not authority_mover.erased_head(
+        {**row, "source_uri": URI, "blob_erased_at": None}, set(), []
+    )

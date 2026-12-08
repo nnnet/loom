@@ -48,8 +48,9 @@ _NOT_READS = {
     "pg_jobs": {"project", "insert", "adopt", "take", "save", "request_cancel", "expire"},
     # Writes, each in its own transaction (an upsert returns the rows it wrote, a delete
     # what it removed, `forget_published` also the snapshots later rows serve, which only
-    # keep rows from a ClickHouse delete), and the check of what Postgres can store.
-    "pg_datasets": {"storable", "upsert", "approve", "forget", "forget_published"},
+    # keep rows from a ClickHouse delete), the check of what Postgres can store, and the
+    # row's encoding.
+    "pg_datasets": {"storable", "encode_row", "upsert", "approve", "forget", "forget_published"},
 }  # fmt: skip
 
 _STORES = {

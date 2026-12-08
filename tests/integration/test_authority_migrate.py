@@ -1,17 +1,23 @@
-"""`loom authority migrate --precopy` against a real ClickHouse and Postgres: memory
-written through the ClickHouse-authority write path is copied into an empty Postgres;
-`memory.get` over the copy, under the Postgres authority, answers what it answered over
-ClickHouse, and the copied revisions equal ClickHouse's history field by field. A
-second pass copies only what changed, a lightweight UPDATE counts as a change, an
-erasure and a redaction reach the copy, and verification catches each wrong copy.
+"""`loom authority migrate --precopy` against a real ClickHouse and Postgres: memory,
+documents, datasets and refusals written through the ClickHouse-authority write path
+are copied into an empty Postgres; `memory.get`, the document heads and what they
+serve, the dataset catalog and the refusal check over the copy, under the Postgres
+authority, answer what they answered over ClickHouse, and the copied revisions equal
+ClickHouse's history field by field. A second pass copies only what changed, a
+lightweight UPDATE counts as a change, an erased document head is left out, an erasure
+and a redaction reach the copy, and verification catches each wrong copy.
 
 The test owns its ClickHouse database pair and its Postgres database: a pass reads the
 whole deployment and binds the Postgres it fills to it."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
+import random
+import re
+import string
 import subprocess
 import sys
 import uuid
@@ -25,6 +31,13 @@ import pytest
 from server.cli import authority_mover as mover
 from server.core import authority_copy, pg, pg_profile
 from server.core import ch as ch_core
+from server.knowledge.api.models_knowledge import KnowledgeAddInput, KnowledgeDeleteInput
+from server.knowledge.app.writes import handle_knowledge_add, handle_knowledge_delete
+from server.knowledge.domain.live_chunks import live_chunk_sql
+from server.knowledge.domain.serving import serves
+from server.knowledge.store import datasets as datasets_repo
+from server.knowledge.store import documents as documents_repo
+from server.knowledge.store import pg_datasets, pg_documents
 from server.memory.api.models_crud import (
     MemoryDeleteInput,
     MemoryGetInput,
@@ -298,12 +311,265 @@ async def _heads(org: str) -> list[tuple[Any, ...]]:
     return [tuple(r) for r in rows]
 
 
+DOCS = ("docs/0.md", "docs/1.md", "docs/2.md")
+
+
+def _catalog(org: str, ns: str, doc_version: int, **fields: Any) -> dict[str, Any]:
+    return datasets_repo.dataset_row(
+        None,
+        **{
+            "org": org,
+            "namespace": ns,
+            "source_uri": DOCS[2],
+            "dataset_id": "ds_sales",
+            "doc_version": doc_version,
+            "snapshot_id": 1,
+            "revision": 1,
+            "table_id": "t1",
+            "position": 0,
+            "name": "sales",
+            "sheet": "",
+            "row_start": 1,
+            "row_end": 3,
+            "schema": "[]",
+            "schema_state": "needs_clarification",
+            "clarifications": "[]",
+            "row_count": 2,
+            "rejected_rows": 0,
+            "rejected": "[]",
+            "complete": True,
+            "artifact_sha256": "a" * 64,
+            "agent": "-",
+            "user_id": "uploader",
+            "session_id": "-",
+            "actor": "user:uploader",
+            "source_class": "imported",
+            **fields,
+        },
+    )
+
+
+async def _write_knowledge(org: str, namespaces: tuple[str, ...] = NAMESPACES) -> None:
+    """In each namespace: three documents, one revised by an add that keeps the older
+    revision's chunks (as the ClickHouse authority's add does), one deleted by its
+    writer, and the catalog row of a dataset of the third."""
+    for ns in namespaces:
+        for i, uri in enumerate(DOCS):
+            await handle_knowledge_add(
+                KnowledgeAddInput(
+                    org=org,
+                    namespace=ns,
+                    source_uri=uri,
+                    content=f"document {i} in {ns}",
+                    title=f"Doc {i}",
+                    tags=["t"],
+                    metadata={"i": i},
+                )
+            )
+        await handle_knowledge_add(
+            KnowledgeAddInput(
+                org=org, namespace=ns, source_uri=DOCS[0], content=f"document 0 revised in {ns}"
+            )
+        )
+        await handle_knowledge_delete(
+            KnowledgeDeleteInput(org=org, namespace=ns, source_uri=DOCS[1])
+        )
+        third = await documents_repo.get_one(org, ns, DOCS[2])
+        assert third is not None
+        await datasets_repo.insert_catalog([_catalog(org, ns, third.version)])
+
+
+async def _documents(org: str) -> dict[tuple[str, str], Any]:
+    """Every source's latest row under the ClickHouse authority, deleted ones too."""
+    out = {}
+    for ns in NAMESPACES:
+        for uri in DOCS:
+            got = await documents_repo.get_one(org, ns, uri, include_superseded=True)
+            if got is not None:
+                out[(ns, uri)] = got.model_dump()
+    return out
+
+
+async def _copied_heads(org: str) -> dict[tuple[str, str], Any]:
+    """Every head the copy holds, as a read under the Postgres authority hydrates it."""
+    out = {}
+    for ns in NAMESPACES:
+        for uri, head in (await pg_documents.heads(org, ns, list(DOCS))).items():
+            out[(ns, uri)] = documents_repo._hydrate(head.row).model_dump()
+    return out
+
+
+async def _live_chunks(ch: Any, org: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = await ch.query_all(
+        "SELECT namespace, source_uri, chunk_idx, doc_version, "
+        "JSONExtractUInt(chunk_metadata, 'revision') AS revision FROM loom.chunks "
+        "WHERE org = {org:String} AND namespace IN {namespaces:Array(String)} AND "
+        + live_chunk_sql(namespaces="namespaces"),
+        params={"org": org, "namespaces": list(NAMESPACES)},
+    )
+    return rows
+
+
+def _chunk(c: dict[str, Any]) -> tuple[Any, ...]:
+    return (c["namespace"], c["source_uri"], int(c["chunk_idx"]), int(c["doc_version"]))
+
+
+async def _served_match(ch: Any, org: str, documents: dict[tuple[str, str], Any]) -> None:
+    """The copy's heads serve every chunk ClickHouse serves of their revision, and no
+    other: a non-replace add's older revision's chunks, which the ClickHouse authority
+    keeps serving, are never served again (the documented difference)."""
+    live = await _live_chunks(ch, org)
+    heads = await pg_documents.serving(org, list(documents))
+    clickhouse = {
+        _chunk(c)
+        for c in live
+        if (doc := documents.get((c["namespace"], c["source_uri"])))
+        and doc["superseded_at"] is None
+    }
+    of_revision = {
+        _chunk(c)
+        for c in live
+        if _chunk(c) in clickhouse
+        and int(c["revision"]) in (0, documents[(c["namespace"], c["source_uri"])]["revision"])
+    }
+    served = {
+        _chunk(c)
+        for c in live
+        if serves(
+            heads.get((c["namespace"], c["source_uri"])), int(c["revision"]), int(c["doc_version"])
+        )
+    }
+    assert served == of_revision and served, (served, clickhouse)
+
+
+async def _catalogs(ch: Any, org: str, documents: dict[tuple[str, str], Any]) -> list[Any]:
+    """The third document's catalog under the ClickHouse authority."""
+    return [
+        await datasets_repo._at_version_ch(
+            org, ns, DOCS[2], documents[(ns, DOCS[2])]["version"], "", ch
+        )
+        for ns in NAMESPACES
+    ]
+
+
+async def _copied_catalogs(org: str, documents: dict[tuple[str, str], Any]) -> list[Any]:
+    return [
+        await pg_datasets.at_version(org, ns, DOCS[2], documents[(ns, DOCS[2])]["version"])
+        for ns in NAMESPACES
+    ]
+
+
+async def _refused(ch: Any, org: str) -> list[bool]:
+    """Whether the refusal check refuses each namespace's deleted value, and a value
+    never deleted."""
+    from server.memory.store import refusals
+
+    return [
+        await refusals.refused_values(ch, (org, ns, "-"), [value], erasure_only=False)
+        for ns in NAMESPACES
+        for value in (f"fact 2 in {ns}", f"a fact never written in {ns}")
+    ]
+
+
+async def _refusal_keys(ch: Any, org: str) -> tuple[int, int]:
+    """The org's distinct refusal keys in ClickHouse, and the copy's refusals."""
+    held = await ch.query_one(
+        f"SELECT count() AS n FROM (SELECT DISTINCT {', '.join(mover.REFUSAL_KEY)} "
+        "FROM loom.memory_refusals WHERE org = {org:String})",
+        params={"org": org},
+    )
+    copied = await pg.fetchval("SELECT count(*) FROM loom.memory_refusals WHERE org = $1", org)
+    return int(held["n"]), int(copied)
+
+
+@pytest.mark.asyncio
+async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_served(
+    stores: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a copied document head differs from ClickHouse's row in any field a
+    read answers, serves a chunk ClickHouse does not or drops one of its revision, when
+    the catalog or the refusal check over the copy answers otherwise, when a pass copies
+    a unit nothing changed in, or when a refusal added to an org already copied fails
+    the org's copy on the keys Postgres holds."""
+    org = unique_org("mover-knowledge")
+    await _write(org)
+    await _write_knowledge(org)
+    documents = await _documents(org)
+    assert documents[(NAMESPACES[0], DOCS[1])]["superseded_at"] is not None
+    catalogs = await _catalogs(stores, org, documents)
+    assert all(catalogs)
+    refused = await _refused(stores, org)
+    assert refused == [True, False, True, False]
+
+    report = await _pass(stores)
+    assert report.orgs >= 1
+    # The writer's tombstone is copied, deleted: not left out as an erased head (the
+    # pass's count of those covers every org in the module's databases).
+    assert await _copied_heads(org) == documents
+    await _served_match(stores, org, documents)
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "storage_authority", "postgres")
+        assert await _copied_catalogs(org, documents) == catalogs
+        assert await _refused(stores, org) == refused
+    held, copied = await _refusal_keys(stores, org)
+    assert held == copied > 0
+
+    again = await _pass(stores)
+    assert (again.scopes, again.orgs) == (0, 0), "a pass recopied units nothing changed in"
+
+    await handle_knowledge_add(
+        KnowledgeAddInput(
+            org=org, namespace=NAMESPACES[1], source_uri=DOCS[2], content="document 2 again"
+        )
+    )
+    changed = await _pass(stores)
+    assert (changed.scopes, changed.orgs) == (1, 0)
+    assert await _copied_heads(org) == await _documents(org)
+
+    await handle_memory_delete(
+        MemoryDeleteInput(org=org, namespace=NAMESPACES[0], agent=AGENT, memory_key="k3")
+    )
+    refused_again = await _pass(stores)
+    assert (refused_again.scopes, refused_again.orgs) == (1, 1)
+    held_again, copied_again = await _refusal_keys(stores, org)
+    assert held_again == copied_again > copied
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_document_head_an_erasure_reached_is_left_out(stores: Any) -> None:
+    """Fails when the copy keeps a document head a ClickHouse-authority erasure stamped
+    deleted in place, whose row still holds the erased text, or counts none left out."""
+    from server.erasure.store import steps_memory
+
+    org = unique_org("mover-doc-erased")
+    ns = NAMESPACES[0]
+    await _write_knowledge(org, (ns,))
+    await _write_knowledge(org, (NAMESPACES[1],))
+    # The erasure's stamp lands in a later second than the versions.
+    await asyncio.sleep(1.1)
+    await steps_memory.supersede_chunks_by_namespace(org, ns, ch=stores)
+    await steps_memory.tombstone_documents_by_namespace(org, ns, ch=stores)
+    report = await _pass(stores)
+    assert report.left_out == len(DOCS)
+    heads = await pg.fetch(
+        "SELECT namespace, source_uri, deleted FROM loom.knowledge_heads WHERE org = $1 "
+        "ORDER BY namespace, source_uri",
+        org,
+    )
+    assert [tuple(r) for r in heads] == [
+        (NAMESPACES[1], DOCS[0], False),
+        (NAMESPACES[1], DOCS[1], True),
+        (NAMESPACES[1], DOCS[2], False),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_a_precopy_serves_what_clickhouse_served(
     stores: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fails when a copied head or revision differs from ClickHouse's in any field a
-    read answers, or when a pass copies a scope nothing changed in."""
+    read answers, when a scope with no documents copies a document head or catalog row,
+    or when a pass copies a scope nothing changed in."""
     org = unique_org("mover")
     await _write(org)
     over_clickhouse = await _reads(org)
@@ -313,6 +579,9 @@ async def test_a_precopy_serves_what_clickhouse_served(
     await _revisions_match(stores, org)
     await _seq_order(org)
     await _payloads_as_the_clearing_pass_keeps_them(org)
+    # A memory-only org: no document head or catalog row out of an empty read.
+    for table in ("knowledge_heads", "knowledge_datasets"):
+        assert await pg.fetchval(f"SELECT count(*) FROM loom.{table} WHERE org = $1", org) == 0
 
     again = await _pass(stores)
     assert again.scopes == 0, "a pass recopied scopes nothing changed in"
@@ -462,11 +731,12 @@ async def test_a_live_head_read_without_its_revision_refuses_and_keeps_the_copy(
 
 @pytest.mark.asyncio
 async def test_verification_names_each_way_a_copy_can_be_wrong(stores: Any) -> None:
-    """Fails when `verify_scope` passes a copy whose revisions or heads hash differently
-    or are missing, whose revisions are misnumbered, whose head points at no revision,
-    or that owes a delivery."""
+    """Fails when `verify_scope` passes a copy whose revisions, heads, document heads or
+    catalog rows hash differently or are missing, whose revisions are misnumbered, whose
+    head points at no revision, or that owes a memory or a document delivery."""
     org = unique_org("mover-verify")
     await _write(org)
+    await _write_knowledge(org, (NAMESPACES[0],))
     await _pass(stores)
     scope = (org, NAMESPACES[0])
     pin = mover.ServerPin()
@@ -501,6 +771,21 @@ async def test_verification_names_each_way_a_copy_can_be_wrong(stores: Any) -> N
             "DELETE FROM loom.memory_current WHERE org = $1 AND namespace = $2 "
             "AND memory_key = 'k3'",
         ),
+        (
+            "document heads read back",
+            'UPDATE loom.knowledge_heads SET row = row || \'{"title": "tampered"}\' '
+            "WHERE org = $1 AND namespace = $2",
+        ),
+        (
+            "catalog rows read back",
+            "DELETE FROM loom.knowledge_datasets WHERE org = $1 AND namespace = $2",
+        ),
+        (
+            "a delivery is owed",
+            "INSERT INTO loom.knowledge_deliveries "
+            "(org, namespace, source_uri, version, user_id, row, targets, lease_until) "
+            "VALUES ($1, $2, 'owed', 1, '-', '{}', 1, now())",
+        ),
     ]
     for problem, tamper in tampers:
         copied = await mover.copy_scope(stores, scope, {}, 2, pin)
@@ -509,6 +794,7 @@ async def test_verification_names_each_way_a_copy_can_be_wrong(stores: Any) -> N
         problems = await mover.verify_scope(scope, copied)
         assert any(problem in p for p in problems), (problem, problems)
         await pg.execute("DELETE FROM loom.memory_deliveries WHERE org = $1", org)
+        await pg.execute("DELETE FROM loom.knowledge_deliveries WHERE org = $1", org)
 
 
 @pytest.mark.asyncio
@@ -690,7 +976,7 @@ async def test_a_copy_holding_only_revisions_that_no_marker_names_is_refused(
     await pg.execute("DELETE FROM loom.memory_current")
     assert await pg.fetchval("SELECT count(*) FROM loom.memory_revisions") > 0
     await stores.execute("TRUNCATE TABLE loom.authority_copy")
-    with pytest.raises(mover.Refused, match="holds the pre-copy .* with memory, .* marks no"):
+    with pytest.raises(mover.Refused, match="holds the pre-copy .* with copied rows, .* marks no"):
         await _pass(stores)
 
 
@@ -725,7 +1011,23 @@ async def test_an_erasure_saga_reaches_the_copy_and_completes(stores: Any, scope
     user = "erased-user"
     await handle_memory_set(_set(org, NAMESPACES[0], "kept", "another user's fact"))
     await handle_memory_set(_set(org, NAMESPACES[1], "theirs", "their fact", user_id=user))
+    for ns, uploader in ((NAMESPACES[0], "-"), (NAMESPACES[1], user)):
+        doc = documents_repo.build_document_row(
+            org=org,
+            namespace=ns,
+            source_uri=DOCS[2],
+            content=f"a document of {uploader}",
+            version=documents_repo.version_past(),
+            user_id=uploader,
+        )
+        await documents_repo.insert_one(doc, over=0)
+        await datasets_repo.insert_catalog([_catalog(org, ns, doc["version"], user_id=uploader)])
     await _pass(stores)
+    knowledge = (
+        "SELECT namespace, user_id FROM loom.knowledge_heads WHERE org = $1 UNION ALL "
+        "SELECT namespace, user_id FROM loom.knowledge_datasets WHERE org = $1 ORDER BY 1, 2"
+    )
+    assert len(await pg.fetch(knowledge, org)) == 4
     if scope_type == "user_id":
         request = ErasureRequestInput(
             org=org, scope_type="user_id", scope_value=user, requester="mover-test"
@@ -747,6 +1049,8 @@ async def test_an_erasure_saga_reaches_the_copy_and_completes(stores: Any, scope
         "SELECT namespace, memory_key FROM loom.memory_revisions WHERE org = $1", org
     )
     assert [(r["namespace"], r["memory_key"]) for r in left] == [(NAMESPACES[0], "kept")]
+    # The erased namespace's document heads and catalog rows went from the copy too.
+    assert [tuple(r) for r in await pg.fetch(knowledge, org)] == [(NAMESPACES[0], "-")] * 2
 
 
 @pytest.mark.asyncio
@@ -955,12 +1259,153 @@ async def test_the_command_copies_and_reports_against_real_stores(
             env=env,
         )
         assert precopy.returncode == 0, precopy.stderr
-        assert "scopes copied and verified" in precopy.stdout
+        assert "orgs' refusals copied and verified" in precopy.stdout
         assert await _over_the_copy(monkeypatch, org) == await _reads(org)
         status = _cli("--status", env=env)
         assert status.returncode == 0, status.stderr
         assert "memory: 0 scopes changed" in status.stdout
         assert "memory_versions: 0 scopes changed" in status.stdout
+        assert "documents: 0 scopes changed" in status.stdout
+        assert "memory_refusals: 0 orgs changed" in status.stdout
+        # Other tests' erasures share the database, so only the report's form is fixed
+        # here; `_over_the_copy` checks this org's heads.
+        assert re.search(r"^not copied: \d+ deleted document heads", precopy.stdout, re.M)
     finally:
         for user in (fenced, following):
             await stores.execute(f"DROP USER IF EXISTS {user}")
+
+
+async def _sizes(ch: Any) -> tuple[int, int]:
+    """The bytes Postgres holds in the five tables the copy fills, and the ClickHouse
+    bytes `check_capacity` reads for their sources."""
+    held = await pg.fetchval(
+        "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) FROM unnest($1::text[]) t",
+        ["memory_current", "memory_revisions", "knowledge_heads", "knowledge_datasets"]
+        + ["memory_refusals"],
+    )
+    read = await ch.query_one(
+        "SELECT sum(data_uncompressed_bytes) AS b FROM system.parts "
+        "WHERE database = currentDatabase() AND active AND table IN {t:Array(String)}",
+        params={"t": list(mover.FINGERPRINTED)},
+    )
+    return int(held), int(read["b"])
+
+
+def _words(rnd: random.Random, n: int) -> str:
+    """`n` words drawn at random, which neither store compresses much."""
+    return " ".join(
+        "".join(rnd.choices(string.ascii_lowercase, k=rnd.randint(2, 10))) for _ in range(n)
+    )
+
+
+@pytest.mark.asyncio
+async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> None:
+    """Fails when the copy's Postgres bytes per ClickHouse byte of a source table exceed
+    its `GROWTH` factor, which `check_capacity` grows that table's uncompressed bytes by;
+    the measured ratios are printed for the comment on `GROWTH`. The tables are memory,
+    documents (from a sentence to several kilobytes), catalog rows and refusals. Each is
+    measured over a batch of its own after a first batch of all four, each batch in a
+    namespace of its own so no scope is copied twice, so the tables' fixed page and index
+    overhead cancels."""
+    from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry
+    from server.memory.app.bulk_set import handle_memory_bulk_set
+
+    org = unique_org("mover-size")
+    rnd = random.Random(7)
+
+    async def memory(ns: str) -> None:
+        await handle_memory_bulk_set(
+            MemoryBulkSetInput(
+                org=org,
+                namespace=ns,
+                agent=AGENT,
+                entries=[
+                    _BulkSetEntry(memory_key=f"k{i}", value=_words(rnd, rnd.randint(5, 60)))
+                    for i in range(400)
+                ],
+            )
+        )
+
+    async def documents(ns: str) -> None:
+        for i in range(40):
+            await handle_knowledge_add(
+                KnowledgeAddInput(
+                    org=org,
+                    namespace=ns,
+                    source_uri=f"docs/{i}.md",
+                    content=_words(rnd, rnd.choice((8, 60, 400, 1200))),
+                    title=_words(rnd, 3),
+                )
+            )
+
+    async def catalog(ns: str) -> None:
+        await datasets_repo.insert_catalog(
+            [
+                _catalog(org, ns, 1, dataset_id=f"ds_{i}", name=_words(rnd, 2), table_id=f"t{i}")
+                for i in range(300)
+            ]
+        )
+
+    async def refusals(ns: str) -> None:
+        await stores.insert(
+            "loom.memory_refusals",
+            [
+                {
+                    "org": org,
+                    "namespace": ns,
+                    "agent": AGENT,
+                    "user_id": "-",
+                    "session_id": "-",
+                    "scope_kind": "identity",
+                    "scope_value": ns,
+                    "actor": "process:memory_refusal",
+                    "source_class": "derived",
+                    "kind": "text",
+                    "units": rnd.randint(1, 50),
+                    "digest": "".join(rnd.choices("0123456789abcdef", k=64)),
+                }
+                for _ in range(2000)
+            ],
+            settings={"async_insert": 0, "wait_for_async_insert": 1},
+        )
+
+    kinds = {"memory": memory, "documents": documents, "datasets": catalog}
+    kinds["memory_refusals"] = refusals
+    await _pass(stores)
+    for write in kinds.values():
+        await write("size-first")
+    await _pass(stores)
+    ratios = {}
+    for kind, write in kinds.items():
+        before = await _sizes(stores)
+        await write(f"size-{kind}")
+        await _pass(stores)
+        after = await _sizes(stores)
+        ratios[kind] = (after[0] - before[0]) / (after[1] - before[1])
+    print(f"Postgres bytes per ClickHouse byte: {ratios}")
+    assert all(0 < r <= mover.GROWTH[k] for k, r in ratios.items()), ratios
+
+
+@pytest.mark.asyncio
+async def test_the_staged_text_sorts_as_the_revisions_do(stores: Any) -> None:
+    """Fails when a staging table's text column takes the database's default collation
+    instead of the one `loom.memory_revisions` sorts by: a recopy could number a
+    version's revisions in another order than the revisions table holds them."""
+    collation = (
+        "SELECT a.attname, coalesce(c.collname, 'default') AS coll FROM pg_attribute a "
+        "LEFT JOIN pg_collation c ON c.oid = a.attcollation "
+        "WHERE a.attrelid = $1::regclass AND a.atttypid = 'text'::regtype AND a.attnum > 0"
+    )
+    from server.core.schema import pg_migrate
+
+    await pg_migrate.migrate()
+    async with pg.dedicated() as conn, conn.transaction():
+        revisions = dict(await conn.fetch(collation, "loom.memory_revisions"))
+        for create, _insert in (mover._STAGE_HEADS, mover._STAGE_REVISIONS):
+            await conn.execute(create)
+            name = create.split()[3]
+            staged = dict(await conn.fetch(collation, name))
+            assert staged and set(staged.values()) == {"C"}, (name, staged)
+    for column in mover.SEQ_ORDER.split(", "):
+        if column in revisions:
+            assert revisions[column] == "C", column

@@ -14,7 +14,7 @@ import asyncpg
 import pytest
 
 from server.cli import cell_control, cell_restore
-from server.core import cell, ch, pg, provider_process, retirement
+from server.core import cell, ch, pg, pg_profile, provider_process, retirement
 from server.settings import settings
 from tests.unit.clock_fake import ManualClock, idle_time
 from tests.unit.test_cell_restore_cli import NOT_RESTORED, UNKNOWN
@@ -31,10 +31,7 @@ class ClickHouse:
         self.events.append("clickhouse connected")
 
     async def query_one(self, sql):
-        assert sql == (
-            "SELECT authority, epoch, deployment_id FROM loom.storage_authority FINAL "
-            "SETTINGS select_sequential_consistency = 1"
-        )
+        assert sql == pg_profile._CH_RECORD
         self.authority_reads += 1
         return {"authority": "postgres", "epoch": 7, "deployment_id": "restore-deployment"}
 

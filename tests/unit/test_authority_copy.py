@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from server.core import authority_copy, pg
+from server.core import authority_copy, cell_ch, pg
 from server.erasure.app import saga_steps
 from server.erasure.store import census
 from server.settings import settings
@@ -92,7 +92,7 @@ async def test_a_removal_deletes_the_namespaces_from_every_copied_table_under_th
     conn = _Conn()
     _dedicated(monkeypatch, conn)
     assert await authority_copy.forget(COPY, "o", ["b", "a", "a"]) == 2 * len(
-        authority_copy.FORGOTTEN_TABLES
+        authority_copy.SCOPE_TABLES
     )
     statements = conn.in_one_transaction()
     sql = [s for s, _ in statements]
@@ -100,7 +100,7 @@ async def test_a_removal_deletes_the_namespaces_from_every_copied_table_under_th
     assert statements[locked][1] == (authority_copy.ORG_LOCK, "o")
     assert all(not s.startswith(("DELETE", "UPDATE")) for s in sql[:locked])
     deleted = [s.split()[2] for s in sql if s.startswith("DELETE")]
-    assert deleted == [f"loom.{t}" for t in authority_copy.FORGOTTEN_TABLES]
+    assert deleted == [f"loom.{t}" for t in authority_copy.SCOPE_TABLES]
     assert all(args == ("o", ["a", "b"]) for s, args in statements if s.startswith("DELETE"))
     marked = statements[-1]
     assert "authority_mover_scopes SET fingerprint = $3, parts = ''" in marked[0]
@@ -122,7 +122,7 @@ async def test_a_users_removal_takes_every_namespace_the_copy_holds_them_in(
     assert sql.index("SELECT pg_advisory_xact_lock($1, hashtext($2))") < union
     assert all(
         f"FROM loom.{t} WHERE org = $1 AND user_id = $2" in sql[union]
-        for t in authority_copy.FORGOTTEN_TABLES
+        for t in authority_copy.SCOPE_TABLES
     )
     assert statements[-1][1] == ("o", ["n1", "n2"], authority_copy.FORGOTTEN)
 
@@ -151,9 +151,9 @@ async def test_a_removal_in_a_request_waits_for_a_long_place_as_background_work_
 
 
 def test_refusals_stay_in_the_copy_as_under_the_postgres_authority() -> None:
-    assert "memory_refusals" not in authority_copy.FORGOTTEN_TABLES
+    assert "memory_refusals" not in authority_copy.SCOPE_TABLES
     assert {"memory_current", "memory_revisions", "knowledge_heads"} <= set(
-        authority_copy.FORGOTTEN_TABLES
+        authority_copy.SCOPE_TABLES
     )
 
 
@@ -232,7 +232,7 @@ class _MarkerCH:
         self.asked += 1
         assert "FROM loom.authority_copy" in sql
         # A replica sees a marker another one wrote.
-        assert sql.endswith("SETTINGS select_sequential_consistency = 1")
+        assert sql.endswith(f"SETTINGS select_sequential_consistency = 1, {cell_ch.WHOLE_SETTINGS}")
         copies = [COPY, authority_copy.Marker(DEPLOYMENT, "c-2")][: self.n]
         return {"m": [(c.deployment_id, c.copy_id) for c in copies]}
 
@@ -468,7 +468,7 @@ async def test_the_residue_counts_the_copy_only_while_it_exists(
         counts = [(s, a) for s, a in statements if s.startswith("SELECT count(*)")]
         assert [s for s, _ in counts] == [
             f"SELECT count(*) FROM loom.{t} WHERE org = $1 AND {pred}"
-            for t in authority_copy.FORGOTTEN_TABLES
+            for t in authority_copy.SCOPE_TABLES
         ]
         assert all(args == ("o", arg) for _, args in counts)
         # Counted under the org's lock, after any copy in flight commits.

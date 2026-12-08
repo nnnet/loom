@@ -1,6 +1,7 @@
 """What the first attach's org scan (`cell_scan`) and ClickHouse writer check
 (`cell_writers`) share: refusals as data, the cluster as `system.clusters` lists it, the
-per-host reads through `clusterAllReplicas`, the settings every read carries, and the log
+per-host reads through `clusterAllReplicas`, the settings every read carries, which the
+authority mover's reads and the records it checks carry too (`WHOLE`), and the log
 tables whose orgs never count."""
 
 from __future__ import annotations
@@ -51,9 +52,10 @@ WRITERS_TAG = "cell.writers"
 _CLUSTER = "skip_unavailable_shards = 0, prefer_localhost_replica = 1"
 # Every read the scan and the checks make returns its whole result, whatever a profile sets:
 # it throws past a limit rather than return what it has read so far (a `break` would shorten
-# a list or a scan silently), and no setting cuts, filters or samples its rows (`limit`,
+# a list or a scan silently), no setting cuts, filters or samples its rows (`limit`,
 # `offset`, the additional filters, `final` on a collapsing table, a parallel replica's
-# share of the parts, a cached result older than the rows).
+# share of the parts, a cached result older than the rows), and an aggregate over no rows
+# answers its one row. `WHOLE_SETTINGS` is the list a SETTINGS clause with others takes.
 WHOLE = {
     "timeout_overflow_mode": "throw",
     "timeout_overflow_mode_leaf": "throw",
@@ -63,6 +65,9 @@ WHOLE = {
     "distinct_overflow_mode": "throw",
     "set_overflow_mode": "throw",
     "group_by_overflow_mode": "throw",
+    "sort_overflow_mode": "throw",
+    "join_overflow_mode": "throw",
+    "transfer_overflow_mode": "throw",
     "limit": "0",
     "offset": "0",
     "additional_table_filters": "{}",
@@ -72,10 +77,11 @@ WHOLE = {
     "parallel_replicas_count": "0",
     "parallel_replica_offset": "0",
     "use_query_cache": "0",
+    "empty_result_for_aggregation_by_empty_set": "0",
 }
-_WHOLE = ", ".join(f"{k} = '{v}'" for k, v in WHOLE.items())
-WHOLE_SQL = f"SETTINGS {_WHOLE}"
-CLUSTER_SQL = f"SETTINGS {_CLUSTER}, {_WHOLE}"
+WHOLE_SETTINGS = ", ".join(f"{k} = '{v}'" for k, v in WHOLE.items())
+WHOLE_SQL = f"SETTINGS {WHOLE_SETTINGS}"
+CLUSTER_SQL = f"SETTINGS {_CLUSTER}, {WHOLE_SETTINGS}"
 
 
 @dataclass(frozen=True)

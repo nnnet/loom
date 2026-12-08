@@ -21258,7 +21258,7 @@
            "nargs": 0,
            "type": null,
            "required": false,
-           "help": "copy every scope changed since its last copy into Postgres and verify it; online and repeatable; it writes only its marker and pass event to ClickHouse",
+           "help": "copy every scope, and every org's refusals, changed since its last copy into Postgres and verify it; online and repeatable; it writes only its marker and pass event to ClickHouse",
            "metavar": null
           },
           {
@@ -21273,7 +21273,7 @@
            "nargs": 0,
            "type": null,
            "required": false,
-           "help": "print the scopes changed since their last copy and the window they predict",
+           "help": "print the scopes and orgs' refusals changed since their last copy and the window they predict",
            "metavar": null
           },
           {

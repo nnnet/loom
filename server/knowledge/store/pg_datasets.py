@@ -59,7 +59,8 @@ _HEAD = (
 )
 
 
-def _encode(row: dict[str, Any]) -> dict[str, Any]:
+def encode_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A catalog row as `upsert` stores it in `knowledge_datasets.row`."""
     out: dict[str, Any] = {}
     for k, v in row.items():
         if k in TIME_COLUMNS:
@@ -88,7 +89,7 @@ def _args(row: dict[str, Any]) -> list[Any]:
         int(row["snapshot_id"]),
         int(row["version"]),
         row["user_id"],
-        _encode(row),
+        encode_row(row),
     ]
 
 

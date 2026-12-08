@@ -680,7 +680,7 @@ async def test_every_read_throws_past_a_limit_rather_than_stopping_short() -> No
     await cell_scan.scan(ch, tables, ONE, Budget(600))
     settings = [s for k, _, s in ch.calls if k == "raw_stream"][0]
     modes = [k for k in cell_ch.WHOLE if "overflow_mode" in k]
-    assert "group_by_overflow_mode" in modes and len(modes) == 8
+    assert "group_by_overflow_mode" in modes and len(modes) == 11
     for name in modes:
         assert settings[name] == "throw", name
     # Nor does a setting cut, filter or sample the rows.
@@ -694,6 +694,7 @@ async def test_every_read_throws_past_a_limit_rather_than_stopping_short() -> No
         ("parallel_replicas_count", "0"),
         ("parallel_replica_offset", "0"),
         ("use_query_cache", "0"),
+        ("empty_result_for_aggregation_by_empty_set", "0"),
     ):
         assert settings[name] == value, name
     # The listing's reads carry the same, on one host and through clusterAllReplicas.

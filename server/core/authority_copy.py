@@ -19,6 +19,7 @@ from typing import Any
 from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server.core import pg
+from server.core.cell_ch import WHOLE_SETTINGS
 from server.core.ch_errors import error_code
 from server.settings import settings
 
@@ -60,8 +61,8 @@ TABLE_CLASSES: Mapping[str, str] = {
     "jobs": "empty by design",
     "job_users": "empty by design",
     "job_memories": "empty by design",
-    "knowledge_datasets": "copied, org unit",
-    "memory_refusals": "copied, scope unit",
+    "knowledge_datasets": "copied, scope unit",
+    "memory_refusals": "copied, org unit",
     "cell_first": "empty by design",
     "tenancy_mode": "empty by design",
     "tenancy": "empty by design",
@@ -84,15 +85,11 @@ TABLE_CLASSES: Mapping[str, str] = {
     "authority_mover_copy": "mover state",
 }
 
-# The tables the pre-copy fills between passes, each keyed by (org, namespace) with a
-# user_id: what an erasure or a redaction removes from the copy. The window's copies run
-# with every writer fenced, so no erasure meets them. A refusal survives an erasure under
-# the Postgres authority too (`PG_NO_MEMORY_CONTENT`), so the copy keeps it.
-FORGOTTEN_TABLES = tuple(
-    t
-    for t, c in TABLE_CLASSES.items()
-    if c in ("copied, scope unit", "copied, org unit") and t != "memory_refusals"
-)
+# The tables a scope's copy replaces and an erasure or a redaction removes from the copy,
+# each keyed by (org, namespace) with a user_id. Refusals are an org unit and survive an
+# erasure, as under the Postgres authority (`PG_NO_MEMORY_CONTENT`); the window's copies
+# run with every writer fenced, so no erasure meets them.
+SCOPE_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, scope unit")
 
 # A mover row an erasure or a redaction marked: its namespace is copied again by the next
 # pass. Not a verified fingerprint, so its partitions are read again.
@@ -147,7 +144,7 @@ async def marker(ch: Any | None = None) -> Marker | None:
     try:
         row = await ch.query_one(
             "SELECT groupUniqArray(3)((deployment_id, copy_id)) AS m "
-            f"FROM {MARKER} SETTINGS select_sequential_consistency = 1"
+            f"FROM {MARKER} SETTINGS select_sequential_consistency = 1, {WHOLE_SETTINGS}"
         )
     except DatabaseError as e:
         if error_code(e) != 60:  # UNKNOWN_TABLE: a schema before the marker's migration
@@ -209,7 +206,7 @@ async def _copy(copy: Marker, org: str) -> AsyncIterator[Any]:
 
 async def _forget(conn: Any, org: str, names: list[str]) -> int:
     removed = 0
-    for table in FORGOTTEN_TABLES:
+    for table in SCOPE_TABLES:
         status = await conn.execute(
             f"DELETE FROM loom.{table} WHERE org = $1 AND namespace = ANY($2::text[])",
             org,
@@ -249,7 +246,7 @@ async def forget_user(copy: Marker, org: str, user_id: str) -> int:
             " UNION ALL ".join(
                 f"SELECT namespace, count(*) AS n FROM loom.{t} WHERE org = $1 "
                 "AND user_id = $2 GROUP BY namespace"
-                for t in FORGOTTEN_TABLES
+                for t in SCOPE_TABLES
             ),
             org,
             user_id,
@@ -280,7 +277,7 @@ async def residue(
         return dict.fromkeys(residue_tables(), 0)
     out: dict[str, int] = {}
     async with _copy(copy, org) as conn:
-        for table in FORGOTTEN_TABLES:
+        for table in SCOPE_TABLES:
             out[f"copy:loom.{table}"] = int(
                 await conn.fetchval(
                     f"SELECT count(*) FROM loom.{table} WHERE org = $1 AND {pred}", org, arg
@@ -290,4 +287,4 @@ async def residue(
 
 
 def residue_tables() -> list[str]:
-    return [f"copy:loom.{t}" for t in FORGOTTEN_TABLES]
+    return [f"copy:loom.{t}" for t in SCOPE_TABLES]

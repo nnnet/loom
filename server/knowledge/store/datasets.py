@@ -179,15 +179,16 @@ async def insert_rows(rows: list[dict[str, Any]], *, ch: _CHClient | None = None
     await ch.insert(ROWS, rows, settings={"async_insert": 0})
 
 
-_SELECT = (
-    "SELECT org, namespace, source_uri, dataset_id, doc_version, snapshot_id, revision,"
+# A catalog row as a read answers it: every column, the LowCardinality ones as text.
+PROJECTION = (
+    "org, namespace, source_uri, dataset_id, doc_version, snapshot_id, revision,"
     " table_id, position, name, sheet, row_start, row_end, schema,"
     " toString(schema_state) AS schema_state,"
     " clarifications, row_count, rejected_rows, rejected, complete, artifact_sha256,"
     " approved_by, approved_at, agent, user_id, session_id, actor,"
     " toString(source_class) AS source_class, created_at, updated_at, version"
-    f" FROM {DATASETS} FINAL"
 )
+_SELECT = f"SELECT {PROJECTION} FROM {DATASETS} FINAL"
 
 
 async def at_version(

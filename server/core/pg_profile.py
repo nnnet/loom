@@ -19,6 +19,7 @@ from typing import Any, Literal
 from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server.core import pg
+from server.core.cell_ch import WHOLE_SETTINGS
 from server.core.ch_errors import error_code
 from server.core.ch_writes import committed_insert_settings
 from server.core.error_summary import error_summary
@@ -121,7 +122,7 @@ async def standby_now() -> Literal["synchronous", "primary_only", "waiting"] | N
 
 _CH_RECORD = (
     "SELECT authority, epoch, deployment_id FROM loom.storage_authority FINAL "
-    "SETTINGS select_sequential_consistency = 1"
+    f"SETTINGS select_sequential_consistency = 1, {WHOLE_SETTINGS}"
 )
 
 
