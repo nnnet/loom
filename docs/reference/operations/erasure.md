@@ -30,13 +30,14 @@ Export the rows about a user or namespace, each section capped at `section_limit
 | `scope_type` | `Literal['user_id', 'namespace', 'namespace_list']` | Echo of the requested scope kind. |
 | `scope_value` | `str` | Echo of the requested user id or namespace. |
 | `requester` | `str` | Echo of who asked for the export. |
-| `counts` | `dict[str, int]` | Rows returned per section (`memory`, `knowledge`, `conversations`, `conversation_threads`, `agent_events`, `audit_log`): at most `section_limit`, and the section's `truncated` says more exist. |
+| `counts` | `dict[str, int]` | Rows returned per section (`memory`, `knowledge`, `conversations`, `conversation_threads`, `agent_events`, `audit_log`, `held_writes`): at most `section_limit`, and the section's `truncated` says more exist. |
 | `memory` | `ErasureExportSection` | `loom.memory` rows in scope (under the Postgres authority, its heads); tombstoned rows too when `include_tombstoned`. |
 | `knowledge` | `ErasureExportSection` | Knowledge chunk rows of the namespace, or every one the user wrote for a `user_id` scope. |
 | `conversations` | `ErasureExportSection` | Turns and saved messages in scope with their `sensitivity`, up to `erasure_export_conversation_max_bytes` of text plus the turn that crosses it. |
 | `conversation_threads` | `ErasureExportSection` | Threads in scope with their title, metadata and `sensitivity`, capped by `section_limit` rows only (no byte budget). |
 | `agent_events` | `ErasureExportSection` | Per-request ledger rows in scope, newest first. |
 | `audit_log` | `ErasureExportSection` | Audit rows in scope; for `user_id`, rows whose subject mentions the user id. |
+| `held_writes` | `ErasureExportSection \| None` | Under the Postgres authority, the writes held in scope for a later admission, oldest first, and the verdicts kept of those decided: a held one with its `request`, the value it would write. |
 
 ## `erasure.list`
 

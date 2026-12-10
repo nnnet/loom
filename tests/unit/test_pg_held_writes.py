@@ -10,13 +10,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import inspect
 import json
 import types
+import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import asyncpg
-import pydantic
 import pytest
 from fastapi import HTTPException
 
@@ -25,13 +28,17 @@ import server.memory.store as memory_repo
 from server.auth.context import current_auth_var, set_current_auth
 from server.auth.jwt import AuthInfo, SigningAuthority
 from server.code.app import member_writes
-from server.core import idempotency, pg
+from server.core import idempotency, instances, pg
 from server.core.errors import ProviderUnavailableError, ValidationError
 from server.core.hashing import sha256_value
 from server.core.pg import PostgresUnavailableError
 from server.core.secrets_at_rest import unseal
+from server.erasure.app import handlers as erasure_handlers
+from server.erasure.store import exports as erasure_exports
 from server.identity.domain.read_scope import ReadFilters
+from server.memory.api.models_bulk import MemoryBulkSetInput
 from server.memory.api.models_crud import (
+    MemoryClearInput,
     MemoryDeleteInput,
     MemoryGetInput,
     MemoryGetOutput,
@@ -43,6 +50,7 @@ from server.memory.api.models_crud import (
 )
 from server.memory.api.ops_crud import memory_set, memory_update_by_id
 from server.memory.app import (
+    bulk_set,
     handlers,
     held_writes,
     id_namespace,
@@ -52,8 +60,19 @@ from server.memory.app import (
     set_commit,
     update,
 )
+from server.memory.app.bulk_rows import _BulkWriteState
+from server.memory.domain import held_admission as held_domain
 from server.memory.domain.value_shape import value_shape_advisories
-from server.memory.store import MemoryRow, pg_held, pg_memory, pg_publish, refusals, review_gate
+from server.memory.store import (
+    MemoryRow,
+    lifecycle,
+    pg_held,
+    pg_held_admission,
+    pg_memory,
+    pg_publish,
+    refusals,
+    review_gate,
+)
 from server.memory.store.pg_memory import (
     AdmissionContendedError,
     AdmissionDeadlineError,
@@ -67,6 +86,7 @@ from server.observability.budget_shape import budget_shape_var, note_budget_shap
 from server.operations.base import Role
 from server.settings import Settings, settings
 from server.settings._live import coerce
+from server.workers import registry
 
 
 def _input(**extra: Any) -> MemorySetInput:
@@ -116,8 +136,14 @@ def holds(monkeypatch: pytest.MonkeyPatch) -> list[tuple[pg_held.HeldWrite, dict
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(settings, "pg_held_writes_per_namespace", 10)
     monkeypatch.setattr(settings, "pg_held_writes_per_org", 100)
+    monkeypatch.setattr(instances, "every_live_replica_at", _fleet_at_admission)
     monkeypatch.setattr(pg_held, "hold", _hold)
     return stored
+
+
+def _fleet_at_admission(migration: int) -> bool:
+    """Every live replica runs the admission's migration, and no later one."""
+    return migration <= held_writes.ADMISSION_MIGRATION
 
 
 def _failing(error: Exception) -> Any:
@@ -195,6 +221,7 @@ async def test_a_hold_that_fails_counts_as_its_own_failure(
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(settings, "pg_held_writes_per_namespace", 10)
     monkeypatch.setattr(settings, "pg_held_writes_per_org", 100)
+    monkeypatch.setattr(instances, "every_live_replica_at", _fleet_at_admission)
     monkeypatch.setattr(pg_held, "hold", _hold)
     monkeypatch.setattr(write_mod, "_handle_memory_set", _failing(ProviderUnavailableError()))
     with pytest.raises(type(refusal)):
@@ -311,6 +338,7 @@ async def test_with_a_bound_of_0_the_write_answers_its_own_error_and_nothing_is_
 async def test_a_value_its_json_would_not_keep_is_not_held(holds: list[Any], value: Any) -> None:
     """A NaN or an infinity reads back as null: the held request would not be the write
     its hash names, so the write answers its own error."""
+
     error = ProviderUnavailableError()
     with pytest.raises(ProviderUnavailableError) as raised:
         await held_writes.hold_set(_input().model_copy(update={"value": value}), error)
@@ -389,6 +417,7 @@ async def test_only_the_update_by_id_op_holds_a_revision(
 ) -> None:
     """The op holds an unconditional update of the value; an in-process caller (the
     decision pass), a conditional update and one sending no value get the error."""
+
     head = _head(
         user_id="u",
         session_id="-",
@@ -585,6 +614,7 @@ async def test_a_held_revision_names_the_head_it_read(
 ) -> None:
     """Held under the head's key and version, with the head's writer as its actor (no
     token here) and the head's class, as the revision's commit would stamp them."""
+
     head = _head(
         user_id="u",
         session_id="s1",
@@ -606,6 +636,7 @@ async def test_a_held_revision_names_the_head_it_read(
     assert (out.admission, out.updated) == ("held", False)
 
     # Under a token the actor is the reviser's, and the class stays the head's.
+
     reviser = AuthInfo(
         subject="reviser",
         org="o",
@@ -632,17 +663,28 @@ async def test_a_held_revision_names_the_head_it_read(
     assert revised.principal["signing_authority"] is None
 
 
-@pytest.mark.parametrize("bound", ["pg_held_writes_per_namespace", "pg_held_writes_per_org"])
-def test_holding_is_off_and_cannot_be_switched_on_in_this_build(
-    bound: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("bound", "default"),
+    [("pg_held_writes_per_namespace", 1000), ("pg_held_writes_per_org", 10000)],
+)
+def test_holding_is_on_by_default_and_a_bound_of_0_or_an_older_replica_turns_it_off(
+    monkeypatch: pytest.MonkeyPatch, bound: str, default: int
 ) -> None:
-    assert Settings.model_fields[bound].default == 0
-    monkeypatch.setenv(f"LOOM_{bound.upper()}", "1")
-    with pytest.raises(pydantic.ValidationError):
-        Settings()
-    # A live update, as an operator would make it, is refused too.
-    with pytest.raises(ValueError):
-        coerce(Settings, bound, 1)
+    assert Settings.model_fields[bound].default == default
+    for name in ("pg_held_writes_per_namespace", "pg_held_writes_per_org"):
+        monkeypatch.setattr(settings, name, Settings.model_fields[name].default)
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(instances, "every_live_replica_at", _fleet_at_admission)
+    assert held_writes.holding()
+    # A live replica one migration below, or a fleet not read: nothing is held.
+    admission = held_writes.ADMISSION_MIGRATION
+    monkeypatch.setattr(instances, "every_live_replica_at", lambda m: m < admission)
+    assert not held_writes.holding()
+    monkeypatch.setattr(instances, "every_live_replica_at", lambda _migration: False)
+    assert not held_writes.holding()
+    monkeypatch.setattr(instances, "every_live_replica_at", _fleet_at_admission)
+    monkeypatch.setattr(settings, bound, coerce(Settings, bound, 0))
+    assert not held_writes.holding()
 
 
 async def test_a_verdict_still_stale_at_the_deadline_raises_the_holdable_error(
@@ -651,6 +693,7 @@ async def test_a_verdict_still_stale_at_the_deadline_raises_the_holdable_error(
     """A `memory.set` whose verdict commits in its namespace keep making stale takes it
     again before its deadline, and once the deadline has come answers
     AdmissionDeadlineError, a contention a write is held on (`held_writes.HOLDABLE`)."""
+
     rounds: list[int] = []
     # The deadline is drawn at 0; the first stale verdict comes before it, the second after.
     clock = iter([0.0, 1.0, 5.0])
@@ -1086,7 +1129,7 @@ async def test_a_set_that_committed_before_it_failed_is_not_held(
     answers its own error: holding it would store a committed write a second time."""
 
     async def _commit_versions(*_: Any, **__: Any) -> Any:
-        return object()
+        return types.SimpleNamespace(admitted_held=False)
 
     monkeypatch.setattr(pg_memory, "commit_versions", _commit_versions)
     monkeypatch.setattr(pg_publish, "_writer", lambda: "service:w")
@@ -1238,6 +1281,37 @@ async def test_a_head_the_any_agent_lookup_finds_goes_with_the_keys_held_writes(
     sessions = "s1" if own_session else None
     key = HeldKey("o", "n", "k", "-", sessions)
     assert forgets == [HeldForget(head=("o", "n", "b", "-", "s1", "k"), key=key, actor=None)]
+
+
+async def test_a_delete_deletes_the_head_an_admission_committed_during_its_forget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both lookups miss, then an admission commits a write held to the key before the
+    forget takes the user's lock: the delete reads the key again after the forget and
+    tombstones the head that admission wrote, rather than answering that nothing was found."""
+    admitted = _head(agent="b")
+    heads: list[MemoryRow | None] = [None]
+    forgets: list[HeldForget | None] = []
+
+    async def by_key(*_: Any, **__: Any) -> MemoryRow | None:
+        return heads[-1]
+
+    async def forget_held(*_: Any) -> None:
+        heads.append(admitted)  # the admission's commit, which the forget's lock waited for
+
+    async def tombstone(existing: Any, *, forget_held: HeldForget | None = None, **_: Any) -> None:
+        forgets.append(forget_held)
+        raise _Stop
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr("server.memory.store.get_by_key", by_key)
+    monkeypatch.setattr(handlers, "_forget_held_without_head", forget_held)
+    monkeypatch.setattr(handlers, "_write_tombstone_row", tombstone)
+    body = MemoryDeleteInput(org="o", namespace="n", agent="a", memory_key="k")
+    with pytest.raises(_Stop):
+        await handlers.handle_memory_delete(body)
+    key = HeldKey("o", "n", "k", "-", None)
+    assert forgets == [HeldForget(head=("o", "n", "b", "-", "-", "k"), key=key, actor=None)]
 
 
 class _Stop(Exception):
@@ -1484,19 +1558,414 @@ async def test_a_commit_that_supersedes_held_writes_takes_the_users_lock_exclusi
     assert sent.index(pg_memory._WRITE) < sent.index(pg_memory.SUPERSEDE_HELD)
 
 
+_COMMIT_ROW = {"org": "o", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "-"}
+_COMMIT_ROW |= {"memory_key": "k", "version": 2}
+_COMMIT_ROW["memory_id"] = "00000000-0000-0000-0000-000000000003"
+# carry_base's statement, which moves the base of the writes held to a key.
+_CARRY = "UPDATE loom.memory_held_writes h SET base_seq"
+
+
+class _OverHead:
+    """A commit's connection over a head of `_COMMIT_ROW`'s key at version 1 and seq 5 in
+    each of `namespaces`, whose value hashes to `head_sha`, live unless `tombstoned`. Each
+    judgement reads the next of `judged` as every namespace's generation; the generation
+    rows hold `now`, which a lock of them reads and a write needs. Every statement is kept
+    with its arguments, in the order sent."""
+
+    def __init__(
+        self,
+        head_sha: str,
+        judged: list[int],
+        now: int,
+        *,
+        tombstoned: bool = False,
+        namespaces: Sequence[str] = ("n",),
+    ) -> None:
+        head = {**_COMMIT_ROW, "version": 1, "content_sha256": head_sha}
+        if tombstoned:
+            head["tombstoned_at"] = datetime(2026, 1, 1, tzinfo=UTC)
+        self.heads = [{**head, "namespace": ns} for ns in namespaces]
+        self.namespaces = list(namespaces)
+        self.judged, self.now = iter(judged), now
+        self.sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.sent.append((sql, args))
+        return ""
+
+    async def fetchval(self, sql: str, *args: Any) -> bool:
+        self.sent.append((sql, args))
+        return "pg_try_advisory" in sql
+
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        self.sent.append((sql, args))
+        if sql in (pg_memory._JUDGE, pg_memory._JUDGE_NOWAIT):
+            generations = [next(self.judged)] * len(self.namespaces)
+            stored = [pg_memory.encode_row(head) for head in self.heads]
+            return [{**h, "row": h, "seq": 5, "generations": generations} for h in stored]
+        if sql == pg_memory._LOCK_GENERATIONS:
+            assert args == (["o"] * len(self.namespaces), self.namespaces)
+            return [{"org": "o", "scope": ns, "generation": self.now} for ns in self.namespaces]
+        if sql == pg_memory._WRITE:
+            written = args[2] == [self.now] * len(self.namespaces)
+            return [{"written": written, "idempotency_held": False, "org": None}]
+        return []
+
+    def index(self, prefix: str) -> int:
+        """Where the first statement starting with `prefix` was sent."""
+        return next(i for i, (sql, _) in enumerate(self.sent) if sql.startswith(prefix))
+
+
+def _committing(monkeypatch: pytest.MonkeyPatch, conn: _OverHead) -> None:
+    @contextlib.asynccontextmanager
+    async def _transaction() -> Any:
+        yield conn
+
+    monkeypatch.setattr(pg, "transaction", _transaction)
+
+
+def _recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`record_in_commit` sends a mark with the row's version and the seq it was given."""
+
+    async def _record(c: Any, ticket: Any, row: Any, seq: int) -> None:
+        c.sent.append(("record_in_commit", (int(row["version"]), seq)))
+
+    monkeypatch.setattr(pg_held_admission, "record_in_commit", _record)
+
+
+def _ticket(key: str, operation: str = "memory.set", memory_id: str | None = None) -> Any:
+    """An admission's ticket for the held write of `key`, in `_COMMIT_ROW`'s scope."""
+    return types.SimpleNamespace(
+        key=("o", "n", "a", "-", "-", key), operation=operation, memory_id=memory_id
+    )
+
+
+def test_a_commit_locks_its_generation_rows_for_update_in_its_writes_order() -> None:
+    """The lock a try takes before held writes is the one a hold's share lock waits for,
+    taken in the order its write statement takes the rows, so two commits of several
+    namespaces cannot deadlock on them."""
+    order = "ORDER BY g.org, g.scope FOR UPDATE OF g"
+    assert " ".join(pg_memory._LOCK_GENERATIONS.split()).endswith(order)
+    assert order in " ".join(pg_memory._WRITE.split())
+
+
+@pytest.mark.parametrize(
+    ("head_sha", "commit", "carries"),
+    [
+        ("aa", {}, True),  # the head's value again: an unpin, a lock, a peer's conflict mark
+        ("bb", {}, False),  # a new value supersedes the held writes
+        ("aa", {"supersedes_held": [("o", "n", "a", "-", "-", "k")]}, False),  # a caller's set
+        ("bb", {"carry_held": True}, True),  # a delete_version, the expiry sweep, a pipeline's
+        ("aa", {"tombstoned": True}, False),  # a restore of the deleted value brings it back
+        ("aa", {"tombstone": True}, False),  # a tombstone keeps the hash: memory.move's source
+    ],
+)
+async def test_a_commit_takes_the_generation_row_before_the_held_writes_whose_base_it_moves(
+    monkeypatch: pytest.MonkeyPatch, head_sha: str, commit: dict[str, Any], carries: bool
+) -> None:
+    """A commit that moves the base of its key's held writes to the head it writes takes the
+    namespace's generation row first, as a hold takes it, so no write is held between the
+    base it moves and that head, and moves the base to the seq it writes. A commit that
+    moves none takes that row only in its write statement."""
+    flags = dict(commit)
+    conn = _OverHead(head_sha, judged=[5], now=5, tombstoned=flags.pop("tombstoned", False))
+    _committing(monkeypatch, conn)
+    row = {**_COMMIT_ROW, "content_sha256": "aa"}
+    if flags.pop("tombstone", False):
+        row["tombstoned_at"] = datetime(2026, 1, 1, tzinfo=UTC)
+    await pg_memory.commit_versions([row], [{}], writer="human:test", rules={}, **flags)
+    carried = [args for sql, args in conn.sent if sql.startswith(_CARRY)]
+    if not carries:
+        assert carried == []
+        assert pg_memory._LOCK_GENERATIONS not in [sql for sql, _ in conn.sent]
+        return
+    assert carried == [(["o"], ["n"], ["a"], ["-"], ["-"], ["k"], [6], [2], None, None)]
+    lock = conn.index(pg_memory._LOCK_GENERATIONS)
+    assert lock < conn.index(_CARRY) < conn.index(pg_memory._WRITE)
+
+
+async def test_a_commit_of_two_namespaces_locks_both_generation_rows_before_it_carries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit across namespaces that carries in one of them, as an expiry pass does,
+    locks every namespace's generation row it judged, so its write is the one it judged."""
+    conn = _OverHead("aa", judged=[5], now=5, namespaces=["n", "n2"])
+    _committing(monkeypatch, conn)
+    kept = {**_COMMIT_ROW, "content_sha256": "aa"}
+    changed = {**_COMMIT_ROW, "namespace": "n2", "content_sha256": "cc"}
+    await pg_memory.commit_versions([kept, changed], [{}, {}], writer="human:test", rules={})
+    carried = [args for sql, args in conn.sent if sql.startswith(_CARRY)]
+    assert carried == [(["o"], ["n"], ["a"], ["-"], ["-"], ["k"], [6], [2], None, None)]
+    assert conn.index(pg_memory._LOCK_GENERATIONS) < conn.index(_CARRY)
+
+
+async def test_a_commit_whose_generation_moved_since_its_judgement_carries_on_its_next_try(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit that lands in the namespace between a try's judgement and its lock of the
+    generation row leaves that try's seqs stale: it moves no base and its write misses. The
+    next try judges again holding the row, as a commit of one namespace does after a miss,
+    and moves the base to the seq it then writes."""
+    conn = _OverHead("aa", judged=[5, 6], now=6)
+    _committing(monkeypatch, conn)
+    row = {**_COMMIT_ROW, "content_sha256": "aa"}
+    await pg_memory.commit_versions([row], [{}], writer="human:test", rules={})
+    assert [args[6] for sql, args in conn.sent if sql.startswith(_CARRY)] == [[7]]
+    assert [args[2] for sql, args in conn.sent if sql == pg_memory._WRITE] == [[5], [6]]
+    assert pg_memory._RETRY not in [sql for sql, _ in conn.sent]
+
+
+async def test_an_admissions_commit_records_its_verdict_after_the_generation_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The commit that admits a held write records its verdict holding the namespace's
+    generation row, as `settle` records one, and before its write; it answers that it did."""
+    conn = _OverHead("bb", judged=[5], now=5)
+    _committing(monkeypatch, conn)
+    _recording(monkeypatch)
+    row = {**_COMMIT_ROW, "content_sha256": "aa"}
+    done = await pg_memory.commit_versions(
+        [row], [{}], writer="human:test", rules={}, admitting=_ticket("k")
+    )
+    assert done.admitted_held
+    lock = conn.index(pg_memory._LOCK_GENERATIONS)
+    assert lock < conn.index("record_in_commit") < conn.index(pg_memory._WRITE)
+    assert [a for sql, a in conn.sent if sql == "record_in_commit"] == [(2, 6)]
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+async def test_an_admissions_commit_of_two_rows_of_the_key_records_its_newest(
+    monkeypatch: pytest.MonkeyPatch, newest_first: bool
+) -> None:
+    """A commit may write an older version of the key beside its head, before or after
+    it: the verdict names the newest row, at the seq the commit writes it."""
+    conn = _OverHead("bb", judged=[5], now=5)
+    _committing(monkeypatch, conn)
+    _recording(monkeypatch)
+    older = {**_COMMIT_ROW, "content_sha256": "aa"}
+    newest = {**older, "version": 3, "memory_id": "00000000-0000-0000-0000-000000000004"}
+    rows = [newest, older] if newest_first else [older, newest]
+    await pg_memory.commit_versions(
+        rows, [{}, {}], writer="human:test", rules={}, admitting=_ticket("k")
+    )
+    seq = 6 if newest_first else 7
+    assert [a for sql, a in conn.sent if sql == "record_in_commit"] == [(3, seq)]
+
+
+async def test_an_admission_whose_generation_moved_records_its_verdict_on_its_next_try(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A try whose generation moved since its judgement records no verdict, as it moves no
+    base: its write misses, and the next try records the verdict with the seq it writes."""
+    conn = _OverHead("bb", judged=[5, 6], now=6)
+    _committing(monkeypatch, conn)
+    _recording(monkeypatch)
+    row = {**_COMMIT_ROW, "content_sha256": "aa"}
+    done = await pg_memory.commit_versions(
+        [row], [{}], writer="human:test", rules={}, admitting=_ticket("k")
+    )
+    assert done.admitted_held
+    assert [a for sql, a in conn.sent if sql == "record_in_commit"] == [(2, 7)]
+    assert [args[2] for sql, args in conn.sent if sql == pg_memory._WRITE] == [[5], [6]]
+
+
+@pytest.mark.parametrize("operation", ["memory.set", "memory.update_by_id"])
+async def test_a_replays_commit_to_another_key_takes_the_generation_row_only_in_its_write(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """A commit the replay of a held write makes to other keys, of another memory than an
+    update's, records nothing, so it takes the generation row as any commit that moves no
+    base does."""
+    conn = _OverHead("bb", judged=[5], now=5)
+    _committing(monkeypatch, conn)
+    _recording(monkeypatch)
+    row = {**_COMMIT_ROW, "content_sha256": "aa"}
+    held = _ticket("other", operation, "00000000-0000-0000-0000-000000000009")
+    done = await pg_memory.commit_versions(
+        [row], [{}], writer="human:test", rules={}, admitting=held
+    )
+    assert not done.admitted_held
+    assert pg_memory._LOCK_GENERATIONS not in [sql for sql, _ in conn.sent]
+
+
+async def test_a_held_updates_replay_that_revises_its_memory_under_another_key_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A held `memory.update_by_id` revises its key's head. A replay that finds its memory
+    heading another key (an id a restore left under two keys) would revise that key: its
+    commit writes nothing and the write is superseded."""
+    conn = _OverHead("bb", judged=[5], now=5)
+    _committing(monkeypatch, conn)
+    _recording(monkeypatch)
+    row = {**_COMMIT_ROW, "content_sha256": "aa"}
+    held = _ticket("other", "memory.update_by_id", _COMMIT_ROW["memory_id"])
+    with pytest.raises(pg_held_admission.HeldNotAdmitted) as raised:
+        await pg_memory.commit_versions([row], [{}], writer="human:test", rules={}, admitting=held)
+    assert raised.value.outcome == "superseded"
+    assert pg_memory._WRITE not in [sql for sql, _ in conn.sent]
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+async def test_a_callers_revision_supersedes_its_keys_held_writes_and_a_pipelines_carries(
+    monkeypatch: pytest.MonkeyPatch, pipeline: bool
+) -> None:
+    """A revision a caller asked for supersedes the writes held to its key; one of Loom's
+    own (`revise_as_pipeline`), which nobody asked for, carries them over its head."""
+    sent: list[dict[str, Any]] = []
+
+    async def _commit(_rows: Any, **kw: Any) -> Any:
+        sent.append({k: kw[k] for k in ("carry_held", "supersedes_held")})
+
+    monkeypatch.setattr(pg_publish, "commit", _commit)
+    row = {**_COMMIT_ROW, "content_sha256": "bb"}
+    await update._commit_revision(types.SimpleNamespace(), row, [], None, pipeline=pipeline)
+    key = ("o", "n", "a", "-", "-", "k")
+    assert sent == [{"carry_held": pipeline, "supersedes_held": [] if pipeline else [key]}]
+
+
+class _Stopped(Exception):
+    """Raised by a fake at the step a test reads, so nothing after it runs."""
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+async def test_a_revision_under_postgres_hands_its_commit_whether_it_is_a_pipelines(
+    monkeypatch: pytest.MonkeyPatch, pipeline: bool
+) -> None:
+    """`_land_revision` passes `pipeline` down to `_commit_revision`, which carries or
+    supersedes the writes held to the key by it."""
+
+    seen: list[bool] = []
+
+    async def _commit(*_: Any, pipeline: bool, **__: Any) -> Any:
+        seen.append(pipeline)
+        raise _Stopped
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(update, "_commit_revision", _commit)
+    with pytest.raises(_Stopped):
+        await update._land_revision(
+            _head(),
+            {},
+            [],
+            None,
+            None,
+            searchable=False,
+            high=False,
+            pipeline=pipeline,
+            record=AsyncMock(),
+            op="memory.update_by_id",
+        )
+    assert seen == [pipeline]
+
+
+@pytest.mark.parametrize("carry", [False, True])
+async def test_an_insert_over_heads_hands_its_carry_to_the_commit(
+    monkeypatch: pytest.MonkeyPatch, carry: bool
+) -> None:
+    """`lifecycle.insert_versions_over_heads` (a delete_version's tombstone, the expiry
+    pass's) passes `carry_held` on to the commit."""
+    seen: list[bool] = []
+
+    async def _commit(_rows: Any, **kw: Any) -> Any:
+        seen.append(kw["carry_held"])
+        raise _Stopped
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_publish, "commit", _commit)
+    head = _head()
+    row = memory_repo.build_memory_version_row(head, version=3, updated_at=datetime.now(UTC))
+    with pytest.raises(_Stopped):
+        await lifecycle.insert_versions_over_heads([row], [head], ch=object(), carry_held=carry)
+    assert seen == [carry]
+
+
+@pytest.mark.parametrize(
+    "flags", [{"carry_held": True}, {"supersedes_held": [("o", "n", "a", "-", "-", "k")]}]
+)
+async def test_a_publish_hands_the_commit_what_becomes_of_the_held_writes(
+    monkeypatch: pytest.MonkeyPatch, flags: dict[str, Any]
+) -> None:
+    """`pg_publish.commit` passes on whether the commit carries the held writes or
+    supersedes those of the keys it names."""
+    sent: list[dict[str, Any]] = []
+
+    async def _commit_versions(*_: Any, **kw: Any) -> Any:
+        sent.append({k: kw[k] for k in ("carry_held", "supersedes_held")})
+        return types.SimpleNamespace(admitted_held=False)
+
+    monkeypatch.setattr(pg_memory, "commit_versions", _commit_versions)
+    monkeypatch.setattr(pg_publish, "_writer", lambda: "service:w")
+    await pg_publish.commit([], **flags)
+    assert sent == [{"carry_held": False, "supersedes_held": (), **flags}]
+
+
+async def test_a_sets_and_a_bulk_sets_commits_supersede_the_held_writes_of_their_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's memory.set and memory.bulk_set name every key they write, so a commit of
+    the value already stored supersedes the writes held to it too."""
+    sent: list[Any] = []
+
+    async def _commit(_rows: Any, **kw: Any) -> Any:
+        sent.append(kw["supersedes_held"])
+        return types.SimpleNamespace()
+
+    async def _no_reach(_state: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(pg_publish, "commit", _commit)
+    monkeypatch.setattr(bulk_set, "_reach_of", _no_reach)
+    row = {**_COMMIT_ROW, "content_sha256": "aa", "pinned": 0}
+    w = set_commit._SetWrite(
+        input=_input(),
+        version=2,
+        retyped_from="",
+        existing=None,
+        expires_at=None,
+        head=None,
+        memory_row=row,
+        restated=False,
+    )
+    await set_commit.commit_set_rows(w, [row], 0)
+    other = {**row, "memory_key": "k2"}
+    state = types.SimpleNamespace(
+        strict_append=False,
+        memory_rows=[row, other],
+        embedding_rows=[],
+        existing_rows={},
+        existing_sha={},
+        deleted_heads={},
+        generations={},
+        retry=types.SimpleNamespace(start=lambda: None),
+    )
+    await bulk_set._commit_batch(state, {})
+    key = ("o", "n", "a", "-", "-", "k")
+    assert sent == [[key], [key, (*key[:5], "k2")]]
+
+
 def test_the_statements_that_lock_several_held_writes_take_them_in_one_order() -> None:
-    """A forget and a redaction share no earlier lock: each locks the held writes it
-    changes in `(org, held_id)` order, so they cannot deadlock on two writes of one key."""
-    for sql in (pg_memory.SUPERSEDE_HELD, pg_memory.FORGET_HELD, pg_memory.REFUSE_REDACTED_HELD):
+    """A redaction shares no earlier lock with a forget or a clear: each locks the held
+    writes it changes in `(org, held_id)` order, so they cannot deadlock on two writes of one
+    key."""
+    statements = (
+        pg_memory.SUPERSEDE_HELD,
+        pg_memory.FORGET_HELD,
+        pg_memory.REFUSE_REDACTED_HELD,
+        pg_held._CLEAR_HELD,
+    )
+    for sql in statements:
         assert "ORDER BY h.org, h.held_id FOR UPDATE OF h" in " ".join(sql.split())
 
 
 def test_a_verdict_takes_the_time_it_is_decided() -> None:
-    """A delete or a redaction that waited on a lock decides writes held while it waited:
-    stamped with its transaction's start, `now()`, their verdict would come before their
-    hold."""
+    """A delete, a clear or a redaction that waited on a lock decides writes held while it
+    waited: stamped with its transaction's start, `now()`, their verdict would come before
+    their hold. No statement of the stores that decide held writes stamps `now()`."""
     for sql in (pg_memory.SUPERSEDE_HELD, pg_memory.FORGET_HELD, pg_memory.REFUSE_REDACTED_HELD):
         assert "verdict_at = clock_timestamp()" in sql
+    assert "verdict_at = clock_timestamp()" in pg_held._CLEAR_HELD
+    for module in (pg_memory, pg_held, pg_held_admission):
+        assert "verdict_at = now()" not in inspect.getsource(module)
 
 
 def test_a_redaction_compares_the_key_in_the_order_it_passes_it() -> None:
@@ -1508,21 +1977,311 @@ def test_a_redaction_compares_the_key_in_the_order_it_passes_it() -> None:
     assert f"WHERE ({columns}) = ($1, $2, $3, $4, $5, $6)" in sql
 
 
+async def test_a_clear_takes_each_users_lock_alone_before_it_supersedes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As a forget does: a write of that user checking the refusals waits for the clear's,
+    so it never commits text the clear refuses."""
+    steps: list[Any] = []
+
+    class Conn:
+        async def fetch(self, sql: str, *_args: Any) -> list[dict[str, Any]]:
+            if sql == pg_held._CLEAR_HELD:
+                steps.append("supersede")
+                return []
+            return [{"user_id": "u"}, {"user_id": "v"}]
+
+    @contextlib.asynccontextmanager
+    async def transaction() -> Any:
+        yield Conn()
+
+    async def lock(_conn: Any, rows: Any, **kw: Any) -> None:
+        steps.append(([r["user_id"] for r in rows], kw))
+
+    async def record(_conn: Any, _rows: Any) -> None:
+        return None
+
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(refusals, "lock_postgres", lock)
+    monkeypatch.setattr(refusals, "record_postgres", record)
+    assert await pg_held.clear("o", "n", None, None) == 0
+    assert steps == [(["u", "v"], {"forgetting": True}), "supersede"]
+
+
+@pytest.mark.parametrize("user_id", ["u", None])
+async def test_the_sweeps_try_locks_are_the_ones_an_erasure_page_holds_alone(
+    user_id: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`try_lock_unerased` tries the names a writer tries (`lock_postgres`), which an
+    erasure page takes exclusively: a user erasure's `user_erasure` lock, a namespace
+    erasure's namespace lock. Another user's writes in another namespace stay sweepable."""
+    held: list[str] = []
+    tried: list[list[str]] = []
+    steps: list[str] = []
+
+    async def _advisory(conn: Any, name: str, *, exclusive: bool) -> None:
+        if exclusive:
+            held.append(name)
+
+    class Savepoint:
+        async def start(self) -> None:
+            steps.append("start")
+
+        async def commit(self) -> None:
+            steps.append("kept")
+
+        async def rollback(self) -> None:
+            steps.append("given back")
+
+    class Conn:
+        def transaction(self) -> Savepoint:
+            return Savepoint()
+
+        async def fetchval(self, sql: str, names: list[str]) -> bool:
+            tried.append(names)
+            steps.append("try")
+            return not set(names) & set(held)
+
+    monkeypatch.setattr(refusals, "_advisory_lock", _advisory)
+    await refusals.lock_erasure(Conn(), "o", user_id)
+    if user_id is None:
+        await refusals.lock_namespaces(Conn(), "o", ["n"])
+    assert await refusals.try_lock_unerased(Conn(), "o", "n", "u") is False
+    assert await refusals.try_lock_unerased(Conn(), "o", "n2", "u2") is True
+    # Each try runs in a savepoint: a miss rolls it back, giving back the lock it may have got.
+    assert steps == ["start", "try", "given back", "start", "try", "kept"]
+    writer: list[list[str]] = []
+
+    class Writer:
+        async def fetchval(self, sql: str, names: list[str]) -> bool:
+            writer.append(names)
+            return True
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            return None
+
+    await refusals.lock_postgres(Writer(), [{"org": "o", "namespace": "n", "user_id": "u"}])
+    assert writer == [tried[0]]
+
+
+async def test_the_erasure_sweep_locks_the_scopes_first_and_leaves_an_erased_users_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sweep takes the writer locks of the scopes it read before it locks a held write,
+    as a commit does, skipping the rows another statement holds; the writes of a scope an
+    erasure page holds (`try_lock_unerased`: its namespace's or its user's lock) are left,
+    and the others are swept. A user erasure's page holds its cut's namespaces too, so
+    another user's writes there are swept once that page ends."""
+    steps: list[Any] = []
+    swept = {"org": "o", "namespace": "n", "user_id": "u1", "held_id": uuid.uuid4()}
+    erased = {"org": "o", "namespace": "n", "user_id": "u2", "held_id": uuid.uuid4()}
+
+    class Conn:
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            if "FOR UPDATE" not in sql:
+                steps.append("read")
+                return [swept, erased]
+            assert "FOR UPDATE OF h SKIP LOCKED" in sql
+            steps.append(("lock rows", args[-1]))
+            return []
+
+    @contextlib.asynccontextmanager
+    async def transaction() -> Any:
+        yield Conn()
+
+    async def unerased(conn: Any, org: str, namespace: str, user_id: str) -> bool:
+        return user_id != "u2"
+
+    async def lock(conn: Any, rows: Any, **kw: Any) -> None:
+        steps.append(("lock scopes", list(rows)))
+
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(refusals, "try_lock_unerased", unerased)
+    monkeypatch.setattr(refusals, "lock_postgres", lock)
+    assert await pg_held_admission.sweep_erased(10) == (0, "")
+    assert steps == ["read", ("lock scopes", [swept]), ("lock rows", [swept["held_id"]])]
+
+
+async def test_a_full_sweep_page_moves_the_cursor_past_its_last_pair_and_reads_every_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full page answers a cursor past its last pair (when it was held, the write, the
+    erasure), and the writes it deletes have their text refused under every erasure that
+    covers them, those whose pairs fall past the page included, in Postgres and in the
+    refusal twin before the delete and the commit. A pair `covers` rejects (a list that
+    leaves the namespace out, which the SQL keeps when Postgres cannot read it) deletes and
+    refuses nothing."""
+    held_at = datetime(2030, 1, 1, tzinfo=UTC)
+    first, second, third = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    by_namespace, by_user, by_list = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+    def pair(held_id: uuid.UUID, erasure: uuid.UUID, scope_type: str, value: str) -> Any:
+        return {
+            "org": "o",
+            "namespace": "n",
+            "user_id": "u",
+            "held_id": held_id,
+            "held_at": held_at,
+            "erasure_id": erasure,
+            "scope_type": scope_type,
+            "scope_value": value,
+        }
+
+    page = [
+        pair(first, by_namespace, "namespace", "n"),
+        pair(second, by_namespace, "namespace", "n"),
+    ]
+    every = [
+        *page,
+        pair(second, by_user, "user_id", "u"),
+        pair(third, by_list, "namespace_list", '["other"]'),
+    ]
+
+    class Conn:
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            if "FOR UPDATE" in sql:
+                return every
+            return page
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            if sql.startswith("DELETE"):
+                events.append(("delete", args[1]))
+            elif sql.startswith("SET LOCAL idle_in_transaction_session_timeout"):
+                events.append(sql)
+
+    events: list[Any] = []
+
+    @contextlib.asynccontextmanager
+    async def transaction() -> Any:
+        yield Conn()
+        events.append("commit")
+
+    async def unerased(conn: Any, org: str, namespace: str, user_id: str) -> bool:
+        return True
+
+    async def lock(conn: Any, rows: Any, **kw: Any) -> None:
+        return None
+
+    recorded: list[Any] = []
+
+    async def record(conn: Any, texts: Any, *, scope_kind: str, scope_value: Any) -> Any:
+        recorded.append((scope_kind, scope_value, texts))
+        return [(scope_kind, text) for text in texts]
+
+    async def twin(_ch: Any, rows: Any) -> None:
+        events.append(rows)
+
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(refusals, "try_lock_unerased", unerased)
+    monkeypatch.setattr(refusals, "lock_postgres", lock)
+    monkeypatch.setattr(refusals, "held_text_rows", lambda rs: [r["held_id"] for r in rs])
+    monkeypatch.setattr(refusals, "record_postgres", record)
+    monkeypatch.setattr(refusals, "insert_clickhouse", twin)
+    monkeypatch.setattr(pg_held_admission, "get_client", lambda: None)
+    erased, cursor = await pg_held_admission.sweep_erased(2)
+    assert erased == 2
+    assert cursor == f"{held_at.isoformat()}|{second}|{by_namespace}"
+    assert recorded == [("namespace", None, [first, second]), ("user_id", "u", [second])]
+    idle = f"SET LOCAL idle_in_transaction_session_timeout = {pg.idle_across_ch_ms(writes=1)}"
+    assert events == [
+        idle,
+        [("namespace", first), ("namespace", second)],
+        idle,
+        [("user_id", second)],
+        ("delete", [first, second]),
+        "commit",
+    ]
+
+
+async def test_an_admissions_drop_refuses_its_text_in_postgres_and_the_twin_before_it_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write an erasure drops at its admission is deleted and its text refused under the
+    erasure, in Postgres and then in the refusal twin, before the transaction commits, which
+    may idle while the twin insert runs."""
+    ticket = pg_held_admission.Ticket(
+        org="o",
+        held_id=str(uuid.uuid4()),
+        key=("o", "n", "a", "u", "-", "k"),
+        operation="memory.set",
+        request={"value": "v"},
+        principal={},
+        memory_id=None,
+        held_at=datetime(2030, 1, 1, tzinfo=UTC),
+        lease_token=1,
+    )
+    erasure = held_domain.Erasure("user_id", "u", datetime(2030, 1, 2, tzinfo=UTC))
+    events: list[Any] = []
+
+    class Conn:
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            assert sql.startswith("DELETE"), sql
+            events.append("delete")
+            return [{"org": "o", "namespace": "n", "user_id": "u", "v": "v"}]
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            if sql.startswith("SET LOCAL idle_in_transaction_session_timeout"):
+                events.append(sql)
+
+    @contextlib.asynccontextmanager
+    async def transaction() -> Any:
+        yield Conn()
+        events.append("commit")
+
+    async def locks_held(*_: Any) -> bool:
+        return True
+
+    async def base(*_: Any) -> int:
+        return 7
+
+    async def judgement(*_: Any) -> Any:
+        return "drop", [erasure]
+
+    async def record(conn: Any, texts: Any, *, scope_kind: str, scope_value: Any) -> Any:
+        events.append((scope_kind, scope_value, texts))
+        return [(scope_kind, text) for text in texts]
+
+    async def twin(_ch: Any, rows: Any) -> None:
+        events.append(("twin", rows))
+
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(pg_held_admission, "_hold_locks", locks_held)
+    monkeypatch.setattr(pg_held_admission, "_locked", base)
+    monkeypatch.setattr(pg_held_admission, "_judgement", judgement)
+    monkeypatch.setattr(refusals, "held_text_rows", lambda rs: [r["v"] for r in rs])
+    monkeypatch.setattr(refusals, "record_postgres", record)
+    monkeypatch.setattr(refusals, "insert_clickhouse", twin)
+    monkeypatch.setattr(pg_held_admission, "get_client", lambda: None)
+    assert await pg_held_admission.settle(ticket, "drop") == "dropped"
+    assert events == [
+        "delete",
+        f"SET LOCAL idle_in_transaction_session_timeout = {pg.idle_across_ch_ms(writes=1)}",
+        ("user_id", "u", ["v"]),
+        ("twin", [("user_id", "v")]),
+        "commit",
+    ]
+
+
 async def test_under_the_clickhouse_authority_nothing_is_held_or_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ClickHouse-only mode: a set or a revision the embedder refused answers its error, and a
-    get, a held write's status or a delete of a key with no head never reaches Postgres,
-    whatever the bounds say."""
+    """ClickHouse-only mode: a set or a revision the embedder refused answers its error, a
+    get, a held write's status, a clear or an erasure export never reaches Postgres, a
+    delete of a key with no head makes its exact and wide lookups only, and neither
+    held-write worker runs, whatever the bounds and the admission's switch say."""
     monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    monkeypatch.setattr(settings, "pg_held_admission_enabled", True)
     monkeypatch.setattr(settings, "pg_held_writes_per_namespace", 1000)
     monkeypatch.setattr(settings, "pg_held_writes_per_org", 10000)
+    # A fleet that would hold, so the authority alone turns holding off.
+    monkeypatch.setattr(instances, "every_live_replica_at", lambda _migration: True)
 
     async def unreachable(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("Postgres read under the ClickHouse authority")
 
-    for name in ("hold", "newest_held", "forget", "status"):
+    for name in ("hold", "newest_held", "forget", "status", "clear"):
         monkeypatch.setattr(pg_held, name, unreachable)
+    monkeypatch.setattr(erasure_exports, "export_held_writes", unreachable)
     assert not held_writes.holding()
     error = ProviderUnavailableError()
     with pytest.raises(ProviderUnavailableError) as raised:
@@ -1547,7 +2306,10 @@ async def test_under_the_clickhouse_authority_nothing_is_held_or_read(
     )
     assert not status.found
 
-    async def no_head(*_: Any, **__: Any) -> None:
+    lookups: list[str] = []
+
+    async def no_head(identity: Any, *_: Any, **__: Any) -> None:
+        lookups.append(identity.agent)
         return None
 
     monkeypatch.setattr("server.memory.store.get_by_key", no_head)
@@ -1555,3 +2317,55 @@ async def test_under_the_clickhouse_authority_nothing_is_held_or_read(
         MemoryDeleteInput(org="o", namespace="n", agent="a", memory_key="k")
     )
     assert not gone.found
+    assert lookups == ["a", "*"]
+
+    async def tombstones(**_kwargs: Any) -> dict[str, int]:
+        return {}
+
+    async def no_subscribers(*_args: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(memory_repo, "bulk_tombstone_scope", tombstones)
+    monkeypatch.setattr(handlers.webhooks, "subscribers", no_subscribers)
+    await handlers.handle_memory_clear(
+        MemoryClearInput(org="o", namespace="n", user_id="alice", confirm_subject="alice")
+    )
+    exported = await erasure_handlers._export_held_writes(
+        "o", "user_id", "alice", limit=10, shown=erasure_exports.Shown()
+    )
+    assert exported == ([], 0, False)
+    running = registry.enabled_worker_names()
+    assert "held_admission" not in running and "held_erasure_sweep" not in running
+
+
+@pytest.mark.parametrize("postgres", [True, False])
+async def test_a_bulk_set_reads_its_keys_held_writes_before_their_heads(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """Under Postgres a bulk_set reads which of its keys a write is held to before it
+    reads their heads, so a held write admitted in between is in the heads it reads; under
+    the ClickHouse authority it reads no held write."""
+    reads: list[str] = []
+
+    async def held_keys(key: Any, memory_keys: Any) -> set[str]:
+        reads.append("held")
+        assert key == ("o", "n", "a", "-", "-") and memory_keys == ["k", "j"]
+        return {"k"}
+
+    async def heads(*_: Any, **__: Any) -> dict[Any, Any]:
+        reads.append("heads")
+        return {}
+
+    async def no_quota(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    monkeypatch.setattr(pg_held, "held_keys", held_keys)
+    monkeypatch.setattr(memory_repo, "memory_rows_by_identity_keys", heads)
+    monkeypatch.setattr(bulk_set.org_quota, "refuse", no_quota)
+    entries = [{"memory_key": "k", "value": "v"}, {"memory_key": "j", "value": "w"}]
+    input = MemoryBulkSetInput(org="o", namespace="n", agent="a", entries=entries)
+    state = _BulkWriteState()
+    await bulk_set._bulk_existing_lookup(None, input, state)
+    assert reads == (["held", "heads"] if postgres else ["heads"])
+    assert state.held_write_keys == ({"k"} if postgres else set())

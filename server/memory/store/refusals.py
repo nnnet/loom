@@ -716,6 +716,14 @@ _TRY_SHARED = (
 )
 
 
+def _writer_locks(org: str, namespace: str, user_id: str) -> list[str]:
+    """The refusal locks a writer of `user_id` in `namespace` tries shared: its
+    namespace's and the user's `user_erasure` lock, which an erasure page holds alone."""
+    return sorted(
+        [_scope("namespace", org, namespace), _scope("user_erasure", org, user_id or "-")]
+    )
+
+
 async def lock_postgres(
     conn: Any, rows: Sequence[Mapping[str, Any]], *, forgetting: bool = False
 ) -> None:
@@ -732,8 +740,7 @@ async def lock_postgres(
     users: dict[str, bool] = {}
     for row in rows:
         org, user = str(row["org"]), str(row.get("user_id") or "-")
-        tried.add(_scope("namespace", org, str(row["namespace"])))
-        tried.add(_scope("user_erasure", org, user))
+        tried.update(_writer_locks(org, str(row["namespace"]), user))
         users[_scope("user_id", org, user)] = forgetting
     if tried and not await conn.fetchval(_TRY_SHARED, sorted(tried)):
         raise RefusalLocked("an erasure holds this scope's writes; retry")
@@ -765,6 +772,22 @@ async def lock_namespaces(conn: Any, org: str, namespaces: Iterable[str]) -> Non
 async def _advisory_lock(conn: Any, name: str, *, exclusive: bool) -> None:
     fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
     await conn.execute(f"SELECT {fn}(hashtextextended($1, 0))", name)
+
+
+async def try_lock_unerased(conn: Any, org: str, namespace: str, user_id: str) -> bool:
+    """Try, shared and without waiting, the refusal locks `lock_postgres` tries for a
+    writer of `user_id` in `namespace`, held until the transaction ends: False while an
+    erasure holds or waits for either (`lock_erasure`, `lock_namespaces`), holding neither.
+    The try runs in a savepoint that a miss rolls back, which gives back the lock it got,
+    so an erasure page waiting for that lock does not wait out the caller's transaction."""
+    savepoint = conn.transaction()
+    await savepoint.start()
+    got = bool(await conn.fetchval(_TRY_SHARED, _writer_locks(org, namespace, user_id)))
+    if got:
+        await savepoint.commit()
+    else:
+        await savepoint.rollback()
+    return got
 
 
 async def _matches_postgres(

@@ -380,8 +380,16 @@ async def _over_unmoved_heads(
         graph_write_marks.settle_rows(version_rows)
 
     try:
+        # Not the writer's intent: a held memory.set keeps its turn over the expired head,
+        # and a held memory.update_by_id of that memory is superseded at its admission.
         await memory_repo.insert_versions_over_heads(
-            version_rows, reads, ch=ch, exact=True, on_commit=committed, landed=settled
+            version_rows,
+            reads,
+            ch=ch,
+            exact=True,
+            on_commit=committed,
+            landed=settled,
+            carry_held=True,
         )
         return version_rows, mirrors
     except pg_memory.AdmissionContendedError:
@@ -404,6 +412,7 @@ async def _over_unmoved_heads(
             exact=True,
             on_commit=committed,
             landed=settled,
+            carry_held=True,
         )
     except pg_memory.AdmissionContendedError:
         _leave(res, mirrors)

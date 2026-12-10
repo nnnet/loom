@@ -260,6 +260,12 @@ class AuthorizationClaims:
             and (not self.session_id or self.first_party)
         )
 
+    @property
+    def carries_org_admin(self) -> bool:
+        """Whether the token holds org_admin in a named org, which the verifier checks was
+        not removed since the token was issued (`_check_org_admin_kept`)."""
+        return Role.ORG_ADMIN in self.roles and self.org not in ("", "*")
+
     def has_ns_roles(self) -> bool:
         """True when this token carries an authoritative per-namespace role map
         (a "scoped" token). False for flat/wildcard tokens."""
@@ -529,11 +535,8 @@ def verify_token(token: str, *, secret: str | None = None) -> AuthInfo:
         raise TokenError("claim 'sub' may not contain a NUL character")
     if is_reserved_subject(sub):
         raise TokenError(f"claim 'sub': {RESERVED_SUBJECT}")
-    if Role.ORG_ADMIN in roles and org not in ("", "*"):
-        _check_org_admin_kept(decoded, org)
     exp = decoded.get("exp")
-
-    return AuthInfo(
+    auth = AuthInfo(
         subject=sub,
         org=org,
         namespaces=tuple(_str_list(decoded, "namespaces")),
@@ -565,6 +568,9 @@ def verify_token(token: str, *, secret: str | None = None) -> AuthInfo:
             else None
         ),
     )
+    if auth.carries_org_admin:
+        _check_org_admin_kept(decoded, org)
+    return auth
 
 
 class EndUserKeysUnavailable(AuthUnavailable):

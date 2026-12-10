@@ -1306,14 +1306,24 @@ environment already names the saved local model and its width (the standalone st
 `LOOM_EMBEDDING_MODEL=local`), the reset rebuilds nothing; otherwise it queues a rebuild
 to the environment's embedder, and the rollback waits for it to finish. The reset drops
 the keys saved with the configuration, so the environment's LLM keys apply. Until it
-commits, a process of the previous build refuses to start (rule 177). A rollback to a
-build that does not know a curator's drafted answers is not supported while a
-`curator_draft` row is in `loom.learnings_queue`: set `curator_mode` to `off` in every
-namespace and delete those rows first
-([drafted answers](../architecture/curator.md#rolling-back)). Before rolling
-back to a build without assistant-turn learnings, turn `memory_extract_agent_learnings`
-off and delete the rows of `loom.learnings_supporters` and the `assistant_turn` rows of
-`loom.learnings_queue`
+commits, a process of the previous build refuses to start (rule 177). Before rolling back to
+a build that does not admit held writes, set `LOOM_PG_HELD_WRITES_PER_NAMESPACE` and
+`LOOM_PG_HELD_WRITES_PER_ORG` to `0` (live settings: `loom settings set`, or the environment
+and a restart), keep the `held_admission` worker running (`LOOM_PG_HELD_ADMISSION_ENABLED`),
+and wait until its pass's outcome reports `held` and `held_inactive_orgs` 0
+(`/v1/admin/workers.status`). A write that keeps waiting (its embedder still down, a setting
+that defers it) does not drain on its own: a `memory.delete` of its key supersedes it, and
+an erasure of its scope drops it. `held_inactive_orgs` counts the writes of a suspended or
+deleting org, which no pass takes: a suspended org's drain once it is active again, or an
+erasure of its scope drops them, and a deleting org's go with its data. A deleted org's
+writes are not counted. Unset both bounds in the previous build's environment: the build
+that adds the held table refuses to start with either above 0, and an older one ignores them
+(rule 324). A rollback to a build that does not know a curator's drafted answers is not
+supported while a `curator_draft` row is in `loom.learnings_queue`: set `curator_mode` to
+`off` in every namespace and delete those rows first ([drafted
+answers](../architecture/curator.md#rolling-back)). Before rolling back to a build without
+assistant-turn learnings, turn `memory_extract_agent_learnings` off and delete the rows of
+`loom.learnings_supporters` and the `assistant_turn` rows of `loom.learnings_queue`
 ([extraction](../features/memory/extraction.md#rules-the-assistant-states-about-itself)).
 The previous build serves a promoted bot rule to every agent in the namespace, not only
 its bot. To prevent that, delete the documents tagged `source-kind:assistant_turn` with

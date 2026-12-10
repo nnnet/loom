@@ -261,6 +261,7 @@ _CONVERSATION_TEXT = ("content", "reasoning", "metadata")
 _CONVERSATION_SUBJECT = ("agent", "thread_id", "msg_id")
 _THREAD_TEXT = ("title", "metadata")
 _THREAD_SUBJECT = ("agent", "thread_id")
+_HELD_SUBJECT = ("memory_key", "held_id")
 
 
 async def _audit_high_rows(
@@ -297,6 +298,26 @@ def _label_high(rows: list[dict[str, object]], fields: tuple[str, ...]) -> None:
     labelled memory row carries it, so the export audits it the same way."""
     for r in rows:
         r["sensitivity"] = "high" if any(reads_high(str(r[f])) for f in fields) else ""
+
+
+def _label_held_high(rows: list[dict[str, object]]) -> None:
+    """`_label_high` for held writes, whose request is an object: its text is its JSON, as
+    a committed row's value is stored, so a secret in an object value reads as high."""
+    for r in rows:
+        text = json.dumps(r.get("request"), default=str, ensure_ascii=False)
+        r["sensitivity"] = "high" if reads_high(text) else ""
+
+
+async def _export_held_writes(
+    org: str, scope_type: str, scope_value: str, *, limit: int, shown: erasure_exports.Shown
+) -> tuple[list[dict[str, object]], int, bool]:
+    """The writes the Postgres authority holds or held in scope; none under ClickHouse."""
+    if not pg.enabled():
+        return [], 0, False
+    rows = await erasure_exports.export_held_writes(
+        org, scope_type, scope_value, limit=limit + 1, shown=shown
+    )
+    return _page(rows, limit)
 
 
 async def _export_agent_events(
@@ -436,6 +457,10 @@ async def handle_erasure_export(input: ErasureExportInput) -> ErasureExportOutpu
         limit=input.section_limit,
         shown=shown,
     )
+    held_rows, held_count, held_trunc = await _export_held_writes(
+        input.org, input.scope_type, input.scope_value, limit=input.section_limit, shown=shown
+    )
+    await asyncio.to_thread(_label_held_high, held_rows)
     aud_rows, aud_count, aud_trunc = await _export_audit_log(
         input.org,
         input.scope_type,
@@ -446,6 +471,7 @@ async def handle_erasure_export(input: ErasureExportInput) -> ErasureExportOutpu
     await _audit_high_rows(input.org, mem_rows)
     await _audit_high_rows(input.org, conv_rows, _CONVERSATION_SUBJECT)
     await _audit_high_rows(input.org, thread_rows, _THREAD_SUBJECT)
+    await _audit_high_rows(input.org, held_rows, _HELD_SUBJECT)
 
     counts = {
         "memory": mem_count,
@@ -454,6 +480,7 @@ async def handle_erasure_export(input: ErasureExportInput) -> ErasureExportOutpu
         "conversation_threads": thread_count,
         "agent_events": evt_count,
         "audit_log": aud_count,
+        "held_writes": held_count,
     }
     await audit.emit(
         event_type="erasure.exported",
@@ -484,6 +511,7 @@ async def handle_erasure_export(input: ErasureExportInput) -> ErasureExportOutpu
         ),
         agent_events=ErasureExportSection(rows=evt_rows, count=evt_count, truncated=evt_trunc),
         audit_log=ErasureExportSection(rows=aud_rows, count=aud_count, truncated=aud_trunc),
+        held_writes=ErasureExportSection(rows=held_rows, count=held_count, truncated=held_trunc),
     )
 
 

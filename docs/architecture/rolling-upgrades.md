@@ -6273,35 +6273,79 @@ full stop covers it.
 323. **Held writes** (`loom.memory_held_writes`, Postgres migration
      `053_memory_held_writes.sql`; `admission`, `held_id` on the `memory.set` and
      `memory.update_by_id` answers, `held_version` on `memory.get`, the op
-     `memory.held_status`): N stores no held write, since it accepts only 0 for both bounds
-     (`LOOM_PG_HELD_WRITES_PER_NAMESPACE`, `LOOM_PG_HELD_WRITES_PER_ORG`), and its erasure,
-     redaction and `memory.delete` reach the table, so the rows a later build holds, and
-     those a rollback from it leaves, are never missed. The build that raises the bounds
-     holds, under the Postgres authority, a write whose embedder is unreachable or whose
-     check passed its deadline, where N answers the 503 it failed with, and holds nothing
-     while a live replica's schema version is below that build's own migration or no
-     heartbeat has been read, so no replica of this build, whose `erasure.export` and
-     `instance.export` do not read the table, serves while it holds. N-1 never reads the
-     table, and a held write is no revision and owes no delivery, so no publisher of either
-     build sends it. N-1's erasure, redaction, `memory.delete` and residue census do not
-     reach the table: a held write of a scope N-1 erased, or of a key N-1 deleted, would
-     keep its row and its request, and no build serves its value (`held_version` carries
-     none). A held `memory.update_by_id` answers `updated: false`, which a client that does
-     not read `admission` takes for an update not made. An N-1 replica answers
-     `memory.held_status` as an unknown op, omits `held_version` from a `memory.get`, and
-     refuses (422) one whose `fields` names it, so a client reading through a mixed fleet
-     leaves `held_version` out of `fields`. A rollback to this build from the one that
-     raises the bounds first sets both to 0 there and waits until no held write is
-     undecided: this build admits none, so one left would stay held, be answered by
-     `held_version` and `memory.held_status`, and be missing from this build's
-     `erasure.export` and `instance.export`, which do not read the table, until the fleet
-     rolls forward. A decided write keeps no request and no claims, so after the drain those
-     exports leave out no content Loom stores. The rollback then unsets both bounds in the
-     environment, since this build refuses to start with either above 0 (a live override
-     above 0 it ignores with a warning). `tests/unit/test_pg_held_writes.py` checks which
-     writes are held and what a delete supersedes, and
+     `memory.held_status`): the build that adds the table stores no held write, since it
+     accepts only 0 for both bounds (`LOOM_PG_HELD_WRITES_PER_NAMESPACE`,
+     `LOOM_PG_HELD_WRITES_PER_ORG`), and its erasure, redaction and `memory.delete` reach
+     the table, so the rows a later build holds, and those a rollback from it leaves, are
+     never missed. The next build raises the bounds (rule 324) and holds, under the Postgres
+     authority, a write whose embedder is unreachable or whose check passed its deadline,
+     where the build that adds the table answers the 503 it failed with, and holds nothing
+     while a live replica's schema version is below 252, the version at which a build admits
+     the table's writes. N-1 never reads the table, and a held write is no revision and owes
+     no delivery, so no publisher of either build sends it. N-1's erasure, redaction,
+     `memory.delete` and residue census do not reach the table: a held write of a scope N-1
+     erased, or of a key N-1 deleted, would keep its row and its request, and no build
+     serves its value (`held_version` carries none). A held `memory.update_by_id` answers
+     `updated: false`, which a client that does not read `admission` takes for an update not
+     made. An N-1 replica answers `memory.held_status` as an unknown op, omits
+     `held_version` from a `memory.get`, and refuses (422) one whose `fields` names it, so a
+     client reading through a mixed fleet leaves `held_version` out of `fields`. A rollback
+     to the build that adds the table, from the one that raises the bounds, first sets both
+     to 0 there and waits until no held write is undecided (rule 324): the build that adds
+     the table admits none, so one left would stay held, and be answered by `held_version`
+     and `memory.held_status`, until the fleet rolls forward. A decided write keeps no
+     request and no claims, so that build's `erasure.export` and `instance.export`, which do
+     not read the table, leave out no content it stores. The rollback then unsets both
+     bounds in the environment, since that build refuses to start with either above 0 (a
+     live override above 0 it ignores with a warning). `tests/unit/test_pg_held_writes.py`
+     checks which writes are held and what a delete supersedes, and
      `tests/integration/test_pg_held_writes.py` the hold, its replay and its erasure against
      Postgres; the mixed-version gate does not check this rule.
+
+324. **Held write admission** (the `held_admission` and `held_erasure_sweep` workers,
+     Postgres migration `054_memory_held_admission.sql` and ClickHouse migration
+     `252_memory_held_admission.sql`, which has no statement; the bounds' defaults 1,000 and
+     10,000; the `held_writes` section of `erasure.export`): N holds writes where N-1 holds
+     none, since N-1 accepts only 0 for the bounds, and N holds nothing while a live
+     replica's schema version is below 252 or before it has read the fleet's heartbeats,
+     since N-1's commits neither supersede nor carry held writes as N's do: N-1's
+     `memory.clear` supersedes no held write, so a write held to a key with no head before
+     an N-1 clear would be admitted after it; N-1's `memory.bulk_set` skips an entry that
+     restates its key's head and folds a new key into a row of its value, where N writes the
+     key's row to supersede its held writes; and no N-1 commit carries a held write's base,
+     so a write held to a key that N-1 moved with a commit N carries over, such as a
+     `memory.delete_version`, an unpin or the expiry pass
+     ([bases](storage-authority.md#held-writes)), would be superseded where N keeps it (a
+     held `memory.set`; N supersedes a held `memory.update_by_id` whose memory such a commit
+     tombstoned too). A bound set above 0 in the environment stops an N-1 replica from
+     starting; a live override above 0 is ignored by N-1 with a warning. Both bounds at 0
+     stop new holds and not the admission. A rollback to N-1 first sets both bounds to 0 on
+     N and waits until the `held_admission` pass's outcome reports `held` and
+     `held_inactive_orgs` 0 (`/v1/admin/workers.status`): N-1 runs neither worker, so a
+     write left held would wait through every N-1 clear and be admitted after it once N
+     returns, and N-1 answers its `memory.held_status` as `held` meanwhile. A write that
+     keeps waiting (its embedder still down, a setting that defers it) does not drain on its
+     own: a `memory.delete` of its key supersedes it, and an erasure of its scope drops it.
+     The writes of a suspended or deleting org are counted in `held_inactive_orgs`, as no
+     pass takes them: a suspended org's drain once it is active again, or an erasure of its
+     scope drops them, and a deleting org's go with its data. A deleted org's are not
+     counted: no build admits them, and N-1 erases them as N does. The gate reads the
+     heartbeats N last cached, so an N-1 replica started before the drain may serve a clear
+     before N stops holding; the drain closes that window too. N-1's erasure, redaction and
+     `memory.delete` reach the table as N's do (rule 323). N-1 ignores the lease and attempt
+     columns. A build leaves a held write whose stored claims or request it does not read
+     back as written (a field or a value it does not know, at any depth) held, with no
+     attempt, for a build that reads them, never refusing the write or replaying it without
+     what it would drop; a field they leave out reads as its default, as a token or a
+     request without it would. A build that removes, narrows or retypes a claim or request
+     field still reads the writes held with it the old way: those writes would otherwise
+     wait until a delete or an erasure clears them. An N-1 answer to `erasure.export` has no
+     `held_writes`. N's `instance.export`, like N-1's, carries committed heads only, so an
+     org transfer drains the held writes first, as a rollback does
+     ([consolidation](../operations/consolidation.md#procedure)).
+     `tests/unit/test_held_admission.py`, `tests/unit/test_held_writes_model.py` and
+     `tests/integration/test_pg_held_admission.py` check the admission and the sweep; the
+     mixed-version gate does not check this rule.
 
 ## What checks them
 

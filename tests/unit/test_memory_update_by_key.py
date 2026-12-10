@@ -734,3 +734,39 @@ async def test_a_revisions_audit_row_names_the_caller_not_the_earlier_writer(
     assert out.updated
     [row] = _audit_rows(ch)
     assert row["actor"] == (trust.actor_for("bob", is_service_account=False) if token else "-")
+
+
+@pytest.mark.parametrize("op", ["memory.update_by_id", "memory.update", "pipeline"])
+async def test_only_a_pipelines_revision_lands_as_one(
+    wired: Any, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    """A caller's revision lands as its own, so under Postgres it supersedes the writes held
+    to its key; only `revise_as_pipeline`'s, which nobody asked for, carries them
+    (`update._commit_revision`)."""
+    from server.memory.api.models_crud import MemoryUpdateByIdInput
+
+    land = update_mod._land_revision
+    pipelines: list[bool] = []
+
+    async def _land(*args: Any, pipeline: bool, **kw: Any) -> Any:
+        pipelines.append(pipeline)
+        return await land(*args, pipeline=pipeline, **kw)
+
+    monkeypatch.setattr(update_mod, "_land_revision", _land)
+    old, new = "Deploys happen on Tuesday", "Deploys happen on Thursday"
+    wired([_cand(_ID_A)], _row(value=old))
+    if op == "pipeline":
+        sha = served_content_sha256(old)
+        out = await update_mod.revise_as_pipeline(
+            "test", "personal", _ID_A, new, if_match_sha256=sha, if_match_files=[]
+        )
+    elif op == "memory.update":
+        out = await update_mod.handle_memory_update(
+            MemoryUpdateInput(org="test", namespace="personal", memory_key="deploy_day", value=new)
+        )
+    else:
+        out = await update_mod.handle_memory_update_by_id(
+            MemoryUpdateByIdInput(org="test", memory_id=_ID_A, value=new)
+        )
+    assert out.updated
+    assert pipelines == [op == "pipeline"]

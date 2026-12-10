@@ -20,7 +20,8 @@ from typing import Any
 
 from server.auth.authz import row_in_scope
 from server.auth.context import current_auth
-from server.core import pg
+from server.auth.jwt import AuthInfo
+from server.core import instances, pg
 from server.core.errors import ProviderUnavailableError
 from server.core.hashing import sha256_value
 from server.identity.app.request_scope import request_scope
@@ -55,22 +56,31 @@ def _hold_reason(error: Exception) -> str:
     return "embedder_unreachable" if isinstance(error, ProviderUnavailableError) else "deadline"
 
 
+# The ClickHouse migration at which a build admits the held writes and its commits supersede
+# or carry them (`252_memory_held_admission.sql`, which has no statement);
+# tests/unit/test_held_admission.py ties it to the file.
+ADMISSION_MIGRATION = 252
+
+
 def holding() -> bool:
-    """Whether this deployment holds writes: the Postgres authority, with both bounds
-    above 0."""
+    """Whether this deployment holds new writes: the Postgres authority, with both bounds
+    above 0, once every live replica runs `ADMISSION_MIGRATION` (an older one's commits
+    neither supersede nor carry held writes as this build's do, its memory.clear for one; an
+    unread fleet holds nothing). The admission runs either way, so bounds at 0 drain the
+    table."""
     return (
         pg.enabled()
         and settings.pg_held_writes_per_namespace > 0
         and settings.pg_held_writes_per_org > 0
+        and instances.every_live_replica_at(ADMISSION_MIGRATION)
     )
 
 
-def _principal() -> dict[str, Any]:
-    """The writer's claims, as the token carried them: what the admission checks again
-    (its grants, its revocation by token, session, subject or parent, and the signing key
-    it was verified with). The key's identity is sealed under the root secret: an HMAC
-    key's fingerprint is a hash of the key."""
-    auth = current_auth()
+def claims_of(auth: AuthInfo | None) -> dict[str, Any]:
+    """`auth`'s claims as a hold stores them, as the token carried them: what the admission
+    checks again (its grants, its revocation by token, session, subject or parent, and the
+    signing key it was verified with); none with auth off. The key's identity is sealed
+    under the root secret: an HMAC key's fingerprint is a hash of the key."""
     if auth is None:
         return {}
     claims = dataclasses.asdict(auth)
@@ -116,7 +126,7 @@ async def hold_set(input: MemorySetInput, error: Exception) -> MemorySetOutput:
         key=identity_key(input),
         operation="memory.set",
         request=input.model_dump(mode="json"),
-        principal=_principal(),
+        principal=claims_of(current_auth()),
         actor=app_provenance.writer_actor(),
         source_class=app_provenance.set_source_class(input),
         content_sha256=sha,
@@ -155,7 +165,7 @@ async def hold_update_by_id(
         key=identity_key(head),
         operation="memory.update_by_id",
         request=input.model_dump(mode="json"),
-        principal=_principal(),
+        principal=claims_of(current_auth()),
         actor=actor,
         source_class=source_class,
         content_sha256=sha,

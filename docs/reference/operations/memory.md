@@ -1384,7 +1384,7 @@ What became of a held memory write: still held, or its admission's verdict.
 | `decided_at` | `datetime \| None` | When the verdict was recorded; None while it is held. |
 | `memory_id` | `str` | The memory an admission committed or merged into; "" otherwise. |
 | `version` | `int` | The version an admission committed; 0 otherwise. |
-| `detail` | `str` | Why a write was refused or superseded (`redacted`, `deleted`); "" otherwise. |
+| `detail` | `str` | Why the write was refused or superseded: the code its admission answered, or the step that decided it (`redacted`, `deleted`, `cleared`); "" otherwise. |
 
 ## `memory.history`
 

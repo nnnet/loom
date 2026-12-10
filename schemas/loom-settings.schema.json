@@ -7019,7 +7019,7 @@
           "default": 500,
           "minimum": 1,
           "type": "integer",
-          "description": "Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows one delivery pass publishes, the rows one retention sweep batch deletes, and the revisions one payload clearing batch checks."
+          "description": "Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows one delivery pass publishes, the rows one retention sweep batch deletes, the revisions one payload clearing batch checks, and the held write and erasure pairs one held_erasure_sweep pass reads (and the verdicts it deletes)."
         },
         "pg_delivery_enabled": {
           "default": true,
@@ -7075,19 +7075,64 @@
           "type": "integer",
           "description": "Heads and revisions one transaction of an erasure's Postgres step removes. Each page holds the scope's refusal locks, and a user page those of the namespaces it removes rows from, so a page should end well inside pg_commit_lock_timeout_ms, which a commit queued behind a migration's ALTER waits. A memory with more revisions is a page of its own, and a user page also scans the consolidated heads and every held write of those namespaces. The last page deletes every held write left in the scope, however many."
         },
+        "pg_held_admission_batch_rows": {
+          "default": 100,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Held writes an admission pass leases and admits at a time, all of one namespace."
+        },
+        "pg_held_admission_enabled": {
+          "default": true,
+          "type": "boolean",
+          "description": "The held_admission worker. Off, held writes wait; the held_erasure_sweep worker still runs."
+        },
+        "pg_held_admission_idle_interval_seconds": {
+          "default": 10,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Seconds between admission passes that found none."
+        },
+        "pg_held_admission_interval_seconds": {
+          "default": 2,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Seconds between admission passes while writes are held."
+        },
+        "pg_held_admission_lease_seconds": {
+          "default": 60,
+          "minimum": 30,
+          "type": "integer",
+          "description": "Seconds an admission pass holds its lease on the writes it took; past it, another pass may take them and the first records nothing."
+        },
+        "pg_held_admission_max_attempts": {
+          "default": 10,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Failed admissions of one held write (not an outage, contention or a setting) before it is refused with the failure's code."
+        },
+        "pg_held_erasure_sweep_interval_seconds": {
+          "default": 60,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Seconds between held_erasure_sweep passes."
+        },
+        "pg_held_verdict_retention_hours": {
+          "default": 168,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Hours a held write's verdict is kept for `memory.held_status`."
+        },
         "pg_held_writes_per_namespace": {
-          "default": 0,
-          "maximum": 0,
+          "default": 1000,
           "minimum": 0,
           "type": "integer",
-          "description": "Writes a namespace may hold for a later admission at once; 0 holds none, the only value this build accepts."
+          "description": "Writes a namespace may hold for a later admission at once; 0 holds none."
         },
         "pg_held_writes_per_org": {
-          "default": 0,
-          "maximum": 0,
+          "default": 10000,
           "minimum": 0,
           "type": "integer",
-          "description": "Writes an org may hold at once, across its namespaces; 0 holds none, the only value this build accepts."
+          "description": "Writes an org may hold at once, across its namespaces; 0 holds none."
         },
         "pg_lease_margin_seconds": {
           "default": 1.0,

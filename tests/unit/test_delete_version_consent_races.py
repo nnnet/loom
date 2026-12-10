@@ -116,6 +116,51 @@ async def test_a_refused_copy_back_runs_the_check_once_more_without_the_history_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["delete", "recovery"])
+async def test_a_delete_version_carries_the_writes_held_after_the_version_it_names(
+    store, monkeypatch, path
+):
+    """The write after the named version stays, so the writes held after it stay too: the
+    tombstone carries them where any other delete's supersedes them, as does the one its
+    recovery writes when the first never landed."""
+    changed = MemoryDeleteVersionOutput(tombstoned=False, reason="version_changed")
+    tombstone = AsyncMock()
+    monkeypatch.setattr(handlers, "_write_tombstone_row", tombstone)
+    monkeypatch.setattr(handlers, "finish_delete_check", AsyncMock(return_value=changed))
+    if path == "recovery":
+        written = _head().model_copy(
+            update={
+                "tombstoned_at": datetime(2026, 1, 2),
+                "source_trace": "memory.delete_version:10",
+            }
+        )
+        monkeypatch.setattr(handlers, "_version_row", AsyncMock(return_value=written))
+        await handlers.rerun_delete_check(_check())
+    else:
+        fields = {"checked", "tombstone", "checked_state_sha256"}
+        delete = MemoryDeleteVersionInput(
+            **{k: v for k, v in _check().items() if k not in fields}, version=10
+        )
+        identity = rows.Identity(org="org", namespace="ns", agent="agent")
+        await handlers._delete_version_locked(delete, identity)
+    tombstone.assert_awaited_once()
+    assert tombstone.await_args.kwargs["carry_held"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("carry", [False, True])
+async def test_the_tombstone_hands_its_carry_to_the_insert(monkeypatch, carry):
+    """`_write_tombstone_row` passes `carry_held` on to the insert over the head it read."""
+    import server.memory.store as memory_repo
+
+    insert = AsyncMock()
+    monkeypatch.setattr(memory_repo, "insert_versions_over_heads", insert)
+    monkeypatch.setattr(handlers, "get_client", lambda: None)
+    await handlers._write_tombstone_row(_head(), version=20, refuse_value=True, carry_held=carry)
+    assert insert.await_args.kwargs["carry_held"] is carry
+
+
+@pytest.mark.asyncio
 async def test_recovery_rechecks_a_second_known_pre_send_race(store, monkeypatch):
     store.get_by_key.side_effect = [_head(), _head("second", 11)]
     monkeypatch.setattr(

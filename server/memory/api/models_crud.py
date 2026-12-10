@@ -1876,5 +1876,6 @@ class MemoryHeldStatusOutput(BaseModel):
     memory_id: str = ""
     # The version an admission committed; 0 otherwise.
     version: int = 0
-    # Why a write was refused or superseded (`redacted`, `deleted`); "" otherwise.
+    # Why the write was refused or superseded: the code its admission answered, or the step
+    # that decided it (`redacted`, `deleted`, `cleared`); "" otherwise.
     detail: str = ""

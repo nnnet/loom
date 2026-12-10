@@ -54,13 +54,17 @@ vector search once the worker's walk over every memory reaches them, one slice o
 
 ## Procedure
 
-1. Finish the source's erasures: the export refuses while one has not completed. Under
-   the Postgres memory authority it also refuses while a selected namespace has
-   documents waiting for publication.
+1. Finish the source's erasures: the export refuses while one has not completed. Under the
+   Postgres memory authority it also refuses while a selected namespace has documents
+   waiting for publication or held writes waiting for their verdict (the bundle carries
+   committed memories only).
 2. Stop writes to the source. The bundle holds the rows at the moment each section is
    read. An erasure requested while the export reads refuses the export at its end,
    which removes what it wrote. One the source runs after the export does not reach the
    bundle: export again, or run the same erasure on the target once the import finishes.
+   Under the Postgres memory authority, keep the org active on the source until the
+   `held_admission` worker has decided its held writes: no pass takes an inactive org's
+   writes, and the export refuses while any waits.
 3. Export, on the source:
 
    ```bash

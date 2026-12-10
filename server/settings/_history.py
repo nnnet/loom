@@ -244,4 +244,27 @@ DEFAULT_CHANGES: tuple[DefaultChange, ...] = (
             "A centred 200-character excerpt carries the match; the prompt budget holds more turns."
         ),
     ),
+    DefaultChange(
+        version="1.5.0",
+        name="pg_held_writes_per_namespace",
+        old=0,
+        new=1000,
+        why=(
+            "Under the Postgres authority a write the embedder or the admission deadline "
+            "stops is now held and admitted later, instead of answering 503: a namespace "
+            "holds up to 1,000, once every live replica runs a build that admits held writes. "
+            "Set 0 to answer 503 as before; a value above 0 set in the environment stops a "
+            "replica of a build that accepts only 0 from starting."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="pg_held_writes_per_org",
+        old=0,
+        new=10000,
+        why=(
+            "An org holds up to 10,000 writes across its namespaces, with the per-namespace "
+            "bound. Set 0 to hold none."
+        ),
+    ),
 )

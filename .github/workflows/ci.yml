@@ -1594,6 +1594,7 @@ jobs:
           pytest -q --durations=20 --junitxml="$REPORT"
           tests/integration/test_pg_authority.py
           tests/integration/test_pg_connection_budget.py
+          tests/integration/test_pg_held_admission.py
           tests/integration/test_pg_held_writes.py
           tests/integration/test_mcp_worker_pg_fence.py
           tests/integration/test_worker_boundary_requirements.py
@@ -2009,6 +2010,7 @@ jobs:
           tests/integration/test_copy_rule_preview.py::test_a_rule_with_served_to_runs_under_the_postgres_authority
           tests/integration/test_plugin_run_ledger.py::test_the_person_is_told_of_their_own_questions_and_the_agent_of_none
           tests/integration/test_plugin_run_ledger.py::test_an_answer_in_the_session_is_the_persons_decision_on_the_run
+          tests/integration/test_pg_held_admission.py
           tests/integration/test_pg_held_writes.py
       # Last in each storage part: `loom reconcile` acts on the whole database, the
       # part's storage tests' rows included, so it runs after them in its files' order.

@@ -1708,6 +1708,22 @@ async def test_the_export_refuses_before_it_writes(
     with pytest.raises(TransferRefused, match=owed):
         await exp.export(Local(), orgs=["acme"], namespaces=None, out=out)
     assert not out.exists()
+    # A write the Postgres authority holds is not in the bundle: refused until decided.
+    from server.memory.store import pg_held
+
+    async def published(org: str, ns: str) -> tuple[int, int]:
+        return 0, 0
+
+    async def undecided(org: str, ns: str) -> int:
+        return 3
+
+    monkeypatch.setattr(pg_documents, "unpublished", published)
+    monkeypatch.setattr(pg_held, "undecided", undecided)
+    with pytest.raises(
+        TransferRefused, match=r"held writes wait for their verdict: acme/team \(3\)"
+    ):
+        await exp.export(Local(), orgs=["acme"], namespaces=None, out=out)
+    assert not out.exists()
     monkeypatch.setattr(pg, "enabled", lambda: False)
 
     # A failure after the first section removes what the export wrote, password hashes

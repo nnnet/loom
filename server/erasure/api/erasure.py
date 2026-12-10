@@ -274,8 +274,8 @@ class ErasureExportOutput(BaseModel):
     # Echo of who asked for the export.
     requester: str
     # Rows returned per section (`memory`, `knowledge`, `conversations`,
-    # `conversation_threads`, `agent_events`, `audit_log`): at most `section_limit`, and
-    # the section's `truncated` says more exist.
+    # `conversation_threads`, `agent_events`, `audit_log`, `held_writes`): at most
+    # `section_limit`, and the section's `truncated` says more exist.
     counts: dict[str, int]
     # `loom.memory` rows in scope (under the Postgres authority, its heads); tombstoned rows
     # too when `include_tombstoned`.
@@ -294,6 +294,10 @@ class ErasureExportOutput(BaseModel):
     agent_events: ErasureExportSection
     # Audit rows in scope; for `user_id`, rows whose subject mentions the user id.
     audit_log: ErasureExportSection
+    # Under the Postgres authority, the writes held in scope for a later admission, oldest
+    # first, and the verdicts kept of those decided: a held one with its `request`, the
+    # value it would write. Empty under ClickHouse; absent from an older build's answer.
+    held_writes: ErasureExportSection | None = None
 
 
 class ErasureListInput(BaseModel):

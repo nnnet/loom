@@ -3638,6 +3638,7 @@ async def test_a_high_update_is_fenced_only_when_its_commit_may_have_landed(
             None,
             searchable=True,
             high=True,
+            pipeline=False,
             record=_never,
             op="memory.update",
         )
@@ -3678,6 +3679,7 @@ async def test_a_commit_that_may_have_landed_keeps_its_error_when_its_fence_fail
             None,
             searchable=True,
             high=True,
+            pipeline=False,
             record=_never,
             op="memory.update",
         )
@@ -3721,6 +3723,7 @@ async def test_a_high_update_cancelled_while_publishing_is_recorded_and_fenced(
             None,
             searchable=True,
             high=True,
+            pipeline=False,
             record=_record,
             op="memory.update",
         )
@@ -3776,6 +3779,7 @@ async def test_a_committed_revision_is_recorded_once_and_its_fence_never_its_ans
         None,
         searchable=True,
         high=high,
+        pipeline=False,
         record=_record,
         op="memory.update_by_id",
     )
@@ -3795,7 +3799,7 @@ async def test_an_update_over_a_moved_head_or_policy_answers_contended(
 
     monkeypatch.setattr(pg_publish, "commit", _commit)
     with pytest.raises(pg_memory.AdmissionContendedError):
-        await update._commit_revision(SimpleNamespace(), _row("k"), [], None)
+        await update._commit_revision(SimpleNamespace(), _row("k"), [], None, pipeline=False)
 
 
 async def test_a_revision_is_published_with_its_document_and_a_pending_one_returned(
@@ -7029,7 +7033,13 @@ async def test_an_update_whose_retirement_fails(
     row |= {"user_id": "-", "session_id": "-"}
     existing = SimpleNamespace(memory_type="semantic", sensitivity="")
     args = (existing, row, [], None, None)
-    kw = {"searchable": False, "high": False, "record": _ok, "op": "memory.update"}
+    kw = {
+        "searchable": False,
+        "high": False,
+        "pipeline": False,
+        "record": _ok,
+        "op": "memory.update",
+    }
     if authority == "postgres":
         pending = await update._land_revision(*args, **kw)
         assert isinstance(pending, pg_lease.PublicationPending)
@@ -7101,8 +7111,10 @@ async def test_an_expiry_pass_leaves_a_moved_head_for_the_next_one(
         exact: bool,
         on_commit: Any,
         landed: Any,
+        carry_held: bool,
     ) -> None:
-        assert exact
+        # Both the first commit and the retry carry a held write over the expired head.
+        assert exact and carry_held
         batches.append([r["memory_key"] for r in rows])
         if any(r["memory_key"] == "moved" for r in rows):
             raise pg_memory.AdmissionContendedError("the memory changed while it was read")
@@ -7149,6 +7161,7 @@ async def test_an_expiry_batch_refused_again_is_left_whole_for_the_next_pass(
         exact: bool,
         on_commit: Any,
         landed: Any,
+        **_: Any,
     ) -> None:
         assert exact
         raise pg_memory.AdmissionContendedError("the memory changed while it was read")
@@ -8009,6 +8022,8 @@ async def test_a_commit_owes_the_retirement_from_the_head_it_locks(
             if sql == pg_memory._JUDGE:
                 stored = pg_memory.encode_row(head)
                 return [{**head, "content_sha256": "", "row": stored, "seq": 5, "generations": [5]}]
+            if sql == pg_memory._LOCK_GENERATIONS:  # a row of the head's value carries
+                return [{"org": "o", "scope": "n", "generation": 5}]
             return [{"written": True, "idempotency_held": False, "org": None}]
 
         async def fetchval(self, sql: str, *args: Any) -> bool:
@@ -8698,6 +8713,7 @@ async def test_a_commits_audit_row_names_the_caller_not_the_rows_earlier_writer(
 
     async def _commit_versions(rows: Any, audit_rows: Any, **_: Any) -> Any:
         audits.extend(audit_rows)
+        return pg_memory.Committed(rows=rows, audits=audit_rows, seqs=[], targets=[])
 
     monkeypatch.setattr(pg_memory, "commit_versions", _commit_versions)
     row = {"org": "o", "namespace": "n", "memory_key": "k", "memory_id": "m", "version": 2}

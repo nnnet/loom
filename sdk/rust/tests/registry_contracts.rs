@@ -8476,6 +8476,11 @@ fn erasure_export() {
     let value: clickhouse_loom::ErasureExportOutput = serde_json::from_str("{\"exported_at\":\"sample\",\"org\":\"sample\",\"scope_type\":\"user_id\",\"scope_value\":\"sample\",\"requester\":\"sample\",\"counts\":{},\"memory\":{\"rows\":[],\"count\":1},\"knowledge\":{\"rows\":[],\"count\":1},\"conversations\":{\"rows\":[],\"count\":1},\"conversation_threads\":{\"rows\":[],\"count\":1},\"agent_events\":{\"rows\":[],\"count\":1},\"audit_log\":{\"rows\":[],\"count\":1}}").unwrap();
     let encoded = serde_json::to_value(value).unwrap();
     assert!(encoded.is_object());
+    assert_eq!(
+        encoded["held_writes"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "erasure.export:held_writes"
+    );
 }
 #[test]
 fn erasure_list() {

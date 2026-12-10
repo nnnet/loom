@@ -11,7 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from server.auth import aliases, authz, revocation, scim, tenancy
 from server.auth.context import current_auth
-from server.auth.jwt import AuthInfo, AuthorizationClaims, SigningAuthority, _check_not_revoked
+from server.auth.jwt import AuthInfo, AuthorizationClaims, SigningAuthority
 from server.auth.reader_identity import resolve_reader
 from server.core import cell, grant_cache
 from server.core.ch import own_write_reads
@@ -167,37 +167,9 @@ class Approval:
         return "Approval(<redacted>)"
 
     async def _revocations(self) -> None:
-        claims = self.claims
-        _check_not_revoked(
-            {
-                "sub": claims.subject,
-                "iat": claims.issued_at,
-                "jti": claims.token_id,
-                "sid": claims.session_id,
-                "parents": list(claims.parents),
-                "creator": claims.creator,
-                "parent_subjects": list(claims.parent_subjects),
-                "parent_iats": list(claims.parent_iats),
-            }
-        )
+        revocation.check_snapshot(self.claims)
         # The worker checks current storage, not only the request verifier's bounded snapshot.
-        ids = [v for v in (claims.token_id, claims.session_id, *claims.parents) if v]
-        oldest = (
-            min([claims.issued_at, *claims.parent_iats]) if claims.issued_at is not None else None
-        )
-        subjects = [
-            (claims.subject, claims.issued_at),
-            *zip(claims.parent_subjects, claims.parent_iats, strict=True),
-        ]
-        if claims.creator:
-            subjects.append((claims.creator, oldest))
-        if claims.impersonated_by:
-            subjects.append((claims.impersonated_by, claims.issued_at))
-        cutoffs = await revocation.cutoffs([*ids, *(s for s, _ in subjects)])
-        if any(key in cutoffs for key in ids) or any(
-            subject in cutoffs and (issued is None or revocation.kills(cutoffs[subject], issued))
-            for subject, issued in subjects
-        ):
+        if await revocation.claims_revoked(self.claims):
             raise Refused()
 
     async def validate(self, *, fresh: bool = True) -> None:

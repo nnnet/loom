@@ -123,9 +123,12 @@ async def forget(org: str, erasure_id: str) -> None:
 
 async def complete(org: str, erasure_id: str, at: datetime) -> None:
     """Mark a saga completed, at its terminal checkpoint's time, over an abandonment too."""
+    # No later than Postgres's clock, as every end: the held-write admission drops a write
+    # held before an erasure's end, and the hold is stamped by Postgres, so a replica clock
+    # running ahead must not reach writes held after the erasure ended.
     await pg.execute(
-        "UPDATE loom.erasure_ledger SET completed_at = $3, abandoned_at = NULL "
-        "WHERE org = $1 AND id = $2 AND completed_at IS NULL",
+        "UPDATE loom.erasure_ledger SET completed_at = least($3, clock_timestamp()), "
+        "abandoned_at = NULL WHERE org = $1 AND id = $2 AND completed_at IS NULL",
         org,
         UUID(erasure_id),
         as_aware_utc(at),
@@ -144,8 +147,9 @@ async def reopen(org: str, erasure_id: str) -> None:
 
 async def abandon(org: str, erasure_id: str, at: datetime) -> None:
     """Mark a saga abandoned (out of attempts): a reconcile never runs it again."""
+    # No later than Postgres's clock, as `complete` stamps it.
     await pg.execute(
-        "UPDATE loom.erasure_ledger SET abandoned_at = $3 "
+        "UPDATE loom.erasure_ledger SET abandoned_at = least($3, clock_timestamp()) "
         "WHERE org = $1 AND id = $2 AND completed_at IS NULL AND abandoned_at IS NULL",
         org,
         UUID(erasure_id),
@@ -222,9 +226,13 @@ async def _upsert(rows: Sequence[Mapping[str, Any]]) -> int:
     done = await pg.execute(
         "INSERT INTO loom.erasure_ledger AS l (org, id, scope_type, scope_value, purge, "
         "requester, urgency, requested_at, completed_at, abandoned_at, mirror_marked) "
-        "SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::text[], $5::bool[], "
+        # An end no later than Postgres's clock, as `complete` and `abandon` stamp it.
+        "SELECT o, i, st, sv, pu, rq, ur, ra, CASE WHEN ca IS NOT NULL "
+        "THEN least(ca, clock_timestamp()) END, CASE WHEN aa IS NOT NULL "
+        "THEN least(aa, clock_timestamp()) END, mm "
+        "FROM unnest($1::text[], $2::uuid[], $3::text[], $4::text[], $5::bool[], "
         "$6::text[], $7::text[], $8::timestamptz[], $9::timestamptz[], $10::timestamptz[], "
-        "$11::bool[]) "
+        "$11::bool[]) AS u(o, i, st, sv, pu, rq, ur, ra, ca, aa, mm) "
         "ON CONFLICT (org, id) DO UPDATE SET "
         "completed_at = COALESCE(l.completed_at, EXCLUDED.completed_at), "
         "abandoned_at = CASE WHEN COALESCE(l.completed_at, EXCLUDED.completed_at) IS NULL "

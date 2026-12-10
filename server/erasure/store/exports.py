@@ -98,6 +98,24 @@ _PG_TIMES = ("tombstoned_at", "created_at", "expires_at")
 _SPARSE = {"source_trace": "", "sensitivity": ""}
 
 
+def _pg_scope(
+    org: str, scope_type: str, scope_value: str, limit: int, shown: Shown
+) -> tuple[str, list[Any]]:
+    """The WHERE clause and arguments of a Postgres export read: the scope, leaving out the
+    hidden namespaces, the reserved ones and the collections `shown` does not show. $3 is
+    the limit."""
+    column = "user_id" if scope_type == "user_id" else "namespace"
+    hidden = [n for n in shown.hidden if not pg.unstorable(n)]
+    args: list[Any] = [org, scope_value, int(limit), hidden]
+    where = (
+        f"org = $1 AND {column} = $2 AND NOT (namespace = ANY($4::text[])) AND {NOT_RESERVED_PG}"
+    )
+    if shown.collections is not None:
+        args += [COLLECTION_PREFIX, [n for n in shown.collections if not pg.unstorable(n)]]
+        where += " AND (NOT starts_with(namespace, $5) OR namespace = ANY($6::text[]))"
+    return where, args
+
+
 async def export_memory_heads(
     org: str,
     scope_type: str,
@@ -112,17 +130,9 @@ async def export_memory_heads(
     out. Returns +1 row beyond the requested limit, as `export_memory` does."""
     if pg.unstorable((org, scope_value)):
         return []  # no head holds what Postgres cannot store
-    column = "user_id" if scope_type == "user_id" else "namespace"
-    hidden = [n for n in shown.hidden if not pg.unstorable(n)]
-    args: list[Any] = [org, scope_value, int(limit), hidden]
-    where = (
-        f"org = $1 AND {column} = $2 AND NOT (namespace = ANY($4::text[])) AND {NOT_RESERVED_PG}"
-    )
+    where, args = _pg_scope(org, scope_type, scope_value, limit, shown)
     if not include_tombstoned:
         where += " AND row->>'tombstoned_at' IS NULL"
-    if shown.collections is not None:
-        args += [COLLECTION_PREFIX, [n for n in shown.collections if not pg.unstorable(n)]]
-        where += " AND (NOT starts_with(namespace, $5) OR namespace = ANY($6::text[]))"
     rows = await pg.fetch(
         "SELECT org, namespace, agent, user_id, session_id, memory_id::text AS memory_id, "
         f"memory_key, version, row, {key_sql('c')} AS content_key FROM loom.memory_current c "
@@ -156,6 +166,24 @@ async def export_memory_heads(
         }
         out.append(cast("MemoryExportRow", row))
     return out
+
+
+async def export_held_writes(
+    org: str, scope_type: str, scope_value: str, *, limit: int, shown: Shown = _EVERY
+) -> list[dict[str, Any]]:
+    """The writes the Postgres authority holds or held in scope with their verdicts: a
+    write still held keeps its request (the value it would write), a decided one only
+    its verdict. Returns +1 row beyond the requested limit."""
+    if pg.unstorable((org, scope_value)):
+        return []
+    where, args = _pg_scope(org, scope_type, scope_value, limit, shown)
+    rows = await pg.fetch(
+        "SELECT held_id::text AS held_id, namespace, agent, user_id, session_id, memory_key, "
+        "operation, request, content_sha256, reason, held_at, verdict, verdict_at, revision, "
+        f"detail FROM loom.memory_held_writes WHERE {where} ORDER BY held_at LIMIT $3",
+        *args,
+    )
+    return [dict(r) for r in rows]
 
 
 async def export_knowledge(

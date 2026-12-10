@@ -1,0 +1,4 @@
+-- No statement: a replica's schema version reaching this file says its build admits the
+-- held writes and supersedes or carries them as its commits do. A build holds writes only
+-- once every live replica runs this file or a later one (rule 324 of
+-- docs/architecture/rolling-upgrades.md).

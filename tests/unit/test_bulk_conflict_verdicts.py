@@ -752,3 +752,33 @@ async def test_a_batch_reads_its_namespace_row_as_its_verdicts_read_their_peers(
     await bulk_set._bulk_namespace_row(batch, state)
     assert sequential == [False, True]
     assert state.namespace_row == {"default_conflict_policy": "auto_reinforce"}
+
+
+def test_a_restatement_of_a_key_a_write_is_held_to_is_written() -> None:
+    # Under Postgres, a key a write is held to (`held_write_keys`) is written even when the
+    # entry restates the stored row: its commit moves the head, which supersedes the held
+    # write, as a memory.set restatement's does. Without one the entry writes nothing.
+    from server.memory.app.bulk_rows import _bulk_skip_gate
+
+    state = _stored(k=("K1", "s0"))
+    assert _bulk_skip_gate(NS(memory_key="k"), "s0", state, None)
+    assert state.skipped_unchanged == 1
+    state = _stored(k=("K1", "s0"))
+    state.held_write_keys = {"k"}
+    _entry(state, "k", "K1", "s0")  # passes the skip gate and builds its row
+    assert _settle(state, {}) == set()  # and the replay lands it over the stored row
+    assert state.skipped_unchanged == 0
+
+
+def test_a_new_key_a_write_is_held_to_is_not_folded_into_a_peer() -> None:
+    # A new key whose bytes another key of the identity holds folds into that keeper and
+    # writes nothing, unless a write is held to the key: that one is written.
+    from server.memory.app.bulk_rows import _bulk_skip_gate
+
+    state = _stored(keeper=("O1", "s0"))
+    assert _bulk_skip_gate(NS(memory_key="k"), "s0", state, ("keeper", "O1"))
+    assert state.identity_duplicates == {"k": "keeper"}
+    state = _stored(keeper=("O1", "s0"))
+    state.held_write_keys = {"k"}
+    assert not _bulk_skip_gate(NS(memory_key="k"), "s0", state, ("keeper", "O1"))
+    assert state.identity_duplicates == {}

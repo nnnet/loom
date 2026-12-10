@@ -404,10 +404,11 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
             )
         for where, keys in lost.items():
             if where == HELD_WRITES:
-                # Nothing to enter again: a build that admits held writes refuses such a
-                # write, which its writer then sends again (this build admits none).
+                # Nothing to enter again: while auth is required, the admission refuses such
+                # a write, which its writer then sends again.
                 print(
-                    f"! {where}: opens with neither root, refused at admission: {', '.join(keys)}"
+                    f"! {where}: opens with neither root, refused at admission while auth "
+                    f"is required: {', '.join(keys)}"
                 )
             else:
                 print(f"! {where}: opens with neither root, enter it again: {', '.join(keys)}")

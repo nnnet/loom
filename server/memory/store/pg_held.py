@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +22,7 @@ import asyncpg
 
 from server.core import idempotency, pg
 from server.core.secrets_at_rest import resealed, seal, unseal
+from server.memory.domain.lock import REFUSES
 from server.memory.store import pg_memory, refusals
 from server.memory.store.pg_memory import IdempotencyFenced
 from server.memory.store.rows import IDENTITY_COLUMNS, IdentityKey
@@ -171,6 +172,23 @@ async def hold(write: HeldWrite, answer: Mapping[str, Any]) -> str | None:
     return str(held_id)
 
 
+_HELD_KEYS = (
+    "SELECT DISTINCT memory_key FROM loom.memory_held_writes WHERE org = $1 AND namespace = $2 "
+    "AND memory_key = ANY($3::text[]) AND user_id = $4 AND session_id = $5 AND agent = $6 "
+    "AND verdict = 'held'"
+)
+
+
+async def held_keys(key: tuple[str, str, str, str, str], memory_keys: Sequence[str]) -> set[str]:
+    """Those of `memory_keys` a write is held to under `key` (org, namespace, agent,
+    user_id, session_id)."""
+    org, namespace, agent, user_id, session_id = key
+    if pg.unstorable([*key, *memory_keys]):
+        return set()  # the batch's commit refuses that text
+    rows = await pg.fetch(_HELD_KEYS, org, namespace, list(memory_keys), user_id, session_id, agent)
+    return {str(r["memory_key"]) for r in rows}
+
+
 async def forget(key: pg_memory.HeldKey, *, actor: str | None = None) -> None:
     """Supersede the key's held writes `FORGET_HELD` picks (`actor`: only its writes),
     clear their requests and refuse their text as a committed row's: what `memory.delete`
@@ -188,6 +206,73 @@ async def forget(key: pg_memory.HeldKey, *, actor: str | None = None) -> None:
         await refusals.lock_postgres(conn, [scope], forgetting=True)
         gone = await conn.fetch(pg_memory.FORGET_HELD, *key, actor)
         await refusals.record_postgres(conn, refusals.held_text_rows(gone))
+
+
+# The lock modes that refuse a delete, as SQL literals.
+_NO_DELETE = ", ".join(f"'{mode}'" for mode, what in sorted(REFUSES.items()) if "delete" in what)
+
+# The held write `h`'s key has a live head with a lock in force
+# (`server.memory.domain.lock.effective_mode`), which a clear leaves.
+_LOCKED_HEAD = (
+    "SELECT 1 FROM loom.memory_current c WHERE (c.org, c.namespace, c.agent, c.user_id, "
+    "c.session_id, c.memory_key) = (h.org, h.namespace, h.agent, h.user_id, h.session_id, "
+    "h.memory_key) AND c.row->>'tombstoned_at' IS NULL "
+    f"AND c.row->>'lock_mode' IN ({_NO_DELETE}) AND (c.row->>'lock_until' IS NULL "
+    "OR (c.row->>'lock_until')::timestamp > (now() AT TIME ZONE 'UTC'))"
+)
+
+
+async def clear(org: str, namespace: str, user_id: str | None, agent: str | None) -> int:
+    """Supersede and refuse the text of the writes held before now in `namespace` under
+    `user_id` and of `agent` (None: any), as `memory.clear` of that scope asks, but those
+    held to a key whose head has a lock in force. The number superseded."""
+    if pg.unstorable((org, namespace, user_id or "", agent or "")):
+        return 0
+    async with pg.transaction() as conn:
+        users = await conn.fetch(_CLEARED_USERS, org, namespace, user_id, agent)
+        if not users:
+            return 0
+        # Each user's admission lock, as a forget takes it: the refusal is in before a write
+        # of that user checks it.
+        scopes = [{"org": org, "namespace": namespace, "user_id": r["user_id"]} for r in users]
+        await refusals.lock_postgres(conn, scopes, forgetting=True)
+        gone = await conn.fetch(_CLEAR_HELD, org, namespace, [r["user_id"] for r in users], agent)
+        await refusals.record_postgres(conn, refusals.held_text_rows(gone))
+    return len(gone)
+
+
+_CLEARED = (
+    "h.org = $1 AND h.namespace = $2 AND h.verdict = 'held' AND h.held_at < now() "
+    "AND ($4::text IS NULL OR h.agent = $4)"
+)
+# The users of the writes a clear of user $3 (NULL: every user) supersedes.
+_CLEARED_USERS = (
+    "SELECT DISTINCT h.user_id FROM loom.memory_held_writes h "
+    f"WHERE {_CLEARED} AND ($3::text IS NULL OR h.user_id = $3)"
+)
+_CLEAR_HELD = f"""
+WITH o AS ({pg_memory.HELD_ROWS}
+  WHERE {_CLEARED} AND h.user_id = ANY($3::text[]) AND NOT EXISTS ({_LOCKED_HEAD})
+  {pg_memory.HELD_ORDER} FOR UPDATE OF h)
+UPDATE loom.memory_held_writes h SET verdict = 'superseded', verdict_at = clock_timestamp(),
+  detail = 'cleared', request = '{{}}', principal = '{{}}'
+FROM o WHERE (h.org, h.held_id) = (o.org, o.held_id)
+RETURNING o.org, o.namespace, o.agent, o.user_id, o.session_id, o.memory_key, o.v
+"""
+
+
+async def undecided(org: str, namespace: str) -> int:
+    """How many writes held in (org, namespace) wait for their verdict."""
+    if pg.unstorable(org) or pg.unstorable(namespace):
+        return 0
+    return int(
+        await pg.fetchval(
+            "SELECT count(*) FROM loom.memory_held_writes "
+            "WHERE org = $1 AND namespace = $2 AND verdict = 'held'",
+            org,
+            namespace,
+        )
+    )
 
 
 async def status(org: str, held_id: str) -> dict[str, Any] | None:

@@ -36,9 +36,12 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from server.core import readiness
+
+if TYPE_CHECKING:
+    from server.auth.jwt import AuthorizationClaims
 
 log = logging.getLogger(__name__)
 
@@ -570,6 +573,66 @@ async def scim_revocations(subjects: list[str]) -> dict[str, dict[str, Any]]:
         return {}
     rows = await _read_revocations(sorted({SCIM_PREFIX + s for s in subjects}))
     return {str(r["jti"]).removeprefix(SCIM_PREFIX): r for r in rows}
+
+
+async def claims_revoked(claims: AuthorizationClaims) -> bool:
+    """Whether current storage revokes `claims`, stored to act on later (a source
+    registration's approval, a held write): by its token, sign-in session or a parent
+    token, by a cutoff on its subject, a parent's, its creator's or the subject that
+    impersonated it, or by the removal of a holder's org admin role in its org, each judged
+    by when its token was issued. The verifier's snapshot is `jwt._check_not_revoked`'s and
+    `jwt._check_org_admin_kept`'s (`claims_token`)."""
+    from server.auth.jwt import _holders
+
+    ids = [v for v in (claims.token_id, claims.session_id, *claims.parents) if v]
+    # The token's holders as the verifier reads them, each with the iat it is judged by.
+    holders = [(s, iat) for s, iat in _holders(claims_token(claims)) if s]
+    subjects = list(holders)
+    if claims.impersonated_by:
+        subjects.append((claims.impersonated_by, claims.issued_at))
+    if claims.carries_org_admin:
+        # org.update's removal of a holder's org admin role (`jwt._check_org_admin_kept`).
+        subjects += [(org_admin_key(claims.org, s), iat) for s, iat in holders]
+    found = await cutoffs([*ids, *(s for s, _ in subjects)])
+    return any(key in found for key in ids) or any(
+        subject in found and (issued is None or kills(found[subject], issued))
+        for subject, issued in subjects
+    )
+
+
+def check_snapshot(claims: AuthorizationClaims) -> None:
+    """Raise as the request verifier does when its revocation snapshot revokes `claims`
+    (`TokenError`, or `AuthUnavailable` while the snapshot is not loaded)."""
+    from server.auth.jwt import _check_not_revoked, _check_org_admin_kept
+
+    token = claims_token(claims)
+    _check_not_revoked(token)
+    if claims.carries_org_admin:
+        _check_org_admin_kept(token, claims.org)
+
+
+def claims_token(claims: AuthorizationClaims) -> dict[str, Any]:
+    """`claims` as the token fields `jwt._check_not_revoked` judges."""
+    return {
+        "sub": _revoked_as(claims),
+        "iat": claims.issued_at,
+        "jti": claims.token_id,
+        "sid": claims.session_id,
+        "parents": list(claims.parents),
+        "creator": claims.creator,
+        "parent_subjects": list(claims.parent_subjects),
+        "parent_iats": list(claims.parent_iats),
+    }
+
+
+def _revoked_as(claims: AuthorizationClaims) -> str:
+    """The subject `claims`' token is revoked by: an end user's names its org
+    (`end_user_revocation_subject`), as the verifier checks it."""
+    from server.core.principals import USER, end_user_revocation_subject, principal_id
+
+    if principal_id(claims.subject, USER):
+        return end_user_revocation_subject(claims.org, claims.subject)
+    return claims.subject
 
 
 def _keys_of(subjects: list[str]) -> list[str]:

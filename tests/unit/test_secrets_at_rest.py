@@ -752,6 +752,9 @@ def test_reseal_names_a_held_write_neither_root_opens_as_refused_at_admission(
     monkeypatch.setattr(cli, "run_connected", lambda go, **_declared: asyncio.run(go(object())))
     assert cli._cmd_reseal(argparse.Namespace(dry_run=False, check=True)) == 1
     out = capsys.readouterr().out
-    assert f"! {cli.HELD_WRITES}: opens with neither root, refused at admission: o/h1" in out
+    assert (
+        f"! {cli.HELD_WRITES}: opens with neither root, refused at admission while auth is required: o/h1"
+        in out
+    )
     assert "enter it again" not in out
     assert cli._cmd_reseal(argparse.Namespace(dry_run=False, check=True)) == 0

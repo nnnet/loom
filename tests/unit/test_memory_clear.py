@@ -804,3 +804,39 @@ async def test_clear_with_a_failed_announcement_still_clears(
     )
     assert out.rows_affected == {"loom.memory": 2, "loom.memory_embeddings": 2}
     assert noted == [("memory.webhook", "not_announced")]
+
+
+@pytest.mark.asyncio
+async def test_a_clear_supersedes_its_held_writes_before_the_tombstones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under Postgres the clear supersedes the writes held in its scope first; when its
+    tombstones then fail, the caller gets the error and resends the clear, and those
+    writes stay superseded (the scope it asked to clear)."""
+    from server.core import pg
+    from server.memory import store as memory_repo
+    from server.memory.api.models_crud import MemoryClearInput
+    from server.memory.app import handlers
+    from server.memory.store import pg_held
+
+    steps: list[str] = []
+
+    async def fake_clear(org: str, namespace: str, user_id: object, agent: object) -> None:
+        steps.append("held superseded")
+
+    async def no_subscribers(*_args: object) -> bool:
+        return False
+
+    async def failing_bulk(**_kwargs: object) -> dict[str, int]:
+        steps.append("tombstones")
+        raise RuntimeError("ClickHouse is down")
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_held, "clear", fake_clear)
+    monkeypatch.setattr(handlers.webhooks, "subscribers", no_subscribers)
+    monkeypatch.setattr(memory_repo, "bulk_tombstone_scope", failing_bulk)
+    with pytest.raises(RuntimeError):
+        await handlers.handle_memory_clear(
+            MemoryClearInput(org="o", namespace="n", user_id="alice", confirm_subject="alice")
+        )
+    assert steps == ["held superseded", "tombstones"]

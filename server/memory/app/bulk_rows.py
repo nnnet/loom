@@ -171,6 +171,10 @@ class _BulkWriteState:
     # The live row's `_BULK_CARRIED_COLS`, read in the same lookup: its lock gates the
     # per-entry skip, and every written version row carries them forward.
     existing_carried: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Under Postgres, the batch's keys a write is held to (`pg_held.held_keys`). An entry of
+    # one is written even when it restates the stored row: the commit that moves the key's
+    # head supersedes the held write, as a memory.set restatement's does.
+    held_write_keys: set[str] = field(default_factory=set)
     # The live rows themselves, from the same read: a revision carries them forward.
     existing_rows: dict[str, MemoryRow] = field(default_factory=dict)
     # Under Postgres, each other key's deleted head: a write goes above it too.
@@ -438,7 +442,12 @@ def _bulk_skip_gate(
     ):
         _refuse_locked(state, entry.memory_key)
         return True
-    if latest is None and restated and _restates_stored_row(state, entry):
+    if (
+        latest is None
+        and restated
+        and _restates_stored_row(state, entry)
+        and entry.memory_key not in state.held_write_keys
+    ):
         state.skipped_unchanged += 1
         _note_restatement(state, state.existing_ids.get(entry.memory_key, ""))
         state.results.append(_BulkSetResult(memory_key=entry.memory_key, version=0))
@@ -456,6 +465,7 @@ def _bulk_skip_gate(
         # and another session's row of that key is that session's copy.
         and not is_definition(entry)
         and entry.memory_key not in state.existing_sha
+        and entry.memory_key not in state.held_write_keys
         and entry.memory_key not in state.built
         and (keeper is None or keeper.row["memory_id"] != dup[1])
     ):
@@ -679,7 +689,15 @@ def _settle_step(
         row["pinned"] = 1  # the same bytes keep the pin, as on memory.set
     level = str(row.get("sensitivity") or "")
     sets_ttl = getattr(step.entry, "ttl_seconds", None) is not None
-    if same_bytes and not sets_ttl and level == held.level and bool(row["pinned"]) == held.pinned:
+    # Over the stored row of a key a write is held to, the row lands (`held_write_keys`).
+    supersedes = held.step is None and str(row["memory_key"]) in state.held_write_keys
+    if (
+        same_bytes
+        and not sets_ttl
+        and not supersedes
+        and level == held.level
+        and bool(row["pinned"]) == held.pinned
+    ):
         return StepOutcome.UNCHANGED
     if held.pinned and not same_bytes and not row["pinned"]:
         return StepOutcome.PINNED

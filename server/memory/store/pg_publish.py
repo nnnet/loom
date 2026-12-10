@@ -33,7 +33,7 @@ from server.core.error_summary import error_summary
 from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.insights.domain.audit_verify import REQUEUE_EVENT
-from server.memory.store import pg_memory, review_gate
+from server.memory.store import pg_held_admission, pg_memory, review_gate
 from server.memory.store.inserts import insert_memory_versions
 from server.memory.store.pg_memory import (
     AUDIT_ROW,
@@ -44,7 +44,7 @@ from server.memory.store.pg_memory import (
     Committed,
 )
 from server.memory.store.records import tombstone_decision_records
-from server.memory.store.rows import identity_key, next_version
+from server.memory.store.rows import IdentityKey, identity_key, next_version
 from server.memory.store.sql import _SEQUENTIAL
 from server.observability import pg_pipeline
 from server.settings import settings
@@ -156,6 +156,8 @@ async def commit(
     publisher_lease: bool = True,
     refuse_values: bool = False,
     forget_held: pg_memory.HeldForget | None = None,
+    carry_held: bool = False,
+    supersedes_held: Sequence[IdentityKey] = (),
 ) -> Committed:
     """The commit alone; `publish` sends it. `idempotent`: these are the op's own rows,
     which the request's idempotency key records as committed (another write the request
@@ -167,7 +169,12 @@ async def commit(
     A batch the namespace review rule judges holds its organisation's policy generations
     from before the read of the rule to the commit. A rule turned on in between moves
     them: generations this function took answer 503 `ADMISSION_CONTENDED`, and ones the
-    caller captured go to the caller as `AdmissionMoved`."""
+    caller captured go to the caller as `AdmissionMoved`.
+
+    A commit to the key of the held write being admitted (`pg_held_admission.admitting`)
+    judges and records it. `supersedes_held`: the keys the caller's write names (a write on
+    the set or update write path, or a memory.bulk_set), whose held writes its commit
+    supersedes as a later write."""
     from server.core import idempotency
 
     if _writer is None:
@@ -202,6 +209,9 @@ async def commit(
             publisher_lease=publisher_lease,
             refuse_values=refuse_values,
             forget_held=forget_held,
+            carry_held=carry_held,
+            admitting=pg_held_admission.unrecorded_ticket(),
+            supersedes_held=supersedes_held,
         )
     except AdmissionMoved as moved:
         # Generations the caller captured are the caller's to capture again.
@@ -210,6 +220,8 @@ async def commit(
                 "the review policy changed while the write was checked"
             ) from None
         raise
+    if done.admitted_held:
+        pg_held_admission.committed_verdict()
     watch = _watch.get()
     if watch is not None:
         watch.committed = True

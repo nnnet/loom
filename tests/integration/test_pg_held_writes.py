@@ -31,13 +31,14 @@ from tests.integration.test_pg_authority import process_ch as process_ch
 @pytest.fixture(autouse=True)
 async def _own_pool(pg_authority: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     """This process's pool, closed after each test, so none carries a test's settings into
-    the next. This build caps both bounds at 0; the test patches past the cap to the
-    defaults of the build that admits held writes."""
-    from server.core import pg
+    the next. The bounds here are the defaults, and the fleet gate is stubbed to pass: this
+    process reads no heartbeats, so it would otherwise hold nothing."""
+    from server.core import instances, pg
     from server.settings import settings
 
     monkeypatch.setattr(settings, "pg_held_writes_per_namespace", 1000)
     monkeypatch.setattr(settings, "pg_held_writes_per_org", 10000)
+    monkeypatch.setattr(instances, "every_live_replica_at", lambda _migration: True)
     yield
     await pg.close_pool()
 
@@ -1454,40 +1455,19 @@ async def test_forgetting_a_key_supersedes_a_write_held_over_a_head_restored_sin
     assert await _verdict(pg_conn, org, held) == "superseded"
 
 
-async def test_forgetting_a_key_supersedes_a_write_held_over_a_head_unpinned_since(
+async def test_forgetting_a_key_spares_a_write_held_over_a_head_unpinned_since(
     call: Any, pg_conn: Any, org: str
 ) -> None:
-    """An unpin keeps the head's value but writes another head: this build moves no held
-    write's base, so the write held over the pinned head goes with the key."""
+    """An unpin keeps the head's value, so its commit carries the base of the write held
+    over the pinned head: that head is still the one it was held over, and forgetting the
+    key spares the write."""
     ns = f"held-{uuid.uuid4().hex[:8]}"
     assert (await call("memory.pin", _set(ns, "k", "b's fact", agent="b"))).status_code == 200
     held = await _held(_write(org, ns, "k", "b's newer fact", agent="b"))
     r = await call("memory.unpin", {"namespace": ns, "agent": "b", "memory_key": "k"})
     assert r.json()["unpinned"] is True, r.text
     await pg_held.forget(HeldKey(org, ns, "k", "-", None))
-    assert await _verdict(pg_conn, org, held) == "superseded"
-
-
-async def test_a_clear_and_a_delete_version_leave_held_writes_as_they_are(
-    call: Any, pg_conn: Any, org: str
-) -> None:
-    """Only memory.delete supersedes held writes: a delete_version of the key's older
-    version and a clear of the agent's rows leave them held, for the admission to judge."""
-    ns = f"held-{uuid.uuid4().hex[:8]}"
-    first = (await call("memory.set", _set(ns, "k", "the dog is Biscuit"))).json()
-    assert (await call("memory.set", _set(ns, "k", "the dog is Rex"))).status_code == 200
-    await _held(_write(org, ns, "k", "the dog is Max"))
-    await _held(_write(org, ns, "unwritten", "a key the clear covers"))
-    body = {"namespace": ns, "agent": "a", "memory_key": "k", "version": first["version"]}
-    r = await call("memory.delete_version", body)
-    assert r.status_code == 200, r.text
-    r = await call("memory.clear", {"namespace": ns, "agent": "a", "confirm_subject": "a"})
-    assert r.status_code == 200, r.text
-    rows = await _held_rows(pg_conn, org)
-    assert [(r["memory_key"], r["verdict"]) for r in rows] == [
-        ("k", "held"),
-        ("unwritten", "held"),
-    ]
+    assert await _verdict(pg_conn, org, held) == "held"
 
 
 async def test_a_code_members_delete_supersedes_only_the_writes_it_held(

@@ -38,6 +38,7 @@ UNKNOWN_DATABASE_CODE = 81
 TOO_MANY_ROWS_CODE = 158
 TOO_MANY_BYTES_CODE = 307
 TIMEOUT_EXCEEDED_CODE = 159  # not a setting: ClickHouse's error code
+TOO_SLOW_CODE = 160  # not a setting: ClickHouse's error code
 # The server, the user or the query ran out of memory (MEMORY_LIMIT_EXCEEDED).
 MEMORY_LIMIT_EXCEEDED_CODE = 241  # not a setting: ClickHouse's error code
 
@@ -107,6 +108,12 @@ def is_too_many_queries(e: BaseException) -> bool:
     """ClickHouse already runs as many queries as it allows at once (202
     TOO_MANY_SIMULTANEOUS_QUERIES): a state that passes, not a refusal of this statement."""
     return isinstance(e, DatabaseError) and error_code(e) == 202
+
+
+def is_time_limit(e: BaseException) -> bool:
+    """ClickHouse ended a slow statement at, or as it projects past, the time limit Loom
+    set (159 TIMEOUT_EXCEEDED, 160 TOO_SLOW), as a client timeout would."""
+    return isinstance(e, DatabaseError) and error_code(e) in (TIMEOUT_EXCEEDED_CODE, TOO_SLOW_CODE)
 
 
 def is_passing_state(e: BaseException) -> bool:

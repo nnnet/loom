@@ -7,8 +7,9 @@ the provider configuration (and the participant row a provider transition
 waits for), the event emitter, the tracker and repository registries, the
 provisioned source workers' directory and the similarity gates, and, with `LOOM_CELL`
 set, the cell's own rows (its passes verify tokens) and its cell heartbeat
-(`instances.start_cell_heartbeat`). No port, no instance row, no migrations, no token
-state.
+(`instances.start_cell_heartbeat`), and, under the Postgres authority with the
+held_admission worker on, the token state its claims check reads. No port, no instance
+row, no migrations.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import threading
 from typing import Any
 
 from server import boot
-from server.core import instances, retirement
+from server.core import instances, pg, retirement
 from server.knowledge.app.mcp_worker_runtime import source_worker_runtime
 from server.settings import settings
 from server.workers import child, leader
@@ -71,8 +72,17 @@ async def _start_services(ch: Any) -> list[asyncio.Task[None]]:
             # The workers read LIVE settings too: their passes see the deployment's overrides.
             track(boot.start_runtime_overrides()),
         ]
+        tasks += [track(task) for task in await _start_token_state()]
         await boot.await_warm_up(settings.boot_warmup_timeout_s, ("runtime_overrides",))
     return tasks
+
+
+async def _start_token_state() -> list[asyncio.Task[None]]:
+    """The token state the held-write admission's claims check reads, which judges stored
+    tokens as the verifier would: loaded only where that worker runs."""
+    if not (pg.enabled() and settings.pg_held_admission_enabled):
+        return []
+    return await boot.start_token_state()
 
 
 async def _drain() -> None:

@@ -6665,12 +6665,29 @@ class StorageSettings(BaseModel):
     # merge or background writer) also judges and writes again within it while other
     # commits land in its namespaces, then answers 503 ADMISSION_CONTENDED.
     pg_admission_deadline_ms: int = Field(default=3000, ge=100)
-    # Writes a namespace may hold for a later admission at once; 0 holds none, the only
-    # value this build accepts.
-    pg_held_writes_per_namespace: Annotated[int, LIVE] = Field(default=0, ge=0, le=0)
-    # Writes an org may hold at once, across its namespaces; 0 holds none, the only value
-    # this build accepts.
-    pg_held_writes_per_org: Annotated[int, LIVE] = Field(default=0, ge=0, le=0)
+    # Writes a namespace may hold for a later admission at once; 0 holds none.
+    pg_held_writes_per_namespace: Annotated[int, LIVE] = Field(default=1000, ge=0)
+    # Writes an org may hold at once, across its namespaces; 0 holds none.
+    pg_held_writes_per_org: Annotated[int, LIVE] = Field(default=10000, ge=0)
+    # The held_admission worker. Off, held writes wait; the held_erasure_sweep worker still
+    # runs.
+    pg_held_admission_enabled: bool = True
+    # Seconds between admission passes while writes are held.
+    pg_held_admission_interval_seconds: int = Field(default=2, ge=1)
+    # Seconds between admission passes that found none.
+    pg_held_admission_idle_interval_seconds: int = Field(default=10, ge=1)
+    # Held writes an admission pass leases and admits at a time, all of one namespace.
+    pg_held_admission_batch_rows: int = Field(default=100, ge=1)
+    # Seconds an admission pass holds its lease on the writes it took; past it, another pass
+    # may take them and the first records nothing.
+    pg_held_admission_lease_seconds: int = Field(default=60, ge=30)
+    # Failed admissions of one held write (not an outage, contention or a setting) before it
+    # is refused with the failure's code.
+    pg_held_admission_max_attempts: int = Field(default=10, ge=1)
+    # Seconds between held_erasure_sweep passes.
+    pg_held_erasure_sweep_interval_seconds: int = Field(default=60, ge=1)
+    # Hours a held write's verdict is kept for `memory.held_status`.
+    pg_held_verdict_retention_hours: int = Field(default=168, ge=1)
     # Revisions committed in a write's namespace during its check that its commit
     # reads to clear them; a longer gap sends the write back to its check.
     pg_admission_gap_rows: int = Field(default=200, ge=1)
@@ -6723,8 +6740,9 @@ class StorageSettings(BaseModel):
     # Seconds between delivery and retention sweep passes that found nothing.
     pg_delivery_idle_interval_seconds: int = 10
     # Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows
-    # one delivery pass publishes, the rows one retention sweep batch deletes, and the
-    # revisions one payload clearing batch checks.
+    # one delivery pass publishes, the rows one retention sweep batch deletes, the revisions
+    # one payload clearing batch checks, and the held write and erasure pairs one
+    # held_erasure_sweep pass reads (and the verdicts it deletes).
     pg_delivery_batch_rows: int = Field(default=500, ge=1)
     # Seconds between a retention sweep's walks from the head of its index, which find the
     # rows left below its cursor (one a concurrent sweep skipped, a job saved with an
