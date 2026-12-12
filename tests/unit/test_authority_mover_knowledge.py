@@ -530,8 +530,9 @@ async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transacti
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when the copy inserts a page of long literals without the 'unmarked' hint
-    every Postgres writer of the table adds, sends it on another connection, or before
-    the page's insert, where it would find the literal's mark missing from the table."""
+    every Postgres writer of the table adds, sends the hint on another connection or
+    once for the whole copy instead of beside each page, or hints a literal whose mark
+    is in its page."""
     conn = _Sent()
 
     @asynccontextmanager
@@ -550,6 +551,14 @@ async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transacti
         if sql.startswith("INSERT INTO loom.memory_refusals")
     ]
     assert inserts == [(False, [40]), (True, [40]), (False, [41]), (True, [41])]
+    # A literal whose mark is in its page gets none.
+    conn.sent.clear()
+    monkeypatch.setattr(mover, "PAGE_ROWS", 10)
+    rows = [_refusal(kind="literal", units=40), _refusal(kind="anchored", units=40)]
+    ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
+    await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+    assert [sql for sql, _ in conn.sent if "'unmarked'" in sql] == []
+    assert any(sql.startswith("INSERT INTO loom.memory_refusals") for sql, _ in conn.sent)
 
 
 class _ReadBack:

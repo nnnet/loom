@@ -329,8 +329,9 @@ async def check_live_builds(ch: Any) -> None:
 # What a source table's uncompressed ClickHouse byte grows to in Postgres, with its
 # indexes and TOAST. Measured on random words at 1.14 for memory, 1.30 for documents
 # from a sentence to several kilobytes, 4.0 for catalog rows (a jsonb row repeats each
-# of its 30 column names, which ClickHouse stores once per part) and 1.8 for refusals
-# (a seven-column primary key), by `test_postgres_grows_by_at_most_the_estimates_factor`;
+# of its 30 column names, which ClickHouse stores once per part) and 4.0 for refusals
+# (a seven-column primary key, and the 'unmarked' hint beside each long literal a build
+# before the mark wrote alone), by `test_postgres_grows_by_at_most_the_estimates_factor`;
 # each factor leaves room for the text Postgres cannot store, which a memory or document
 # row keeps in base64, a third larger than the text alone.
 GROWTH = {
@@ -338,7 +339,7 @@ GROWTH = {
     "memory_versions": 1.5,
     "documents": 1.75,
     "datasets": 5.5,
-    "memory_refusals": 2.5,
+    "memory_refusals": 5.0,
 }
 
 
@@ -1574,8 +1575,8 @@ async def copy_refusals(
                     _INSERT_REFUSALS, *[[r[c] for r in rows] for c in REFUSAL_COLUMNS]
                 )
                 out.added += int(status.split()[-1])  # "INSERT 0 <rows>"
-                # A page's marks come before its literals (`kind` sorts 'anchored' first),
-                # so a literal's mark is in its page or already in the table.
+                # Within a scope and user, `kind` sorts 'anchored' before 'literal', so a
+                # literal's mark is in its page or already in the table.
                 await refusals.hint_unmarked(conn, rows)
                 out.refusals += len(rows)
                 out.refusal_digest += sum(digest(refusal_key(r)) for r in rows)

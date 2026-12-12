@@ -485,9 +485,9 @@ async def _refusal_keys(ch: Any, org: str) -> tuple[int, int]:
     return int(held["n"]), int(copied)
 
 
-async def _unmarked_literal(ch: Any, org: str) -> dict[str, Any]:
-    """A long literal refusal in ClickHouse without its mark, as builds before the mark
-    recorded one."""
+async def _long_literals(ch: Any, org: str) -> dict[str, Any]:
+    """Two long literal refusals in ClickHouse: one with its mark, and the one it
+    answers, recorded without its mark as builds before the mark did."""
     row = {
         "org": org,
         "namespace": NAMESPACES[0],
@@ -502,8 +502,11 @@ async def _unmarked_literal(ch: Any, org: str) -> dict[str, Any]:
         "units": 40,
         "digest": "cd" * 32,
     }
+    marked = {**row, "digest": "ef" * 32}
     await ch.insert(
-        "loom.memory_refusals", [row], settings={"async_insert": 0, "wait_for_async_insert": 1}
+        "loom.memory_refusals",
+        [row, marked, {**marked, "kind": "anchored"}],
+        settings={"async_insert": 0, "wait_for_async_insert": 1},
     )
     return row
 
@@ -517,10 +520,11 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
     the catalog or the refusal check over the copy answers otherwise, when a pass copies
     a unit nothing changed in, when a refusal added to an org already copied fails the
     org's copy on the keys Postgres holds, or when a long literal without its mark is
-    copied without the 'unmarked' hint a Postgres writer adds beside it."""
+    copied without the 'unmarked' hint a Postgres writer adds beside it, or a marked one
+    with a hint, its mark read on an earlier page."""
     org = unique_org("mover-knowledge")
     await _write(org)
-    literal = await _unmarked_literal(stores, org)
+    literal = await _long_literals(stores, org)
     await _write_knowledge(org)
     documents = await _documents(org)
     assert documents[(NAMESPACES[0], DOCS[1])]["superseded_at"] is not None
@@ -529,7 +533,10 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
     refused = await _refused(stores, org)
     assert refused == [True, False, True, False]
 
-    report = await _pass(stores)
+    with monkeypatch.context() as patch:
+        # One row a page: a literal's mark is read on the page before it.
+        patch.setattr(mover, "PAGE_ROWS", 1)
+        report = await _pass(stores)
     assert report.orgs >= 1
     # The writer's tombstone is copied, deleted: not left out as an erased head (the
     # pass's count of those covers every org in the module's databases).
@@ -541,14 +548,11 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
         assert await _refused(stores, org) == refused
     held, copied = await _refusal_keys(stores, org)
     assert held == copied > 0
-    hinted = await pg.fetchval(
-        "SELECT count(*) FROM loom.memory_refusals WHERE org = $1 AND kind = 'unmarked' "
-        "AND units = $2 AND digest = $3",
+    hinted = await pg.fetch(
+        "SELECT units, digest FROM loom.memory_refusals WHERE org = $1 AND kind = 'unmarked'",
         org,
-        literal["units"],
-        literal["digest"],
     )
-    assert hinted == 1
+    assert [(h["units"], h["digest"]) for h in hinted] == [(literal["units"], literal["digest"])]
 
     again = await _pass(stores)
     assert (again.scopes, again.orgs) == (0, 0), "a pass recopied units nothing changed in"
@@ -1396,8 +1400,10 @@ async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> No
                     "scope_value": ns,
                     "actor": "process:memory_refusal",
                     "source_class": "derived",
-                    "kind": "text",
-                    "units": rnd.randint(1, 50),
+                    # Long literals without their marks, as builds before the mark
+                    # wrote them: the most a refusal grows, its copy beside its hint.
+                    "kind": "literal",
+                    "units": rnd.randint(9, 50),
                     "digest": "".join(rnd.choices("0123456789abcdef", k=64)),
                 }
                 for _ in range(2000)
