@@ -502,11 +502,7 @@ async def test_a_pass_counts_every_refusal_sent_and_apart_those_postgres_did_not
     async def dedicated(**_: Any) -> Any:
         yield _AddsOne()
 
-    async def lock(conn: Any, org: str) -> None:
-        return None
-
     monkeypatch.setattr(pg, "dedicated", dedicated)
-    monkeypatch.setattr(mover.authority_copy, "lock_org", lock)
     rows = [_refusal(), _refusal(units=4)]
     ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
     copied = await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
@@ -895,11 +891,7 @@ async def test_a_refusal_whose_key_postgres_cannot_store_is_skipped_and_counted(
     async def dedicated(**_: Any) -> Any:
         yield _AddsOne()
 
-    async def lock(conn: Any, org: str) -> None:
-        return None
-
     monkeypatch.setattr(pg, "dedicated", dedicated)
-    monkeypatch.setattr(mover.authority_copy, "lock_org", lock)
     rows = _insert(
         "memory_refusals",
         _refusal(),
