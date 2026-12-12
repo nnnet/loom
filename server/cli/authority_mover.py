@@ -543,7 +543,7 @@ async def _read(
     answer = await ch.query_all(
         f"SELECT * FROM ({sql}) AS mover_read ALL RIGHT JOIN "
         "(SELECT hostName() AS mover_host) AS mover_server ON true "
-        f"ORDER BY {order}{f' SETTINGS {settings}' if settings else ''}",
+        f"ORDER BY {order} SETTINGS {settings}",
         params=params,
     )
     pin.check(answer[0]["mover_host"])
