@@ -478,8 +478,33 @@ async def _refusal_keys(ch: Any, org: str) -> tuple[int, int]:
         "FROM loom.memory_refusals WHERE org = {org:String})",
         params={"org": org},
     )
-    copied = await pg.fetchval("SELECT count(*) FROM loom.memory_refusals WHERE org = $1", org)
+    copied = await pg.fetchval(
+        "SELECT count(*) FROM loom.memory_refusals WHERE org = $1 AND kind <> 'unmarked'", org
+    )
     return int(held["n"]), int(copied)
+
+
+async def _unmarked_literal(ch: Any, org: str) -> dict[str, Any]:
+    """A long literal refusal in ClickHouse without its mark, as builds before the mark
+    recorded one."""
+    row = {
+        "org": org,
+        "namespace": NAMESPACES[0],
+        "agent": AGENT,
+        "user_id": "-",
+        "session_id": "-",
+        "scope_kind": "identity",
+        "scope_value": NAMESPACES[0],
+        "actor": "process:memory_refusal",
+        "source_class": "derived",
+        "kind": "literal",
+        "units": 40,
+        "digest": "cd" * 32,
+    }
+    await ch.insert(
+        "loom.memory_refusals", [row], settings={"async_insert": 0, "wait_for_async_insert": 1}
+    )
+    return row
 
 
 @pytest.mark.asyncio
@@ -489,10 +514,12 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
     """Fails when a copied document head differs from ClickHouse's row in any field a
     read answers, serves a chunk ClickHouse does not or drops one of its revision, when
     the catalog or the refusal check over the copy answers otherwise, when a pass copies
-    a unit nothing changed in, or when a refusal added to an org already copied fails
-    the org's copy on the keys Postgres holds."""
+    a unit nothing changed in, when a refusal added to an org already copied fails the
+    org's copy on the keys Postgres holds, or when a long literal without its mark is
+    copied without the 'unmarked' hint a Postgres writer adds beside it."""
     org = unique_org("mover-knowledge")
     await _write(org)
+    literal = await _unmarked_literal(stores, org)
     await _write_knowledge(org)
     documents = await _documents(org)
     assert documents[(NAMESPACES[0], DOCS[1])]["superseded_at"] is not None
@@ -513,6 +540,14 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
         assert await _refused(stores, org) == refused
     held, copied = await _refusal_keys(stores, org)
     assert held == copied > 0
+    hinted = await pg.fetchval(
+        "SELECT count(*) FROM loom.memory_refusals WHERE org = $1 AND kind = 'unmarked' "
+        "AND units = $2 AND digest = $3",
+        org,
+        literal["units"],
+        literal["digest"],
+    )
+    assert hinted == 1
 
     again = await _pass(stores)
     assert (again.scopes, again.orgs) == (0, 0), "a pass recopied units nothing changed in"

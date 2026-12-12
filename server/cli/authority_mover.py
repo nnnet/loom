@@ -34,7 +34,7 @@ from server.erasure.app.ledger_reads import LEDGER_CLOCK_MARGIN_S
 from server.erasure.domain.scopes import may_cover
 from server.knowledge.store import datasets, pg_datasets, pg_documents
 from server.knowledge.store.documents import DOCUMENT_COLUMNS
-from server.memory.store import pg_memory
+from server.memory.store import pg_memory, refusals
 from server.memory.store.rows import MEMORY_PERSISTED_COLS, parse_memory_value
 from server.settings import settings
 
@@ -629,7 +629,8 @@ async def _scope_totals(ch: Any, scope: Scope, threads: int) -> dict[str, dict[s
     spread over all of them. The totals may be read on another server than the pass's:
     no fingerprint or verification covers the counters."""
     totals = await ch.query_all(
-        f"{usage_counters.SCOPE_TOTALS} SETTINGS max_threads = {{threads:UInt32}}, {WHOLE_SETTINGS}",
+        f"{usage_counters.SCOPE_TOTALS} "
+        f"SETTINGS max_threads = {{threads:UInt32}}, {WHOLE_SETTINGS}",
         params={"org": scope[0], "ns": scope[1], "threads": threads},
     )
     return {str(t["memory_id"]): t for t in totals}
@@ -1573,6 +1574,9 @@ async def copy_refusals(
                     _INSERT_REFUSALS, *[[r[c] for r in rows] for c in REFUSAL_COLUMNS]
                 )
                 out.added += int(status.split()[-1])  # "INSERT 0 <rows>"
+                # A page's marks come before its literals (`kind` sorts 'anchored' first),
+                # so a literal's mark is in its page or already in the table.
+                await refusals.hint_unmarked(conn, rows)
                 out.refusals += len(rows)
                 out.refusal_digest += sum(digest(refusal_key(r)) for r in rows)
         await _record_pending(conn, (org, ""), recorded)
@@ -1656,7 +1660,8 @@ async def verify_refusals(org: str, copied: Copied) -> list[str]:
     async with pg.dedicated() as conn, conn.transaction():
         held = await _read_back_digest(
             conn,
-            f"SELECT {', '.join(('org', *REFUSAL_KEY))} FROM loom.memory_refusals WHERE org = $1",
+            f"SELECT {', '.join(('org', *REFUSAL_KEY))} FROM loom.memory_refusals "
+            "WHERE org = $1 AND kind <> 'unmarked'",
             (org,),
         )
     if held != (copied.refusals, copied.refusal_digest):

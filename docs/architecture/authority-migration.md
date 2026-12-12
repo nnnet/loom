@@ -356,7 +356,11 @@ Nothing deletes a refusal under either authority, and the Postgres authority ins
 with `ON CONFLICT DO NOTHING`. So the unit is the org, its mover rows recorded with
 namespace `''`, and its copy only adds: one row per key, the earliest by `created_at`,
 ties broken by the other columns, so a copy taken again picks the same row. A key the
-copy holds keeps its row. Verification hashes the keys Postgres holds for the org and
+copy holds keeps its row. Each page's insert adds, in the same transaction, the
+`unmarked` hint beside each long literal whose mark neither the page nor the table
+holds, as every Postgres writer of the table does ([memory consent](memory-consent.md));
+a literal's mark sorts before it, so it is in the same page or an earlier one.
+Verification hashes the keys other than the hints that Postgres holds for the org and
 compares them with the keys the copy read; as the copy only adds, a key Postgres holds
 that the read lacks is one the server this pass read has not fetched yet (an earlier
 pass may have read another replica), and the org is copied again after the torn-read

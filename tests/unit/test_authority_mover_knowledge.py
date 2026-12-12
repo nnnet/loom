@@ -92,8 +92,8 @@ def _from_clickhouse(row: dict[str, Any]) -> dict[str, Any]:
 
 
 class _Commit:
-    """A Postgres transaction for `pg_documents.commit`: no head held, nothing erased;
-    records the head it inserts."""
+    """A Postgres transaction for `pg_documents.commit`: no head held, nothing erased, no
+    limit; records the head it inserts."""
 
     def __init__(self) -> None:
         self.head: tuple[Any, ...] = ()
@@ -109,6 +109,10 @@ class _Commit:
             self.head = args
             return 1
         return False
+
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any]:
+        # The org's live-head count (`usage_counts.apply`), under no limit.
+        return {"n": 0, "applied": True, "counted_at": None}
 
 
 async def _committed(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any]) -> tuple[Any, ...]:
@@ -507,6 +511,45 @@ async def test_a_pass_counts_every_refusal_sent_and_apart_those_postgres_did_not
     ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
     copied = await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
     assert (copied.refusals, copied.added, copied.rows) == (2, 1, 2)
+
+
+class _Sent(_AddsOne):
+    """A dedicated connection keeping the statements a refusal copy sends."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.sent.append((sql, args))
+        return await super().execute(sql, *args)
+
+
+@needs_clickhouse
+@pytest.mark.asyncio
+async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the copy inserts a page of long literals without the 'unmarked' hint
+    every Postgres writer of the table adds, sends it on another connection, or before
+    the page's insert, where it would find the literal's mark missing from the table."""
+    conn = _Sent()
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        yield conn
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    monkeypatch.setattr(mover, "PAGE_ROWS", 1)
+    rows = [_refusal(kind="literal", units=40), _refusal(kind="literal", units=41)]
+    ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
+    await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+    # The units: the insert's eleventh array, the hint's tenth.
+    inserts = [
+        ("'unmarked'" in sql, args[9] if "'unmarked'" in sql else args[10])
+        for sql, args in conn.sent
+        if sql.startswith("INSERT INTO loom.memory_refusals")
+    ]
+    assert inserts == [(False, [40]), (True, [40]), (False, [41]), (True, [41])]
 
 
 class _ReadBack:

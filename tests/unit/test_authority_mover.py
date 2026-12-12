@@ -469,6 +469,24 @@ class _Kept(_Reads):
         return [{"mover_host": "h", "mover_row": 0, "requests": [], "uris": []}]
 
 
+class _NoTotals(_Reads):
+    """A ClickHouse with no usage totals, keeping the statements."""
+
+    async def query_all(self, sql: str, params: Any = None) -> list[Any]:
+        await super().query_all(sql, params)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_the_usage_totals_read_whole() -> None:
+    """Fails when the scope's usage totals go without `WHOLE_SETTINGS`: a profile's row
+    limit would copy heads with their counters short of what a read serves."""
+    ch = _NoTotals()
+    assert await mover._scope_totals(ch, ("o", "n"), 2) == {}
+    (sql,) = ch.sql
+    assert sql.endswith(f"SETTINGS max_threads = {{threads:UInt32}}, {cell_ch.WHOLE_SETTINGS}")
+
+
 @pytest.mark.asyncio
 async def test_the_part_sets_ledger_and_erased_chunks_read_with_their_settings() -> None:
     """Fails when the part sets, the erasure ledger or the erased-chunk read goes without

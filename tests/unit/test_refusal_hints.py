@@ -101,11 +101,14 @@ def test_an_empty_batch_sends_nothing() -> None:
 # A Postgres write of the table, in a file that names it: a literal insert, an insert
 # into a table named at run time, or a copy. The ClickHouse insert has no INSERT INTO.
 _WRITE = re.compile(r"INSERT\s+INTO\s+loom\.(memory_refusals\b|\{)|copy_records_to_table")
-# The reviewed writers, by file and name: insert_postgres, which calls hint_unmarked, and
-# the hint statement itself.
+# The reviewed writers, by file and name: insert_postgres and the authority mover's
+# refusal insert (copy_refusals), which call hint_unmarked, and the hint statement itself.
+# The mover's `_scope_insert` names its table at run time, from the scope tables only.
 _WRITERS = {
     ("server/memory/store/refusals.py", "insert_postgres"),
     ("server/memory/store/refusals.py", "_UNMARKED"),
+    ("server/cli/authority_mover.py", "_INSERT_REFUSALS"),
+    ("server/cli/authority_mover.py", "_scope_insert"),
 }
 
 
@@ -142,15 +145,20 @@ def test_every_postgres_writer_of_memory_refusals_is_reviewed() -> None:
     assert writes == _WRITERS
 
 
-def test_insert_postgres_adds_the_hints() -> None:
-    tree = ast.parse((ROOT / "server/memory/store/refusals.py").read_text())
+@pytest.mark.parametrize(
+    ("path", "writer", "hint"),
+    [
+        ("server/memory/store/refusals.py", "insert_postgres", "hint_unmarked"),
+        ("server/cli/authority_mover.py", "copy_refusals", "refusals.hint_unmarked"),
+    ],
+)
+def test_each_refusal_writer_adds_the_hints(path: str, writer: str, hint: str) -> None:
+    tree = ast.parse((ROOT / path).read_text())
     insert = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.AsyncFunctionDef) and n.name == "insert_postgres"
+        n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == writer
     )
     called = {ast.unparse(n.func) for n in ast.walk(insert) if isinstance(n, ast.Call)}
-    assert "hint_unmarked" in called
+    assert hint in called
 
 
 def test_the_hint_backfill_uses_the_anchor_constant() -> None:
