@@ -486,8 +486,8 @@ async def _refusal_keys(ch: Any, org: str) -> tuple[int, int]:
 
 
 async def _long_literals(ch: Any, org: str) -> dict[str, Any]:
-    """Two long literal refusals in ClickHouse: one with its mark, and the one it
-    answers, recorded without its mark as builds before the mark did."""
+    """Two long literal refusals in ClickHouse, one with its mark and one without, as
+    builds before the mark recorded it; returns the one without."""
     row = {
         "org": org,
         "namespace": NAMESPACES[0],
@@ -534,7 +534,7 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
     assert refused == [True, False, True, False]
 
     with monkeypatch.context() as patch:
-        # One row a page: a literal's mark is read on the page before it.
+        # One row a page: a literal's mark is read on an earlier page.
         patch.setattr(mover, "PAGE_ROWS", 1)
         report = await _pass(stores)
     assert report.orgs >= 1

@@ -533,17 +533,24 @@ async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transacti
     every Postgres writer of the table adds, sends the hint on another connection or
     once for the whole copy instead of beside each page, or hints a literal whose mark
     is in its page."""
-    conn = _Sent()
+    opened: list[_Sent] = []
 
     @asynccontextmanager
     async def dedicated(**_: Any) -> Any:
-        yield conn
+        opened.append(_Sent())
+        yield opened[-1]
+
+    async def copied(*rows: dict[str, Any]) -> _Sent:
+        """The one connection a copy of `rows` opened."""
+        opened.clear()
+        ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
+        await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+        (conn,) = opened
+        return conn
 
     monkeypatch.setattr(pg, "dedicated", dedicated)
     monkeypatch.setattr(mover, "PAGE_ROWS", 1)
-    rows = [_refusal(kind="literal", units=40), _refusal(kind="literal", units=41)]
-    ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
-    await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+    conn = await copied(_refusal(kind="literal", units=40), _refusal(kind="literal", units=41))
     # The units: the insert's eleventh array, the hint's tenth.
     inserts = [
         ("'unmarked'" in sql, args[9] if "'unmarked'" in sql else args[10])
@@ -552,11 +559,8 @@ async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transacti
     ]
     assert inserts == [(False, [40]), (True, [40]), (False, [41]), (True, [41])]
     # A literal whose mark is in its page gets none.
-    conn.sent.clear()
     monkeypatch.setattr(mover, "PAGE_ROWS", 10)
-    rows = [_refusal(kind="literal", units=40), _refusal(kind="anchored", units=40)]
-    ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
-    await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+    conn = await copied(_refusal(kind="literal", units=40), _refusal(kind="anchored", units=40))
     assert [sql for sql, _ in conn.sent if "'unmarked'" in sql] == []
     assert any(sql.startswith("INSERT INTO loom.memory_refusals") for sql, _ in conn.sent)
 
