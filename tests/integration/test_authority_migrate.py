@@ -51,6 +51,7 @@ from server.settings import settings
 from tests.fixtures.previous_usage_fold import fold_alter
 from tests.integration._pg_database import create_database, drop_database
 from tests.integration._resources import ch_client_from_env, unique_org
+from tests.unit.document_admission import admitting
 
 ROOT = Path(__file__).resolve().parents[2]
 AGENT = "mover-agent"
@@ -1055,7 +1056,7 @@ async def test_an_erasure_saga_reaches_the_copy_and_completes(stores: Any, scope
             version=documents_repo.version_past(),
             user_id=uploader,
         )
-        await documents_repo.insert_one(doc, over=0)
+        await documents_repo.insert_one(doc, admission=admitting(doc), over=0, sources_added=1)
         await datasets_repo.insert_catalog([_catalog(org, ns, doc["version"], user_id=uploader)])
     await _pass(stores)
     knowledge = (
