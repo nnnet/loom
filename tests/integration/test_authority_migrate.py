@@ -585,6 +585,9 @@ async def test_a_deleted_document_head_an_erasure_reached_is_left_out(stores: An
     ns = NAMESPACES[0]
     await _write_knowledge(org, (ns,))
     await _write_knowledge(org, (NAMESPACES[1],))
+    # Every other change copied first: the pass's count covers every org in the module's
+    # databases, such as one an earlier test's erasure finished in after its last pass.
+    await _pass(stores)
     # The erasure's stamp lands in a later second than the versions.
     await asyncio.sleep(1.1)
     await steps_memory.supersede_chunks_by_namespace(org, ns, ch=stores)
