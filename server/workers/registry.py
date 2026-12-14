@@ -356,9 +356,9 @@ _WORKERS: tuple[_Worker, ...] = (
         idle_interval="pg_delivery_idle_interval_seconds",
         runs_under="postgres",
     ),
-    # Postgres retention: idempotency keys, deletion evidence, settled deliveries and
-    # expired ingestion jobs. Always on under the Postgres authority, whatever
-    # pg_delivery_enabled says: switching delivery off must not stop retention.
+    # Postgres retention: idempotency keys, deletion evidence, settled deliveries,
+    # expired ingestion jobs and attempt counts. Always on under the Postgres authority,
+    # whatever pg_delivery_enabled says: switching delivery off must not stop retention.
     _Worker(
         "pg_retention_sweep",
         "server.memory.workers.pg_retention_sweep",
@@ -370,6 +370,14 @@ _WORKERS: tuple[_Worker, ...] = (
     _Worker(
         "knowledge_pg_retention_sweep",
         "server.knowledge.workers.pg_retention_sweep",
+        None,
+        "pg_delivery_interval_seconds",
+        idle_interval="pg_delivery_idle_interval_seconds",
+        runs_under="postgres",
+    ),
+    _Worker(
+        "auth_pg_retention_sweep",
+        "server.auth.pg_retention_sweep",
         None,
         "pg_delivery_interval_seconds",
         idle_interval="pg_delivery_idle_interval_seconds",
@@ -1168,6 +1176,7 @@ ORG_FREE_WORKERS: dict[str, str] = {
     "namespace_gc": "erases idle bench namespaces: a deletion",
     "pg_retention_sweep": "deletes rows past their retention, by age",
     "knowledge_pg_retention_sweep": "deletes rows past their retention, by age",
+    "auth_pg_retention_sweep": "deletes rows past their retention, by age",
     "pg_payload_clear": "drops payloads ClickHouse's history holds: a deletion",
     "pg_journal_partitions": "adds and drops the journal's empty hourly partitions; no org's rows",
     "orphan_vector_reconcile": "tombstones vectors whose memory is gone: a deletion",

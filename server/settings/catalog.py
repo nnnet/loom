@@ -574,6 +574,12 @@ class AuthSettings(BaseModel):
     # caller waits up to a second, then gets 429 (an exchange 503), so a burst
     # cannot take the shared connection pool.
     auth_attempts_concurrency: int = Field(default=8, ge=1)
+    # Under the Postgres authority, the attempts of one kind (a sign-in, sign-up, OIDC
+    # start or workload exchange) that keys with no attempt in the kind's window may make,
+    # deployment-wide, per window. Past it such an attempt answers 429 and /v1/health
+    # reports `auth_attempts_full`; a key that already made one is let in as before. It
+    # bounds the rows unseen addresses write; ClickHouse-only has no such bound.
+    auth_attempts_new_keys_per_window: Annotated[int, LIVE] = Field(default=500000, ge=1)
     # Workload-token exchanges (RFC 8693) one trust may make in 10 minutes,
     # deployment-wide; past it /oauth/token answers 429 until older ones age out.
     workload_exchanges_per_trust: int = Field(default=50000, ge=1)

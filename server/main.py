@@ -241,6 +241,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await boot.require_keeper(ch)
     await boot.require_storage_authority(ch)
     await boot.carry_clickhouse_only_rows(ch)
+    # The tables this release moves to Postgres, copied before this process or a worker it
+    # leads serves them from Postgres alone.
+    await boot.copy_tables(ch)
     await boot.require_session_protection(ch)
     # The deployment's cell state, before the first heartbeat reports this process
     # serving and before the lease is decided on it.

@@ -2647,6 +2647,22 @@
   },
   {
    "behind_interval_seconds": null,
+   "deadline_seconds()": 60.0,
+   "due_scope": null,
+   "first_pass_due": null,
+   "git_fetch_budgets": 0,
+   "has_first_pass_hook": false,
+   "idle_interval_seconds": 10,
+   "interval_seconds": 2,
+   "max_pass_seconds": null,
+   "name": "auth_pg_retention_sweep",
+   "owned_tables": [],
+   "pass_callable": {
+    "id": "server.auth.pg_retention_sweep:run_pass"
+   }
+  },
+  {
+   "behind_interval_seconds": null,
    "deadline_seconds()": 240.0,
    "due_scope": null,
    "first_pass_due": null,

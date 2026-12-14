@@ -31,6 +31,7 @@
  "audit_verify_max_rows_per_pass": 500000,
  "audit_verify_span_windows": 24,
  "auth_attempts_concurrency": 8,
+ "auth_attempts_new_keys_per_window": 500000,
  "auth_machine_discovery_ttl_s": 3600,
  "auth_oidc_discovery_ttl_s": 3600.0,
  "auth_required": true,

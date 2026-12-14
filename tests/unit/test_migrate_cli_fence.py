@@ -272,7 +272,8 @@ def test_loom_migrate_applies_postgres_files_after_the_clickhouse_preflight(
 ) -> None:
     """After the preflight, which creates a missing database and refuses a server the
     files cannot run on; whether a ClickHouse file is pending or not, as a release may
-    add a Postgres file alone. ClickHouse-only has no Postgres step."""
+    add a Postgres file alone. The copies of moved tables the boot would make run last.
+    ClickHouse-only has no Postgres step."""
     from server.core import pg
 
     mig_dir, applied, _, order = runner
@@ -287,15 +288,21 @@ def test_loom_migrate_applies_postgres_files_after_the_clickhouse_preflight(
         order.append("fence")
         return apply()
 
+    def copies() -> int:
+        order.append("copies")
+        return 0
+
     monkeypatch.setattr(pg, "enabled", lambda: postgres)
     monkeypatch.setattr(_ch, "run_postgres_migrations", postgres_files)
     monkeypatch.setattr(_ch, "run_fenced_migrations", fenced)
+    monkeypatch.setattr(_ch, "run_table_copies", copies)
     assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir))) == 0
     assert order == [
         "preflight",
         "client",
         *(["postgres"] if postgres else []),
         *(["fence", "files"] if pending else []),
+        *(["copies"] if postgres else []),
     ]
 
 
@@ -306,7 +313,23 @@ def test_a_read_only_loom_migrate_applies_no_postgres_file(runner, monkeypatch, 
     mig_dir, _, _, _ = runner
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(_ch, "run_postgres_migrations", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(_ch, "run_table_copies", Mock(side_effect=AssertionError))
     assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir), **{flag: True})) == 0
+
+
+def test_a_failed_clickhouse_file_or_a_target_copies_nothing(runner, monkeypatch) -> None:
+    """The copies run only once every file applied: a failed fence, or a migration to a
+    target version, leaves them to the boot."""
+    from server.core import pg
+
+    mig_dir, _, _, _ = runner
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(_ch, "run_postgres_migrations", lambda: 0)
+    monkeypatch.setattr(_ch, "run_table_copies", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(_ch, "run_fenced_migrations", lambda apply, **_: 1)
+    assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir))) == 1
+    monkeypatch.setattr(_ch, "run_fenced_migrations", lambda apply, **_: apply())
+    assert serve._cmd_migrate(_migrate_args(migrations_dir=str(mig_dir), target=1)) == 0
 
 
 def test_a_failed_postgres_step_applies_no_clickhouse_file(runner, monkeypatch) -> None:

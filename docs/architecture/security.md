@@ -1574,6 +1574,14 @@ run at once (past it a caller waits a second, then gets 429 with `Retry-After: 1
 attempts are waiting async inserts, so a burst shares parts and cannot take the
 ClickHouse pool every route uses.
 
+Under the Postgres authority the attempts are counts in Postgres instead, one row per kind,
+hashed key and 10 seconds, read and raised on the Postgres clock and deleted once past the
+longest window their kind counts over (`server/auth/pg_attempts.py`), and the rows keys with
+no attempt in the window may write are bounded per kind: such a key spends one of
+`LOOM_AUTH_ATTEMPTS_NEW_KEYS_PER_WINDOW` admissions per window, counted across processes in
+`loom.auth_attempt_slots`, and past the bound it is refused with 429 while a key that
+already made an attempt is counted as before ([storage layout](storage-layout.md)).
+
 ### An org's own sign-in connection
 
 Under the Postgres memory authority an org's admin connects the org's own OIDC identity

@@ -89,8 +89,8 @@ def _health_provider_fields(
     LOOM_REQUIRE_REAL_PROVIDERS.
     """
     from server.assistant.app.service import assistant_state
+    from server.auth import attempts, keyring, revocation
     from server.auth import claims as signin_claims
-    from server.auth import keyring, revocation
     from server.code.app.index import ingest_trigger, tier_health
     from server.code.app.index.sandbox import LAYOUT_REFUSED, layout_refusal, sandbox_state
     from server.code.domain.index.repos import known_repo_count
@@ -146,6 +146,7 @@ def _health_provider_fields(
             assistant_ok=assistant_ok,
             assistant_error=assistant_error,
             oauth_signin_state_full=signin_claims.keeper_full(),
+            auth_attempts_full=tuple(attempts.full_kinds()),
             stale_participants=provider_barrier.stale_participants(),
             carry_pinned=tuple(rmt_carry.pinned_overdue()),
             refused_configuration=provider_runtime.refused_configuration(),
