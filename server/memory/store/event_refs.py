@@ -89,6 +89,24 @@ async def refs_for_memories(
     return await _for_memories(org, keys, "", ch=ch)
 
 
+async def refs_for_memories_in(
+    keys: Sequence[tuple[str, str, str]], *, ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """`refs_for_memories` for (org, namespace, memory_id) memories of any number of orgs,
+    in one read on the sort key's prefix."""
+    if not keys:
+        return []
+    rows = await query_all_sliced(
+        ch or _default_client(),
+        f"SELECT {_COLUMNS} FROM {TABLE} FINAL "
+        "WHERE (org, namespace, memory_id) IN {keys:Array(Tuple(String, String, UUID))} "
+        "AND tombstoned_at IS NULL LIMIT {lim:UInt32}",
+        {"keys": sorted(set(keys)), "lim": len(keys) * MAX_REFS},
+        "keys",
+    )
+    return _refs(rows)
+
+
 async def cued_for_memories(
     org: str, keys: Sequence[tuple[str, str]], *, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
@@ -203,6 +221,17 @@ GROUP BY memory_id, content_sha256
 """
 
 
+def _wanted(heads: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> list[tuple[str, ...]]:
+    """The `columns` of each head whose hash is set, then that hash."""
+    return sorted(
+        {
+            (*(str(h[c]) for c in columns), sha)
+            for h in heads
+            if hash_is_set(sha := hash_text(h["sha"]))
+        }
+    )
+
+
 async def first_written(
     org: str, heads: Sequence[Mapping[str, Any]], *, ch: _CHClient | None = None
 ) -> dict[tuple[str, str], datetime]:
@@ -210,20 +239,7 @@ async def first_written(
     version of its key with that hash. A pin, lock, tag or verify writes the text again
     and moves `updated_at`, never this. A head whose hash is unset, or whose text is
     older than the history, has no entry."""
-    wanted = sorted(
-        {
-            (
-                str(h["namespace"]),
-                str(h["agent"]),
-                str(h["user_id"]),
-                str(h["session_id"]),
-                str(h["memory_key"]),
-                sha,
-            )
-            for h in heads
-            if hash_is_set(sha := hash_text(h["sha"]))
-        }
-    )
+    wanted = _wanted(heads, ("namespace", "agent", "user_id", "session_id", "memory_key"))
     ch = ch or _default_client()
     out: dict[tuple[str, str], datetime] = {}
     # each slice binds its identities and their hashes, each list no longer than the slice
@@ -238,4 +254,32 @@ async def first_written(
         )
         for r in rows:
             out[(str(r["mid"]), hash_text(r["sha"]))] = r["at"]
+    return out
+
+
+_FIRST_WRITTEN_IN = """
+SELECT org, toString(memory_id) AS mid, toString(content_sha256) AS sha, min(updated_at) AS at
+FROM loom.memory_versions
+WHERE (org, namespace, agent, user_id, session_id, memory_key)
+      IN {idents:Array(Tuple(String, String, String, String, String, String))}
+  AND content_sha256 IN {shas:Array(String)}
+GROUP BY org, memory_id, content_sha256
+"""
+
+
+async def first_written_in(
+    heads: Sequence[Mapping[str, Any]], *, ch: _CHClient | None = None
+) -> dict[str, dict[tuple[str, str], datetime]]:
+    """`first_written` for the heads of any number of orgs, in one read: org -> (mid,
+    sha) -> when that text was first written."""
+    wanted = _wanted(heads, ("org", "namespace", "agent", "user_id", "session_id", "memory_key"))
+    ch = ch or _default_client()
+    out: dict[str, dict[tuple[str, str], datetime]] = {}
+    for part in chunks(wanted):
+        rows = await ch.query_all(
+            _FIRST_WRITTEN_IN,
+            params={"idents": [w[:6] for w in part], "shas": sorted({w[6] for w in part})},
+        )
+        for r in rows:
+            out.setdefault(str(r["org"]), {})[(str(r["mid"]), hash_text(r["sha"]))] = r["at"]
     return out

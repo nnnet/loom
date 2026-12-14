@@ -126,6 +126,10 @@ _READERS: dict[str, Callable[[Any], Awaitable[Any]]] = {
         str(MEMORY_ID), scope=WHOLE_NAMESPACE, org="o", namespace="n"
     ),
     "heads_by_ids": lambda c: pg_memory.heads_by_ids("o", "n", [str(MEMORY_ID), str(OTHER_ID)]),
+    "heads_holding_ids": lambda c: pg_memory.heads_holding_ids("o", [str(MEMORY_ID)]),
+    "heads_holding_ids_in": lambda c: pg_memory.heads_holding_ids_in(
+        [("o", "n", str(MEMORY_ID)), ("o", "n", str(OTHER_ID))]
+    ),
     "active_heads_by_ids": lambda c: pg_memory.active_heads_by_ids(
         "o", ["n"], [str(MEMORY_ID)], scope=WHOLE_NAMESPACE
     ),

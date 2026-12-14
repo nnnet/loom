@@ -1019,6 +1019,27 @@ async def _link_pages(ch: RecordingCH, c: dict[str, Any]) -> None:
         ch=ch,
     )
     await code_links._heads(ch, [(ORG, NS, AGENT, "-", "-", "k")], ["code-a"])
+    # under Postgres: a page's links of every org, and the delete of those no head holds
+    mid = "00000000-0000-0000-0000-000000000001"
+    await code_links.for_memories_in([(ORG, mid)], ch=ch)
+    await _unlinkable_under_postgres(ch, {ORG: {mid}}, code_links.TABLE)
+
+
+async def _unlinkable_under_postgres(
+    ch: RecordingCH, by_org: dict[str, set[str]], table: str
+) -> None:
+    """The sweep's delete of `table` under Postgres, where no head holds these memories."""
+    from server.memory.store import code_links, pg_memory
+
+    async def none(ids: Any) -> set[tuple[str, str]]:
+        return set()
+
+    real = pg_memory.linkable_ids
+    pg_memory.linkable_ids = none  # type: ignore[assignment]
+    try:
+        await code_links._drop_unlinkable_pg(ch, by_org, table=table)
+    finally:
+        pg_memory.linkable_ids = real  # type: ignore[assignment]
 
 
 async def _unlinked_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
@@ -1062,6 +1083,11 @@ async def _event_refs(ch: RecordingCH, c: dict[str, Any]) -> None:
     await event_refs.ref_repos(ch=ch)
     head = {"namespace": NS, "agent": AGENT, "user_id": "-", "session_id": "-", "memory_key": "k"}
     await event_refs.first_written(ORG, [head | {"mid": _REF_MID, "sha": "a" * 64}], ch=ch)
+    # under Postgres, a page's refs and first writes of every org
+    await event_refs.refs_for_memories_in([(ORG, NS, _REF_MID)], ch=ch)
+    page = [head | {"org": ORG, "mid": _REF_MID, "sha": "a" * 64}]
+    await event_refs.first_written_in(page, ch=ch)
+    await _unlinkable_under_postgres(ch, {ORG: {_REF_MID}}, event_refs.TABLE)
     after = (ORG, NS, _REF_MID, "code-a", "12") if c["scoped"] else None
     await code_links.sweep_page(after, 5, table=event_refs.TABLE, ch=ch)
     row = event_refs.ref_row(_REF, written_at=datetime(2026, 1, 1))

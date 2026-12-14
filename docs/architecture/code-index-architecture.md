@@ -1823,6 +1823,16 @@ lease, links the parked memories at its own head. A writer that finds the lease 
 does the same. No link is stored in a state that waits for a pass, and the read side
 trusts a link only when the checked head is the indexed head.
 
+Under the Postgres memory authority the writer reads the heads Postgres holds, so a
+committed write is linked before ClickHouse holds its row, and it links a page of writes
+of every org together. It builds each repository's links first, at most
+`memory_code_links_repository_concurrency` repositories at a time, then takes their
+leases, reads their indexed heads in one sequential read and inserts the whole page in
+one statement before it releases the leases. A repository whose lease is held or whose
+head moved is parked as above. The number of statements a page makes does not grow with
+the orgs in it. The sweep's check that a memory is still linkable reads Postgres too, so
+it keeps the links of a head whose row ClickHouse does not hold yet.
+
 The indexed head and every read a pass makes of the links run under
 `sequential_reads()`, so the pass sees a head another replica indexed and a link another
 replica inserted under the lease. That holds when state writes are visible to a

@@ -137,6 +137,8 @@ _CALLERS = {
     "which only asks the caller to retry; sends nothing",
     "server/memory/app/update.py": "a write's guard; the write commits",
     "server/memory/app/write.py": "a write's guard; the write commits",
+    "server/memory/store/code_links.py": "the code-link worker's heads and linkable ids "
+    "are read durably before it writes or deletes ClickHouse links",
     "server/memory/store/conflicts.py": "reads durably whether a writer still holds the "
     "texts an allowed pair records before `conflicts.resolve` writes the pair again",
     "server/memory/store/dedup.py": "the canonicals, successors and ids a read names; sends "

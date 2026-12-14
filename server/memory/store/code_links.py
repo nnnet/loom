@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, cast, get_origin, get_type_hints
 
 from server.code.domain.anchor_rows import FollowRow
+from server.core import pg
 from server.core.ch_params import chunks, fitting
 from server.core.datetimes import naive_utc_now
 from server.core.final_reads import keyed_by_index
@@ -19,6 +20,8 @@ from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.core.tombstone_purge import purge_tombstones
 from server.memory.domain.code_link_keys import IDENTITY, LINK_KEY, REF_KEY, QueuePosition
 from server.memory.domain.temporal_sql import served_status_sql
+from server.memory.store import pg_memory
+from server.memory.store.rows import IdentityKey
 from server.memory.store.sql import FILE_LISTING_VISIBLE
 from server.settings import settings
 
@@ -178,7 +181,10 @@ async def _drop_unlinkable(
 ) -> int:
     """Delete the rows of `table` (the links unless given) older than this read of the
     memories in `by_org` that are unlinkable: gone, tombstoned, or a raw tool observation
-    (a key that starts `obs:`); returns how many memories that was."""
+    (a key that starts `obs:`); returns how many memories that was. Under Postgres the
+    heads are read there, for every org at once (`_drop_unlinkable_pg`)."""
+    if pg.enabled():
+        return await _drop_unlinkable_pg(ch, by_org, table=table)
     dropped = 0
     for org, ids in by_org.items():
         before = time.time_ns()
@@ -200,6 +206,23 @@ async def _drop_unlinkable(
             )
         dropped += len(unlinkable)
     return dropped
+
+
+async def _drop_unlinkable_pg(ch: _CHClient, by_org: dict[str, set[str]], *, table: str) -> int:
+    """`_drop_unlinkable` from the Postgres heads: one durable read of every org's
+    memories and one DELETE of the unlinkable ones, under one version bound taken before
+    the read. A link made from a committed head stays while its row is still to be
+    published to ClickHouse."""
+    before = time.time_ns()
+    ids = [(org, mid) for org, mids in by_org.items() for mid in mids]
+    unlinkable = sorted(set(ids) - await pg_memory.linkable_ids(ids))
+    for part in chunks(unlinkable):
+        await ch.execute(
+            f"DELETE FROM {table} WHERE (org, memory_id) IN {{ids:Array(Tuple(String, UUID))}} "
+            "AND version < {before:UInt64} SETTINGS lightweight_deletes_sync = 2",
+            params={"ids": part, "before": before},
+        )
+    return len(unlinkable)
 
 
 def tombstones(rows: Sequence[LinkRow]) -> list[LinkRow]:
@@ -236,6 +259,21 @@ async def for_memories(
         ch or _default_client(),
         f"SELECT * {_LIVE}" + _by_index("org = {org:String} AND memory_id IN {ids:Array(UUID)}"),
         {"org": org, "ids": sorted({str(i) for i in memory_ids})},
+        "ids",
+    )
+    return _links(rows)
+
+
+async def for_memories_in(
+    memories: Sequence[tuple[str, str]], *, ch: _CHClient | None = None
+) -> list[LinkRow]:
+    """`for_memories` for (org, memory_id) pairs of any number of orgs, in one read."""
+    if not memories:
+        return []
+    rows = await query_all_sliced(
+        ch or _default_client(),
+        f"SELECT * {_LIVE}" + _by_index("(org, memory_id) IN {ids:Array(Tuple(String, UUID))}"),
+        {"ids": sorted(set(memories))},
         "ids",
     )
     return _links(rows)
@@ -556,6 +594,22 @@ SELECT org, namespace, agent, user_id, session_id, memory_key, actor,
        sensitivity, updated_at, memory_type, valid_to, invalid_at, temporal_anchor
 FROM loom.memory FINAL
 """
+# The `_HEADS` columns a stored row holds under the same name.
+_HEAD_FIELDS = (
+    "org", "namespace", "agent", "user_id", "session_id", "memory_key", "actor", "value",
+    "tags", "files", "tombstoned_at", "pinned", "lock_mode", "lock_until", "verified_by",
+    "verified_sha256", "verified_at", "sensitivity", "updated_at", "memory_type", "valid_to",
+    "invalid_at", "temporal_anchor",
+)  # fmt: skip
+
+
+def _pg_head(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A Postgres head (`pg_memory.decode_head`) in `_HEADS`' columns."""
+    head = {c: row.get(c) for c in _HEAD_FIELDS}
+    head["mid"] = str(row["memory_id"])
+    head["sha"] = str(row["content_sha256"])
+    head["status"] = str(row["status"])
+    return head
 
 
 async def served_heads(
@@ -706,9 +760,15 @@ async def _heads(
     """The head rows of `idents`; with `code_namespaces`, only of those that may name code:
     tagged `repo:`, written in one of them, linked (an untagged one loses its links) or
     holding PR and issue refs (one of no repository any more loses them). The refs are
-    read without FINAL: an extra head costs one extract."""
+    read without FINAL: an extra head costs one extract. Under Postgres the heads are read
+    there by key, every one of them: `code_links.may_name_code` filters them with the
+    links and refs it reads for linking."""
     if not idents:
         return []
+    if pg.enabled():
+        keys = cast(list[IdentityKey], idents)
+        heads = await pg_memory.heads_by_keys(keys, include_tombstoned=True, durable=True)
+        return [_pg_head(h) for h in heads.values()]
     may_name_code = ""
     params: dict[str, Any] = {"ident": idents}
     if code_namespaces is not None:
@@ -734,15 +794,26 @@ async def _heads(
 async def memory_heads(
     org: str, memory_ids: Sequence[str], *, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
-    """The head rows of these memories, in the shape `queued_memories` returns."""
+    """The head rows of these memories, in the shape `queued_memories` returns: every
+    head that holds one, a deleted one included. Under Postgres, its heads, read durably:
+    the link worker writes ClickHouse links from them."""
     if not memory_ids:
         return []
+    if pg.enabled():
+        return [_pg_head(h) for h in await pg_memory.heads_holding_ids(org, memory_ids)]
     return await query_all_sliced(
         ch or _default_client(),
         _HEADS + "WHERE org = {org:String} AND memory_id IN {ids:Array(UUID)}",
         {"org": org, "ids": sorted(set(memory_ids))},
         "ids",
     )
+
+
+async def link_heads(ids: Sequence[tuple[str, str, str]]) -> list[dict[str, Any]]:
+    """Under Postgres, `memory_heads` for (org, namespace, memory_id) triples of any number
+    of orgs, in one durable read: every head of each triple's namespace that holds its
+    id."""
+    return [_pg_head(h) for h in await pg_memory.heads_holding_ids_in(ids)]
 
 
 # A memory as a link names it: its identity without the org, then its memory_id.

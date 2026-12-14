@@ -4599,6 +4599,10 @@ settings:
   # [restart]
   # memory_code_links_batch: 500
 
+  # Repositories one page of memory writes links at once, and whose leases it takes at
+  # once to insert their links, under the Postgres authority (at least 1). [restart]
+  # memory_code_links_repository_concurrency: 8
+
   # Seconds the memory code-link pass stays behind the newest queued memory write, so
   # inserts running at the same moment are visible before the cursor passes them (at
   # least 10). A write visible later than this is passed and stays unlinked until a

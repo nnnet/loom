@@ -5172,6 +5172,12 @@
           "type": "integer",
           "description": "Days to retry a code-shaped name absent from trunk, measured when each pending scan starts."
         },
+        "memory_code_links_repository_concurrency": {
+          "default": 8,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Repositories one page of memory writes links at once, and whose leases it takes at once to insert their links, under the Postgres authority (at least 1)."
+        },
         "memory_code_links_revise_per_pass": {
           "default": 20,
           "minimum": 0,

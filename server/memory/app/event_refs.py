@@ -23,7 +23,7 @@ from server.code.app import memory_links as code
 from server.code.app.anchor_reads import Cursor
 from server.code.domain.index.remote import repo_tag
 from server.code.domain.index.repos import derived_once, repo_for_namespace
-from server.core import org_registry
+from server.core import org_registry, pg
 from server.core.ch import query_tag
 from server.core.hashing import hash_text
 from server.memory.app import code_link_pass as link_pass
@@ -99,7 +99,13 @@ async def extract_memories(
     heads: list[dict[str, Any]], result: link_pass.PassResult, *, refused: Collection[str]
 ) -> None:
     """Keep the refs of these memory heads current, org by org. An org that is not active
-    on this cell (in `refused`) is passed over: a later write or backfill reads it."""
+    on this cell (in `refused`) is passed over: a later write or backfill reads it. Under
+    Postgres the heads of every org go as one page (`extract_page`)."""
+    if pg.enabled():
+        taken = [h for h in heads if org_registry.takes_work(str(h["org"]), refused)]
+        keys = [(str(h["org"]), str(h["namespace"]), str(h["mid"])) for h in taken]
+        await extract_page(taken, await store.refs_for_memories_in(keys), result)
+        return
     by_org: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for h in heads:
         by_org[str(h["org"])].append(h)
@@ -130,38 +136,89 @@ async def extract_org(org: str, heads: list[dict[str, Any]], result: link_pass.P
         existing: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in await store.refs_for_memories(org, keys):
             existing[r["memory_id"]].append(r)
-        out: list[dict[str, Any]] = []
-        plans: list[_Plan] = []
-        unknown_written: list[dict[str, Any]] = []
-        with derived_once():  # each head asks for its trunk
-            for h in heads:
-                old = existing.get(str(h["mid"]), [])
-                if not _reads_text(h):
-                    out += store.ref_tombstones(old)
-                    continue
-                tags = [str(t) for t in h.get("tags") or ()]
-                cns = code_namespace_for(org, str(h["namespace"]), tags)
-                tag = "" if cns else next((t for t in tags if t.startswith("repo:")), "")
-                if not cns and not tag:
-                    out += store.ref_tombstones(old)  # no longer of any repository
-                    continue
-                if any(int(o["cue_version"]) > CUE_VERSION for o in old):
-                    continue  # a newer build's refs, under its own rules
-                inputs = memory_inputs(h, cns or tag)
-                refs = _resolve(org, cns, tag, extract(link_pass.text_of(h["value"])))
-                if _still_hold(old, inputs, refs):
-                    continue  # a pin, a usage write or a served status: the refs hold
-                written = next((o["written_at"] for o in old if o["inputs_hash"] == inputs), None)
-                plans.append(_Plan(h, inputs, written, refs, old))
-                if written is None and cns and refs:
-                    unknown_written.append(h)
+        out, plans, unknown_written = _plan_org(org, heads, existing)
         firsts = await store.first_written(org, unknown_written) if unknown_written else {}
-        asked = {str(h["mid"]) for h in unknown_written}
-        for plan in plans:
-            written = _written_at(plan, firsts, asked, result) if plan.refs else None
-            out += _rows(org, plan, written)
-            result.event_refs += len(plan.refs)
+        out += _planned_rows(org, plans, firsts, unknown_written, result)
         await store.insert(out)
+
+
+async def extract_page(
+    heads: list[dict[str, Any]], refs: list[dict[str, Any]], result: link_pass.PassResult
+) -> None:
+    """`extract_org` over the heads of many orgs, given their live `refs`: one history read
+    and one insert for the page, whatever the number of orgs."""
+    with query_tag(_QUERY_TAG):
+        existing: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for r in refs:
+            existing[str(r["org"])][r["memory_id"]].append(r)
+        by_org: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for h in heads:
+            by_org[str(h["org"])].append(h)
+        out: list[dict[str, Any]] = []
+        planned = []
+        for org, org_heads in by_org.items():
+            dropped, plans, unknown_written = _plan_org(org, org_heads, existing[org])
+            out += dropped
+            planned.append((org, plans, unknown_written))
+        unknown = [h for _, _, hs in planned for h in hs]
+        firsts = await store.first_written_in(unknown) if unknown else {}
+        for org, plans, unknown_written in planned:
+            out += _planned_rows(org, plans, firsts.get(org, {}), unknown_written, result)
+        await store.insert(out)
+
+
+def _plan_org(
+    org: str, heads: list[dict[str, Any]], existing: Mapping[str, list[dict[str, Any]]]
+) -> tuple[list[dict[str, Any]], list[_Plan], list[dict[str, Any]]]:
+    """For one org's `heads`, whose live refs `existing` holds by memory id: the
+    tombstones of the refs of memories that lose them, the plans of the memories whose
+    refs change, and the heads whose text's first write the history must date."""
+    out: list[dict[str, Any]] = []
+    plans: list[_Plan] = []
+    unknown_written: list[dict[str, Any]] = []
+    with derived_once():  # each head asks for its trunk
+        for h in heads:
+            old = existing.get(str(h["mid"]), [])
+            if not _reads_text(h):
+                out += store.ref_tombstones(old)
+                continue
+            tags = [str(t) for t in h.get("tags") or ()]
+            cns = code_namespace_for(org, str(h["namespace"]), tags)
+            tag = "" if cns else next((t for t in tags if t.startswith("repo:")), "")
+            if not cns and not tag:
+                out += store.ref_tombstones(old)  # no longer of any repository
+                continue
+            if any(int(o["cue_version"]) > CUE_VERSION for o in old):
+                continue  # a newer build's refs, under its own rules
+            inputs = memory_inputs(h, cns or tag)
+            refs = _resolve(org, cns, tag, extract(link_pass.text_of(h["value"])))
+            if _still_hold(old, inputs, refs):
+                continue  # a pin, a usage write or a served status: the refs hold
+            written = next((o["written_at"] for o in old if o["inputs_hash"] == inputs), None)
+            plans.append(_Plan(h, inputs, written, refs, old))
+            if written is None and cns and refs:
+                unknown_written.append(h)
+    return out, plans, unknown_written
+
+
+def _planned_rows(
+    org: str,
+    plans: list[_Plan],
+    firsts: dict[tuple[str, str], datetime],
+    unknown_written: list[dict[str, Any]],
+    result: link_pass.PassResult,
+) -> list[dict[str, Any]]:
+    """The ref rows of `plans`, each dated by its old refs, the history read `firsts` of
+    the `unknown_written` heads, or its head."""
+    asked = {str(h["mid"]) for h in unknown_written}
+    out: list[dict[str, Any]] = []
+    for plan in plans:
+        written = _written_at(plan, firsts, asked, result) if plan.refs else None
+        out += _rows(org, plan, written)
+        result.event_refs += len(plan.refs)
+    return out
 
 
 def _reads_text(head: Mapping[str, Any]) -> bool:

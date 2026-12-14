@@ -3051,6 +3051,60 @@ async def superseded_heads(org: str, rows: Sequence[RowKey], *, scope: Any) -> l
     return [{**r, "superseded_at": datetime.fromisoformat(r["superseded_at"])} for r in found]
 
 
+async def heads_holding_ids(org: str, memory_ids: Sequence[str]) -> list[dict[str, Any]]:
+    """Every head of `org` that holds one of `memory_ids`, a deleted one included, through
+    `memory_current_by_id`. Read durably (`_read`): the code-link worker writes ClickHouse
+    links from it."""
+    if not memory_ids or pg.unstorable(org):
+        return []
+    rows = await _read(
+        f"SELECT {_HEAD} FROM loom.memory_current c "
+        "WHERE c.org = $1 AND c.memory_id = ANY($2::uuid[])",
+        org,
+        sorted({UUID(mid) for mid in memory_ids}),
+        durable=True,
+    )
+    return [decode_head(r) for r in rows]
+
+
+async def heads_holding_ids_in(ids: Sequence[tuple[str, str, str]]) -> list[dict[str, Any]]:
+    """`heads_holding_ids` for (org, namespace, memory_id) triples of any number of orgs,
+    in one statement: every head of each triple's namespace that holds its id."""
+    keys = sorted({(o, n, UUID(mid)) for o, n, mid in ids if not pg.unstorable([o, n])})
+    if not keys:
+        return []
+    rows = await _read(
+        f"SELECT {_HEAD} FROM unnest($1::text[], $2::text[], $3::uuid[]) "
+        "AS k(org, namespace, memory_id) "
+        # each triple's heads through `memory_current_by_id`; OFFSET 0 keeps the planner
+        # from turning the probe into a join that may hash every head
+        "CROSS JOIN LATERAL (SELECT * FROM loom.memory_current m WHERE m.org = k.org "
+        "AND m.memory_id = k.memory_id AND m.namespace = k.namespace OFFSET 0) c",
+        *[[k[i] for k in keys] for i in range(3)],
+        durable=True,
+    )
+    return [decode_head(r) for r in rows]
+
+
+async def linkable_ids(ids: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+    """Of these (org, memory_id) pairs, of any number of orgs, those a code link may name:
+    a head holds the id that is not deleted and whose key does not start `obs:` (a raw
+    tool observation). Read durably: ClickHouse deletes the links of the others."""
+    keys = sorted({(o, UUID(mid)) for o, mid in ids if not pg.unstorable(o)})
+    if not keys:
+        return set()
+    rows = await _read(
+        "SELECT k.org, k.memory_id FROM unnest($1::text[], $2::uuid[]) AS k(org, memory_id) "
+        "WHERE EXISTS (SELECT 1 FROM loom.memory_current c WHERE c.org = k.org "
+        "AND c.memory_id = k.memory_id AND c.row->>'tombstoned_at' IS NULL "
+        "AND NOT starts_with(c.memory_key, 'obs:'))",
+        [k[0] for k in keys],
+        [k[1] for k in keys],
+        durable=True,
+    )
+    return {(str(r["org"]), str(r["memory_id"])) for r in rows}
+
+
 async def high_entities_by_ids(
     org: str, namespace: str, memory_ids: Sequence[str]
 ) -> dict[str, list[str]]:

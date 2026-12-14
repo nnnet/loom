@@ -901,6 +901,7 @@
  "memory_code_links_mirror_changed_files": 5000,
  "memory_code_links_mirror_naming_files": 200,
  "memory_code_links_pending_days": 14,
+ "memory_code_links_repository_concurrency": 8,
  "memory_code_links_revise_per_pass": 20,
  "memory_code_links_settle_seconds": 60,
  "memory_code_links_sweep_interval_s": 3600,
