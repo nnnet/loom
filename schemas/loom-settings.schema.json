@@ -7007,7 +7007,7 @@
           "default": 500,
           "minimum": 1,
           "type": "integer",
-          "description": "Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows one delivery pass publishes, the rows one retention sweep batch deletes, and the revisions one payload clearing batch checks."
+          "description": "Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows one delivery pass publishes, the jobs of each publish kind one round of its publish loop claims, the rows one retention sweep batch deletes, and the revisions one payload clearing batch checks."
         },
         "pg_delivery_enabled": {
           "default": true,
@@ -7034,7 +7034,7 @@
           "default": 10,
           "minimum": 1,
           "type": "integer",
-          "description": "Times a delivery is tried before it is parked: a search document it cannot build is published as a stub for the embedding worker; a memory row ClickHouse keeps refusing is left out of claims and of its namespace's watermark, and counted in /v1/health?include=postgres (`postgres.parked_deliveries`). An audit row waiting in the outbox (a row an erasure moved there, or one a claim deferred because the holder it replaced may still insert it) is parked the same way (`postgres.parked_audits`), and so is a knowledge document's row (`postgres.parked_knowledge_deliveries`). An unavailable ClickHouse counts no attempt."
+          "description": "Times a delivery is tried before it is parked: a search document it cannot build is published as a stub for the embedding worker; a memory row ClickHouse keeps refusing is left out of claims and of its namespace's watermark, and counted in /v1/health?include=postgres (`postgres.parked_deliveries`). An audit row waiting in the outbox (a row an erasure moved there, or one a claim deferred because the holder it replaced may still insert it) is parked the same way (`postgres.parked_audits`), and so is a knowledge document's row (`postgres.parked_knowledge_deliveries`). An unavailable ClickHouse counts no attempt. A publish job is never parked: it does not apply to jobs."
         },
         "pg_durability": {
           "default": "synchronous",
@@ -7109,6 +7109,12 @@
           "minimum": 0,
           "type": "integer",
           "description": "On a replicated ClickHouse, ms a publication lane waits for every replica to show its send before it clears the deliveries with unconfirmed markers, which a read in their namespace waits on (self-managed replicas) or reads sequentially past (shared)."
+        },
+        "pg_publish_insert_rows": {
+          "default": 20000,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Rows of a projection that one insert of the delivery worker's publish loop sends at most; a round's rows go in as few inserts as it allows."
         },
         "pg_publish_interval_ms": {
           "default": 250,

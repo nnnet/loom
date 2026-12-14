@@ -1,7 +1,8 @@
 """The cell's jobs under the Postgres authority (`loom.jobs`, with `loom.job_users` and
 `loom.job_memories` indexing the content each job carries): enqueue, claim, a run's fenced
-writes and its renewed lease, cancel, the retention sweeps, and the steps erasure and
-redaction run. The protocol is docs/architecture/storage-layout.md, "Jobs". A
+writes and its renewed lease, cancel, the publish loop's claim across orgs and its batch
+completion, the backlog reading, the retention sweeps, and the steps erasure and redaction
+run. The protocol is docs/architecture/storage-layout.md, "Jobs". A
 ClickHouse-only deployment has no such tables.
 """
 
@@ -13,6 +14,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
@@ -77,6 +79,93 @@ UPDATE loom.jobs j SET state = 'running', token = j.token + 1, attempts = j.atte
     lease_until = clock_timestamp() + make_interval(secs => $5), updated_at = clock_timestamp()
 FROM picked WHERE j.org = picked.org AND j.id = picked.id
 RETURNING j.id, j.namespace, j.payload, j.attempts, j.token
+"""
+# A spread claim: a loose index scan of `jobs_due` walks up to $3 orgs holding a due job of
+# kind $1 with no serial key, from the first org, or with `_SPREAD_NEXT` from the first past
+# $5, the refused ($2) and deleted orgs aside; each gives its earliest due jobs, up to an
+# equal share of $3 (the first orgs walked one more, so the shares add up to $3), leased for
+# $4 seconds. Every row names the last org walked, with a job when the claim took one; no
+# row comes back when no org was walked.
+_SPREAD_DUE = f"j.kind = $1 AND {_DUE} AND j.serial_key IS NULL"
+_SPREAD_ORG = (
+    f"SELECT j.org FROM loom.jobs j WHERE {_SPREAD_DUE} "
+    f"AND {org_registry.pg_refused_sql('j.org', 2)}"
+)
+
+
+def _spread(start: str) -> str:
+    return f"""
+WITH RECURSIVE walk AS (
+    SELECT ({_SPREAD_ORG} {start} ORDER BY j.org LIMIT 1) AS org, 1 AS n
+    UNION ALL
+    SELECT ({_SPREAD_ORG} AND j.org > walk.org ORDER BY j.org LIMIT 1), walk.n + 1
+    FROM walk WHERE walk.org IS NOT NULL AND walk.n < $3
+), orgs AS MATERIALIZED (
+    SELECT org, $3 / count(*) OVER () + (n <= $3 % count(*) OVER ())::int AS share
+    FROM walk WHERE org IS NOT NULL
+), picked AS (
+    SELECT p.org, p.id FROM orgs, LATERAL (
+        SELECT j.org, j.id FROM loom.jobs j WHERE j.org = orgs.org AND {_SPREAD_DUE}
+        ORDER BY j.lease_until, j.created_at, j.id
+        LIMIT orgs.share FOR UPDATE OF j SKIP LOCKED
+    ) p
+), taken AS (
+    UPDATE loom.jobs j SET state = 'running', token = j.token + 1, attempts = j.attempts + 1,
+        lease_until = clock_timestamp() + make_interval(secs => $4),
+        updated_at = clock_timestamp()
+    FROM picked WHERE j.org = picked.org AND j.id = picked.id
+    RETURNING j.org, j.id, j.namespace, j.payload, j.attempts, j.token
+)
+SELECT last.org AS last_org, taken.* FROM (SELECT max(org) AS org FROM orgs) last
+LEFT JOIN taken ON true WHERE last.org IS NOT NULL
+"""
+
+
+_SPREAD_FIRST = _spread("")
+_SPREAD_NEXT = _spread("AND j.org > $5")
+# The held jobs of a batch ($1 orgs, $2 ids, $3 tokens), locked in key order, as the fences
+# lock theirs, so a batch and an erasure never deadlock; a job whose token moved is left.
+_HELD_MANY = """
+WITH held AS (
+    SELECT j.org, j.id FROM loom.jobs j
+    JOIN unnest($1::text[], $2::uuid[], $3::bigint[]) AS h(org, id, token)
+      ON j.org = h.org AND j.id = h.id AND j.token = h.token
+    WHERE j.state = 'running' ORDER BY j.org, j.id FOR UPDATE OF j
+)"""
+_COMPLETE_MANY = f"""{_HELD_MANY}
+UPDATE loom.jobs j SET state = 'done', lease_until = clock_timestamp(),
+    finished_at = clock_timestamp(), updated_at = clock_timestamp()
+FROM held WHERE j.org = held.org AND j.id = held.id
+"""
+# `_RETRY` for a batch, each job ready again after its own delay ($5).
+_RETRY_MANY = f"""{_HELD_MANY}
+UPDATE loom.jobs j SET state = 'ready', last_error = $4,
+    fenced_until = LEAST(j.lease_until, clock_timestamp()),
+    lease_until = clock_timestamp() + make_interval(secs => d.delay),
+    updated_at = clock_timestamp()
+FROM held JOIN unnest($1::text[], $2::uuid[], $5::float8[]) AS d(org, id, delay)
+    ON d.org = held.org AND d.id = held.id
+WHERE j.org = held.org AND j.id = held.id
+"""
+# A kind's ($1) ready and running jobs, counted up to $2 through `jobs_due`, and how long
+# the oldest org queue has waited: a loose index scan of `jobs_due` walks up to $2 orgs
+# holding such a job, and each gives the enqueue time of the job a claim takes first. So a
+# late org's stuck job shows however many jobs the orgs before it hold.
+_PENDING = "j.kind = $1 AND j.state IN ('ready', 'running')"
+_BACKLOG = f"""
+WITH RECURSIVE walk AS (
+    SELECT (SELECT j.org FROM loom.jobs j WHERE {_PENDING} ORDER BY j.org LIMIT 1) AS org,
+        1 AS n
+    UNION ALL
+    SELECT (SELECT j.org FROM loom.jobs j WHERE {_PENDING} AND j.org > walk.org
+            ORDER BY j.org LIMIT 1), walk.n + 1
+    FROM walk WHERE walk.org IS NOT NULL AND walk.n < $2
+)
+SELECT (SELECT count(*) FROM (SELECT 1 FROM loom.jobs j WHERE {_PENDING} LIMIT $2) c)
+        AS pending,
+    (SELECT extract(epoch FROM clock_timestamp() - min(head.created_at)) FROM walk,
+        LATERAL (SELECT j.created_at FROM loom.jobs j WHERE {_PENDING} AND j.org = walk.org
+                 ORDER BY j.lease_until LIMIT 1) head) AS oldest
 """
 _INSERT = """
 WITH job AS (
@@ -167,12 +256,25 @@ _LEFT_S = (
 # would wait it out (`_LEFT_S` plus the insert bound, $2): its row is the only record of
 # that run's lease, and a running job's row holds its serial key.
 _QUIET = f"coalesce({_LEFT_S} + $2::float8, 0) <= 0"
+# A kind's jobs in the states $3 that finished more than $4 seconds ago, from $5 (the
+# sweep's cursor, NULL for the head of `jobs_finished`), once no run of them may send.
+_FINISHED = (
+    "j.kind = $1 AND j.state = ANY($3::text[]) AND j.finished_at IS NOT NULL "
+    "AND j.finished_at < now() - make_interval(secs => $4) "
+    f"AND j.finished_at >= coalesce($5::timestamptz, '-infinity') AND {_QUIET}"
+)
 _SWEEP_FINISHED = f"""
 WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
-    SELECT ctid FROM loom.jobs j WHERE j.kind = $1 AND j.state = ANY($3::text[])
-      AND j.finished_at < now() - make_interval(secs => $4) AND {_QUIET}
-    ORDER BY j.finished_at LIMIT $5 FOR UPDATE SKIP LOCKED) RETURNING 1)
-SELECT count(*) FROM gone
+    SELECT ctid FROM loom.jobs j WHERE {_FINISHED}
+    ORDER BY j.finished_at LIMIT $6 FOR UPDATE SKIP LOCKED) RETURNING finished_at)
+SELECT count(*), max(finished_at) FROM gone
+"""
+# When the first job the sweep would delete became deletable: its retention and the insert
+# bound past its lease, both passed.
+_FINISHED_AGE = f"""
+SELECT extract(epoch FROM now() - greatest(j.finished_at + make_interval(secs => $4),
+    j.lease_until + make_interval(secs => $2)))
+FROM loom.jobs j WHERE {_FINISHED} ORDER BY j.finished_at LIMIT 1
 """
 # A kind whose payload says when the job expires (`expires_at`) keeps it $3 seconds past
 # that, whatever its state.
@@ -504,6 +606,50 @@ async def claim(
     ]
 
 
+async def claim_spread(
+    kind: str,
+    *,
+    limit: int,
+    lease_s: float,
+    after: str | None = None,
+    refused: Sequence[str] = (),
+) -> tuple[str | None, list[Job]]:
+    """Up to `limit` due jobs of `kind` across many orgs in one statement, each leased for
+    `lease_s`: the orgs holding one from the first past `after` (the last org this caller
+    walked, None at first), up to `limit` of them, each giving its earliest due jobs up to
+    an equal share. When no org past `after` holds one, a second statement starts from the
+    first. Returns the last org walked, the caller's next `after`, and the jobs taken; no
+    org when none holds a due job. Only jobs with no serial key are taken. The `refused`
+    orgs (`org_registry.work_refused`) and deleted ones are left out."""
+    started = time.monotonic()
+    args = (kind, list(refused), int(limit), float(lease_s))
+    rows = await pg.fetch(_SPREAD_NEXT, *args, after) if after is not None else []
+    if not rows:
+        rows = await pg.fetch(_SPREAD_FIRST, *args)
+    if not rows:
+        return None, []
+    deadline = pg_lease.lease_deadline(lease_s, started)
+    taken = [
+        Job(
+            org=r["org"],
+            id=r["id"],
+            kind=kind,
+            namespace=r["namespace"],
+            payload=r["payload"],
+            attempts=int(r["attempts"]),
+            token=int(r["token"]),
+            deadline=deadline,
+        )
+        for r in rows
+        if r["id"] is not None
+    ]
+    return rows[0]["last_org"], taken
+
+
+def _batch(batch: Sequence[Job]) -> tuple[list[str], list[UUID], list[int]]:
+    return [j.org for j in batch], [j.id for j in batch], [j.token for j in batch]
+
+
 async def _fenced(sql: str, args: Sequence[Any], conn: Any) -> None:
     """One write of a held job, in `conn`'s transaction when given; JobLost when the run no
     longer holds the job."""
@@ -620,6 +766,43 @@ async def fail(
         await _fenced(_RETRY, args, conn)
 
 
+async def complete_many(batch: Sequence[Job]) -> int:
+    """`complete` for a batch in one statement: each job still held under its token done.
+    A job whose token moved (cancelled by an erasure's fence, or claimed again) is left as
+    it is, and the others still end. Returns how many ended."""
+    if not batch:
+        return 0
+    status = await pg.execute(_COMPLETE_MANY, *_batch(batch))
+    return int(status.rsplit(" ", 1)[-1])
+
+
+async def fail_many(batch: Sequence[Job], error: str, retry_after_s: Sequence[float]) -> int:
+    """`fail` with a retry for a batch in one statement, each job ready again after its own
+    delay (`retry_after_s`, in the batch's order), and one whose token moved left as it is.
+    Returns how many were released."""
+    if not batch:
+        return 0
+    orgs, ids, tokens = _batch(batch)
+    delays = [float(d) for d in retry_after_s]
+    status = await pg.execute(_RETRY_MANY, orgs, ids, tokens, error, delays)
+    return int(status.rsplit(" ", 1)[-1])
+
+
+async def backlog(kinds: Sequence[str], cap: int) -> tuple[int, float | None]:
+    """The ready and running jobs of `kinds`, each kind counted up to `cap` + 1 so that
+    more than `cap` says the count stopped, and the age in seconds (None for none) of the
+    oldest of the jobs each org's claim takes first, over the first `cap` + 1 orgs of each
+    kind, from its enqueue. Read through `jobs_due` alone, so a kind's finished jobs cost
+    nothing."""
+    pending, oldest = 0, None
+    for kind in kinds:
+        row = await pg.fetchrow(_BACKLOG, kind, int(cap) + 1)
+        pending += int(row["pending"])
+        if row["oldest"] is not None:
+            oldest = max(oldest or 0.0, float(row["oldest"]))
+    return pending, oldest
+
+
 async def cancel(org: str, job_id: UUID) -> bool:
     """Cancel a ready or running job, raising its token so its run writes nothing more;
     False when it had ended or is gone."""
@@ -627,14 +810,41 @@ async def cancel(org: str, job_id: UUID) -> bool:
         return await conn.fetchval(_CANCEL, org, job_id) is not None
 
 
-async def sweep(kind: str, keep_s: float, *, limit: int, states: Collection[str] = FINISHED) -> int:
-    """Delete up to `limit` jobs of `kind` in `states`, finished states only, that finished
-    more than `keep_s` ago, oldest first, except one a run may still send under; returns how
-    many."""
+def _finished_args(
+    kind: str, keep_s: float, states: Collection[str], after: datetime | None
+) -> tuple[Any, ...]:
     if not set(states) <= set(FINISHED):
         raise ValueError(f"only finished jobs are swept by when they finished: {sorted(states)}")
-    args = (kind, pg.insert_bound_s(), list(states), float(keep_s), int(limit))
-    return int(await pg.fetchval(_SWEEP_FINISHED, *args) or 0)
+    return (kind, pg.insert_bound_s(), list(states), float(keep_s), after)
+
+
+async def sweep(
+    kind: str,
+    keep_s: float,
+    *,
+    limit: int,
+    after: datetime | None = None,
+    states: Collection[str] = FINISHED,
+) -> tuple[int, datetime | None]:
+    """Delete up to `limit` jobs of `kind` in `states`, finished states only, that finished
+    more than `keep_s` ago, oldest first from `after` (a retention worker's cursor), except
+    one a run may still send under. Returns how many, and the latest `finished_at` deleted
+    (`server.workers.pg_sweep`'s delete)."""
+    row = await pg.fetchrow(_SWEEP_FINISHED, *_finished_args(kind, keep_s, states, after), limit)
+    return int(row[0]), row[1]
+
+
+async def finished_age(
+    kind: str,
+    keep_s: float,
+    *,
+    after: datetime | None = None,
+    states: Collection[str] = FINISHED,
+) -> float:
+    """Seconds since the first job `sweep` would delete from `after` became deletable; 0
+    for none (`server.workers.pg_sweep`'s due age)."""
+    age = await pg.fetchval(_FINISHED_AGE, *_finished_args(kind, keep_s, states, after))
+    return float(age or 0)
 
 
 async def sweep_enqueued(kind: str, keep_s: float, *, limit: int) -> int:

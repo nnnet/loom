@@ -1231,6 +1231,7 @@
  "pg_pool_min_size": 2,
  "pg_projection_wait_ms": 2000,
  "pg_publish_confirm_budget_ms": 1000,
+ "pg_publish_insert_rows": 20000,
  "pg_publish_interval_ms": 250,
  "pg_publish_lanes": 2,
  "pg_request_lease_seconds": 5,

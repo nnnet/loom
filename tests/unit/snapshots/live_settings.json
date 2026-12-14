@@ -427,6 +427,7 @@
  "pg_erasure_page_rows",
  "pg_payload_restore_horizon_minutes",
  "pg_publish_confirm_budget_ms",
+ "pg_publish_insert_rows",
  "pg_publish_interval_ms",
  "pg_sweep_rescan_seconds",
  "platform_public_email_domains",

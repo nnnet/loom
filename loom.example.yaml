@@ -6625,9 +6625,14 @@ settings:
   # pg_delivery_idle_interval_seconds: 10
 
   # Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows
-  # one delivery pass publishes, the rows one retention sweep batch deletes, and the
-  # revisions one payload clearing batch checks. [restart]
+  # one delivery pass publishes, the jobs of each publish kind one round of its publish
+  # loop claims, the rows one retention sweep batch deletes, and the revisions one
+  # payload clearing batch checks. [restart]
   # pg_delivery_batch_rows: 500
+
+  # Rows of a projection that one insert of the delivery worker's publish loop sends at
+  # most; a round's rows go in as few inserts as it allows. [live]
+  # pg_publish_insert_rows: 20000
 
   # Seconds between a retention sweep's walks from the head of its index, which find the
   # rows left below its cursor (one a concurrent sweep skipped, a job saved with an
@@ -6662,7 +6667,8 @@ settings:
   # the outbox (a row an erasure moved there, or one a claim deferred because the holder
   # it replaced may still insert it) is parked the same way (`postgres.parked_audits`),
   # and so is a knowledge document's row (`postgres.parked_knowledge_deliveries`). An
-  # unavailable ClickHouse counts no attempt. [restart]
+  # unavailable ClickHouse counts no attempt. A publish job is never parked: it does not
+  # apply to jobs. [restart]
   # pg_delivery_max_attempts: 10
 
   # Hours an erased memory's id, or an erased knowledge document's `doc_id`, is kept as

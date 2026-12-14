@@ -6704,9 +6704,13 @@ class StorageSettings(BaseModel):
     # Seconds between delivery and retention sweep passes that found nothing.
     pg_delivery_idle_interval_seconds: int = 10
     # Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows
-    # one delivery pass publishes, the rows one retention sweep batch deletes, and the
-    # revisions one payload clearing batch checks.
+    # one delivery pass publishes, the jobs of each publish kind one round of its publish
+    # loop claims, the rows one retention sweep batch deletes, and the revisions one
+    # payload clearing batch checks.
     pg_delivery_batch_rows: int = Field(default=500, ge=1)
+    # Rows of a projection that one insert of the delivery worker's publish loop sends at
+    # most; a round's rows go in as few inserts as it allows.
+    pg_publish_insert_rows: Annotated[int, LIVE] = Field(default=20_000, ge=1)
     # Seconds between a retention sweep's walks from the head of its index, which find the
     # rows left below its cursor (one a concurrent sweep skipped, a job saved with an
     # older time, a delivery settled after its lease).
@@ -6733,6 +6737,7 @@ class StorageSettings(BaseModel):
     # holder it replaced may still insert it) is parked the same way
     # (`postgres.parked_audits`), and so is a knowledge document's row
     # (`postgres.parked_knowledge_deliveries`). An unavailable ClickHouse counts no attempt.
+    # A publish job is never parked: it does not apply to jobs.
     pg_delivery_max_attempts: int = Field(default=10, ge=1)
     # Hours an erased memory's id, or an erased knowledge document's `doc_id`, is kept as
     # deletion evidence, refusing a write built from a head read before the erasure

@@ -1768,6 +1768,7 @@ jobs:
           tests/integration/test_budget_warning_claims_pg.py
           tests/integration/test_lease_rows_pg.py
           tests/integration/test_jobs_pg.py
+          tests/integration/test_pg_publish_jobs.py
           tests/integration/test_knowledge_job_leases_pg.py
           tests/integration/test_instance_transfers_pg.py
           tests/integration/test_instance_transfers_ch.py::test_an_org_exports_downloads_uploads_and_imports

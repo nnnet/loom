@@ -452,6 +452,39 @@ that is not journaled. `knowledge_pg_delivery` publishes the knowledge commits a
 `knowledge_ingestions` projection of `knowledge_jobs`; wave 2 moves that projection's
 inline insert there.
 
+**The publish loop.** The delivery worker's pass runs one loop for every `publish` kind
+(`server/workers/pg_publish_jobs.py`), after the audit outbox; a kind is a `Publisher` in
+`pg_delivery.PUBLISHERS` that names the projection it fills and the read of the rows its
+jobs name. The loop runs in that pass, not in the publication lanes', so a backlog of
+publish jobs never holds back a lane's memory deliveries. Each round takes every kind in
+turn:
+
+- **Claim.** One statement takes up to `LOOM_PG_DELIVERY_BATCH_ROWS` due jobs of the kind
+  across orgs (`jobs.claim_spread`): a loose index scan of `jobs_due` walks the orgs
+  past the last one the kind's claims walked, in this pass or an earlier one, the refused
+  and deleted orgs aside, and each gives its earliest due jobs up to an equal share of
+  the limit. Its cost follows the jobs it takes, not the number of orgs with due jobs,
+  and successive claims reach every org.
+- **Send.** The rows the jobs name are read durably, at their heads' versions, and sent
+  in committed inserts of at most `LOOM_PG_PUBLISH_INSERT_ROWS` rows under the earliest
+  claimed lease. When the projection has a partition key, an insert is split into blocks
+  of at most 100 partitions, by the key's columns or by the partition the kind computes
+  for a row when the key is an expression. An id with no row sends nothing.
+- **Complete.** One statement ends the round's jobs (`jobs.complete_many`), leaving one
+  whose token an erasure's fence raised, so the others still end.
+
+Rounds repeat until no kind claims a job, or half of `LOOM_PG_DELIVERY_LEASE_SECONDS`
+has passed since the pass began, the audit outbox counted in it. A projection row is
+never given up, since a resend leaves the highest version: a failed send retries its jobs
+with no attempts cap. When ClickHouse refused nothing the loop stops for the pass and the
+jobs are due again after `LOOM_PG_DELIVERY_INTERVAL_SECONDS`; any other failure retries
+them after a backoff that doubles from that interval up to 300 s, and the loop goes on
+with the next kind. A pass that claimed a job is not idle, and its row in
+`loom.worker_status` counts the jobs claimed, completed and released for a retry. Each
+kind has a backlog source, its ready and running jobs counted through `jobs_due` and the
+age of the oldest org's next job (`jobs.backlog`), none parked, and a retention sweep of
+its done and cancelled jobs once no run of them may send.
+
 **The `datasets` exception.** The `datasets` projection of `knowledge_datasets` is a
 named exception: its writer inserts it inline after the catalog commit (`insert_catalog`
 and `project` in `server/knowledge/store/datasets.py`), as today. The reasons:
