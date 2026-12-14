@@ -627,33 +627,47 @@ async def test_a_deleted_org_leaves_a_pre_copy_once_clickhouse_holds_none_of_it(
     assert store.records["acme"].step == "count"
 
 
-@pytest.mark.parametrize("failing", ["marker", "forget_org"])
-async def test_an_org_the_pre_copy_still_holds_is_not_counted_and_ends_stuck(
+@pytest.mark.parametrize(
+    ("step", "failing"),
+    [("delete", "marker"), ("delete", "copy"), ("count", "marker"), ("count", "copy")],
+)
+async def test_an_org_the_pre_copy_may_still_hold_is_not_closed_and_ends_stuck(
     job: tuple[_Store, _Tables],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    step: str,
     failing: str,
 ) -> None:
-    """Fails when an org whose removal from the pre-copy failed (the marker unread, or
-    LOOM_PG_DSN naming another Postgres) moves on to its count and is closed while the
-    copy holds its rows, or is retried forever instead of stuck."""
+    """Fails when an org whose removal from the pre-copy, or whose count in it, failed
+    (the marker unread, or LOOM_PG_DSN naming another Postgres) moves on and is closed
+    while the copy may hold its rows, or is retried forever instead of stuck; or when
+    its stuck line names the fix for the other failure."""
     store, chs = job
     store.states = {"acme": "deleting"}
     chs.rows["loom.memory"] = {"acme": 1}
+    reads = 0
 
     async def marker() -> authority_copy.Marker:
-        if failing == "marker":
+        nonlocal reads
+        reads += 1  # the delete step reads it first, then each count
+        if failing == "marker" and (step == "delete" or reads > 1):
             raise RuntimeError("the marker could not be read")
         return _COPY
 
     async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> None:
+        if step == "delete":
+            raise RuntimeError("LOOM_PG_DSN does not name the pre-copy")
+
+    async def org_residue(copy: authority_copy.Marker, org: str, left_s: Any) -> dict[str, int]:
         raise RuntimeError("LOOM_PG_DSN does not name the pre-copy")
 
     monkeypatch.setattr(authority_copy, "marker", marker)
     monkeypatch.setattr(authority_copy, "forget_org", forget_org)
-    await _passes(store, 0, 4200)
-    assert (store.records["acme"].step, store.records["acme"].rounds) == ("delete", 1)
-    await _passes(store, 4300, 4400)
+    monkeypatch.setattr(authority_copy, "org_residue", org_residue)
+    first = [0, 4200] if step == "delete" else [0, 4200, 4300]
+    await _passes(store, *first)
+    assert (store.records["acme"].step, store.records["acme"].rounds) == (step, 1)
+    await _passes(store, first[-1] + 100, first[-1] + 200)
     record = store.records["acme"]
     assert record.step == "stuck" and record.rounds == 3
     assert record.cursor == {"failed": "RuntimeError"}
@@ -661,9 +675,10 @@ async def test_an_org_the_pre_copy_still_holds_is_not_counted_and_ends_stuck(
     # again: an unread marker is a ClickHouse read, whether or not a pre-copy ever ran.
     if failing == "marker":
         why = "reading the `loom authority migrate` marker failed: the marker could not be read"
-        fix = "fix the read of loom.authority_copy the warning before names first"
+        fix = "fix the failing read of loom.authority_copy first"
     else:
-        why = "removing org 'acme' from the pre-copy failed: LOOM_PG_DSN does not"
+        doing = "removing org 'acme' from" if step == "delete" else "counting org 'acme' in"
+        why = f"{doing} the pre-copy failed: LOOM_PG_DSN does not"
         fix = "fix what keeps this worker from the `loom authority migrate` pre-copy first (most often LOOM_PG_DSN unset"
     assert why in caplog.text
     assert f"is stuck after 3 rounds (RuntimeError); {fix}" in caplog.text

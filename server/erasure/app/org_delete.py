@@ -300,6 +300,19 @@ async def _delete(work: _Pass) -> int:
     return waiting
 
 
+# The warnings before the stuck line name the failure.
+_COPY_FIRST = (
+    "fix what keeps this worker from the `loom authority migrate` pre-copy first (most "
+    "often LOOM_PG_DSN unset or naming another Postgres), then `loom org erase` runs it again"
+)
+
+# A ClickHouse-only deployment reads the marker whether or not a pre-copy ever ran.
+_MARKER_FIRST = (
+    "fix the failing read of loom.authority_copy first (the warning before this line gives "
+    "its error), then `loom org erase` runs it again"
+)
+
+
 async def _forget_copy(work: _Pass, copy: authority_copy.Marker, record: Deletion) -> bool:
     """Delete `record`'s org from the `loom authority migrate` pre-copy, now that ClickHouse
     holds none of its rows for a pass to copy back: a pass copies a deleted scope again
@@ -340,9 +353,9 @@ async def _marker_failed(batch: list[Deletion], e: Exception) -> None:
         await _copy_failed(record, e, then=_MARKER_FIRST)
 
 
-async def _copy_failed(record: Deletion, e: Exception, then: str = "") -> None:
+async def _copy_failed(record: Deletion, e: Exception, then: str = _COPY_FIRST) -> None:
     why = caller_text(e)  # the warning logged before has the whole text
-    _another_round(record, {"failed": why}, why, then=then or _COPY_FIRST)
+    _another_round(record, {"failed": why}, why, then=then)
     await store.save(record)
 
 
@@ -383,18 +396,6 @@ async def _count(work: _Pass) -> None:
                 record.cursor = record.quiet_at = None
         await store.save(record)
 
-
-# The warnings before the stuck line name the failure.
-_COPY_FIRST = (
-    "fix what keeps this worker from the `loom authority migrate` pre-copy first (most "
-    "often LOOM_PG_DSN unset or naming another Postgres), then `loom org erase` runs it again"
-)
-
-# A ClickHouse-only deployment reads the marker whether or not a pre-copy ever ran.
-_MARKER_FIRST = (
-    "fix the read of loom.authority_copy the warning before names first, then `loom org "
-    "erase` runs it again"
-)
 
 # Erase alone meets the same failing delete again, so the log line says to clear it first.
 _CLEAR_FIRST = (

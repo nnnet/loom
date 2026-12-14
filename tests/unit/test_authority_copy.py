@@ -33,21 +33,31 @@ class _Conn:
         bound: tuple[str, str] | None = ("migrating", DEPLOYMENT),
         held: str | None = COPY.copy_id,
         counts: dict[str, int] | None = None,
+        rows: dict[str, int] | None = None,
     ) -> None:
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
         self.namespaces = namespaces or []
         self.bound, self.held = bound, held
         self.counts = counts or {}
-        # The statement that waits past every lock_timeout: the org's lock a copy in
-        # flight holds, or a row it locked.
+        # The org's rows each table holds, and its unmarked mover rows, which an org's
+        # removal deletes or marks a batch at a time.
+        self.rows = rows or {}
+        # The statement that runs past every statement_timeout: the org's lock a copy in
+        # flight holds, a row lock, or a delete too large for the time left.
         self.waits: str | None = None
 
     async def execute(self, sql: str, *args: Any) -> str:
         self.statements.append((sql, args))
         if self.waits is not None and sql.startswith(self.waits):
-            raise asyncpg.exceptions.LockNotAvailableError(
-                "canceling statement due to lock timeout"
+            raise asyncpg.exceptions.QueryCanceledError(
+                "canceling statement due to statement timeout"
             )
+        if " LIMIT $2))" in sql:  # a batch of an org's removal
+            table = sql.split(" loom.")[1].split()[0]
+            n = min(self.rows.get(table, 0), args[1])
+            if n:
+                self.rows[table] -= n
+            return f"{sql.split()[0]} {n}"
         return "DELETE 2" if sql.startswith("DELETE") else "UPDATE 1"
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
@@ -115,13 +125,18 @@ class _Conn:
         return out
 
 
-def _dedicated(monkeypatch: pytest.MonkeyPatch, conn: _Conn) -> None:
+def _dedicated(monkeypatch: pytest.MonkeyPatch, conn: _Conn) -> list[str]:
+    """The class of each session opened, in order."""
+    opened: list[str] = []
+
     @asynccontextmanager
-    async def dedicated(**_: Any) -> Any:
+    async def dedicated(*, session_class: str = "short") -> Any:
+        opened.append(session_class)
         yield conn
 
     monkeypatch.setattr(pg, "dedicated", dedicated)
     monkeypatch.setattr(settings, "pg_dsn", "postgres://copy")
+    return opened
 
 
 @pytest.mark.asyncio
@@ -166,55 +181,59 @@ async def test_a_users_removal_takes_every_namespace_the_copy_holds_them_in(
     assert statements[-1][1] == ("o", ["n1", "n2"], authority_copy.FORGOTTEN)
 
 
+def _batch_sql(table: str) -> str:
+    return (
+        f"DELETE FROM loom.{table} WHERE ctid = ANY(ARRAY("
+        f"SELECT ctid FROM loom.{table} WHERE org = $1 LIMIT $2))"
+    )
+
+
+def _writes(statements: list[tuple[str, tuple[Any, ...]]]) -> list[tuple[str, tuple[Any, ...]]]:
+    return [(s, args) for s, args in statements if s.startswith(("DELETE", "UPDATE"))]
+
+
 @pytest.mark.asyncio
-async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_under_the_org_lock(
+async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_a_batch_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an org's deletion leaves a row of the org in the copy, its refusals
     above all, which no pass removes; when it leaves a mover row of the org unmarked, so
-    the next pass does not find the org gone; when it works outside the org's lock,
-    where a copy in flight could commit the org's rows after it; when it removes the
-    whole org in one transaction, which no bound on a namespace's copy bounds; or when
-    its last statement marks again rows an earlier call already marked."""
-    conn = _Conn(namespaces=["n2", "n1"])
-    opened: list[str] = []
-
-    @asynccontextmanager
-    async def dedicated(*, session_class: str = "short") -> Any:
-        opened.append(session_class)
-        yield conn
-
-    monkeypatch.setattr(pg, "dedicated", dedicated)
-    monkeypatch.setattr(settings, "pg_dsn", "postgres://copy")
+    the next pass does not find the org gone, or marks them before its last delete,
+    which leaves unmarked a mover row a copy recorded in between; when it works outside
+    the org's lock, where a copy in flight could commit the org's rows after it; when a
+    transaction deletes more than a batch, which the pass's deadline would cut short
+    every pass on a namespace of millions of revisions; or when its marking rewrites
+    mover rows an earlier call already marked."""
+    monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
+    rows = {"memory_current": 250, "memory_revisions": 100, "memory_refusals": 5}
+    conn = _Conn(rows={**rows, "authority_mover_scopes": 3})
+    opened = _dedicated(monkeypatch, conn)
     assert authority_copy.ORG_TABLES == ("memory_refusals",)
     await authority_copy.forget_org(COPY, "o", lambda: 1.0)
     assert opened == ["long"]  # one session for all its transactions
-    listed, *names, rest = conn.transactions()
+    assert all(n == 0 for n in conn.rows.values())
+    transactions = conn.transactions()
     assert all(
         args == (authority_copy.ORG_LOCK, "o")
-        for statements in conn.transactions()
+        for statements in transactions
         for s, args in statements
         if s.startswith("SELECT pg_advisory_xact_lock")
     )
-    # The namespaces a copy recorded mover rows of, those already removed left out.
-    found = listed[-1]
-    assert "SELECT DISTINCT namespace FROM loom.authority_mover_scopes" in found[0]
-    assert "namespace <> '' AND fingerprint <> $2" in found[0]
-    assert found[1] == ("o", authority_copy.FORGOTTEN)
-    assert len(names) == 2
-    for name, statements in zip(["n1", "n2"], names, strict=True):
-        deleted = [args for s, args in statements if s.startswith("DELETE")]
-        assert deleted == [("o", [name])] * len(authority_copy.SCOPE_TABLES)
-        assert statements[-1][1] == ("o", [name], authority_copy.FORGOTTEN)
-    # Then the refusals and whatever else of the org is left, and every mover row.
+    # One write a transaction; each table until a batch finds fewer rows than it asks.
+    writes = [_writes(statements) for statements in transactions]
+    assert all(len(w) == 1 for w in writes)
     tables = (*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES)
-    deleted = [(s, args) for s, args in rest if s.startswith("DELETE")]
-    assert deleted == [(f"DELETE FROM loom.{t} WHERE org = $1", ("o",)) for t in tables]
-    marked = rest[-1]
-    assert marked[0].endswith(
-        "SET fingerprint = $2, parts = '' WHERE org = $1 AND fingerprint <> $2"
+    batches = {"memory_current": 3, "memory_revisions": 2}
+    expected = [(_batch_sql(t), ("o", 100)) for t in tables for _ in range(batches.get(t, 1))]
+    assert [w[0] for w in writes[:-1]] == expected
+    # Then every mover row of the org, those an earlier call marked left out.
+    (marked,) = writes[-1]
+    assert marked == (
+        "UPDATE loom.authority_mover_scopes SET fingerprint = $3, parts = '' "
+        "WHERE ctid = ANY(ARRAY(SELECT ctid FROM loom.authority_mover_scopes "
+        "WHERE org = $1 AND fingerprint <> $3 LIMIT $2))",
+        ("o", 100, authority_copy.FORGOTTEN),
     )
-    assert marked[1] == ("o", authority_copy.FORGOTTEN)
 
 
 @pytest.mark.asyncio
@@ -223,29 +242,31 @@ async def test_an_orgs_removal_out_of_time_stops_between_transactions_and_goes_o
 ) -> None:
     """Fails when a removal starts a transaction once its caller's time ran out, where
     the worker's deadline would cut the pass short in it, or when it reports an org
-    removed whose refusals it has not deleted."""
-    conn = _Conn(namespaces=["n1", "n2"])
+    removed whose refusals it has not deleted or whose mover rows it has not marked."""
+    monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
+    conn = _Conn(rows={"memory_current": 250, "memory_refusals": 5})
     _dedicated(monkeypatch, conn)
-    left = iter([1.0, 1.0, 1.0, 0.0])
+    left = iter([1.0, 1.0, 1.0, 0.0])  # the check before the session, then two batches
     with pytest.raises(authority_copy.OutOfTime):
         await authority_copy.forget_org(COPY, "o", lambda: next(left))
-    listed, first = conn.transactions()  # n2's sent nothing
-    assert first[-1][1] == ("o", ["n1"], authority_copy.FORGOTTEN)
-    assert not [s for s, _ in conn.statements if s.endswith("WHERE org = $1")]
-    # The next call lists n2 alone (n1's mover rows are marked) and finishes.
+    assert len(conn.transactions()) == 2  # the third batch sent nothing
+    assert conn.rows == {"memory_current": 50, "memory_refusals": 5}
+    # The next call goes on from the rows left and finishes.
     conn.statements.clear()
-    conn.namespaces = ["n2"]
+    conn.rows["authority_mover_scopes"] = 2
     await authority_copy.forget_org(COPY, "o", lambda: 1.0)
-    _listed, second, rest = conn.transactions()
-    assert second[-1][1] == ("o", ["n2"], authority_copy.FORGOTTEN)
-    assert rest[-1][1] == ("o", authority_copy.FORGOTTEN)
-    # Out of time after the last namespace, the org's refusals wait for the next call.
+    assert all(n == 0 for n in conn.rows.values())
+    first = _writes(conn.transactions()[0])
+    assert first == [(_batch_sql("memory_current"), ("o", 100))]
+    # Out of time after the org's rows, its mover rows wait for the next call.
     conn.statements.clear()
-    left = iter([1.0, 1.0, 1.0, 0.0])
+    conn.rows = {"authority_mover_scopes": 2}
+    n = 1 + len(authority_copy.SCOPE_TABLES) + len(authority_copy.ORG_TABLES)
+    left = iter([1.0] * n + [0.0])
     with pytest.raises(authority_copy.OutOfTime):
         await authority_copy.forget_org(COPY, "o", lambda: next(left))
-    assert len(conn.transactions()) == 2
-    assert not [s for s, _ in conn.statements if s.endswith("WHERE org = $1")]
+    assert conn.rows == {"authority_mover_scopes": 2}
+    assert not [s for s, _ in conn.statements if s.startswith("UPDATE")]
 
 
 @pytest.mark.asyncio
@@ -291,57 +312,63 @@ async def test_an_orgs_removal_and_count_wait_for_its_lock_only_while_time_is_le
 ) -> None:
     """Fails when the org deletion's removal or count waits on the org's lock past its
     caller's time, where a long scope copy in flight would hold the worker past its
-    deadline and cut the pass short, or when a lock it did not get within that time is
-    not told apart from a failure, which counts a round."""
-    conn = _Conn(namespaces=["n1"])
-    _dedicated(monkeypatch, conn)
+    deadline and cut the pass short; when a lock it did not get within that time is not
+    told apart from a failure, which counts a round; or when it opens a session, or
+    sends a timeout of 0 (none), with less than a millisecond left: with up to 1,000
+    orgs a pass, each would wait for a long place past the deadline."""
+    conn = _Conn(rows={"memory_current": 2})
+    opened = _dedicated(monkeypatch, conn)
     call = getattr(authority_copy, step)
     await call(COPY, "o", lambda: 1.5)
     for statements in conn.transactions():
-        assert statements[0] == ("SET LOCAL lock_timeout = 1500", ())
+        assert statements[0] == ("SET LOCAL statement_timeout = 1500", ())
     conn.statements.clear()
     conn.waits = "SELECT pg_advisory_xact_lock"
     with pytest.raises(authority_copy.OutOfTime):
         await call(COPY, "o", lambda: 1.5)
     assert conn.statements[-1] == ("ROLLBACK", ())
-    assert not [s for s, _ in conn.statements if s.startswith(("DELETE", "UPDATE"))]
+    assert not _writes(conn.statements)
     # With no time left, nothing reaches Postgres: no session for each org left.
-    conn.statements.clear()
-    with pytest.raises(authority_copy.OutOfTime):
-        await call(COPY, "o", lambda: 0.0)
-    assert conn.statements == []
+    for no_time in (0.0, 0.0004):
+        conn.statements.clear()
+        opened.clear()
+        with pytest.raises(authority_copy.OutOfTime):
+            await call(COPY, "o", lambda t=no_time: t)
+        assert conn.statements == [] and opened == []
 
 
 @pytest.mark.asyncio
-async def test_a_row_lock_past_the_time_left_ends_the_removal_as_out_of_time(
+async def test_a_statement_past_the_time_left_ends_the_removal_as_out_of_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a lock wait inside the removal's transaction, on a mover row a copy in
-    flight locked, is not told apart from a failure: Postgres raises the same lock
-    timeout there as at the org's lock, and counting it a round would leave the org
-    stuck after three passes. The namespace's deletes roll back with it."""
-    conn = _Conn(namespaces=["n1"])
+    """Fails when a batch of the removal that runs past the time left (waiting on a row
+    lock another session holds, or deleting slower than the time left allows) is not
+    told apart from a failure: Postgres cancels it with the same statement timeout as
+    the wait for the org's lock, and counting it a round would leave the org stuck after
+    three passes. The batch rolls back with it; the batches before it stay."""
+    monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
+    conn = _Conn(rows={"memory_current": 150, "memory_revisions": 10})
     _dedicated(monkeypatch, conn)
-    conn.waits = "UPDATE loom.authority_mover_scopes"
+    conn.waits = _batch_sql("memory_revisions")
     with pytest.raises(authority_copy.OutOfTime):
         await authority_copy.forget_org(COPY, "o", lambda: 1.5)
     texts = [s for s, _ in conn.statements]
     assert texts[-1] == "ROLLBACK"
     committed = texts[: len(texts) - texts[::-1].index("COMMIT")]
-    assert not [s for s in committed if s.startswith("DELETE")]
+    assert [s for s in committed if s.startswith("DELETE")] == [_batch_sql("memory_current")] * 2
 
 
 @pytest.mark.asyncio
-async def test_an_erasures_removal_keeps_the_lock_error_postgres_raised(
+async def test_an_erasures_removal_keeps_the_timeout_error_postgres_raised(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when a removal with no time bound of its own, an erasure's or a redaction's,
-    reports a lock wait past a `lock_timeout` the server set as the org deletion's time
-    running out, a reason that names nothing the operator can act on."""
+    reports a statement cancelled by a `statement_timeout` the server set as the org
+    deletion's time running out, a reason that names nothing the operator can act on."""
     conn = _Conn()
     _dedicated(monkeypatch, conn)
     conn.waits = "SELECT pg_advisory_xact_lock"
-    with pytest.raises(asyncpg.exceptions.LockNotAvailableError):
+    with pytest.raises(asyncpg.exceptions.QueryCanceledError):
         await authority_copy.forget(COPY, "o", ["n1"])
 
 

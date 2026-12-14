@@ -1045,11 +1045,11 @@ async def test_a_removal_with_clickhouse_unchanged_is_copied_again(
 
 @pytest.mark.asyncio
 async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_verifies(
-    stores: Any,
+    stores: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails when an org's deletion leaves the org's rows in the copy, when its count
-    misses them, or when the pass after it refuses the org's refusals, which a pass only
-    adds, as missing from the server it read."""
+    """Fails when an org's deletion leaves the org's rows in the copy, removing them a
+    few at a time, when its count misses them, or when the pass after it refuses the
+    org's refusals, which a pass only adds, as missing from the server it read."""
     from server.erasure.app import org_delete
     from server.erasure.store.org_deletions import Deletion
 
@@ -1098,6 +1098,7 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
             "SETTINGS mutations_sync = 2",
             params={"org": org},
         )
+    monkeypatch.setattr(settings, "org_delete_batch_rows", 2)  # several batches a table
     record = Deletion(org=org, stop_from=datetime.now(UTC), d_s=0.0, step="delete")
     work = org_delete._Pass([record], 600.0, datetime.now(UTC))
     assert await org_delete._forget_copy(work, copy, record)
