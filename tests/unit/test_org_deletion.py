@@ -856,9 +856,10 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
     removal, and the org would be closed with the copy holding them. Fails too when the
     count waits on the org's lock by a clock other than the pass's own."""
     store, chs = job
-    store.states = {"acme": "deleting"}
-    chs.rows["loom.memory"] = {"acme": 1}
-    residue = [{"copy:loom.memory_refusals": 2}, {}]
+    # Two orgs, so an org's share of the pass (300 s) is not the pass's time (600 s).
+    store.states = {"acme": "deleting", "beta": "deleting"}
+    chs.rows["loom.memory"] = {"acme": 1, "beta": 1}
+    residue = {"acme": [{"copy:loom.memory_refusals": 2}, {}], "beta": [{}]}
     forgotten: list[str] = []
     monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: 0.0))
 
@@ -871,7 +872,7 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
     async def org_residue(copy: authority_copy.Marker, org: str, left_s: Any) -> dict[str, int]:
         assert copy == _COPY
         assert left_s() == 600  # the pass's own time left, not an org's share of it
-        return residue.pop(0)
+        return residue[org].pop(0)
 
     monkeypatch.setattr(authority_copy, "marker", marker)
     monkeypatch.setattr(authority_copy, "forget_org", forget_org)
@@ -879,9 +880,10 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
     await _passes(store, 0, 4200, 4300)
     record = store.records["acme"]
     assert (record.step, record.rounds) == ("erase", 1)
+    assert store.closed == ["beta"]
     await _passes(store, 4400, 4500)
-    assert forgotten == ["acme", "acme"]  # removed again before the next count
-    assert store.records["acme"].step == "done" and store.closed == ["acme"]
+    assert forgotten == ["acme", "beta", "acme"]  # acme removed again before its next count
+    assert store.records["acme"].step == "done" and store.closed == ["beta", "acme"]
 
 
 @pytest.mark.parametrize("failing", ["failed", "out of time", "sessions busy"])

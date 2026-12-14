@@ -500,7 +500,8 @@ The runbook's order:
 1. backups;
 2. this build on every replica, with `LOOM_PG_DSN` set to the mover's Postgres: once
    the marker is set, a redaction on a replica without it answers an error after
-   scrubbing ClickHouse, and an erasure's step fails until it has it;
+   scrubbing ClickHouse, and an erasure's step and an org deletion's removal from the
+   copy fail until it has it;
 3. the second ClickHouse user, created before the first `--precopy`, which refuses
    without it;
 4. pre-copy passes;

@@ -1404,7 +1404,12 @@ async def test_the_command_copies_and_reports_against_real_stores(
 
 async def _sizes(ch: Any) -> tuple[int, dict[str, int]]:
     """The bytes Postgres holds in the five tables the copy fills, and the ClickHouse
-    bytes `check_capacity` reads for each of their sources."""
+    bytes `check_capacity` reads for each of their sources, once merged: a merge of small
+    parts can shed a third of their uncompressed bytes and keep every row, so bytes read
+    between merges depend on when those ran, and a deployment's tables are mostly
+    merged."""
+    for table in mover.FINGERPRINTED:
+        await ch.execute(f"OPTIMIZE TABLE {table} FINAL")
     held = await pg.fetchval(
         "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) FROM unnest($1::text[]) t",
         ["memory_current", "memory_revisions", "knowledge_heads", "knowledge_datasets"]

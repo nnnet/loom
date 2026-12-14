@@ -330,14 +330,16 @@ async def check_live_builds(ch: Any) -> None:
         )
 
 
-# What a source table's uncompressed ClickHouse byte grows to in Postgres, with its
-# indexes and TOAST. Measured on random words at 1.47 for memory (`memory_current` keeps
-# a fifth of each page free), 1.27 for documents from a sentence to several kilobytes,
-# 4.1 for catalog rows (a jsonb row repeats each of its 30 column names, which ClickHouse
-# stores once per part) and 7.6 for refusals (a seven-column primary key, two more
-# indexes over its columns, and the 'unmarked' hint beside each long literal a build
-# before the mark wrote alone), by `test_postgres_grows_by_at_most_the_estimates_factor`;
-# each factor leaves room for the text Postgres cannot store, which a memory or document
+# What a source table's uncompressed ClickHouse byte, once merged, grows to in Postgres,
+# with its indexes and TOAST. Measured on random words at 1.47 to 1.60 for memory
+# (`memory_current` keeps a fifth of each page free), 1.26 to 1.31 for documents from a
+# sentence to several kilobytes, 4.0 for catalog rows (a jsonb row repeats each of its 30
+# column names, which ClickHouse stores once per part) and 5.8 to 7.8 for refusals (a
+# seven-column primary key, two more indexes over its columns, and the 'unmarked' hint
+# beside each long literal a build before the mark wrote alone), the higher figures with
+# other orgs' rows already in both stores, by
+# `test_postgres_grows_by_at_most_the_estimates_factor`. Each factor is a fifth to a third
+# above its highest measure, room for text Postgres cannot store, which a memory or document
 # row keeps in base64, a third larger than the text alone.
 GROWTH = {
     "memory": 2.0,
@@ -409,8 +411,8 @@ async def _check_binding(
 
 
 def _check_copy(held: str | None, marked: authority_copy.Marker | None) -> None:
-    """Refuse a Postgres that is not the copy ClickHouse marks: the erasures reach only
-    that one."""
+    """Refuse a Postgres that is not the copy ClickHouse marks: erasures, redactions and
+    org deletions reach only that one."""
     if marked is not None and held != marked.copy_id:
         raise Refused(
             f"ClickHouse marks the pre-copy {marked.copy_id}, and this Postgres holds "
@@ -998,8 +1000,8 @@ async def pending_mutations(ch: Any, pin: ServerPin) -> dict[str, Any]:
     """The mutations of a `WATCHED` table the server a pass reads has not applied (`n`,
     one's `id` and last failure; not the usage fold's, `COUNTERS_ONLY`), and its replicas
     of one that are read-only or lost their Keeper session (`degraded`): such a replica
-    never loads a mutation an erasure applied on another, so its rows may be ones the
-    erasure removed."""
+    never loads a mutation an erasure, a redaction or an org deletion applied on another,
+    so its rows may be ones that mutation removed."""
     row = await ch.query_one(
         "SELECT count() AS n, any(mutation_id) AS id, any(latest_fail_reason) AS failed, "
         "(SELECT count() FROM system.replicas WHERE database = currentDatabase() "
@@ -1014,8 +1016,8 @@ async def pending_mutations(ch: Any, pin: ServerPin) -> dict[str, Any]:
 
 
 def _held_back(pending: Mapping[str, Any]) -> str:
-    """Why the server a pass reads may hold rows an erasure removed, or '' if it holds
-    none."""
+    """Why the server a pass reads may hold rows an erasure, a redaction or an org
+    deletion removed, or '' if it holds none."""
     if int(pending["degraded"]):
         return f"its replica of {', '.join(WATCHED)} is read-only or lost its Keeper session"
     if int(pending["n"]):
@@ -1811,8 +1813,9 @@ def _changed_counts(passes: Mapping[str, Pass], unstorable: set[Scope]) -> dict[
 async def _settle_parts(passes: Mapping[str, Pass]) -> None:
     """Record the part set each recomputed partition was read at, once every changed
     unit of the pass verified, so the next pass skips the partitions nothing changed
-    in since. One org at a time, under its lock, as an erasure's removal from the copy
-    marks the same rows: without it the two can deadlock."""
+    in since. One org at a time, under its lock, as a removal from the copy (an
+    erasure's, a redaction's or an org deletion's) marks the same rows: without it the
+    two can deadlock."""
     read = [
         (t, partition, parts) for t, p in passes.items() for partition, parts in p.parts.items()
     ]

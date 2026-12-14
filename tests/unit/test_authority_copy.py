@@ -57,7 +57,7 @@ class _Conn:
         self.clock = 0.0
         self.lock_s, self.batch_s = lock_s, batch_s
         self.place_waits: list[float | None] = []  # each session's bound on its place
-        self.commit_cancelled = False  # a COMMIT runs past the last statement_timeout
+        self.commit_cancelled = False  # the COMMIT raises a cancel and rolls back
 
     def _sent(self, sql: str, args: tuple[Any, ...]) -> None:
         self.statements.append((sql, args))
@@ -338,6 +338,8 @@ async def test_an_orgs_removal_out_of_time_stops_between_transactions_and_goes_o
     # which could wait for a long place past the time.
     assert len(conn.transactions()) == 3 and opened == ["long"] * 3
     assert _timeouts(conn.statements) == [1500] * 3 + [1000] * 3 + [500] * 3
+    # Each session waits for its place no longer than the time left when it opens.
+    assert conn.place_waits == [1.5, 1.0, 0.5]
     assert conn.rows == {"memory_current": 50, "memory_refusals": 0}
     # The next call goes on from the rows left and finishes.
     conn.statements.clear()
@@ -479,19 +481,20 @@ async def test_a_statement_past_the_time_left_ends_the_removal_as_out_of_time(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("step", ["forget_org", "org_residue"])
-async def test_a_commit_past_the_time_left_ends_the_removal_as_out_of_time(
+async def test_a_cancelled_commit_ends_the_removal_as_out_of_time(
     monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
-    """Fails when a COMMIT that the time left's statement_timeout cancels is not told
-    apart from a failure: the transaction rolled back, and counting it a round would
-    leave the org stuck after three passes. An erasure's removal, with no time bound of
-    its own, keeps the error Postgres raised."""
+    """Fails when a cancel the COMMIT raises is not told apart from a failure: the
+    transaction rolled back, and counting it a round would leave the org stuck after
+    three passes. An erasure's removal, with no time bound of its own, keeps the error
+    Postgres raised."""
     conn = _Conn(rows={"memory_current": 2})
     _dedicated(monkeypatch, conn)
     conn.commit_cancelled = True
     with pytest.raises(authority_copy.OutOfTime):
         await getattr(authority_copy, step)(COPY, "o", lambda: 1.5)
-    assert conn.statements[-1] == ("ROLLBACK", ())
+    # It stopped at the first transaction: no next batch, no second try.
+    assert [s for s, _ in conn.statements].count("BEGIN") == 1
     with pytest.raises(asyncpg.exceptions.QueryCanceledError):
         await authority_copy.forget(COPY, "o", ["n1"])
 
@@ -508,6 +511,31 @@ async def test_an_erasures_removal_keeps_the_timeout_error_postgres_raised(
     conn.waits = "SELECT pg_advisory_xact_lock"
     with pytest.raises(asyncpg.exceptions.QueryCanceledError):
         await authority_copy.forget(COPY, "o", ["n1"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step", "statement"),
+    [("forget_org", "WITH batch AS"), ("org_residue", "SELECT (SELECT count(*)")],
+)
+async def test_an_org_deletions_other_errors_are_not_out_of_time(
+    monkeypatch: pytest.MonkeyPatch, step: str, statement: str
+) -> None:
+    """Fails when an error other than a cancel, here a missing privilege, from the org
+    deletion's removal or count is reported as its time running out: that counts no
+    round, so the org would wait for a next pass forever instead of failing."""
+    conn = _Conn(rows={"memory_refusals": 2}, counts={"memory_current": 2})
+    _dedicated(monkeypatch, conn)
+    sent = conn._sent
+
+    def refuse(sql: str, args: tuple[Any, ...]) -> None:
+        sent(sql, args)
+        if sql.startswith(statement):
+            raise asyncpg.exceptions.InsufficientPrivilegeError("permission denied")
+
+    monkeypatch.setattr(conn, "_sent", refuse)
+    with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
+        await getattr(authority_copy, step)(COPY, "o", lambda: 1.5)
 
 
 @pytest.mark.asyncio

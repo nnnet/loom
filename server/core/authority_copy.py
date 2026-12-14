@@ -232,14 +232,16 @@ async def _locked(
     org in flight has committed. With `left_s`, it runs only while `left_s()` says time
     is left: the binding's read of the record, the wait for the org's lock and the one
     statement of its body each run at most the time left when they start, and
-    `OutOfTime` is raised past that, a commit past it included."""
+    `OutOfTime` is raised past that. A cancel the COMMIT raises rolls the transaction
+    back and is `OutOfTime` too; Postgres does not bound the COMMIT itself by the time
+    left."""
     import asyncpg
 
     async def limit() -> None:
         if left_s is not None:
             await conn.execute(f"SET LOCAL statement_timeout = {_ms_left(org, left_s)}")
 
-    # Around the transaction: its COMMIT runs under the last statement_timeout too.
+    # Around the transaction, so a cancel its COMMIT raises is caught too.
     try:
         async with conn.transaction():
             await limit()
