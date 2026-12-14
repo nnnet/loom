@@ -700,6 +700,7 @@ _LATE_STEPS_NS: tuple[NamespaceStep, ...] = (
     ("delete_version_checks.delete", ledger_steps.delete_delete_version_checks_by_namespace),
     ("memory_webhook_outbox.delete", ledger_steps.delete_memory_webhook_outbox_by_namespace),
     ("learnings_queue.delete", ledger_steps.delete_learnings_queue_by_namespace),
+    ("pg_learnings.delete", pg_steps.delete_pg_learnings_by_namespace),
     ("namespace_guides.delete", ledger_steps.delete_namespace_guides_by_namespace),
     ("stewardship.delete", ledger_steps.delete_stewardship_by_namespace),
     ("decision_reviews.delete", ledger_steps.delete_decision_reviews_by_namespace),
@@ -733,6 +734,7 @@ _LATE_STEPS_USER: tuple[UserStep, ...] = (
     ("agent_runs.delete", ledger_steps.delete_agent_runs_by_user),
     ("run_ledger.delete", _step_delete_run_ledger_by_user),
     ("learnings_queue.delete", ledger_steps.delete_learnings_queue_by_user),
+    ("pg_learnings.delete", pg_steps.delete_pg_learnings_by_user),
     ("consolidation_runs.delete", ledger_steps.delete_consolidation_runs_by_user),
     ("projection_failures.delete", ledger_steps.delete_projection_failures_by_user),
     # Org-wide, not by the stamped subject: a replay a service account stored
@@ -746,7 +748,13 @@ _LATE_STEPS_USER: tuple[UserStep, ...] = (
 
 # The Postgres authority's own steps, each marking itself in `erasure_ledger.pg_steps`.
 PG_ONLY_STEPS = frozenset(
-    {"pg_memory.delete", "pg_knowledge.delete", "pg_cell_jobs.delete", "pg_suites.delete"}
+    {
+        "pg_memory.delete",
+        "pg_knowledge.delete",
+        "pg_cell_jobs.delete",
+        "pg_suites.delete",
+        "pg_learnings.delete",
+    }
 )
 
 # The steps only a Postgres-authority saga runs: those, the capture of what the

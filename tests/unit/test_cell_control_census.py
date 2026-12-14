@@ -275,10 +275,12 @@ GENERIC_SQL_EXCLUSIONS = {
     },
     "server/core/authority_copy.py": {("_forget", "DELETE FROM", "loom.{table}"): 1},
     # Worker metadata erasure binds the scope and iterates a fixed list of worker metadata
-    # tables; the suites step, the Postgres regression-suite tables (`suites.PG_TABLES`).
+    # tables; the suites step, the Postgres regression-suite tables (`suites.PG_TABLES`); a
+    # learnings page deletes by key from one of the two learnings tables.
     "server/erasure/store/steps_pg.py": {
         ("_delete_worker_metadata", "DELETE FROM", "{table}"): 1,
         ("delete_pg_suites_by_namespace", "DELETE FROM", "{table}"): 1,
+        ("_delete_by_keys", "DELETE FROM", "{table}"): 1,
     },
     # An erasure page's or a decision purge's memories, in a fixed list of memory tables
     # (`FOLLOWERS`).
