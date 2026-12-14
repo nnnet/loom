@@ -557,7 +557,10 @@ def test_the_worker_writes_only_the_terms_slot() -> None:
     than the one an erasure's wait reads."""
     sources = _sources()
     insert = re.compile(r"INSERT\s+INTO\s+loom\.chunk_vector_state\b")
-    assert {p for p, text in sources.items() if insert.search(text)} == set()
+    # The Postgres authority's statements on its table.
+    assert {p for p, text in sources.items() if insert.search(text)} == {
+        "server/core/vectors/index/pg_state.py"
+    }
     rendered = index_state.write_layered_sql("loom.chunk_vector_state", terms.TERMS)
     assert store.WRITE_TERMS == rendered
     assert rendered == index_state.sql(DOCUMENT_INDEX).write_build.replace(
@@ -732,6 +735,30 @@ def test_the_step_a_state_asks_for() -> None:
     )
     assert (garbled.detail, garbled.cursor(), garbled.suspects()) == ({}, None, [])
     assert step(garbled) == terms.STEP_SWEEP
+
+
+def test_the_postgres_rows_read_as_the_terms_state() -> None:
+    """Under the Postgres authority the worker's state half comes from the raw rows
+    of both slots and Postgres's clock (`terms_rows`), with ClickHouse's columns: the
+    `terms` row's value, detail, age and stamp ages, and the `terms_reset` version."""
+    now = 1_800_000_000_000
+    checked = vi.written_at(now - 7_000).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    detail = {"reset": now - 9_000, terms.CHECKED_AT: checked, "suspects": [4], "cursor": ["a", 3]}
+    rows = [
+        {"slot": terms.TERMS, "value": terms.COMPLETE, "detail": detail, "written_ms": now - 2_000},
+        {"slot": terms.TERMS_RESET, "value": "", "detail": {}, "written_ms": now - 9_000},
+    ]
+    raw = [{"org": "o", "namespace": "a", **r} for r in rows]
+    raw.append({**raw[1], "namespace": "b", "written_ms": now - 1_000})
+    a, b = (terms.terms_state(r) for r in terms.terms_rows(raw, now))
+
+    assert a == terms.TermsState(
+        "o", "a", 0, terms.COMPLETE, detail, 2_000, now - 9_000, {terms.CHECKED_AT: 7_000}
+    )
+    assert b == terms.TermsState("o", "b", 0, "", {}, 0, now - 1_000, {})
+    assert (a.cursor(), a.suspects()) == (("a", 3), [4])
+    assert b.step(below_age_ms=NO_OLDER_BUILD) == terms.STEP_RESET
+    assert terms.terms_rows([], now) == []
 
 
 # --- The fill's start, the pass's bounds and a namespace an erasure emptied ---

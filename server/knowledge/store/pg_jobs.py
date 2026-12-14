@@ -27,7 +27,6 @@ from server.core.leases import Lease
 from server.knowledge.domain.owed_originals import OPEN_JOB
 from server.knowledge.store import ingestions
 from server.knowledge.store.ingestions import TIME_COLUMNS
-from server.knowledge.store.pg_documents import keep_text, restore_text
 
 log = logging.getLogger(__name__)
 
@@ -126,12 +125,12 @@ _TOKEN_OF = f"SELECT lease_token FROM loom.knowledge_jobs WHERE {_KEY}"
 
 
 def _encode(row: dict[str, Any]) -> dict[str, Any]:
-    return {k: v.isoformat() if k in TIME_COLUMNS else keep_text(v) for k, v in row.items()}
+    return {k: v.isoformat() if k in TIME_COLUMNS else pg.keep_text(v) for k, v in row.items()}
 
 
 def _decode(raw: dict[str, Any]) -> dict[str, Any]:
     return {
-        k: datetime.fromisoformat(v) if k in TIME_COLUMNS else restore_text(v)
+        k: datetime.fromisoformat(v) if k in TIME_COLUMNS else pg.restore_text(v)
         for k, v in raw.items()
     }
 

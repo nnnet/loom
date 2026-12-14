@@ -1013,6 +1013,16 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     "loom.suite_sends": (
         "a random token and a deadline per row; no content, and no build writes it."
     ),
+    "loom.chunk_vector_state": (
+        "the state of a namespace's document vector index and of its postings: names, a "
+        "method or state word, counters, version ids, and a cursor and sampled keys that "
+        "copy a `loom.chunks` key; no chunk text and no vector; deleted with its namespace "
+        "and with its org."
+    ),
+    "loom.chunk_vector_state_copy": (
+        "the boot's copy of the ClickHouse vector index state rows: the last key its walk "
+        "copied and when it ended; no tenant data."
+    ),
     "loom.memory_usage_counters": (
         "the usage fold's counts and last recall time per (org, namespace, memory_id); no "
         "content; deleted by erasure (`_erase_once`) and, when a racing fold adds one "

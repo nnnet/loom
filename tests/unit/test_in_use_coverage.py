@@ -149,6 +149,12 @@ PG_EXEMPT: dict[str, str] = {
     "loom.graph_writes": "a graph-write counter per namespace; no content",
     "loom.suite_sends": "written by no build; tokens and deadlines, no content",
     "loom.suites_backfill": "the boot copy's one row: the last namespace its walk copied",
+    "loom.chunk_vector_state": (
+        "the method, reset requests and build state of the name's document vector index, "
+        "and the state of its postings; no content, and both are built only from the "
+        "name's own chunks"
+    ),
+    "loom.chunk_vector_state_copy": "the boot copy's one row: the last key its walk copied",
     "loom.erasure_ledger": "the erasures requested of an org; holds no content",
     "loom.authority_mover_scopes": "a pre-copy's progress per scope; holds no content",
     "loom.job_memories": "which memories a job names; its job's own namespace is read",
