@@ -160,3 +160,44 @@ def test_a_repository_without_round_reads_keeps_the_per_file_path() -> None:
     assert stats.files == 4 and stats.symbols_new == 3 and stats.edges_new == 3
     # per file: one insert per table, even when empty (the historical shape)
     assert len(repo.inserts) == 8
+
+
+def test_each_write_phase_runs_inside_the_callers_lease_hook() -> None:
+    """A caller that holds a job renews it before each write phase (`leased`): the
+    constructor-call withdrawal, each round's inserts and the stale marks, and nothing is
+    written outside one."""
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    repo = _RoundRepo()
+    inside = [False]
+    entered: list[int] = []
+    outside: list[str] = []
+
+    async def insert_rows(table: str, rows: list[Any]) -> None:
+        if not inside[0]:
+            outside.append(table)
+        repo.inserts.append((table, len(rows)))
+
+    async def set_state(org: str, ns: str, key: str, value: str, detail: str = "") -> None:
+        if not inside[0]:
+            outside.append(key)
+
+    repo.insert_rows = insert_rows  # type: ignore[method-assign]
+    repo.set_state = set_state  # type: ignore[method-assign]
+
+    @contextlib.asynccontextmanager
+    async def leased() -> AsyncIterator[None]:
+        entered.append(len(repo.inserts))
+        inside[0] = True
+        try:
+            yield
+        finally:
+            inside[0] = False
+
+    delta = _delta(250).model_copy(update={"features": ["full"]})
+    with patch("server.code.domain.index.repos.repo_for_namespace", return_value=_Cfg()):
+        asyncio.run(sd.apply_delta(repo, "o", "n", delta, tier="clang", leased=leased))  # type: ignore[arg-type]
+    assert outside == []
+    # the withdrawal, three rounds of two inserts each, then the stale marks
+    assert entered == [0, 0, 2, 4, 6]

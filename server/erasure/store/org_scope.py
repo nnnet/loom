@@ -194,6 +194,10 @@ PG_ORG_BATCHES: tuple[Batch, ...] = (
     ),
     Batch("loom.idempotency", (("key_hash", "text"),)),
     Batch("loom.idempotency_fences", ()),
+    # A job's part hash rows first, in batches of their own: an upload job may hold
+    # hundreds, which the jobs batch would otherwise cascade in one transaction. No upload
+    # records a part meanwhile: the gate refuses the org's writes.
+    Batch("loom.job_part_hashes", (("job_id", "uuid"), ("seq", "integer"))),
     # A job's index rows go with it (ON DELETE CASCADE). A run in flight ends within the
     # stop wait: no claim takes a refused org's jobs.
     Batch("loom.jobs", (("id", "uuid"),)),

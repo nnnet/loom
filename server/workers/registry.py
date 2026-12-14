@@ -367,6 +367,16 @@ _WORKERS: tuple[_Worker, ...] = (
         idle_interval="pg_delivery_idle_interval_seconds",
         runs_under="postgres",
     ),
+    # The compiler-tier upload jobs 30 days after their enqueue, whether or not
+    # code_scip_apply runs.
+    _Worker(
+        "code_pg_retention_sweep",
+        "server.code.workers.pg_retention_sweep",
+        None,
+        "pg_delivery_interval_seconds",
+        idle_interval="pg_delivery_idle_interval_seconds",
+        runs_under="postgres",
+    ),
     # Clears the payloads of the Postgres authority's revisions every ClickHouse backup
     # holds.
     _Worker(
@@ -1122,6 +1132,7 @@ ORG_FREE_WORKERS: dict[str, str] = {
     "namespace_gc": "erases idle bench namespaces: a deletion",
     "pg_retention_sweep": "deletes rows past their retention, by age",
     "knowledge_pg_retention_sweep": "deletes rows past their retention, by age",
+    "code_pg_retention_sweep": "deletes rows past their retention, by age",
     "pg_payload_clear": "drops payloads ClickHouse's history holds: a deletion",
     "pg_journal_partitions": "adds and drops the journal's empty hourly partitions; no org's rows",
     "orphan_vector_reconcile": "tombstones vectors whose memory is gone: a deletion",
@@ -1328,6 +1339,7 @@ LANE_PICKS = _picks(
 # is no pick: a new Postgres claim cannot go unlisted.
 NOT_PICKS: dict[str, str] = {
     "server.core.idempotency.sweep_expired": "deletes expired keys",
+    "server.core.jobs._DELETE_QUIET": "deletes the quiet jobs a retention sweep read",
     "server.core.jobs._SWEEP_ENQUEUED": "deletes jobs enqueued before their retention",
     "server.core.jobs._SWEEP_EXPIRED": "deletes jobs a retention past their expiry",
     "server.core.jobs._SWEEP_FINISHED": "deletes jobs finished before their retention",

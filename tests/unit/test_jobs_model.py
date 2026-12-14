@@ -12,7 +12,10 @@ committed so far, saves and completes under its token; a write waits for another
 transaction's row lock. A running job's lease may end at any step, and a claim may then take
 it again. The enqueuer writes an input, enqueues a job of one dedup key in the same
 transaction, then commits; `jobs_dedup` holds ready jobs no run has started, and a fold
-locks the job it folds into to the commit (ON CONFLICT DO UPDATE).
+locks the job it folds into to the commit (ON CONFLICT DO UPDATE). An uploader records a
+part of a job in whatever state it is in (an upload kind's record step, under the row lock)
+and sets its own upload lease, which only an erasure reads: a running job keeps its run's
+lease as its due time.
 
 Guarantees: no claim takes a job while a run's lease holds it (two runners never both win);
 a save lands only from the run of the job's latest claim (a stale token is refused); once
@@ -20,7 +23,8 @@ every job is done, a run read the last committed input (no work folded into a ru
 before it). Variants that must fail: a take that does not check the row again
 (`take_unchecked`), a save that checks the state but not the token (`save_untokened`), a
 dedup index that holds running jobs (`fold_into_running`), and a fold that leaves the job
-unlocked (`fold_unlocked`, ON CONFLICT DO NOTHING).
+unlocked (`fold_unlocked`, ON CONFLICT DO NOTHING), and an upload that sets a running job's
+due time to now (`upload_sets_due`).
 
 Runs under `python3 -I tests/unit/test_jobs_model.py` as well as under pytest.
 """
@@ -33,6 +37,7 @@ RUNNERS = 2
 ENQUEUER = RUNNERS  # the enqueuer's transaction, after the runners'
 CLAIMS = 2  # each runner's claims
 EXPIRIES = 1  # leases that end early
+UPLOADS = 1  # parts the uploader records
 
 TWO_WINNERS = "a claim took a job a live lease held"
 STALE_SAVE = "a save landed from a run that is not the latest claim's"
@@ -44,6 +49,7 @@ BROKEN = {
     "save_untokened": STALE_SAVE,
     "fold_into_running": LOST_WORK,
     "fold_unlocked": LOST_WORK,
+    "upload_sets_due": TWO_WINNERS,
 }
 
 
@@ -55,6 +61,7 @@ class Row(NamedTuple):
     locked: int | None  # the transaction holding its row lock
     visible: bool  # committed
     holder: int | None  # the runner of its latest claim
+    due_now: bool = False  # running, with its due time set to now while its lease holds
 
 
 class Runner(NamedTuple):
@@ -72,10 +79,12 @@ class State(NamedTuple):
     committed: int  # the inputs committed so far
     expiries: int
     done_reads: tuple[int, ...]  # the input each completed run read
+    uploads: int = UPLOADS
 
 
 def _due(row: Row) -> bool:
-    return row.visible and (row.state == "ready" or (row.state == "running" and not row.live))
+    lapsed = not row.live or row.due_now
+    return row.visible and (row.state == "ready" or (row.state == "running" and lapsed))
 
 
 def _set[T](items: tuple[T, ...], i: int, item: T) -> tuple[T, ...]:
@@ -106,7 +115,12 @@ def _runner_steps(s: State, me: int, variant: str | None) -> list[tuple[State, s
             return [(s._replace(runners=_set(s.runners, me, idle)), None)]
         bad = TWO_WINNERS if row.state == "running" and row.live else None
         taken = row._replace(
-            state="running", token=row.token + 1, attempts=row.attempts + 1, live=True, holder=me
+            state="running",
+            token=row.token + 1,
+            attempts=row.attempts + 1,
+            live=True,
+            holder=me,
+            due_now=False,
         )
         held = r._replace(pc="held", token=taken.token)
         return [
@@ -163,9 +177,24 @@ def _enqueuer_steps(s: State, variant: str | None) -> list[State]:
     return []
 
 
+def _upload_steps(s: State, variant: str | None) -> list[State]:
+    """A part recorded under the job's row lock, in any state: the upload lease leaves the
+    due time alone, but in `upload_sets_due` a running job falls due now."""
+    if not s.uploads:
+        return []
+    out = []
+    for i, row in enumerate(s.rows):
+        if row.visible and row.locked is None:
+            due_now = variant == "upload_sets_due" and row.state == "running"
+            recorded = row._replace(due_now=row.due_now or due_now)
+            out.append(s._replace(rows=_set(s.rows, i, recorded), uploads=s.uploads - 1))
+    return out
+
+
 def _steps(s: State, variant: str | None) -> list[tuple[State, str | None]]:
     out = [step for me in range(RUNNERS) for step in _runner_steps(s, me, variant)]
     out += [(n, None) for n in _enqueuer_steps(s, variant)]
+    out += [(n, None) for n in _upload_steps(s, variant)]
     if s.expiries:
         for i, row in enumerate(s.rows):
             if row.state == "running" and row.live:

@@ -1552,6 +1552,11 @@ class CodeSettings(BaseModel):
     code_scip_max_part_bytes: int = 8 * 1024 * 1024
     # Max `total_parts` of one code.scip_ingest upload; more is refused.
     code_scip_max_parts: int = 512
+    # Under the Postgres authority, max bytes of the parts one code.scip_ingest batch has
+    # recorded; a part that would take the batch past it is refused. The apply worker holds
+    # a batch whole while it parses it, about 20 times this in memory. The ClickHouse
+    # authority keeps the bound of the two settings above.
+    code_scip_max_batch_bytes: Annotated[int, LIVE] = Field(default=256 * 1024 * 1024, ge=1)
     # C++ compiler-tier per-merge deltas: scip-clang over changed TUs when
     # git_head outruns scip_commit. Needs the configured checkout and a
     # scip-clang binary; CPU-heavy in bursts.

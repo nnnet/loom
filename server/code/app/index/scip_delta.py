@@ -16,9 +16,11 @@ re-applying the same delta converges to the same live set.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Callable, Generator
+from contextlib import AbstractAsyncContextManager
 from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
@@ -247,11 +249,19 @@ def _has_round_reads(repo: Any) -> bool:
 
 
 async def apply_delta(
-    repo: CodeRepo, org: str, ns: str, delta: _Delta, *, tier: str
+    repo: CodeRepo,
+    org: str,
+    ns: str,
+    delta: _Delta,
+    *,
+    tier: str,
+    leased: Callable[[], AbstractAsyncContextManager[Any]] = contextlib.nullcontext,
 ) -> ScipApplyStats:
     """Apply `delta` a round of files at a time, each round read off the event loop;
     its deleted paths go last. `tier` is the compiler tier the delta comes from: its
-    skipped files are marked stale under it (`_mark_stale`)."""
+    skipped files are marked stale under it (`_mark_stale`). Each write phase (a round,
+    the stale marks, each constructor-call record) runs in `leased()`: a caller that
+    holds a job renews it there and bounds the phase's inserts by the renewed lease."""
     stats = ScipApplyStats()
     skipped_paths = set(delta.skipped_files)
     prefixes = _indexable_prefixes(org, ns)
@@ -286,7 +296,8 @@ async def apply_delta(
         # skipped document leaves marks, but the claim waits, as the converter's does, for a
         # full run that skips none. Before the rounds, as a claim is recorded after them: a
         # run without the claim that stops partway leaves no claim over what it wrote.
-        await _record_ctor_calls(repo, org, ns, delta.commit, "0")
+        async with leased():
+            await _record_ctor_calls(repo, org, ns, delta.commit, "0")
         stats.ctor_calls_withdrawn = True
     rounds = delta.rounds(APPLY_ROUND_FILES, keep)
     reading = False
@@ -308,7 +319,8 @@ async def apply_delta(
             if not batch:
                 continue
             refreshed.update(f.path for f in batch)
-            await _apply_files(repo, org, ns, delta.commit, batch, stats)
+            async with leased():
+                await _apply_files(repo, org, ns, delta.commit, batch, stats)
             del batch  # freed before the next round is read
     finally:
         # a failed apply releases the read's file now; a read cancelled while it runs in
@@ -320,9 +332,11 @@ async def apply_delta(
     # file would come to clear it
     skipped = {p for p in delta.skipped_files if not out_of_scope(p) and not refused(p)}
     refreshed |= {p for p in marked if out_of_scope(p) or refused(p)}
-    await _mark_stale(repo, org, ns, tier, delta.commit, skipped, refreshed, marked)
+    async with leased():
+        await _mark_stale(repo, org, ns, tier, delta.commit, skipped, refreshed, marked)
     if claims:
-        await _record_ctor_calls(repo, org, ns, delta.commit, "1")
+        async with leased():
+            await _record_ctor_calls(repo, org, ns, delta.commit, "1")
         stats.ctor_calls_recorded = True
     return stats
 

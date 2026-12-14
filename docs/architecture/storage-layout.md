@@ -344,7 +344,8 @@ them:
   - _Waits and the two transactions._ A scrub raises the token, and the fenced runs' leases
     are waited out before the saga's ClickHouse steps: a running or cancelled job's
     `lease_until`, or, for a ready job whose last run failed with a retry, `fenced_until`,
-    when that run stopped. The step `pg_cell_jobs.delete` waits between two transactions.
+    when that run stopped. An upload kind keeps a part's lease in `fenced_until` in any
+    state, so outside `ready` the later of the two is waited out. The step `pg_cell_jobs.delete` waits between two transactions.
     The first cancels the jobs it deletes and scrubs the rest. The second locks them all in
     id order, as a fence and a redaction do, deletes the cancelled jobs and, from the
     scrubbed ones, the index rows of what their payloads no longer hold, and marks the step.
@@ -368,7 +369,10 @@ them:
   `sweep_enqueued` its jobs in every state by when they were enqueued, and `sweep_expired`
   its jobs in every state by the `expires_at` their payload holds. Each leaves a job to a
   later pass while a run of it may still send, as an erasure would wait it out: its row is
-  the only record of that run's lease, and a running job's row holds its serial key.
+  the only record of that run's lease, and a running job's row holds its serial key. A
+  kind with part hash rows is swept by `code_pg_retention_sweep` in keyset batches
+  (`enqueued_candidates`, then `delete_quiet`), each bounded by rows with a job's hash
+  rows counted, so the cascade stays within a statement's budget.
 - **Instance transfers.** A platform admin's export, upload or import is a job of kind
   `instance_transfer` under org `''`, since it spans orgs
   (`server/identity/store/pg_transfers.py`): its payload is the ledger's columns but the id
@@ -384,6 +388,24 @@ them:
   each transfer a ClickHouse-only build left there into a job of its id, then deletes the
   transfer's ledger rows (`server/identity/app/transfers_boot.py`). An erasure run before
   that boot refuses while the ledger holds a transfer it drops.
+- **Compiler-tier uploads.** A `code.scip_ingest` batch is a job of kind `code_scip`
+  (`server/code/store/index/pg_scip_jobs.py`), its id `uuid5(batch_id, "code_scip/<ns>")`,
+  so one client UUID sent by another upload op or another namespace names another job, and
+  every statement of the kind names it. Its serial and fairness keys are the namespace,
+  so one batch of a namespace applies at a time, the oldest due first, and its payload
+  holds the batch's fields and counts at a fixed size. Each recorded part is a row of
+  `job_part_hashes (org, job_id, seq)`: its hash and size, never its bytes, which stay in
+  ClickHouse `code_scip_parts`; the rows cascade with the job. An upload takes a 60 s
+  upload lease on the job in whatever state it is in (`fenced_until`), asks the erasure
+  ledger again under it, stores the part before the lease ends, then records it under
+  the job's row lock: a part lands before an erasure's purge or is refused. A ready job
+  is not due until it records every part, then falls due at its `created_at`; a running
+  job keeps its run's lease. The run renews its lease before each write phase and sends
+  the phase's inserts under the renewed lease, hands the job back first in its org when
+  the pass's deadline is near, and fails a batch whose runs stopped three times. The
+  batch's bytes are capped by `code_scip_max_batch_bytes`. `code_pg_retention_sweep`
+  deletes the jobs 30 days after their enqueue, as the batches' TTL does under the
+  ClickHouse authority, which keeps its tables.
 
 `memory_code_link_queue` is not merged: in Postgres mode the journal already orders
 every write, so from wave 2 the code-link worker reads `memory_revisions` from its
@@ -1415,6 +1437,7 @@ Postgres step the flip splits off it, which joins `PG_ONLY_STEPS`
 | `mcp_worker_source_readers`                                                                                                                                                                                                                                         | `(org, namespace, source_id, subject)`                                                                                                                                 | SoR                                                                                                                                                                                                                                  | explicit team reader bindings of a canonical sign-in reader (`subject`; `user_id` is `-`), erased with the collection or by the reader's deletion (`pg_mcp_worker_enrollment.erase_subject`), never by a user erasure; census `pg:loom.mcp_worker_source_readers`, namespace step `pg_knowledge.delete`                                                                                                                                                                                                                                                                         |
 | `knowledge_heads`, `knowledge_deliveries`                                                                                                                                                                                                                           | [storage authority](storage-authority.md#the-tables)                                                                                                                   | SoR                                                                                                                                                                                                                                  | census `pg:loom.knowledge_heads`, `pg:loom.knowledge_deliveries`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `jobs`, `job_users`, `job_memories`                                                                                                                                                                                                                                 | `(org, id)`, `(org, user_id, job_id)`, `(org, namespace, memory_id, job_id)`                                                                                           | SoR                                                                                                                                                                                                                                  | census `pg:loom.jobs`, step `pg_cell_jobs.delete` by namespace and user, redaction in `pg_memory.redact`; `job_users` and `job_memories` hold ids, no content                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `job_part_hashes`                                                                                                                                                                                                                                                   | `(org, job_id, seq)`                                                                                                                                                   | SoR (the hash and size of each part an upload job recorded; the bytes stay in ClickHouse `code_scip_parts`)                                                                                                                          | cascades with its job (`pg_cell_jobs.delete`); no content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `leases`                                                                                                                                                                                                                                                            | `name`; one row per held name, with its token from the `lease_tokens` sequence ([leases](#leases))                                                                     | Coord                                                                                                                                                                                                                                | no content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `write_marks`                                                                                                                                                                                                                                                       | `(org, namespace, surface)`                                                                                                                                            | Coord                                                                                                                                                                                                                                | no content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `graph_inflight`                                                                                                                                                                                                                                                    | `(org, namespace, token)`; a begin deletes its namespace's rows past the stale bound                                                                                   | Coord                                                                                                                                                                                                                                | no content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -1719,10 +1742,12 @@ A table that leaves ClickHouse also leaves any step that finds its tables at run
 `code_index.purge` finds the code tables by name in `system.columns`
 (`code_tables_keyed_by_namespace` in `server/code/app/index/retire.py`; it leaves
 `code_repos` out today, a registration retired by `active = false`, and keeps doing so),
-so the waves that move `code_coverage_watches` and `code_scip_batches` give it a
-Postgres part, and the wave that moves `code_scip_parts` has it delete each purged job's
-bucket objects before the job row, as the `context_offloads` step does, and wave 4 gives
-it the `corpus = 'code'` rows of `term_df` and `doc_lengths`.
+so the wave that moves `code_coverage_watches` gives it a Postgres part; for
+`code_scip_batches` that part is `pg_cell_jobs.delete`, which deletes the namespace's
+`code_scip` jobs before `code_index.purge` runs, and waits out each part an upload may
+still store under its lease. The wave that moves `code_scip_parts` has it delete each
+purged job's bucket objects before the job row, as the `context_offloads` step does, and
+wave 4 gives it the `corpus = 'code'` rows of `term_df` and `doc_lengths`.
 
 Each wave's pull request names its tables, rewrites the statements that read them, runs
 the offline ranking-neutral check where search is touched

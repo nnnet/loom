@@ -24,17 +24,30 @@ def _now() -> datetime:
 
 async def being_erased(org: str, namespace: str) -> bool:
     """True too when the ledger cannot be read: no work starts that the purge may miss."""
+    try:
+        return await _reached(org, namespace)
+    except Exception as e:  # noqa: BLE001 — the pass goes on with the other namespaces
+        log.warning("%s/%s: erasure ledger not read, skipped: %s", org, namespace, type(e).__name__)
+        return True
+
+
+async def refuse_erased(org: str, namespace: str, what: str) -> None:
+    """ErasureRunningError while an unfinished erasure may reach the namespace; the
+    ledger read's own error when it cannot be read, so a request answers what failed."""
+    from server.core.errors import ErasureRunningError
+
+    if await _reached(org, namespace):
+        raise ErasureRunningError(f"{org}/{namespace} is being erased; send {what} after that")
+
+
+async def _reached(org: str, namespace: str) -> bool:
     from server.erasure.app import ledger_reads
     from server.erasure.domain.scopes import may_cover
 
     since, margin = int(time.time()), ledger_reads.LEDGER_CLOCK_MARGIN_S
-    try:
-        rows = await ledger_reads.unfinished_reaching(
-            org, namespace, "", since, margin, skip_abandoned=True
-        )
-    except Exception as e:  # noqa: BLE001 — the pass goes on with the other namespaces
-        log.warning("%s/%s: erasure ledger not read, skipped: %s", org, namespace, type(e).__name__)
-        return True
+    rows = await ledger_reads.unfinished_reaching(
+        org, namespace, "", since, margin, skip_abandoned=True
+    )
     return any(may_cover(str(r["scope_type"]), str(r["scope_value"]), namespace) for r in rows)
 
 

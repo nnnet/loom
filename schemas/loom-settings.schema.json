@@ -2115,6 +2115,12 @@
           "type": "string",
           "description": "Directory of the per-entry lock files the C/C++ code_scip_full and code_scip_delta passes on this host take (`scip.<org>.<namespace>.lock`): a full re-index and a delta never work on one entry at once; different entries run side by side. `loom code entry-lock` takes the same lock."
         },
+        "code_scip_max_batch_bytes": {
+          "default": 268435456,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Under the Postgres authority, max bytes of the parts one code.scip_ingest batch has recorded; a part that would take the batch past it is refused. The apply worker holds a batch whole while it parses it, about 20 times this in memory. The ClickHouse authority keeps the bound of the two settings above."
+        },
         "code_scip_max_part_bytes": {
           "default": 8388608,
           "type": "integer",

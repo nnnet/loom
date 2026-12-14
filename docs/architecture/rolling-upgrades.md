@@ -6087,6 +6087,20 @@ full stop covers it.
      window. Nothing new is stored, so a rollback leaves nothing behind and no erasure is
      affected. The mixed-version gate does not check this rule.
 
+316. **Compiler-tier uploads are jobs under the Postgres authority**
+     (`052_job_part_hashes.sql`, `loom.job_part_hashes`). Under the Postgres authority N
+     keeps a `code.scip_ingest` batch as a `loom.jobs` row of kind `code_scip` with a hash
+     row per part, and its `code_scip_apply` claims those jobs; N-1 keeps a batch in
+     `code_scip_batches` and applies it from there. Side by side, a batch whose parts
+     reached both builds would complete on neither, and two applies could run in one
+     namespace, so the full stop the first release after 1.4 needs covers this change: no
+     N-1 process serves beside N. N reads no `code_scip_batches` row under the Postgres
+     authority: a batch an earlier build staged and did not apply is not applied, and
+     `code.scip_status` answers 404 for it, as for a batch past its 30 days; upload it
+     again. Under the ClickHouse authority the tables, the statements and the worker are
+     N-1's. A rollback leaves the jobs, which N-1 does not read: batches uploaded to N are
+     uploaded again.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

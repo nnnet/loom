@@ -864,7 +864,11 @@ memory the workers process has. The full index of such a tree takes about an hou
   entry's own `exclude` globs are never cut, so a path that must stay out belongs
   there.
 - **A failed apply** leaves its batch `failed` with the error;
-  `loom code scip-retry <batch_id>` resets it to pending.
+  `loom code scip-retry <batch_id>` resets it to pending, under either authority. Under
+  the Postgres authority a batch whose apply stopped three times before it ended (a
+  lost lease, a pass too short for it, a stopped process) fails with that reason, and
+  the retry starts the count again; a batch past `LOOM_CODE_SCIP_MAX_BATCH_BYTES` is
+  refused at its upload, so split such a delta into smaller batches.
 - **Manual and CI producers** live in `scripts/scip_harness/` (`run_delta.sh`,
   `run_typescript_delta.sh`, `run_python_delta.sh`, `run_go_monorepo_delta.sh`,
   `scip_to_delta.py`; see its README).
