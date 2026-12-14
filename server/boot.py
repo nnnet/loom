@@ -444,6 +444,51 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await transfers_boot.carry_at_boot(ch)
 
 
+async def carry_clickhouse_only_rows(ch: Any) -> None:
+    """The rows ClickHouse still holds of what Postgres now holds alone, copied before
+    this process or a worker it leads serves them from Postgres: the regression suites a
+    ClickHouse-only deployment left, then each one-time step's copy. Under the ClickHouse
+    authority each returns before any statement."""
+    from server.knowledge.app import suites_boot
+
+    await suites_boot.copy_at_boot(ch)
+    await carry_moved_queues(ch)
+
+
+# The one-time steps of the first boot under the Postgres authority, in the order they
+# run: each step's name and the module whose `mode_step(ch, unfinished)` returns its
+# `mode_steps.Step`. The CLI refuses to run a saga until each has passed
+# (`server.cli._ch.check_mode_steps`).
+MODE_STEPS: dict[str, str] = {}
+
+
+async def carry_moved_queues(ch: Any) -> None:
+    """Under the Postgres authority, each step of `MODE_STEPS` that has not passed, before
+    this process or a workers child it starts serves: a step copies the rows still owed
+    of a table this build moved to Postgres, then empties that table. The erasure
+    ledger's sagas not completed are read once, and the steps leave their scopes' rows
+    out. Under the ClickHouse authority, nothing."""
+    import importlib
+
+    from server.core import mode_steps, pg
+    from server.core.ch import query_tag
+
+    if not pg.enabled() or not MODE_STEPS:
+        return
+    with query_tag("boot.mode_steps"):
+        pending = await mode_steps.open_steps(list(MODE_STEPS))
+        if not pending:
+            return
+        from server.erasure.domain.scopes import unfinished
+        from server.erasure.store import pg_ledger
+
+        left_out = unfinished(await pg_ledger.uncompleted_scopes())
+    for name in pending:
+        step = importlib.import_module(MODE_STEPS[name]).mode_step(ch, left_out)
+        with query_tag(f"boot.{name}"):
+            await mode_steps.run_once(name, step.page, step.clear)
+
+
 async def open_storage_authority() -> None:
     """A worker process's Postgres pool; the server process checked the rest."""
     from server.core import pg
