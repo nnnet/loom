@@ -751,8 +751,8 @@ async def test_an_org_the_pre_copy_may_still_hold_is_not_closed_and_ends_stuck(
     record = store.records["acme"]
     assert record.step == "stuck" and record.rounds == 3
     assert record.cursor == {"failed": "RuntimeError"}
-    # The warning names the failure, and the stuck line what to fix before running it
-    # again: an unread marker is a ClickHouse read, whether or not a pre-copy ever ran.
+    # The warning names the failure, and the stuck line what to fix before running it again:
+    # an unread marker is a ClickHouse read, whether or not a pre-copy ever ran.
     if failing == "marker":
         why = "reading the `loom authority migrate` marker failed: the marker could not be read"
         fix = "fix the failing read of loom.authority_copy first"
@@ -876,7 +876,7 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
         before = left_s()
         clock[0] += 100  # the count's lock wait
         left.append((before, left_s()))
-        clock[0] -= 100  # so the next pass and org start where this one did
+        clock[0] -= 100  # so the next org's count in this pass starts where this one did
         return residue[org].pop(0)
 
     monkeypatch.setattr(authority_copy, "marker", marker)

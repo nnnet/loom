@@ -538,8 +538,8 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
         patch.setattr(mover, "PAGE_ROWS", 1)
         report = await _pass(stores)
     assert report.orgs >= 1
-    # The writer's tombstone is copied, deleted: not left out as an erased head (the
-    # pass's count of those covers every org in the module's databases).
+    # The writer's tombstone is copied, deleted: not left out as an erased head (the pass's
+    # count of those covers every org in the module's databases).
     assert await _copied_heads(org) == documents
     await _served_match(stores, org, documents)
     with monkeypatch.context() as patch:
@@ -586,8 +586,8 @@ async def test_a_deleted_document_head_an_erasure_reached_is_left_out(stores: An
     # Every other change copied first: the pass's count covers every org in the module's
     # databases, such as one an earlier test's erasure finished in after its last pass.
     await _pass(stores)
-    # The erasure's stamp lands in a later second than the versions. Such an erasure
-    # stamped the scope's chunks and documents; this build's erasure deletes them.
+    # The erasure's stamp lands in a later second than the versions. Such an erasure stamped
+    # the scope's chunks and documents; this build's erasure deletes them.
     await asyncio.sleep(1.1)
     for table, stamp in (("chunks", "doc_superseded_at"), ("documents", "superseded_at")):
         await stores.execute(
@@ -1394,8 +1394,8 @@ async def test_the_command_copies_and_reports_against_real_stores(
         assert "memory_versions: 0 scopes changed" in status.stdout
         assert "documents: 0 scopes changed" in status.stdout
         assert "memory_refusals: 0 orgs changed" in status.stdout
-        # Other tests' erasures share the database, so only the report's form is fixed
-        # here; `_over_the_copy` checks this org's heads.
+        # Other tests' erasures share the database, so only the report's form is fixed here;
+        # `_over_the_copy` checks this org's heads.
         assert re.search(r"^not copied: \d+ deleted document heads", precopy.stdout, re.M)
     finally:
         for user in (fenced, following):
@@ -1405,11 +1405,13 @@ async def test_the_command_copies_and_reports_against_real_stores(
 async def _sizes(ch: Any) -> tuple[int, dict[str, int]]:
     """The bytes Postgres holds in the five tables the copy fills, and the ClickHouse
     bytes `check_capacity` reads for each of their sources, once merged: a merge of small
-    parts can shed a third of their uncompressed bytes and keep every row, so bytes read
-    between merges depend on when those ran, and a deployment's tables are mostly
-    merged."""
+    parts can shed almost half of their uncompressed bytes and keep every row, so bytes
+    read between merges depend on when those ran, and a deployment's tables are mostly
+    merged. The OPTIMIZE may merge nothing in a partition: a part every row of which an
+    earlier test's lightweight delete removed carries no projection rows, and ClickHouse
+    merges no parts whose projections differ."""
     for table in mover.FINGERPRINTED:
-        await ch.execute(f"OPTIMIZE TABLE {table} FINAL SETTINGS optimize_throw_if_noop = 1")
+        await ch.execute(f"OPTIMIZE TABLE {table} FINAL")
     held = await pg.fetchval(
         "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) FROM unnest($1::text[]) t",
         ["memory_current", "memory_revisions", "knowledge_heads", "knowledge_datasets"]
@@ -1493,8 +1495,8 @@ async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> No
                     "scope_value": ns,
                     "actor": "process:memory_refusal",
                     "source_class": "derived",
-                    # Long literals without their marks, as builds before the mark
-                    # wrote them: the most a refusal grows, its copy beside its hint.
+                    # Long literals without their marks, as builds before the mark wrote
+                    # them: the most a refusal grows, its copy beside its hint.
                     "kind": "literal",
                     "units": rnd.randint(9, 50),
                     "digest": "".join(rnd.choices("0123456789abcdef", k=64)),
