@@ -649,10 +649,12 @@ async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
     left: an org of tens of millions of rows would hold every org after it, and every
     org at the count step, for each of the passes its removal takes. Fails too when an
     org's share is not taken from the time left when it starts, so the time an org that
-    finished at once (`quick`) left goes to no other."""
+    finished at once (`quick`) left goes to no other, or when a share does not end once
+    its time is spent."""
     clock = [0.0]
     monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     shares: list[tuple[str, float]] = []
+    ended: list[float] = []
 
     async def marker() -> authority_copy.Marker:
         return _COPY
@@ -662,6 +664,7 @@ async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
         if quick and org == "acme":
             return  # removed at once
         clock[0] += left_s()  # the removal takes all of its share
+        ended.append(left_s())  # an assert here would count as the removal failing
         raise authority_copy.OutOfTime(org)
 
     monkeypatch.setattr(authority_copy, "marker", marker)
@@ -671,6 +674,7 @@ async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
         records.append(Deletion(org="gamma", stop_from=NOW, d_s=0.0, step="count"))
     await org_delete._delete(org_delete._Pass(records, 600, NOW))
     assert shares == [("acme", shares_s[0]), ("beta", shares_s[1])]
+    assert ended and all(left <= 0 for left in ended)  # a share ends, the pass's time or not
     assert [r.step for r in records[:2]] == ["count" if quick else "delete", "delete"]
 
 

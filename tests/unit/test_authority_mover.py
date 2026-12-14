@@ -1350,9 +1350,9 @@ async def test_status_refuses_a_postgres_that_is_not_this_movers_copy(
 async def test_status_counts_the_changed_scopes_rows_and_predicts_from_the_copy_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when --status counts other scopes' rows, predicts from anything but the
-    last copy rate, misses a scope a pass would refuse, or reads a Postgres that is not
-    the copy ClickHouse marks."""
+    """Fails when --status counts other scopes' rows or leaves out a changed org's
+    refusals, predicts from anything but the last copy rate, misses a scope a pass would
+    refuse, or reads a Postgres that is not the copy ClickHouse marks."""
 
     async def fingerprints(
         ch: Any, threads: int, pin: Any, timeout_s: float
@@ -1365,7 +1365,9 @@ async def test_status_counts_the_changed_scopes_rows_and_predicts_from_the_copy_
             ),
             "memory_versions": mover.Pass(changed=set(), rows={("o", "a"): 60}),
             # An org Postgres cannot store: never copied, so neither changed nor counted.
-            "memory_refusals": mover.Pass(changed={("o\x00", "")}, rows={("o\x00", ""): 500}),
+            "memory_refusals": mover.Pass(
+                changed={("o\x00", ""), ("p", "")}, rows={("o\x00", ""): 500, ("p", ""): 30}
+            ),
         }
 
     async def last_rate(ch: Any) -> float:
@@ -1381,9 +1383,9 @@ async def test_status_counts_the_changed_scopes_rows_and_predicts_from_the_copy_
     monkeypatch.setattr(mover, "fingerprints", fingerprints)
     monkeypatch.setattr(mover, "last_rate", last_rate)
     state = await mover.status(None, 1, "d1", 45.0)
-    assert state.rows == 100
-    assert state.changed == {"memory": 2, "memory_versions": 0, "memory_refusals": 0}
-    assert state.predicted_seconds == pytest.approx(state.fingerprint_seconds + 2.0)
+    assert state.rows == 130  # a changed org's refusals count too
+    assert state.changed == {"memory": 2, "memory_versions": 0, "memory_refusals": 1}
+    assert state.predicted_seconds == pytest.approx(state.fingerprint_seconds + 2.6)
     assert (state.unstorable, state.unstorable_orgs) == ([("o", "b\x00")], ["o\x00"])
     marked[0] = authority_copy.Marker("d1", "other")
     with pytest.raises(mover.Refused, match="marks the pre-copy other"):
@@ -1447,6 +1449,8 @@ def test_the_fingerprint_timeout_defaults_to_the_movers() -> None:
 async def test_status_passes_the_fingerprint_timeout(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Fails when `--status` drops the fingerprint timeout, or the line naming the orgs
+    whose refusals a pass skips."""
     import argparse
 
     seen: list[Any] = []
@@ -1456,7 +1460,9 @@ async def test_status_passes_the_fingerprint_timeout(
 
     async def status(*a: Any) -> mover.Status:
         seen.append(a)
-        return mover.Status(changed={}, rows=0, fingerprint_seconds=0.0, last_rate=None)
+        return mover.Status(
+            changed={}, rows=0, fingerprint_seconds=0.0, last_rate=None, unstorable_orgs=["o\x00"]
+        )
 
     monkeypatch.setattr(mover, "check_settings", lambda: None)
     monkeypatch.setattr(mover, "ch_record", ch_record)
@@ -1464,6 +1470,8 @@ async def test_status_passes_the_fingerprint_timeout(
     args = argparse.Namespace(threads=2, fingerprint_timeout=60.0)
     assert await authority_migrate._status(None, args) == 0
     assert seen == [(None, 2, "d", 60.0)]
+    out = capsys.readouterr().out
+    assert "orgs Postgres cannot store, whose refusals a pass skips: ['o\\x00']" in out
 
 
 @pytest.mark.asyncio
@@ -1721,10 +1729,11 @@ async def test_a_copy_waits_for_its_servers_mutations(monkeypatch: pytest.Monkey
 @pytest.mark.authority_copy
 @pytest.mark.asyncio
 async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Fails when a step of `--precopy` is dropped or reordered: the marker before the
-    first copy, and every precondition before Postgres is bound or the marker set."""
+    first copy, and every precondition before Postgres is bound or the marker set; or
+    when its report leaves out the refusals new to Postgres."""
     import argparse
 
     calls: list[str] = []
@@ -1751,7 +1760,7 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
         "check_live_builds": None,
         "check_capacity": 1,
         "bind_postgres": authority_copy.Marker("d", "c"),
-        "precopy": mover.Report(),
+        "precopy": mover.Report(added=3),
         "record_pass": None,
     }.items():
         monkeypatch.setattr(mover, name, step(name, result))
@@ -1777,6 +1786,7 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
     )
     assert await authority_migrate._precopy(None, args) == 0
     assert passed["precopy"] == (None, 1, 60.0)
+    assert ", 3 refusals new to Postgres;" in capsys.readouterr().out
     order = [
         "settings",
         "ch_record",
