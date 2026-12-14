@@ -61,13 +61,15 @@ The mover runs under a ClickHouse user of its own and the deployment's `LOOM_PG_
   bytes from ClickHouse's uncompressed bytes of each copied table (`loom.memory`,
   `loom.memory_versions`, `loom.documents`, `loom.datasets`, `loom.memory_refusals`),
   each grown by the factor measured for it, with a margin: a jsonb row repeats each
-  column's name, a refusal's primary key indexes seven columns, and text Postgres cannot
-  store is kept in base64 (`authority_mover.GROWTH`). It refuses when the estimate plus
-  30% headroom exceeds the free space the operator gives (`--pg-capacity-gb`). The count
-  covers those five source tables and not `loom.chunks`: no Postgres table holds a row
-  per chunk, and the chunks and their vectors stay in ClickHouse under either authority.
-  An integration test pins each table's factor against the measured Postgres size. A
-  deployment too large for one primary has no path.
+  column's name, a refusal's primary key indexes seven columns and two more indexes
+  cover them again, `memory_current` keeps a fifth of each page free, and text Postgres
+  cannot store is kept in base64 (`authority_mover.GROWTH`). It refuses when the
+  estimate plus 30% headroom exceeds the free space the operator gives
+  (`--pg-capacity-gb`). The count covers those five source tables and not `loom.chunks`:
+  no Postgres table holds a row per chunk, and the chunks and their vectors stay in
+  ClickHouse under either authority. An integration test pins each table's factor
+  against the measured Postgres size. A deployment too large for one primary has no
+  path.
 - **No TTL that deletes rows and no retention setting on the memory content tables**
   (`loom.memory`, `loom.memory_versions`, the document heads). The mover reads
   `system.tables.create_table_query`: a table TTL element that only moves parts
@@ -322,21 +324,24 @@ and after the switch those are never served again. The runbook names this, and t
 answer check before the switch counts it as expected.
 
 A deleted head an erasure reached is left out, as a Postgres-authority erasure deletes
-the head. A ClickHouse-authority erasure stamps `superseded_at` in place and keeps the
-text, so the copy leaves out a deleted head when any chunk of its source has
-`doc_superseded_at` set, `blob_erased_at` is set, `superseded_at` is later than the
-second of its version (a writer's tombstone takes its time before its version), or an
-erasure ClickHouse still lists covers it: one of its namespace or user, unfinished, or
-finished later than 60 seconds (the ledger's clock margin) before the document's last
-ingest (`ingested_at`). The pass reports the count. A head left out because a ledger
-request may cover it is served as ClickHouse serves it, a source with no head, and its
-delete is not reasserted by `loom reconcile` after a restore of a ClickHouse backup
-older than the delete. A source tombstone `knowledge.move` wrote before this build took
-its time after its version; when a second began between the two (a few microseconds of
-each second), it reads as an erasure's stamp, and its head is left out and served the
-same way. A deleted head with no chunk, no original and no stamp after its version,
-erased by a request the ledger has expired, is copied as a writer's tombstone: a deleted
-head the Postgres authority does not serve.
+the head. A ClickHouse-authority erasure deletes the scope's document rows too, but
+first stamps some in place (`blob_erased_at` on those whose originals it erased, and a
+user's erasure `superseded_at` on another writer's versions the user's replaced), and an
+older build's erasure stamped `superseded_at` in place and kept the text until
+`loom erasure-re-verify --purge --resume` deletes it. So the copy leaves out a deleted
+head when any chunk of its source has `doc_superseded_at` set, `blob_erased_at` is set,
+`superseded_at` is later than the second of its version (a writer's tombstone takes its
+time before its version), or an erasure ClickHouse still lists covers it: one of its
+namespace or user, unfinished, or finished later than 60 seconds (the ledger's clock
+margin) before the document's last ingest (`ingested_at`). The pass reports the count. A
+head left out because a ledger request may cover it is served as ClickHouse serves it, a
+source with no head, and its delete is not reasserted by `loom reconcile` after a
+restore of a ClickHouse backup older than the delete. A source tombstone
+`knowledge.move` wrote before this build took its time after its version; when a second
+began between the two (a few microseconds of each second), it reads as an erasure's
+stamp, and its head is left out and served the same way. A deleted head with no chunk,
+no original and no stamp after its version, erased by a request the ledger has expired,
+is copied as a writer's tombstone: a deleted head the Postgres authority does not serve.
 
 A changed scope whose org or namespace holds text Postgres cannot store refuses the pass
 before any copy, naming it, and `--status` lists such scopes: leaving the scope out

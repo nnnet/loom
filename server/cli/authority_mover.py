@@ -327,19 +327,20 @@ async def check_live_builds(ch: Any) -> None:
 
 
 # What a source table's uncompressed ClickHouse byte grows to in Postgres, with its
-# indexes and TOAST. Measured on random words at 1.14 for memory, 1.30 for documents
-# from a sentence to several kilobytes, 4.0 for catalog rows (a jsonb row repeats each
-# of its 30 column names, which ClickHouse stores once per part) and 4.0 for refusals
-# (a seven-column primary key, and the 'unmarked' hint beside each long literal a build
+# indexes and TOAST. Measured on random words at 1.47 for memory (`memory_current` keeps
+# a fifth of each page free), 1.27 for documents from a sentence to several kilobytes,
+# 4.1 for catalog rows (a jsonb row repeats each of its 30 column names, which ClickHouse
+# stores once per part) and 7.6 for refusals (a seven-column primary key, two more
+# indexes over its columns, and the 'unmarked' hint beside each long literal a build
 # before the mark wrote alone), by `test_postgres_grows_by_at_most_the_estimates_factor`;
 # each factor leaves room for the text Postgres cannot store, which a memory or document
 # row keeps in base64, a third larger than the text alone.
 GROWTH = {
-    "memory": 1.5,
-    "memory_versions": 1.5,
+    "memory": 2.0,
+    "memory_versions": 2.0,
     "documents": 1.75,
     "datasets": 5.5,
-    "memory_refusals": 5.0,
+    "memory_refusals": 9.5,
 }
 
 

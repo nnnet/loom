@@ -577,10 +577,8 @@ async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_se
 
 @pytest.mark.asyncio
 async def test_a_deleted_document_head_an_erasure_reached_is_left_out(stores: Any) -> None:
-    """Fails when the copy keeps a document head a ClickHouse-authority erasure stamped
+    """Fails when the copy keeps a document head an erasure of an older build stamped
     deleted in place, whose row still holds the erased text, or counts none left out."""
-    from server.erasure.store import steps_memory
-
     org = unique_org("mover-doc-erased")
     ns = NAMESPACES[0]
     await _write_knowledge(org, (ns,))
@@ -588,10 +586,15 @@ async def test_a_deleted_document_head_an_erasure_reached_is_left_out(stores: An
     # Every other change copied first: the pass's count covers every org in the module's
     # databases, such as one an earlier test's erasure finished in after its last pass.
     await _pass(stores)
-    # The erasure's stamp lands in a later second than the versions.
+    # The erasure's stamp lands in a later second than the versions. Such an erasure
+    # stamped the scope's chunks and documents; this build's erasure deletes them.
     await asyncio.sleep(1.1)
-    await steps_memory.supersede_chunks_by_namespace(org, ns, ch=stores)
-    await steps_memory.tombstone_documents_by_namespace(org, ns, ch=stores)
+    for table, stamp in (("chunks", "doc_superseded_at"), ("documents", "superseded_at")):
+        await stores.execute(
+            f"ALTER TABLE loom.{table} UPDATE {stamp} = now() WHERE org = {{org:String}} "
+            f"AND namespace = {{ns:String}} AND {stamp} IS NULL SETTINGS mutations_sync = 2",
+            params={"org": org, "ns": ns},
+        )
     report = await _pass(stores)
     assert report.left_out == len(DOCS)
     heads = await pg.fetch(
@@ -1064,7 +1067,7 @@ async def test_an_erasure_saga_reaches_the_copy_and_completes(stores: Any, scope
             user_id=uploader,
             prior=None,
         )
-        await documents_repo.insert_one(doc, admission=admitting(doc), over=0, sources_added=1)
+        await documents_repo.insert_one(doc, admission=admitting(doc), over=0)
         await datasets_repo.insert_catalog([_catalog(org, ns, doc["version"], user_id=uploader)])
     await _pass(stores)
     knowledge = (
