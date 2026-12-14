@@ -1653,8 +1653,8 @@ def test_the_build_check_names_the_markers_migration() -> None:
 async def test_a_live_process_of_an_older_build_refuses_the_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a pass starts while a process whose erasures cannot reach the copy
-    serves the deployment."""
+    """Fails when a pass starts while a process whose erasures and org deletions cannot
+    reach the copy serves the deployment, or when the refusal does not say so."""
     from server.core import instances
 
     live: list[dict[str, Any]] = []
@@ -1667,7 +1667,11 @@ async def test_a_live_process_of_an_older_build_refuses_the_pass(
     live[:] = [{"label": "new", "instance_id": "i1", "schema_version": mover.COPY_MIGRATION}]
     await mover.check_live_builds(None)
     live.append({"label": "", "instance_id": "i2", "schema_version": mover.COPY_MIGRATION - 1})
-    with pytest.raises(mover.Refused, match="i2; roll this build out first"):
+    with pytest.raises(
+        mover.Refused,
+        match=f"^these live processes run a build before migration {mover.COPY_MIGRATION}, "
+        "whose erasures and org deletions do not reach the copy: i2; roll this build out first$",
+    ):
         await mover.check_live_builds(None)
 
 
@@ -1753,6 +1757,20 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
 
     refuse_at = ""
     monkeypatch.setattr(mover, "check_settings", lambda: calls.append("settings"))
+    report = mover.Report(
+        changed={"memory": 2, "memory_refusals": 1},
+        scopes=4,
+        orgs=5,
+        deferred=6,
+        unstorable_orgs=7,
+        rows=800,
+        added=3,
+        skipped=Counter({"memory": 9, "memory_versions": 0}),
+        left_out=10,
+        replaced=11,
+        seconds=12.0,
+        copy_seconds=4.0,
+    )
     for name, result in {
         "ch_record": {"deployment_id": "d", "epoch": 1},
         "check_no_ttl": None,
@@ -1762,20 +1780,7 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
         "check_capacity": 2.5e9,
         "bind_postgres": authority_copy.Marker("d", "c"),
         # A distinct count for each line of the report.
-        "precopy": mover.Report(
-            changed={"memory": 2, "memory_refusals": 1},
-            scopes=4,
-            orgs=5,
-            deferred=6,
-            unstorable_orgs=7,
-            rows=800,
-            added=3,
-            skipped=Counter({"memory": 9, "memory_versions": 0}),
-            left_out=10,
-            replaced=11,
-            seconds=12.0,
-            copy_seconds=4.0,
-        ),
+        "precopy": report,
         "record_pass": None,
     }.items():
         monkeypatch.setattr(mover, name, step(name, result))
@@ -1829,8 +1834,10 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
     assert calls == order
     # A pass after the first keeps the marker it finds: its copy id names this Postgres.
     calls.clear()
+    report.skipped["memory"] = 0  # every row stored: the line says so
     assert await authority_migrate._precopy(None, args) == 0
     assert calls == [c for c in order if c != "mark"][:-3] + ["precopy", "record_pass"]
+    assert "; rows Postgres cannot store: none; refusals" in capsys.readouterr().out
     # Another first pass marked its own copy at the same time: this one copies nothing.
     marked[0], landed = None, authority_copy.Marker("d", "other")
     calls.clear()

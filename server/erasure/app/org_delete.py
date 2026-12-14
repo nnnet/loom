@@ -346,12 +346,12 @@ async def _forget_copy(
 
 
 async def _copy_residue(
-    work: _Pass, copy: authority_copy.Marker, record: Deletion
+    left_s: Callable[[], float], copy: authority_copy.Marker, record: Deletion
 ) -> dict[str, int] | None:
     """The rows the pre-copy still holds of `record`'s org. None when they are not counted,
     as for `_forget_copy`."""
     try:
-        return await authority_copy.org_residue(copy, record.org, work.left_s)
+        return await authority_copy.org_residue(copy, record.org, left_s)
     except (authority_copy.OutOfTime, pg.PgSessionBusyError) as e:
         _later(record, "count", e)
         return None
@@ -410,7 +410,7 @@ async def _count(work: _Pass) -> None:
         if not org_admins.local():
             found.update(await org_scope.pg_counts(record.org))
         if copy is not None:
-            residue = await _copy_residue(work, copy, record)
+            residue = await _copy_residue(work.left_s, copy, record)
             if residue is None:
                 continue
             found.update(residue)

@@ -304,14 +304,16 @@ async def check_next_user(ch: Any, loom_user: str, next_user: str, password: str
         raise Refused(f"{next_user} lacks INSERT on loom.memory")
 
 
-# The ClickHouse migration whose marker an erasure and a redaction read to reach the copy.
+# The ClickHouse migration whose marker an erasure, a redaction and an org's deletion
+# read to reach the copy.
 COPY_MIGRATION = 162
 
 
 async def check_live_builds(ch: Any) -> None:
     """Every live process sharing this ClickHouse runs a build that reaches the copy from
-    its erasures and redactions: one before the marker's migration leaves erased content
-    in the copy (docs/architecture/rolling-upgrades.md, rule 140)."""
+    its erasures, redactions and org deletions: one before the marker's migration leaves
+    erased content, or a deleted org, in the copy (docs/architecture/rolling-upgrades.md,
+    rule 140)."""
     from server.core import instances
 
     live = await instances.read_live(ch, all_deployments=True)
@@ -323,7 +325,8 @@ async def check_live_builds(ch: Any) -> None:
     if old:
         raise Refused(
             f"these live processes run a build before migration {COPY_MIGRATION}, whose "
-            f"erasures do not reach the copy: {', '.join(old)}; roll this build out first"
+            f"erasures and org deletions do not reach the copy: {', '.join(old)}; roll this "
+            "build out first"
         )
 
 

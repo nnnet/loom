@@ -346,9 +346,9 @@ _MOVER_SCOPES = "authority_mover_scopes"
 
 def _batch_sql(table: str, after: bool) -> str:
     """The statement that removes the next rows of an org ($1, at most $2) from `table`,
-    past the key `after` names ($3... as text), and answers how many and the last key,
-    as text. A mover row is marked forgotten ($3, the key from $4) rather than deleted,
-    and one marked already is passed over."""
+    with `after`, past a key bound as text from $3, and answers how many and the last
+    key, as text. A mover row is marked forgotten ($3, its key then from $4) rather than
+    deleted, and one marked already is passed over."""
     keys = _KEYS[table]
     cols = ", ".join(k for k, _ in keys)
     marks = table == _MOVER_SCOPES
