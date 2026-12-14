@@ -1533,11 +1533,11 @@ async def copy_scope(
     # its idle timeout has passed.
     async with pg.dedicated() as conn, conn.transaction():
         await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
-        # Held to the commit: an erasure's removal from the copy waits for this copy, which
-        # may have read ClickHouse before the erasure did (`authority_copy`).
+        # Held to the commit: a removal from the copy waits for this copy, which may have
+        # read ClickHouse before the erasure or the org's deletion did (`authority_copy`).
         await authority_copy.lock_org(conn, org)
-        # Under the lock: an erasure's removal that ran before it found the copy's rows
-        # gone or not yet copied, and one after it waits for this copy's commit.
+        # Under the lock: a removal that ran before it found the copy's rows gone or not
+        # yet copied, and one after it waits for this copy's commit.
         if why := _held_back(await pending_mutations(ch, pin)):
             raise Deferred(why)
         ch = _Touching(ch, conn)
@@ -1680,7 +1680,8 @@ async def verify_scope(scope: Scope, copied: Copied) -> list[str]:
 async def verify_refusals(org: str, copied: Copied) -> list[str]:
     """What the copy of the org's refusals gets wrong: the keys Postgres holds are the
     ones the copy read. The copy only adds, so a key Postgres holds that the read lacks
-    is one the server this pass read has not fetched yet, or one ClickHouse lost."""
+    is one the server this pass read has not fetched yet, or one of a deleted org whose
+    removal from the copy has not run yet."""
     async with pg.dedicated() as conn, conn.transaction():
         held = await _read_back_digest(
             conn,

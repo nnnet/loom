@@ -285,16 +285,14 @@ async def _delete(work: _Pass) -> int:
         try:
             copy = await authority_copy.marker()
         except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
-            _marker_failed(batch, e)
-            for record in batch:
-                await store.save(record)
+            await _marker_failed(batch, e)
             return waiting
         now = await store.clock()  # the insert bound runs from the ClickHouse deletes
         for record in batch:
             if copy is None or await _forget_copy(work, copy, record):
                 record.step = COUNT
                 record.quiet_at = now + timedelta(seconds=float(settings.ch_timeout_write_s))
-            await store.save(record)
+                await store.save(record)
     elif failed:
         for record in batch:
             _another_round(record, {"failed": failed}, failed, then=_CLEAR_FIRST)
@@ -306,14 +304,15 @@ async def _forget_copy(work: _Pass, copy: authority_copy.Marker, record: Deletio
     """Delete `record`'s org from the `loom authority migrate` pre-copy, now that ClickHouse
     holds none of its rows for a pass to copy back: a pass copies a deleted scope again
     only once it reads it, and never deletes a refusal. False when the org is not removed
-    yet: a failure counts a round, the pass's time running out none."""
+    yet: a failure counts a round and saves it; the pass's time running out, or every
+    long Postgres session of this process in use, counts none and leaves it as it was."""
     try:
         await authority_copy.forget_org(copy, record.org, work.left_s)
-    except authority_copy.OutOfTime:
+    except (authority_copy.OutOfTime, pg.PgSessionBusyError):
         return False
     except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
         log.warning("org_delete: removing org %r from the pre-copy failed: %s", record.org, e)
-        _copy_round(record, e)
+        await _copy_failed(record, e)
         return False
     return True
 
@@ -321,29 +320,30 @@ async def _forget_copy(work: _Pass, copy: authority_copy.Marker, record: Deletio
 async def _copy_residue(
     work: _Pass, copy: authority_copy.Marker, record: Deletion
 ) -> dict[str, int] | None:
-    """The rows the pre-copy still holds of `record`'s org. None when they are not counted:
-    a failure counts a round, the pass's time running out none."""
+    """The rows the pre-copy still holds of `record`'s org. None when they are not counted,
+    as for `_forget_copy`."""
     try:
         return await authority_copy.org_residue(copy, record.org, work.left_s)
-    except authority_copy.OutOfTime:
+    except (authority_copy.OutOfTime, pg.PgSessionBusyError):
         return None
     except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
         log.warning("org_delete: counting org %r in the pre-copy failed: %s", record.org, e)
-        _copy_round(record, e)
+        await _copy_failed(record, e)
         return None
 
 
-def _marker_failed(batch: list[Deletion], e: Exception) -> None:
-    """Count a round for each org of `batch`: its step could not read the `loom authority
-    migrate` marker."""
+async def _marker_failed(batch: list[Deletion], e: Exception) -> None:
+    """Count a round for each org of `batch`, and save it: its step could not read the
+    `loom authority migrate` marker."""
     log.warning("org_delete: reading the `loom authority migrate` marker failed: %s", e)
     for record in batch:
-        _copy_round(record, e)
+        await _copy_failed(record, e, then=_MARKER_FIRST)
 
 
-def _copy_round(record: Deletion, e: Exception) -> None:
+async def _copy_failed(record: Deletion, e: Exception, then: str = "") -> None:
     why = caller_text(e)  # the warning logged before has the whole text
-    _another_round(record, {"failed": why}, why, then=_COPY_FIRST)
+    _another_round(record, {"failed": why}, why, then=then or _COPY_FIRST)
+    await store.save(record)
 
 
 async def _count(work: _Pass) -> None:
@@ -361,9 +361,7 @@ async def _count(work: _Pass) -> None:
     try:
         copy = await authority_copy.marker()
     except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
-        _marker_failed(batch, e)
-        for record in batch:
-            await store.save(record)
+        await _marker_failed(batch, e)
         return
     for record in batch:
         found = left[record.org]
@@ -372,7 +370,6 @@ async def _count(work: _Pass) -> None:
         if copy is not None:
             residue = await _copy_residue(work, copy, record)
             if residue is None:
-                await store.save(record)
                 continue
             found.update(residue)
         if objects := await org_scope.object_residue(record.org):
@@ -391,6 +388,12 @@ async def _count(work: _Pass) -> None:
 _COPY_FIRST = (
     "fix what keeps this worker from the `loom authority migrate` pre-copy first (most "
     "often LOOM_PG_DSN unset or naming another Postgres), then `loom org erase` runs it again"
+)
+
+# A ClickHouse-only deployment reads the marker whether or not a pre-copy ever ran.
+_MARKER_FIRST = (
+    "fix the read of loom.authority_copy the warning before names first, then `loom org "
+    "erase` runs it again"
 )
 
 # Erase alone meets the same failing delete again, so the log line says to clear it first.

@@ -219,12 +219,12 @@ async def _locked(
     `left_s()` says is left, and raises `OutOfTime` past that."""
     import asyncpg
 
+    ms = None if left_s is None else int(left_s() * 1000)
+    if ms is not None and ms <= 0:
+        raise OutOfTime(org)
     async with conn.transaction():
         try:
-            if left_s is not None:
-                ms = int(left_s() * 1000)
-                if ms <= 0:
-                    raise OutOfTime(org)
+            if ms is not None:
                 await conn.execute(f"SET LOCAL lock_timeout = {ms}")
             await _bound(conn, copy)
             await lock_org(conn, org)
