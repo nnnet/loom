@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -288,8 +289,12 @@ async def _delete(work: _Pass) -> int:
             await _marker_failed(batch, e)
             return waiting
         now = await store.clock()  # the insert bound runs from the ClickHouse deletes
-        for record in batch:
-            if copy is None or await _forget_copy(work, copy, record):
+        later = 1 if work.due(COUNT) else 0
+        for i, record in enumerate(batch):
+            # An even share of the time left for each org from it on, and one for the
+            # orgs at the count step: one large org holds no other for its passes.
+            share = _share(work, len(batch) - i + later)
+            if copy is None or await _forget_copy(share, copy, record):
                 record.step = COUNT
                 record.quiet_at = now + timedelta(seconds=float(settings.ch_timeout_write_s))
                 await store.save(record)
@@ -313,15 +318,25 @@ _MARKER_FIRST = (
 )
 
 
-async def _forget_copy(work: _Pass, copy: authority_copy.Marker, record: Deletion) -> bool:
+def _share(work: _Pass, parts: int) -> Callable[[], float]:
+    """The time left of one of `parts` even shares of the pass's time left."""
+    ends = time.monotonic() + work.left_s() / parts
+    return lambda: ends - time.monotonic()
+
+
+async def _forget_copy(
+    left_s: Callable[[], float], copy: authority_copy.Marker, record: Deletion
+) -> bool:
     """Delete `record`'s org from the `loom authority migrate` pre-copy, now that ClickHouse
     holds none of its rows for a pass to copy back: a pass copies a deleted scope again
     only once it reads it, and never deletes a refusal. False when the org is not removed
-    yet: a failure counts a round and saves it; the pass's time running out, or every
-    long Postgres session of this process in use, counts none and leaves it as it was."""
+    yet: a failure counts a round and saves it; the time `left_s` gives it running out,
+    or every long Postgres session of this process in use, counts none and leaves it as
+    it was."""
     try:
-        await authority_copy.forget_org(copy, record.org, work.left_s)
-    except (authority_copy.OutOfTime, pg.PgSessionBusyError):
+        await authority_copy.forget_org(copy, record.org, left_s)
+    except (authority_copy.OutOfTime, pg.PgSessionBusyError) as e:
+        _later(record, "removal", e)
         return False
     except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
         log.warning("org_delete: removing org %r from the pre-copy failed: %s", record.org, e)
@@ -337,12 +352,26 @@ async def _copy_residue(
     as for `_forget_copy`."""
     try:
         return await authority_copy.org_residue(copy, record.org, work.left_s)
-    except (authority_copy.OutOfTime, pg.PgSessionBusyError):
+    except (authority_copy.OutOfTime, pg.PgSessionBusyError) as e:
+        _later(record, "count", e)
         return None
     except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
         log.warning("org_delete: counting org %r in the pre-copy failed: %s", record.org, e)
         await _copy_failed(record, e)
         return None
+
+
+def _later(record: Deletion, step: str, e: Exception) -> None:
+    """Log the org's removal from the pre-copy, or its count there, left for a later pass:
+    it counts no round, and an org it keeps waiting is found by this line."""
+    why = (
+        "its time in this pass ran out"
+        if isinstance(e, authority_copy.OutOfTime)
+        else "every long Postgres session of this process is in use"
+    )
+    log.info(
+        "org_delete: the pre-copy %s of org %r waits for a later pass: %s", step, record.org, why
+    )
 
 
 async def _marker_failed(batch: list[Deletion], e: Exception) -> None:

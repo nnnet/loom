@@ -608,13 +608,14 @@ async def test_a_deleted_org_leaves_a_pre_copy_once_clickhouse_holds_none_of_it(
     chs.rows["loom.chunks"] = {"acme": 1}
     chs.still_running = {"loom.chunks"}
     forgotten: list[tuple[str, dict[str, dict[str, int]]]] = []
+    monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: 0.0))
 
     async def marker() -> authority_copy.Marker:
         return _COPY
 
     async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> None:
         assert copy == _COPY
-        assert isinstance(left_s.__self__, org_delete._Pass)  # the pass's own time left
+        assert left_s() == 600  # the pass's own time left, all of it for the one org
         forgotten.append((org, {t: dict(rows) for t, rows in chs.rows.items()}))
 
     monkeypatch.setattr(authority_copy, "marker", marker)
@@ -625,6 +626,35 @@ async def test_a_deleted_org_leaves_a_pre_copy_once_clickhouse_holds_none_of_it(
     await _passes(store, 4300)
     assert forgotten == [("acme", {"loom.memory": {}, "loom.chunks": {}})]
     assert store.records["acme"].step == "count"
+
+
+@pytest.mark.parametrize(("counting", "share"), [(False, 300.0), (True, 200.0)])
+async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
+    job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch, counting: bool, share: float
+) -> None:
+    """Fails when one org's removal from the pre-copy may take all the time a pass has
+    left: an org of tens of millions of rows would hold every org after it, and every
+    org at the count step, for each of the passes its removal takes."""
+    clock = [0.0]
+    monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    shares: list[tuple[str, float]] = []
+
+    async def marker() -> authority_copy.Marker:
+        return _COPY
+
+    async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> None:
+        shares.append((org, left_s()))
+        clock[0] += left_s()  # the removal takes all of its share
+        raise authority_copy.OutOfTime(org)
+
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget_org", forget_org)
+    records = [Deletion(org=o, stop_from=NOW, d_s=0.0, step="delete") for o in ("acme", "beta")]
+    if counting:
+        records.append(Deletion(org="gamma", stop_from=NOW, d_s=0.0, step="count"))
+    await org_delete._delete(org_delete._Pass(records, 600, NOW))
+    assert shares == [("acme", share), ("beta", share)]
+    assert [r.step for r in records[:2]] == ["delete", "delete"]
 
 
 @pytest.mark.parametrize(

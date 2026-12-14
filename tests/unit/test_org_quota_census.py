@@ -46,7 +46,7 @@ PG_SITES: dict[tuple[str, str], str] = {
         "liveness-neutral: a user's erasure rewrites the names in a head's people columns"
         " and keeps its deleted flag"
     ),
-    ("core/authority_copy.py", "forget_org"): (
+    ("core/authority_copy.py", "_batch_sql"): (
         "a deleted org's rows of the pre-copy, which serves no write: covered by the recount"
     ),
     ("cli/cell_control.py", "clear_state"): "the cell's own tables, no head table",

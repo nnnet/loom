@@ -2060,9 +2060,10 @@ the org active again, and its name is never given to another org.
   due, up to 1,000, never while the table's last one runs. While a `loom authority migrate`
   pre-copy exists, each org is then deleted from its Postgres too, refusals included
   ([authority migration](authority-migration.md)), in transactions of at most
-  `LOOM_ORG_DELETE_BATCH_ROWS` rows. An org the pass's time runs out on, or that finds every
-  long Postgres session of the process in use, goes on at the next pass; one the step cannot
-  reach otherwise counts a round. The audit trail, the directory row and the record are kept
+  `LOOM_ORG_DELETE_BATCH_ROWS` rows walked in primary-key order, each org in its share of
+  the pass's time. An org its share runs out on, or that finds every long Postgres session
+  of the process in use, goes on at the next pass; one the step cannot reach otherwise
+  counts a round. The audit trail, the directory row and the record are kept
   (`server/erasure/store/org_scope.py` classes every table).
 - **The count.** Once the insert bound has passed after the delete, the worker counts the
   org's rows in every org-keyed table, the Postgres batch tables, the outbox and the bucket,

@@ -1,13 +1,17 @@
-"""An erasure or a redaction under the ClickHouse authority reaches a `loom authority
-migrate` pre-copy (`server/core/authority_copy.py`): the marker says whether one exists,
-the removal deletes the namespaces' rows from every table the copy fills and marks them
-to be copied again under the per-org lock a copy holds, a process without the copy's
-Postgres fails the step, and a census residue in the copy reopens the step."""
+"""An erasure, a redaction or an org's deletion under the ClickHouse authority reaches a
+`loom authority migrate` pre-copy (`server/core/authority_copy.py`): the marker says
+whether one exists; an erasure's removal deletes the namespaces' rows from every scope
+table and marks them to be copied again, and an org's removal deletes all the org's rows
+a batch at a time, under the per-org lock a copy holds; the org's deletion counts what
+the copy still holds of the org; a process without the copy's Postgres fails the step,
+and a census residue in the copy reopens the step."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import re
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -15,6 +19,7 @@ import asyncpg
 import pytest
 
 from server.core import authority_copy, cell_ch, pg
+from server.core.paths import PG_MIGRATIONS_DIR
 from server.erasure.app import saga_steps
 from server.erasure.store import census
 from server.settings import settings
@@ -34,6 +39,8 @@ class _Conn:
         held: str | None = COPY.copy_id,
         counts: dict[str, int] | None = None,
         rows: dict[str, int] | None = None,
+        lock_s: float = 0.0,
+        batch_s: float = 0.0,
     ) -> None:
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
         self.namespaces = namespaces or []
@@ -42,22 +49,27 @@ class _Conn:
         # The org's rows each table holds, and its unmarked mover rows, which an org's
         # removal deletes or marks a batch at a time.
         self.rows = rows or {}
+        self.removed: dict[str, int] = {}
         # The statement that runs past every statement_timeout: the org's lock a copy in
         # flight holds, a row lock, or a delete too large for the time left.
         self.waits: str | None = None
+        # The seconds gone, which the wait for the org's lock and each batch take.
+        self.clock = 0.0
+        self.lock_s, self.batch_s = lock_s, batch_s
 
-    async def execute(self, sql: str, *args: Any) -> str:
+    def _sent(self, sql: str, args: tuple[Any, ...]) -> None:
         self.statements.append((sql, args))
+        if sql.startswith("SELECT pg_advisory_xact_lock"):
+            self.clock += self.lock_s
+        if sql.startswith("WITH batch AS"):
+            self.clock += self.batch_s
         if self.waits is not None and sql.startswith(self.waits):
             raise asyncpg.exceptions.QueryCanceledError(
                 "canceling statement due to statement timeout"
             )
-        if " LIMIT $2))" in sql:  # a batch of an org's removal
-            table = sql.split(" loom.")[1].split()[0]
-            n = min(self.rows.get(table, 0), args[1])
-            if n:
-                self.rows[table] -= n
-            return f"{sql.split()[0]} {n}"
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self._sent(sql, args)
         return "DELETE 2" if sql.startswith("DELETE") else "UPDATE 1"
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
@@ -75,8 +87,19 @@ class _Conn:
         assert sql.startswith("SELECT count(*)")
         return self.counts.get(sql.split(" FROM loom.")[1].split()[0], 0)
 
-    async def fetchrow(self, sql: str, *args: Any) -> dict[str, str] | None:
-        self.statements.append((sql, args))
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+        self._sent(sql, args)
+        if sql.startswith("WITH batch AS"):  # a batch of an org's removal
+            table = sql.split(" FROM loom.")[1].split()[0]
+            n = min(self.rows.get(table, 0), args[1])
+            if n:
+                self.rows[table] -= n
+                self.removed[table] = self.removed.get(table, 0) + n
+            # The last key removed, here the count of the table's rows removed so far.
+            keys = len(authority_copy._KEYS[table])
+            return {"n": n, "last": [str(self.removed[table])] * keys if n else None}
+        if sql.startswith("SELECT (SELECT count(*)"):  # an org's count
+            return {t: self.counts.get(t, 0) for t in re.findall(r"FROM loom\.(\w+) WHERE", sql)}
         assert "FROM loom.authority FOR SHARE" in sql
         if self.bound is None:
             return None
@@ -121,7 +144,7 @@ class _Conn:
             texts = [s for s, _ in statements]
             locked = texts.index("SELECT pg_advisory_xact_lock($1, hashtext($2))")
             assert any("FROM loom.authority FOR SHARE" in s for s in texts[:locked])
-            assert all(not s.startswith(("DELETE", "UPDATE")) for s in texts[:locked])
+            assert not _writes([(s, ()) for s in texts[:locked]])
         return out
 
 
@@ -181,15 +204,47 @@ async def test_a_users_removal_takes_every_namespace_the_copy_holds_them_in(
     assert statements[-1][1] == ("o", ["n1", "n2"], authority_copy.FORGOTTEN)
 
 
-def _batch_sql(table: str) -> str:
-    return (
-        f"DELETE FROM loom.{table} WHERE ctid = ANY(ARRAY("
-        f"SELECT ctid FROM loom.{table} WHERE org = $1 LIMIT $2))"
-    )
+def _batch(table: str, after: bool = False) -> str:
+    return authority_copy._batch_sql(table, after)
 
 
 def _writes(statements: list[tuple[str, tuple[Any, ...]]]) -> list[tuple[str, tuple[Any, ...]]]:
-    return [(s, args) for s, args in statements if s.startswith(("DELETE", "UPDATE"))]
+    return [(s, args) for s, args in statements if s.startswith(("DELETE", "UPDATE", "WITH"))]
+
+
+def test_an_orgs_removal_walks_each_tables_primary_key() -> None:
+    """Fails when the org's removal reads a table by other columns than its primary key
+    after `org`, in order and with their types: a batch would not start where the one
+    before it ended, and would read again every row removed while a pass's long
+    transaction keeps them."""
+    tables = {*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES}
+    assert set(authority_copy._KEYS) == tables | {"authority_mover_scopes"}
+    text = "\n".join(f.read_text() for f in sorted(PG_MIGRATIONS_DIR.glob("*.sql")))
+    for table, keys in authority_copy._KEYS.items():
+        body = re.search(rf"CREATE TABLE IF NOT EXISTS loom\.{table} \((.*?)\n\);", text, re.S)
+        assert body, table
+        types = dict(re.findall(r"^\s+(\w+) (\w+)", body.group(1), re.M))
+        key = re.search(r"PRIMARY KEY \(([^)]*)\)", body.group(1))
+        assert key, table
+        columns = [c.strip() for c in key.group(1).split(",")]
+        assert [("org", "text"), *keys] == [(c, types[c]) for c in columns], table
+
+
+def test_an_orgs_removal_reads_each_batch_in_key_order_past_the_last_one() -> None:
+    first = _batch("memory_revisions")
+    assert "WHERE org = $1 ORDER BY org, namespace, seq LIMIT $2" in first
+    assert "DELETE FROM loom.memory_revisions d USING batch b WHERE d.org = $1" in first
+    assert "(SELECT ARRAY[namespace::text, seq::text] FROM batch" in first
+    after = _batch("memory_revisions", True)
+    assert "AND (namespace, seq) > ($3::text::text, $4::text::bigint) ORDER BY" in after
+    # A mover row is marked, not deleted, and one an earlier call marked passed over.
+    marking = _batch("authority_mover_scopes", True)
+    assert (
+        "WHERE org = $1 AND fingerprint <> $3 AND (namespace, source_table, partition_id) "
+        "> ($4::text::text, $5::text::text, $6::text::text) ORDER BY" in marking
+    )
+    assert "UPDATE loom.authority_mover_scopes d SET fingerprint = $3, parts = ''" in marking
+    assert "DELETE" not in marking
 
 
 @pytest.mark.asyncio
@@ -197,13 +252,15 @@ async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_a_batch_at_a_ti
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an org's deletion leaves a row of the org in the copy, its refusals
-    above all, which no pass removes; when it leaves a mover row of the org unmarked, so
-    the next pass does not find the org gone, or marks them before its last delete,
-    which leaves unmarked a mover row a copy recorded in between; when it works outside
-    the org's lock, where a copy in flight could commit the org's rows after it; when a
-    transaction deletes more than a batch, which the pass's deadline would cut short
-    every pass on a namespace of millions of revisions; or when its marking rewrites
-    mover rows an earlier call already marked."""
+    above all, which no pass removes; when it deletes the refusals after the other
+    tables, so a pass meanwhile finds refusals ClickHouse no longer holds for all that
+    time; when it leaves a mover row of the org unmarked, so the next pass does not find
+    the org gone, or marks them before its last delete, which leaves unmarked a mover
+    row a copy recorded in between; when it works outside the org's lock, where a copy
+    in flight could commit the org's rows after it; when a transaction deletes more than
+    a batch, which the pass's deadline would cut short every pass on a namespace of
+    millions of revisions; or when a batch does not go on past the last key the one
+    before it removed."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
     rows = {"memory_current": 250, "memory_revisions": 100, "memory_refusals": 5}
     conn = _Conn(rows={**rows, "authority_mover_scopes": 3})
@@ -219,54 +276,63 @@ async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_a_batch_at_a_ti
         for s, args in statements
         if s.startswith("SELECT pg_advisory_xact_lock")
     )
-    # One write a transaction; each table until a batch finds fewer rows than it asks.
+    # One write a transaction; each table until a batch finds fewer rows than it asks,
+    # each batch from the last key the one before it removed (here the rows removed).
     writes = [_writes(statements) for statements in transactions]
     assert all(len(w) == 1 for w in writes)
-    tables = (*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES)
+    tables = (*authority_copy.ORG_TABLES, *authority_copy.SCOPE_TABLES, "authority_mover_scopes")
     batches = {"memory_current": 3, "memory_revisions": 2}
-    expected = [(_batch_sql(t), ("o", 100)) for t in tables for _ in range(batches.get(t, 1))]
-    assert [w[0] for w in writes[:-1]] == expected
-    # Then every mover row of the org, those an earlier call marked left out.
-    (marked,) = writes[-1]
-    assert marked == (
-        "UPDATE loom.authority_mover_scopes SET fingerprint = $3, parts = '' "
-        "WHERE ctid = ANY(ARRAY(SELECT ctid FROM loom.authority_mover_scopes "
-        "WHERE org = $1 AND fingerprint <> $3 LIMIT $2))",
-        ("o", 100, authority_copy.FORGOTTEN),
-    )
+    expected = []
+    for t in tables:
+        marked = (authority_copy.FORGOTTEN,) if t == "authority_mover_scopes" else ()
+        keys = len(authority_copy._KEYS[t])
+        for i in range(batches.get(t, 1)):
+            after = (str(100 * i),) * keys if i else ()
+            expected.append((_batch(t, bool(i)), ("o", 100, *marked, *after)))
+    assert [w[0] for w in writes] == expected
+
+
+def _timeouts(statements: list[tuple[str, tuple[Any, ...]]]) -> list[int]:
+    prefix = "SET LOCAL statement_timeout = "
+    return [int(s.removeprefix(prefix)) for s, _ in statements if s.startswith(prefix)]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("last", [0.0, 0.0004])
 async def test_an_orgs_removal_out_of_time_stops_between_transactions_and_goes_on_later(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, last: float
 ) -> None:
-    """Fails when a removal starts a transaction once its caller's time ran out, where
-    the worker's deadline would cut the pass short in it, or when it reports an org
-    removed whose refusals it has not deleted or whose mover rows it has not marked."""
+    """Fails when a removal starts a transaction once its caller's time ran out, or with
+    less than a millisecond left, which as a timeout would mean none, where the worker's
+    deadline would cut the pass short in it; when a transaction's timeout comes from the
+    time left before its own start, so its later batches carry the whole call's time; or
+    when it reports an org removed whose rows it has not deleted or whose mover rows it
+    has not marked."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
-    conn = _Conn(rows={"memory_current": 250, "memory_refusals": 5})
+    conn = _Conn(rows={"memory_current": 250, "memory_refusals": 5}, batch_s=0.5)
     _dedicated(monkeypatch, conn)
-    left = iter([1.0, 1.0, 1.0, 0.0])  # the check before the session, then two batches
     with pytest.raises(authority_copy.OutOfTime):
-        await authority_copy.forget_org(COPY, "o", lambda: next(left))
-    assert len(conn.transactions()) == 2  # the third batch sent nothing
-    assert conn.rows == {"memory_current": 50, "memory_refusals": 5}
+        await authority_copy.forget_org(COPY, "o", lambda: 1.5 + last - conn.clock)
+    # The refusals, then two batches; the fourth transaction never began.
+    assert len(conn.transactions()) == 3
+    assert _timeouts(conn.statements) == [1500] * 3 + [1000] * 3 + [500] * 3
+    assert conn.rows == {"memory_current": 50, "memory_refusals": 0}
     # The next call goes on from the rows left and finishes.
     conn.statements.clear()
+    conn.batch_s = 0.0
     conn.rows["authority_mover_scopes"] = 2
     await authority_copy.forget_org(COPY, "o", lambda: 1.0)
     assert all(n == 0 for n in conn.rows.values())
-    first = _writes(conn.transactions()[0])
-    assert first == [(_batch_sql("memory_current"), ("o", 100))]
+    current = [w for t in conn.transactions() for w in _writes(t) if "loom.memory_current" in w[0]]
+    assert [s for s, _ in current] == [_batch("memory_current")]
     # Out of time after the org's rows, its mover rows wait for the next call.
     conn.statements.clear()
-    conn.rows = {"authority_mover_scopes": 2}
-    n = 1 + len(authority_copy.SCOPE_TABLES) + len(authority_copy.ORG_TABLES)
-    left = iter([1.0] * n + [0.0])
+    conn.rows, conn.clock, conn.batch_s = {"authority_mover_scopes": 2}, 0.0, 0.5
+    tables = len(authority_copy.SCOPE_TABLES) + len(authority_copy.ORG_TABLES)
     with pytest.raises(authority_copy.OutOfTime):
-        await authority_copy.forget_org(COPY, "o", lambda: next(left))
+        await authority_copy.forget_org(COPY, "o", lambda: 0.5 * tables - conn.clock)
     assert conn.rows == {"authority_mover_scopes": 2}
-    assert not [s for s, _ in conn.statements if s.startswith("UPDATE")]
+    assert not [s for s, _ in conn.statements if "UPDATE" in s]
 
 
 @pytest.mark.asyncio
@@ -283,12 +349,13 @@ async def test_an_orgs_residue_in_the_copy_counts_each_table_under_the_org_lock(
     statements = conn.in_one_transaction()
     sql = [s for s, _ in statements]
     locked = sql.index("SELECT pg_advisory_xact_lock($1, hashtext($2))")
-    counted = [s for s in sql if s.startswith("SELECT count(*)")]
-    assert counted == [
-        f"SELECT count(*) FROM loom.{t} WHERE org = $1"
-        for t in (*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES)
-    ]
-    assert sql.index(counted[0]) > locked
+    # One statement after the lock, which the time left bounds as a whole.
+    (counted,) = [s for s in sql if s.startswith("SELECT (SELECT count(*)")]
+    assert counted == "SELECT " + ", ".join(
+        f"(SELECT count(*) FROM loom.{t} WHERE org = $1) AS {t}"
+        for t in (*authority_copy.ORG_TABLES, *authority_copy.SCOPE_TABLES)
+    )
+    assert sql.index(counted) == len(sql) - 1 and locked < len(sql) - 1
 
 
 @pytest.mark.asyncio
@@ -338,6 +405,29 @@ async def test_an_orgs_removal_and_count_wait_for_its_lock_only_while_time_is_le
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["forget_org", "org_residue"])
+async def test_a_statement_after_a_wait_has_only_the_time_the_wait_left(
+    monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """Fails when the statement after the wait for the org's lock gets the time left
+    before the wait: a lock wait that took most of the pass's time, then a batch or a
+    count blocked on a row lock, would run the pass past its end by as much again; or
+    when a wait that took all of it still sends the batch or the count."""
+    conn = _Conn(rows={"memory_current": 2}, lock_s=1.25)
+    _dedicated(monkeypatch, conn)
+    call = getattr(authority_copy, step)
+    with contextlib.suppress(authority_copy.OutOfTime):
+        await call(COPY, "o", lambda: 2.0 - conn.clock)
+    assert _timeouts(conn.statements)[:3] == [2000, 2000, 750]
+    conn.statements.clear()
+    conn.clock, conn.lock_s = 0.0, 2.0
+    with pytest.raises(authority_copy.OutOfTime):
+        await call(COPY, "o", lambda: 2.0 - conn.clock)
+    sql = [s for s, _ in conn.statements]
+    assert sql[-1] == "ROLLBACK" and sql[-2].startswith("SELECT pg_advisory_xact_lock")
+
+
+@pytest.mark.asyncio
 async def test_a_statement_past_the_time_left_ends_the_removal_as_out_of_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -349,13 +439,17 @@ async def test_a_statement_past_the_time_left_ends_the_removal_as_out_of_time(
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
     conn = _Conn(rows={"memory_current": 150, "memory_revisions": 10})
     _dedicated(monkeypatch, conn)
-    conn.waits = _batch_sql("memory_revisions")
+    conn.waits = _batch("memory_revisions")
     with pytest.raises(authority_copy.OutOfTime):
         await authority_copy.forget_org(COPY, "o", lambda: 1.5)
     texts = [s for s, _ in conn.statements]
     assert texts[-1] == "ROLLBACK"
     committed = texts[: len(texts) - texts[::-1].index("COMMIT")]
-    assert [s for s in committed if s.startswith("DELETE")] == [_batch_sql("memory_current")] * 2
+    assert [s for s in committed if s.startswith("WITH")] == [
+        _batch("memory_refusals"),
+        _batch("memory_current"),
+        _batch("memory_current", True),
+    ]
 
 
 @pytest.mark.asyncio
@@ -497,7 +591,9 @@ async def test_the_marker_counts_only_under_the_clickhouse_authority(
     with pytest.raises(authority_copy.TwoMarkers, match="c-1, c-2"):
         await authority_copy.marker(_MarkerCH(2))
     monkeypatch.setattr(settings, "storage_authority", "postgres")
-    assert await authority_copy.marker(_MarkerCH(1)) is None
+    unread = _MarkerCH(1)
+    assert await authority_copy.marker(unread) is None
+    assert unread.asked == 0  # no ClickHouse read in an org deletion's Postgres pass
 
 
 @pytest.mark.asyncio

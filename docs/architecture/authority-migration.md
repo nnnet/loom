@@ -254,13 +254,14 @@ delete the namespaces they touch from the copy's memory heads and revisions, doc
 heads and catalog rows, and mark those namespaces to be copied again. Refusals stay, as
 an erasure under the Postgres authority keeps them. An org's deletion (the `org_delete`
 worker), once ClickHouse holds none of the org's rows, deletes all of them from the
-copy, its refusals too, then marks all its mover rows, in transactions of at most
-`LOOM_ORG_DELETE_BATCH_ROWS` rows. Its count step counts the copy's rows of the org too,
-sending the org round again while any remain. Each of their statements, a wait for the
-org's lock included, runs only while the pass has time left; both go on at the next pass
-once the time runs out or every long Postgres session of the process is in use, and a
-deletion that cannot reach the copy otherwise counts a round and is not closed. Each
-removal runs in a Postgres transaction that:
+copy, its refusals first, then marks all its mover rows, in transactions of at most
+`LOOM_ORG_DELETE_BATCH_ROWS` rows walked in primary-key order, each org in its share of
+the pass's time. Its count step counts the copy's rows of the org too, sending the org
+round again while any remain. Each wait of theirs, for the record or the org's lock, and
+the statement after it run only while the time left lasts; both go on at the next pass
+once it runs out or every long Postgres session of the process is in use, and a deletion
+that cannot reach the copy otherwise counts a round and is not closed. Each transaction
+of a removal:
 
 - refuses unless `loom.authority` records `migrating` for the marker's deployment and
   the Postgres holds the marker's copy id, so a `LOOM_PG_DSN` naming another database,
@@ -268,7 +269,7 @@ removal runs in a Postgres transaction that:
 - takes the per-org advisory lock a copy holds to its commit, so a copy that read
   ClickHouse before the erasure has committed, and a user's namespaces are looked up
   after it;
-- deletes and marks.
+- deletes or marks.
 
 A process without `LOOM_PG_DSN`, or with one naming another database, fails the step,
 which the saga retries; the census counts the copy's rows too (`copy:loom.<table>`,

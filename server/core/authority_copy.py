@@ -198,8 +198,9 @@ async def _session() -> AsyncIterator[Any]:
             "a `loom authority migrate` pre-copy exists: set LOOM_PG_DSN to its Postgres "
             "so this erasure, redaction or org deletion reaches the copy too"
         )
-    # Work on the copy with no statement timeout: a long place. Its callers have
-    # committed their own writes, so a request waits for it as background work does.
+    # A long place: no statement timeout but the one an org's deletion sets from the
+    # time it has left. Its callers have committed their own writes, so a request waits
+    # for it as background work does.
     with pg.background_waits():
         async with pg.dedicated(session_class="long") as conn:
             yield conn
@@ -225,18 +226,25 @@ async def _locked(
     conn: Any, copy: Marker, org: str, left_s: Callable[[], float] | None = None
 ) -> AsyncIterator[None]:
     """A transaction on `conn`, bound to `copy`, holding the org's lock: any copy of the
-    org in flight has committed. With `left_s`, each of its statements, a wait for a lock
-    included, runs only as long as `left_s()` says is left, and `OutOfTime` is raised
-    past that."""
+    org in flight has committed. With `left_s`, it runs only while `left_s()` says time
+    is left: the binding's read of the record, the wait for the org's lock and the one
+    statement of its body each run at most the time left when they start, and
+    `OutOfTime` is raised past that."""
     import asyncpg
 
-    ms = None if left_s is None else _ms_left(org, left_s)
+    async def limit() -> None:
+        if left_s is not None:
+            await conn.execute(f"SET LOCAL statement_timeout = {_ms_left(org, left_s)}")
+
+    if left_s is not None:
+        _ms_left(org, left_s)  # none begun with no time left
     async with conn.transaction():
         try:
-            if ms is not None:
-                await conn.execute(f"SET LOCAL statement_timeout = {ms}")
+            await limit()
             await _bound(conn, copy)
+            await limit()  # less the time its wait took
             await lock_org(conn, org)
+            await limit()
             yield
         except asyncpg.exceptions.QueryCanceledError as e:
             if left_s is None:
@@ -303,40 +311,94 @@ async def forget_user(copy: Marker, org: str, user_id: str) -> int:
         return sum(int(r["n"]) for r in rows)
 
 
+# The primary key after `org` of each table an org's removal walks, with its types. A
+# batch reads the org's rows in key order past the last key the batch before it removed,
+# as the org's deletion does in Postgres (`org_scope.PG_ORG_BATCHES`): while a pass's
+# long transaction is open, the index keeps every row removed, and a batch that read
+# from the org's first key would read all of them again.
+_KEYS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "memory_current": tuple(
+        (c, "text") for c in ("namespace", "agent", "user_id", "session_id", "memory_key")
+    ),
+    "memory_revisions": (("namespace", "text"), ("seq", "bigint")),
+    "knowledge_heads": (("namespace", "text"), ("source_uri", "text")),
+    "knowledge_datasets": (
+        ("namespace", "text"),
+        ("source_uri", "text"),
+        ("doc_version", "bigint"),
+        ("dataset_id", "text"),
+    ),
+    "memory_refusals": (
+        ("scope_kind", "text"),
+        ("scope_value", "text"),
+        ("user_id", "text"),
+        ("kind", "text"),
+        ("units", "integer"),
+        ("digest", "text"),
+    ),
+    "authority_mover_scopes": (
+        ("namespace", "text"),
+        ("source_table", "text"),
+        ("partition_id", "text"),
+    ),
+}
+
+_MOVER_SCOPES = "authority_mover_scopes"
+
+
+def _batch_sql(table: str, after: bool) -> str:
+    """The statement that removes the next rows of an org ($1, at most $2) from `table`,
+    past the key `after` names ($3... as text), and answers how many and the last key,
+    as text. A mover row is marked forgotten ($3, the key from $4) rather than deleted,
+    and one marked already is passed over."""
+    keys = _KEYS[table]
+    cols = ", ".join(k for k, _ in keys)
+    marks = table == _MOVER_SCOPES
+    first = 4 if marks else 3
+    pick = f"SELECT {cols} FROM loom.{table} WHERE org = $1"
+    if marks:
+        pick += " AND fingerprint <> $3"
+    if after:
+        casts = ", ".join(f"${first + i}::text::{t}" for i, (_, t) in enumerate(keys))
+        pick += f" AND ({cols}) > ({casts})"
+    joined = " AND ".join(f"d.{k} = b.{k}" for k, _ in keys)
+    change = (
+        f"UPDATE loom.{table} d SET fingerprint = $3, parts = '' FROM batch b"
+        if marks
+        else f"DELETE FROM loom.{table} d USING batch b"
+    )
+    last = ", ".join(f"{k}::text" for k, _ in keys)
+    descending = ", ".join(f"{k} DESC" for k, _ in keys)
+    return (
+        f"WITH batch AS ({pick} ORDER BY org, {cols} LIMIT $2), "
+        f"done AS ({change} WHERE d.org = $1 AND {joined} RETURNING 1) "
+        "SELECT (SELECT count(*) FROM done) AS n, "
+        f"(SELECT ARRAY[{last}] FROM batch ORDER BY {descending} LIMIT 1) AS last"
+    )
+
+
 async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> None:
-    """Delete every row the copy holds of `org`, its refusals included: the org's deletion
-    removed its ClickHouse rows, and a pass only ever adds refusals. Then mark all its
-    mover rows to be copied again, last, so a mover row a copy recorded meanwhile is
-    marked too. In transactions of at most `org_delete_batch_rows` rows each, as the
-    deletion removes the org from Postgres. Raises `OutOfTime` once `left_s()` runs out,
-    before a transaction or in one of its statements: a call again goes on from the rows
-    not removed yet."""
+    """Delete every row the copy holds of `org`, its refusals first, so a pass meanwhile
+    finds no refusal ClickHouse no longer holds for long: the org's deletion removed its
+    ClickHouse rows, and a pass only ever adds refusals. Then mark all its mover rows to
+    be copied again, last, so a mover row a copy recorded meanwhile is marked too. In
+    transactions of at most `org_delete_batch_rows` rows each, each table walked in key
+    order. Raises `OutOfTime` once `left_s()` runs out, before a transaction or in one
+    of its statements: a call again goes on from the rows not removed yet."""
     if pg.unstorable(org):
         return
     _ms_left(org, left_s)  # no session for an org the time ran out on
     limit = settings.org_delete_batch_rows
-    batches: list[tuple[str, tuple[Any, ...]]] = [
-        (
-            f"DELETE FROM loom.{table} WHERE ctid = ANY(ARRAY("
-            f"SELECT ctid FROM loom.{table} WHERE org = $1 LIMIT $2))",
-            (org, limit),
-        )
-        for table in (*SCOPE_TABLES, *ORG_TABLES)
-    ]
-    batches.append(
-        (
-            "UPDATE loom.authority_mover_scopes SET fingerprint = $3, parts = '' "
-            "WHERE ctid = ANY(ARRAY(SELECT ctid FROM loom.authority_mover_scopes "
-            "WHERE org = $1 AND fingerprint <> $3 LIMIT $2))",
-            (org, limit, FORGOTTEN),
-        )
-    )
     async with _session() as conn:
-        for sql, args in batches:
-            n = limit
+        for table in (*ORG_TABLES, *SCOPE_TABLES, _MOVER_SCOPES):
+            marked = [FORGOTTEN] if table == _MOVER_SCOPES else []
+            n, after = limit, None
             while n == limit:  # fewer rows than a batch: none of them left
                 async with _locked(conn, copy, org, left_s):
-                    n = int((await conn.execute(sql, *args)).split()[-1])
+                    row = await conn.fetchrow(
+                        _batch_sql(table, after is not None), org, limit, *marked, *(after or [])
+                    )
+                n, after = int(row["n"]), row["last"]
 
 
 async def org_residue(copy: Marker, org: str, left_s: Callable[[], float]) -> dict[str, int]:
@@ -346,13 +408,14 @@ async def org_residue(copy: Marker, org: str, left_s: Callable[[], float]) -> di
     if pg.unstorable(org):
         return {}
     _ms_left(org, left_s)
-    out: dict[str, int] = {}
+    tables = (*ORG_TABLES, *SCOPE_TABLES)
     async with _session() as conn, _locked(conn, copy, org, left_s):
-        for table in (*SCOPE_TABLES, *ORG_TABLES):
-            n = int(await conn.fetchval(f"SELECT count(*) FROM loom.{table} WHERE org = $1", org))
-            if n:
-                out[f"copy:loom.{table}"] = n
-    return out
+        counts = await conn.fetchrow(
+            "SELECT "
+            + ", ".join(f"(SELECT count(*) FROM loom.{t} WHERE org = $1) AS {t}" for t in tables),
+            org,
+        )
+    return {f"copy:loom.{t}": int(counts[t]) for t in tables if counts[t]}
 
 
 async def residue(
