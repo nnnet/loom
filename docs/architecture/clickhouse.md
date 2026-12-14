@@ -68,12 +68,13 @@ originals are rows of `document_blobs`, addressed per namespace by SHA-256
 the catalog entry of an object in an S3-compatible bucket, which holds the bytes
 ([knowledge](../features/knowledge.md#where-originals-are-stored)). The token signing
 keys (`signing_keys`), admin runtime overrides of rate limits, latency budgets and live
-settings (`runtime_overrides`), sign-in attempt counts (`auth_attempts`), graph-walk
-marks (`graph_projections`: the projections in flight and each namespace's last graph
-write, kept in Postgres instead under the Postgres authority), each namespace's last
-write (`namespace_write_keys`) and the supervisor lease are in ClickHouse too, so a new
-Loom pointed at this ClickHouse (and its Postgres, under the Postgres memory authority),
-and the document bucket while rows name objects in it, gets every feature back. On the
+settings (`runtime_overrides`), sign-in attempt counts (`auth_attempts`, kept in
+Postgres instead under the Postgres authority), graph-walk marks (`graph_projections`:
+the projections in flight and each namespace's last graph write, kept in Postgres
+instead under the Postgres authority), each namespace's last write
+(`namespace_write_keys`) and the supervisor lease are in ClickHouse too, so a new Loom
+pointed at this ClickHouse (and its Postgres, under the Postgres memory authority), and
+the document bucket while rows name objects in it, gets every feature back. On the
 filesystem: the code plane's git mirrors under `var/code_repos`, a cache of the remotes
 ClickHouse records that a host without them re-clones. The root secret
 `LOOM_JWT_SECRET`, which seals the signing keys and stored credentials, is in the env.
@@ -2718,9 +2719,9 @@ the originals sweep's ClickHouse read after its read of the unpublished commits
 ([knowledge](../features/knowledge.md#replacing-editing-and-deleting)). They hold
 exactly on Cloud and a single server. A self-hosted replicated cluster must send every
 Loom process to one replica; `loom doctor`'s `replica_consistency` line warns while
-`loom.auth_attempts`, `loom.signing_keys`, `loom.tasks`, `loom.task_events`,
-`loom.document_blobs`, `loom.blob_uploads`, `loom.documents`, `loom.skills`,
-`loom.chunk_vector_state` or `loom.audit_log` has more than one.
+`loom.auth_attempts` (ClickHouse-only), `loom.signing_keys`, `loom.tasks`,
+`loom.task_events`, `loom.document_blobs`, `loom.blob_uploads`, `loom.documents`,
+`loom.skills`, `loom.chunk_vector_state` or `loom.audit_log` has more than one.
 
 **Keeper reads.** The Keeper keys that carry state between replicas (the namespace write
 keys, graph projections and writes, claims and leases) are read through each replica's own

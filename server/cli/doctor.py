@@ -257,6 +257,9 @@ def _doctor_keyring_check(settings: Any) -> tuple[str, str, str]:
 _ADDRESS_KINDS = ("login.address", "signup.human", "signup.agent")
 # Fewer address-keyed attempts than this in the window is too little to judge by.
 _PROXY_MIN_ATTEMPTS = 20
+# Under Postgres, the attempt buckets the doctor sums at most: the count only has to
+# reach _PROXY_MIN_ATTEMPTS.
+_PROXY_COUNT_ROWS = 1000
 _LOOPBACK = ("127.0.0.1", "::1")
 
 
@@ -284,14 +287,23 @@ def _doctor_scim_token_check(
 
 def _doctor_trusted_proxies_check(settings: Any) -> tuple[str, str, str]:
     """The `trusted_proxies` doctor line: WARN when LOOM_TRUSTED_PROXIES is the
-    default and the last day's address-keyed attempts all came from one
-    non-loopback peer, which is a load balancer whose X-Forwarded-For is ignored:
-    every client then shares one sign-in and sign-up limit."""
-    from server.auth.attempts import _digest
+    default and the last day's address-keyed attempts (under Postgres the last
+    hour's, which its retention keeps) all came from one non-loopback peer, which
+    is a load balancer whose X-Forwarded-For is ignored: every client then shares
+    one sign-in and sign-up limit."""
+    from server.core import pg
 
     trusted = str(settings.trusted_proxies).strip()
     if trusted != "127.0.0.1":
         return ("trusted_proxies", PASS, f"LOOM_TRUSTED_PROXIES={trusted}")
+    if pg.enabled():
+        return _doctor_pg_trusted_proxies_check()
+    return _doctor_ch_trusted_proxies_check(settings)
+
+
+def _doctor_ch_trusted_proxies_check(settings: Any) -> tuple[str, str, str]:
+    from server.auth.attempts import _digest
+
     sql = (
         "SELECT sum(c) AS n, max(c) AS top_n, argMax(k, c) AS top FROM ("
         "SELECT key_sha256 AS k, count() AS c FROM loom.auth_attempts "
@@ -313,6 +325,43 @@ def _doctor_trusted_proxies_check(settings: Any) -> tuple[str, str, str]:
         f"all {n} sign-in/sign-up attempts in 24 h came from one non-loopback address while "
         "LOOM_TRUSTED_PROXIES is the default: behind a load balancer every client shares its "
         "limits. Set LOOM_TRUSTED_PROXIES to the balancer's addresses or CIDRs.",
+    )
+
+
+def _doctor_pg_trusted_proxies_check() -> tuple[str, str, str]:
+    """The line under Postgres: bounded probes of the last hour's address-keyed attempts
+    (`pg_attempts.address_spread`), on a session of this deployment's Postgres."""
+    import asyncio
+
+    from server.auth import pg_attempts
+    from server.auth.attempts import _digest
+    from server.cli._ch import disconnect
+    from server.core import pg, pg_profile
+    from server.core.ch import get_client
+
+    async def read() -> tuple[int, str, bool]:
+        ch = get_client()
+        try:
+            await ch.connect()
+            await pg_profile.check_configured(ch)
+            async with pg.dedicated(statement_timeout_ms=5000) as conn:
+                return await pg_attempts.address_spread(conn, _ADDRESS_KINDS, _PROXY_COUNT_ROWS)
+        finally:
+            await disconnect(ch)
+
+    try:
+        n, top, other = asyncio.run(asyncio.wait_for(read(), timeout=10))
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return ("trusted_proxies", WARN, f"could not read loom.auth_attempts in Postgres: {e}")
+    if n < _PROXY_MIN_ATTEMPTS or other or top in {_digest(a) for a in _LOOPBACK}:
+        return ("trusted_proxies", PASS, f"default; {n} address-keyed attempt(s) in the last hour")
+    return (
+        "trusted_proxies",
+        WARN,
+        f"all of the last hour's sign-in/sign-up attempts ({n} or more) came from one "
+        "non-loopback address while LOOM_TRUSTED_PROXIES is the default: behind a load "
+        "balancer every client shares its limits. Set LOOM_TRUSTED_PROXIES to the "
+        "balancer's addresses or CIDRs.",
     )
 
 
@@ -360,7 +409,8 @@ def _doctor_keeper_check(settings: Any) -> tuple[str, str, str]:
 
 
 # Tables whose guarantees rest on a sequentially consistent read seeing every
-# acknowledged insert: the sign-in/sign-up limits, the single signing-key retire,
+# acknowledged insert: the sign-in/sign-up limits (under ClickHouse-only; Postgres counts
+# them under the Postgres authority), the single signing-key retire,
 # task.create's idempotency key, the single coverage ready event, the bucket
 # walk and user erasure of document originals, and a knowledge delete's read after a
 # restore (under the Postgres authority also the read that drops a head ClickHouse no
@@ -395,16 +445,19 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     per-namespace bounds, a skill fetch's archive gate, a vector index reset, the
     state read of a write an erasure overtook or an audit verifier pass on one replica
     can miss another's write. SharedMergeTree and one server are exact."""
+    from server.core import pg
+
+    # Under Postgres the sign-in limits count in Postgres.
+    limits = not pg.enabled()
     sql = (
         "SELECT table, total_replicas FROM system.replicas WHERE database = {db:String} "
         "AND table IN {tables:Array(String)} AND total_replicas > 1 AND table IN ("
         "SELECT name FROM system.tables WHERE database = {db:String} "
         "AND engine LIKE 'Replicated%') FORMAT JSONEachRow"
     )
+    checked = [t for t in _SEQUENTIAL_TABLES if limits or t != "auth_attempts"]
     try:
-        rows = _doctor_ch_query(
-            settings, sql, {"db": database(), "tables": list(_SEQUENTIAL_TABLES)}
-        )
+        rows = _doctor_ch_query(settings, sql, {"db": database(), "tables": checked})
     except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
         return ("replica_consistency", WARN, f"could not read system.replicas: {e}")
     if not rows:
@@ -413,13 +466,14 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     return (
         "replica_consistency",
         WARN,
-        f"{tables}: a sign-in limit, a signing-key retire, a task.create retry, a "
-        "coverage ready event, the document bucket's walk or user erasure, a knowledge "
-        "delete's read after a restore, a knowledge head's check, an erasure's evidence "
-        "read, the originals sweep's read, a skill save's compare-and-set and "
-        "per-namespace bounds, a skill fetch's archive gate, a vector index reset, the "
-        "state read of a write an erasure overtook or an audit verifier pass on one "
-        "replica can miss another's write. Send every Loom process to one replica.",
+        f"{tables}: {'a sign-in limit, ' if limits else ''}a signing-key retire, a "
+        "task.create retry, a coverage ready event, the document bucket's walk or user "
+        "erasure, a knowledge delete's read after a restore, a knowledge head's check, an "
+        "erasure's evidence read, the originals sweep's read, a skill save's "
+        "compare-and-set and per-namespace bounds, a skill fetch's archive gate, a vector "
+        "index reset, the state read of a write an erasure overtook or an audit verifier "
+        "pass on one replica can miss another's write. Send every Loom process to one "
+        "replica.",
     )
 
 
