@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
@@ -715,15 +716,26 @@ async def test_an_org_the_pre_copy_may_still_hold_is_not_closed_and_ends_stuck(
     assert store.closed == []
 
 
+_LATER = {
+    "out of time": "its time in this pass ran out",
+    "sessions busy": "every long Postgres session of this process is in use",
+}
+
+
 @pytest.mark.parametrize("held", ["out of time", "sessions busy"])
 async def test_an_org_the_pass_could_not_remove_from_the_pre_copy_goes_on_with_no_round(
-    job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch, held: str
+    job: tuple[_Store, _Tables],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    held: str,
 ) -> None:
     """Fails when an org whose removal from the pre-copy ran out of the pass's time, or
     found every long Postgres session of the process in use, moves on to its count,
     counts a round for it, or is written again unchanged: a large org, or a busy
     process, would end stuck, and every org a pass had no time for would be rewritten
-    in its deadline's margin."""
+    in its deadline's margin. Fails too when no line says so: with no round counted,
+    it is the only sign of an org that keeps waiting."""
+    caplog.set_level(logging.INFO, logger=org_delete.log.name)
     store, chs = job
     store.states = {"acme": "deleting"}
     chs.rows["loom.memory"] = {"acme": 1}
@@ -742,6 +754,8 @@ async def test_an_org_the_pass_could_not_remove_from_the_pre_copy_goes_on_with_n
     monkeypatch.setattr(authority_copy, "forget_org", forget_org)
     await _passes(store, 0, 4200)
     assert (store.records["acme"].step, store.records["acme"].rounds) == ("delete", 0)
+    line = f"the pre-copy removal of org 'acme' waits for a later pass: {_LATER[held]}"
+    assert [r.levelno for r in caplog.records if line in r.getMessage()] == [logging.INFO]
     saved = len(store.saved)
     await _passes(store, 4300)
     assert len(store.saved) == saved
@@ -831,7 +845,8 @@ async def test_an_org_the_count_cannot_read_in_the_pre_copy_holds_no_other_org(
     of the others, which then never close, or is closed itself; when such a failure
     counts no round, so a Postgres that stays unreachable never leaves the org stuck;
     or when the pass's time running out, or every long Postgres session of the process
-    in use, counts one or writes the org again unchanged."""
+    in use, counts one, writes the org again unchanged, or logs no line saying so."""
+    caplog.set_level(logging.INFO, logger=org_delete.log.name)
     store, chs = job
     store.states = {"acme": "deleting", "beta": "deleting"}
     chs.rows["loom.memory"] = {"acme": 1, "beta": 1}
@@ -862,6 +877,9 @@ async def test_an_org_the_count_cannot_read_in_the_pre_copy_holds_no_other_org(
     assert store.saved.count(("acme", "count")) == (2 if failing == "failed" else 1)
     unreachable = "counting org 'acme' in the pre-copy failed: the pre-copy's Postgres"
     assert (unreachable in caplog.text) == (failing == "failed")
+    if failing != "failed":
+        line = f"the pre-copy count of org 'acme' waits for a later pass: {_LATER[failing]}"
+        assert [r.levelno for r in caplog.records if line in r.getMessage()] == [logging.INFO]
 
 
 async def test_a_count_that_cannot_read_the_marker_counts_a_round_for_each_org_logged_once(

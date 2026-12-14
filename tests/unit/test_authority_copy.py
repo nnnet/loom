@@ -221,7 +221,7 @@ def test_an_orgs_removal_walks_each_tables_primary_key() -> None:
     assert set(authority_copy._KEYS) == tables | {"authority_mover_scopes"}
     text = "\n".join(f.read_text() for f in sorted(PG_MIGRATIONS_DIR.glob("*.sql")))
     for table, keys in authority_copy._KEYS.items():
-        body = re.search(rf"CREATE TABLE IF NOT EXISTS loom\.{table} \((.*?)\n\);", text, re.S)
+        body = re.search(rf"CREATE TABLE IF NOT EXISTS loom\.{table} \((.*?)\n\)[^;]*;", text, re.S)
         assert body, table
         types = dict(re.findall(r"^\s+(\w+) (\w+)", body.group(1), re.M))
         key = re.search(r"PRIMARY KEY \(([^)]*)\)", body.group(1))
@@ -234,8 +234,14 @@ def test_an_orgs_removal_reads_each_batch_in_key_order_past_the_last_one() -> No
     first = _batch("memory_revisions")
     assert "WHERE org = $1 ORDER BY org, namespace, seq LIMIT $2" in first
     assert "DELETE FROM loom.memory_revisions d USING batch b WHERE d.org = $1" in first
-    assert "(SELECT ARRAY[namespace::text, seq::text] FROM batch" in first
+    # The next batch starts past the largest key this one removed.
+    last = (
+        "(SELECT ARRAY[namespace::text, seq::text] FROM batch "
+        "ORDER BY namespace DESC, seq DESC LIMIT 1) AS last"
+    )
+    assert last in first
     after = _batch("memory_revisions", True)
+    assert last in after
     assert "AND (namespace, seq) > ($3::text::text, $4::text::bigint) ORDER BY" in after
     # A mover row is marked, not deleted, and one an earlier call marked passed over.
     marking = _batch("authority_mover_scopes", True)
@@ -245,6 +251,11 @@ def test_an_orgs_removal_reads_each_batch_in_key_order_past_the_last_one() -> No
     )
     assert "UPDATE loom.authority_mover_scopes d SET fingerprint = $3, parts = ''" in marking
     assert "DELETE" not in marking
+    first_marking = _batch("authority_mover_scopes")
+    assert (
+        "WHERE org = $1 AND fingerprint <> $3 "
+        "ORDER BY org, namespace, source_table, partition_id LIMIT $2" in first_marking
+    )
 
 
 @pytest.mark.asyncio

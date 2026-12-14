@@ -267,9 +267,10 @@ of a removal:
   the Postgres holds the marker's copy id, so a `LOOM_PG_DSN` naming another database,
   or another copy of the deployment, loses nothing;
 - takes the per-org advisory lock a copy holds to its commit, so a copy that read
-  ClickHouse before the erasure has committed, and a user's namespaces are looked up
-  after it;
-- deletes or marks.
+  ClickHouse before the erasure or the org's deletion has committed, and a user's
+  namespaces are looked up after it;
+- deletes and marks, for an erasure or a redaction, or deletes or marks one batch, for
+  an org's deletion.
 
 A process without `LOOM_PG_DSN`, or with one naming another database, fails the step,
 which the saga retries; the census counts the copy's rows too (`copy:loom.<table>`,

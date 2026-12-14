@@ -1068,15 +1068,19 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
         "source_class": "derived",
         "kind": "literal",
         "units": 3,
-        "digest": "ab" * 32,
     }
     await stores.insert(
         "loom.memory_refusals",
-        [refusal],
+        [refusal | {"digest": d * 64} for d in "abc"],
         settings={"async_insert": 0, "wait_for_async_insert": 1},
     )
+    third = await documents_repo.get_one(org, NAMESPACES[0], DOCS[2])
+    assert third is not None
+    await datasets_repo.insert_catalog(
+        [_catalog(org, NAMESPACES[0], third.version, dataset_id="ds_costs")]
+    )
     await _pass(stores)
-    tables = (*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES)
+    tables = (*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES, "authority_mover_scopes")
 
     async def held() -> dict[str, int]:
         return {
@@ -1084,12 +1088,14 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
             for t in tables
         }
 
-    assert all((await held()).values())
+    # Two or more of the org's rows in each table: removed two at a time, each table's
+    # batch past the last key runs on Postgres.
+    assert all(n >= 2 for n in (await held()).values()), await held()
     copy = await authority_copy.marker(stores)
     assert copy is not None
     # The deletion's count reads what the copy holds of the org.
     assert await authority_copy.org_residue(copy, org, lambda: 60.0) == {
-        f"copy:loom.{t}": n for t, n in (await held()).items()
+        f"copy:loom.{t}": n for t, n in (await held()).items() if t != "authority_mover_scopes"
     }
     # The org's deletion: its ClickHouse rows go, then its rows of the copy.
     for table in mover.FINGERPRINTED:
@@ -1102,14 +1108,16 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
     record = Deletion(org=org, stop_from=datetime.now(UTC), d_s=0.0, step="delete")
     work = org_delete._Pass([record], 600.0, datetime.now(UTC))
     assert await org_delete._forget_copy(work.left_s, copy, record)
-    assert not any((await held()).values())
+    assert not any(n for t, n in (await held()).items() if t != "authority_mover_scopes")
+    assert not await pg.fetchval(
+        "SELECT count(*) FROM loom.authority_mover_scopes WHERE org = $1 AND fingerprint <> $2",
+        org,
+        authority_copy.FORGOTTEN,
+    )
     assert await authority_copy.org_residue(copy, org, work.left_s) == {}
     await _pass(stores)
-    assert not any((await held()).values())
     # The pass copied the org's units empty and dropped their mover rows.
-    assert not await pg.fetchval(
-        "SELECT count(*) FROM loom.authority_mover_scopes WHERE org = $1", org
-    )
+    assert not any((await held()).values())
 
 
 @pytest.mark.asyncio

@@ -37,7 +37,8 @@ PG_SITES: dict[tuple[str, str], str] = {
         "org_usage_counts is empty by design"
     ),
     ("cli/authority_mover.py", "_scope_insert"): (
-        "the pre-copy's document heads, inserted by copy_scope: covered by the recount"
+        "the pre-copy's document heads and catalog rows, inserted by copy_scope: covered by "
+        "the recount"
     ),
     ("core/authority_copy.py", "_forget"): (
         "covered by the recount: the pre-copy Postgres serves no write"

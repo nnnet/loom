@@ -6937,7 +6937,7 @@
           "default": 1,
           "minimum": 1,
           "type": "integer",
-          "description": "Postgres sessions a process opens outside the pool for work the pool's statement timeout would cut short (an erasure's steps, an erasure's or redaction's removal from a pre-copy and its census count, an org deletion's removal from a pre-copy and its count, bounded by the pass's time left instead, the boot migration, a pre-copy pass's lock) at once; more wait."
+          "description": "Postgres sessions a process opens outside the pool for work the pool's statement timeout would cut short (an erasure's steps, an erasure's or redaction's removal from a pre-copy and its census count, an org deletion's removal from a pre-copy and its count, the boot migration, a pre-copy pass's lock) at once; more wait. An org deletion's removal and count time out with its pass's time left."
         },
         "pg_dedicated_max_sessions": {
           "default": 4,
