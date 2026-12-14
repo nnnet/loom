@@ -56,6 +56,8 @@ class _Conn:
         # The seconds gone, which the wait for the org's lock and each batch take.
         self.clock = 0.0
         self.lock_s, self.batch_s = lock_s, batch_s
+        self.place_waits: list[float | None] = []  # each session's bound on its place
+        self.commit_cancelled = False  # a COMMIT runs past the last statement_timeout
 
     def _sent(self, sql: str, args: tuple[Any, ...]) -> None:
         self.statements.append((sql, args))
@@ -113,6 +115,11 @@ class _Conn:
         except BaseException:
             self.statements.append(("ROLLBACK", ()))
             raise
+        if self.commit_cancelled:
+            self.statements.append(("ROLLBACK", ()))
+            raise asyncpg.exceptions.QueryCanceledError(
+                "canceling statement due to statement timeout"
+            )
         self.statements.append(("COMMIT", ()))
 
     def in_one_transaction(self) -> list[tuple[str, tuple[Any, ...]]]:
@@ -153,8 +160,9 @@ def _dedicated(monkeypatch: pytest.MonkeyPatch, conn: _Conn) -> list[str]:
     opened: list[str] = []
 
     @asynccontextmanager
-    async def dedicated(*, session_class: str = "short") -> Any:
+    async def dedicated(*, session_class: str = "short", wait_s: float | None = None) -> Any:
         opened.append(session_class)
+        conn.place_waits.append(wait_s)
         yield conn
 
     monkeypatch.setattr(pg, "dedicated", dedicated)
@@ -311,7 +319,7 @@ def _timeouts(statements: list[tuple[str, tuple[Any, ...]]]) -> list[int]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("last", [0.0, 0.0004])
+@pytest.mark.parametrize("last", [0.0, 0.0004, 0.0009])
 async def test_an_orgs_removal_out_of_time_stops_between_transactions_and_goes_on_later(
     monkeypatch: pytest.MonkeyPatch, last: float
 ) -> None:
@@ -396,13 +404,16 @@ async def test_an_orgs_removal_and_count_wait_for_its_lock_only_while_time_is_le
     deadline and cut the pass short; when a lock it did not get within that time is not
     told apart from a failure, which counts a round; or when it opens a session, or
     sends a timeout of 0 (none), with less than a millisecond left: with up to 1,000
-    orgs a pass, each would wait for a long place past the deadline."""
+    orgs a pass, each would wait for a long place past the deadline. Fails too when a
+    long place in use (an erasure's removal from the copy) is waited for past the time
+    left."""
     conn = _Conn(rows={"memory_current": 2})
     opened = _dedicated(monkeypatch, conn)
     call = getattr(authority_copy, step)
     await call(COPY, "o", lambda: 1.5)
     for statements in conn.transactions():
         assert statements[0] == ("SET LOCAL statement_timeout = 1500", ())
+    assert conn.place_waits and set(conn.place_waits) == {1.5}
     conn.statements.clear()
     conn.waits = "SELECT pg_advisory_xact_lock"
     with pytest.raises(authority_copy.OutOfTime):
@@ -410,7 +421,7 @@ async def test_an_orgs_removal_and_count_wait_for_its_lock_only_while_time_is_le
     assert conn.statements[-1] == ("ROLLBACK", ())
     assert not _writes(conn.statements)
     # With no time left, nothing reaches Postgres: no session for each org left.
-    for no_time in (0.0, 0.0004):
+    for no_time in (0.0, 0.0004, 0.0009):
         conn.statements.clear()
         opened.clear()
         with pytest.raises(authority_copy.OutOfTime):
@@ -467,6 +478,25 @@ async def test_a_statement_past_the_time_left_ends_the_removal_as_out_of_time(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["forget_org", "org_residue"])
+async def test_a_commit_past_the_time_left_ends_the_removal_as_out_of_time(
+    monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """Fails when a COMMIT that the time left's statement_timeout cancels is not told
+    apart from a failure: the transaction rolled back, and counting it a round would
+    leave the org stuck after three passes. An erasure's removal, with no time bound of
+    its own, keeps the error Postgres raised."""
+    conn = _Conn(rows={"memory_current": 2})
+    _dedicated(monkeypatch, conn)
+    conn.commit_cancelled = True
+    with pytest.raises(authority_copy.OutOfTime):
+        await getattr(authority_copy, step)(COPY, "o", lambda: 1.5)
+    assert conn.statements[-1] == ("ROLLBACK", ())
+    with pytest.raises(asyncpg.exceptions.QueryCanceledError):
+        await authority_copy.forget(COPY, "o", ["n1"])
+
+
+@pytest.mark.asyncio
 async def test_an_erasures_removal_keeps_the_timeout_error_postgres_raised(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -485,11 +515,11 @@ async def test_a_removal_in_a_request_waits_for_a_long_place_as_background_work_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Its caller's writes have committed, so the request wait would fail them late."""
-    opened: list[tuple[str, float]] = []
+    opened: list[tuple[str, float, float | None]] = []
 
     @asynccontextmanager
-    async def dedicated(*, session_class: str = "short") -> Any:
-        opened.append((session_class, pg.acquire_wait_s()))
+    async def dedicated(*, session_class: str = "short", wait_s: float | None = None) -> Any:
+        opened.append((session_class, pg.acquire_wait_s(), wait_s))
         yield _Conn()
 
     monkeypatch.setattr(pg, "dedicated", dedicated)
@@ -499,7 +529,7 @@ async def test_a_removal_in_a_request_waits_for_a_long_place_as_background_work_
     ctx = contextvars.copy_context()
     ctx.run(pg.answer_request)
     await asyncio.create_task(authority_copy.forget(COPY, "o", ["a"]), context=ctx)
-    assert opened == [("long", 30.0)]
+    assert opened == [("long", 30.0, None)]  # an erasure's removal has no time of its own
     assert ctx.run(pg.acquire_wait_s) == 0.25  # the request's own wait again after it
 
 

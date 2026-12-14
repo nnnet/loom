@@ -248,20 +248,22 @@ sees it. A later pass refuses a Postgres that does not hold the marked id. This 
 has no command that removes the marker, and `--abort` will; an operator who abandons the
 pre-copy before then truncates `loom.authority_copy` and discards the copy's Postgres (a
 pass refuses a Postgres holding a copy with copied rows that no marker names), which
-erasures stop reaching. While the marker is set, an erasure (a saga step after every
-step that removes memory content) and a redaction under the ClickHouse authority also
-delete the namespaces they touch from the copy's memory heads and revisions, document
-heads and catalog rows, and mark those namespaces to be copied again. Refusals stay, as
-an erasure under the Postgres authority keeps them. An org's deletion (the `org_delete`
-worker), once ClickHouse holds none of the org's rows, deletes all of them from the
-copy, its refusals first, then marks all its mover rows, in transactions of at most
-`LOOM_ORG_DELETE_BATCH_ROWS` rows walked in primary-key order, each org in its share of
-the pass's time. Its count step counts the copy's rows of the org too, sending the org
-round again while any remain. Each wait of theirs, for the record or the org's lock, and
-the statement after it run only while the time left lasts; both go on at the next pass
-once it runs out or every long Postgres session of the process is in use, and a deletion
-that cannot reach the copy otherwise counts a round and is not closed. Each transaction
-of a removal:
+erasures, redactions and org deletions stop reaching. While the marker is set, an
+erasure (a saga step after every step that removes memory content) and a redaction under
+the ClickHouse authority also delete the namespaces they touch from the copy's memory
+heads and revisions, document heads and catalog rows, and mark those namespaces to be
+copied again. Refusals stay, as an erasure under the Postgres authority keeps them. An
+org's deletion (the `org_delete` worker), once ClickHouse holds none of the org's rows,
+deletes all of them from the copy, its refusals first, then marks all its mover rows, in
+transactions of at most `LOOM_ORG_DELETE_BATCH_ROWS` rows walked in primary-key order,
+each org in its share of the pass's time, never less than one Postgres statement's bound
+(`LOOM_PG_STATEMENT_TIMEOUT_MS`) while the pass has that much left. Its count step
+counts the copy's rows of the org too, sending the org round again while any remain.
+Each wait of theirs, for a long Postgres session, the record or the org's lock, and the
+statement after it run only while the time left lasts; both go on at the next pass once
+it runs out or every long Postgres session of the process is in use, and a deletion that
+cannot reach the copy otherwise counts a round and is not closed. Each transaction of a
+removal:
 
 - refuses unless `loom.authority` records `migrating` for the marker's deployment and
   the Postgres holds the marker's copy id, so a `LOOM_PG_DSN` naming another database,
@@ -284,8 +286,8 @@ earlier build (an erasure resumed from an older install, say) runs until the mov
 
 Two first passes started at once, each on its own Postgres, both mark. Each reads the
 marker again after writing it: the one that reads both rows refuses, and the other may
-finish its current pass. While two rows stand, every later pass, erasure step and
-redaction fails closed. The operator keeps one and deletes the other's row, so no
+finish its current pass. While two rows stand, every later pass, erasure step, redaction
+and org deletion fails closed. The operator keeps one and deletes the other's row, so no
 moment passes with no marker. A changed scope whose org or namespace holds text Postgres
 cannot store refuses the pass before any copy, naming it; `--status` lists such scopes.
 

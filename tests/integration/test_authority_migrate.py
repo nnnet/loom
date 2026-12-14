@@ -1077,7 +1077,10 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
     third = await documents_repo.get_one(org, NAMESPACES[0], DOCS[2])
     assert third is not None
     await datasets_repo.insert_catalog(
-        [_catalog(org, NAMESPACES[0], third.version, dataset_id="ds_costs")]
+        [
+            _catalog(org, NAMESPACES[0], third.version, dataset_id=d)
+            for d in ("ds_costs", "ds_staff")
+        ]
     )
     await _pass(stores)
     tables = (*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES, "authority_mover_scopes")
@@ -1088,9 +1091,9 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
             for t in tables
         }
 
-    # Two or more of the org's rows in each table: removed two at a time, each table's
-    # batch past the last key runs on Postgres.
-    assert all(n >= 2 for n in (await held()).values()), await held()
+    # Three or more of the org's rows in each table: removed two at a time, each table's
+    # batch past the last key runs on Postgres and removes a row.
+    assert all(n >= 3 for n in (await held()).values()), await held()
     copy = await authority_copy.marker(stores)
     assert copy is not None
     # The deletion's count reads what the copy holds of the org.

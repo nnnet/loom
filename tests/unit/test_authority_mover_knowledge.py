@@ -829,7 +829,8 @@ async def test_a_document_page_stops_at_its_byte_budget(monkeypatch: pytest.Monk
     monkeypatch.setattr(mover, "PAGE_BYTES", 100)
     # The last probe is short and the budget cuts it: the read goes on past its cut.
     # Each large text column counts: the title, access list and metadata as the content.
-    sizes = {"a": 50, "b": 40, "e": 10, "f": 10, "g": 10, "j": 60}
+    # `a` and `b` fill the budget exactly, and stay on one page.
+    sizes = {"a": 50, "b": 50, "e": 10, "f": 10, "g": 10, "j": 60}
     rows = [_doc_row(u, n) for u, n in sizes.items()] + [
         _doc_row("c", 0, title="x" * 30),
         _doc_row("d", 0, access_json="x" * 200),

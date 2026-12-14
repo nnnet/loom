@@ -319,8 +319,14 @@ _MARKER_FIRST = (
 
 
 def _share(work: _Pass, parts: int) -> Callable[[], float]:
-    """The time left of one of `parts` even shares of the pass's time left."""
-    ends = time.monotonic() + work.left_s() / parts
+    """The time left of one of `parts` even shares of the pass's time left, and of no
+    less than a Postgres statement's bound (`pg_statement_timeout_ms`) while the pass has
+    that much: a share shorter than one batch of the removal would cancel the same batch
+    on every pass, and the org would never leave the copy. An org after one that took
+    the floor gets what is left, or waits for the next pass."""
+    left = work.left_s()
+    floor = settings.pg_statement_timeout_ms / 1000
+    ends = time.monotonic() + min(left, max(left / parts, floor))
     return lambda: ends - time.monotonic()
 
 

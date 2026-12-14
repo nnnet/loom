@@ -94,8 +94,9 @@ TABLE_CLASSES: Mapping[str, str] = {
 SCOPE_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, scope unit")
 ORG_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, org unit")
 
-# A mover row an erasure or a redaction marked: its namespace is copied again by the next
-# pass. Not a verified fingerprint, so its partitions are read again.
+# A mover row an erasure, a redaction or an org's deletion marked: its namespace, or its
+# org's refusals, are copied again by the next pass. Not a verified fingerprint, so its
+# partitions are read again.
 FORGOTTEN = "forgotten"
 
 # The advisory lock class (`pg_advisory_xact_lock(int, int)`, with the org's hash) a
@@ -132,13 +133,14 @@ async def mark(ch: Any, copy: Marker) -> None:
 
 class TwoMarkers(RuntimeError):
     """The marker names two pre-copies: two first passes raced, each with its own
-    Postgres, and an erasure cannot tell which one the move will switch to."""
+    Postgres, and an erasure, a redaction or an org's deletion cannot tell which one the
+    move will switch to."""
 
 
 async def marker(ch: Any | None = None) -> Marker | None:
-    """The pre-copy an erasure or a redaction must also reach, when the marker is set
-    and this process is not on the Postgres authority. Raises `TwoMarkers` when it
-    names two, so an erasure's step fails closed and a pass refuses."""
+    """The pre-copy an erasure, a redaction or an org's deletion must also reach, when
+    the marker is set and this process is not on the Postgres authority. Raises
+    `TwoMarkers` when it names two, so their step fails closed and a pass refuses."""
     if pg.enabled():
         return None
     if ch is None:
@@ -191,8 +193,9 @@ async def _bound(conn: Any, copy: Marker) -> None:
 
 
 @asynccontextmanager
-async def _session() -> AsyncIterator[Any]:
-    """A connection to the copy's Postgres."""
+async def _session(wait_s: float | None = None) -> AsyncIterator[Any]:
+    """A connection to the copy's Postgres, its place waited for at most `wait_s` seconds
+    when given."""
     if not settings.pg_dsn:
         raise RuntimeError(
             "a `loom authority migrate` pre-copy exists: set LOOM_PG_DSN to its Postgres "
@@ -202,7 +205,7 @@ async def _session() -> AsyncIterator[Any]:
     # time it has left. Its callers have committed their own writes, so a request waits
     # for it as background work does.
     with pg.background_waits():
-        async with pg.dedicated(session_class="long") as conn:
+        async with pg.dedicated(session_class="long", wait_s=wait_s) as conn:
             yield conn
 
 
@@ -229,25 +232,26 @@ async def _locked(
     org in flight has committed. With `left_s`, it runs only while `left_s()` says time
     is left: the binding's read of the record, the wait for the org's lock and the one
     statement of its body each run at most the time left when they start, and
-    `OutOfTime` is raised past that."""
+    `OutOfTime` is raised past that, a commit past it included."""
     import asyncpg
 
     async def limit() -> None:
         if left_s is not None:
             await conn.execute(f"SET LOCAL statement_timeout = {_ms_left(org, left_s)}")
 
-    async with conn.transaction():
-        try:
+    # Around the transaction: its COMMIT runs under the last statement_timeout too.
+    try:
+        async with conn.transaction():
             await limit()
             await _bound(conn, copy)
             await limit()  # less the time its wait took
             await lock_org(conn, org)
             await limit()
             yield
-        except asyncpg.exceptions.QueryCanceledError as e:
-            if left_s is None:
-                raise
-            raise OutOfTime(org) from e
+    except asyncpg.exceptions.QueryCanceledError as e:
+        if left_s is None:
+            raise
+        raise OutOfTime(org) from e
 
 
 @asynccontextmanager
@@ -390,10 +394,11 @@ async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> Non
         marked = [FORGOTTEN] if table == _MOVER_SCOPES else []
         n, after = limit, None
         while n == limit:  # fewer rows than a batch: none of them left
-            _ms_left(org, left_s)  # no session once the time ran out
+            # No session once the time ran out, nor a wait for one past it.
+            wait_s = _ms_left(org, left_s) / 1000
             # A session a transaction: the long place is free between them for an
             # erasure's or a redaction's removal from the copy.
-            async with _session() as conn, _locked(conn, copy, org, left_s):
+            async with _session(wait_s) as conn, _locked(conn, copy, org, left_s):
                 row = await conn.fetchrow(
                     _batch_sql(table, after is not None), org, limit, *marked, *(after or [])
                 )
@@ -406,9 +411,9 @@ async def org_residue(copy: Marker, org: str, left_s: Callable[[], float]) -> di
     it commits; `OutOfTime` as for `forget_org`."""
     if pg.unstorable(org):
         return {}
-    _ms_left(org, left_s)
+    wait_s = _ms_left(org, left_s) / 1000
     tables = (*ORG_TABLES, *SCOPE_TABLES)
-    async with _session() as conn, _locked(conn, copy, org, left_s):
+    async with _session(wait_s) as conn, _locked(conn, copy, org, left_s):
         counts = await conn.fetchrow(
             "SELECT "
             + ", ".join(f"(SELECT count(*) FROM loom.{t} WHERE org = $1) AS {t}" for t in tables),

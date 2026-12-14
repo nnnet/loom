@@ -678,6 +678,35 @@ async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
     assert [r.step for r in records[:2]] == ["count" if quick else "delete", "delete"]
 
 
+async def test_an_orgs_share_of_the_pass_is_a_statements_bound_at_least(
+    job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when an org's share of the pass can be shorter than one Postgres statement's
+    bound: with up to 1,000 orgs due, a share could be shorter than one batch of the
+    removal, the share's statement_timeout would cancel that batch on every pass, and
+    the org would never leave the pre-copy. Fails too when that floor gives an org more
+    time than the pass has left."""
+    clock = [0.0]
+    monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(settings, "pg_statement_timeout_ms", 400_000)
+    shares: list[float] = []
+
+    async def marker() -> authority_copy.Marker:
+        return _COPY
+
+    async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> None:
+        shares.append(left_s())
+        clock[0] += left_s()
+        raise authority_copy.OutOfTime(org)
+
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget_org", forget_org)
+    records = [Deletion(org=o, stop_from=NOW, d_s=0.0, step="delete") for o in ("acme", "beta")]
+    await org_delete._delete(org_delete._Pass(records, 600, NOW))
+    # The first takes the floor over its half; the second gets what is left, not the floor.
+    assert shares == [400.0, 200.0]
+
+
 @pytest.mark.parametrize(
     ("step", "failing"),
     [("delete", "marker"), ("delete", "copy"), ("count", "marker"), ("count", "copy")],
@@ -831,6 +860,7 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
     chs.rows["loom.memory"] = {"acme": 1}
     residue = [{"copy:loom.memory_refusals": 2}, {}]
     forgotten: list[str] = []
+    monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: 0.0))
 
     async def marker() -> authority_copy.Marker:
         return _COPY
@@ -840,7 +870,7 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
 
     async def org_residue(copy: authority_copy.Marker, org: str, left_s: Any) -> dict[str, int]:
         assert copy == _COPY
-        assert isinstance(left_s.__self__, org_delete._Pass)  # the pass's own time left
+        assert left_s() == 600  # the pass's own time left, not an org's share of it
         return residue.pop(0)
 
     monkeypatch.setattr(authority_copy, "marker", marker)

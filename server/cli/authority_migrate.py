@@ -139,7 +139,8 @@ async def _precopy(ch: Any, args: argparse.Namespace) -> int:
         raise mover.Refused(str(e)) from e
     copy = await mover.bind_postgres(ch_authority, marked)
     if marked is None:
-        # Before the copy holds any memory: erasures and redactions reach it from now on.
+        # Before the copy holds any memory: erasures, redactions and org deletions reach it
+        # from now on.
         await authority_copy.mark(ch, copy)
         # Read again: another first pass, on another Postgres, may have marked too.
         try:

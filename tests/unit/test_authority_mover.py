@@ -1450,8 +1450,9 @@ def test_the_fingerprint_timeout_defaults_to_the_movers() -> None:
 async def test_status_passes_the_fingerprint_timeout(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Fails when `--status` drops the fingerprint timeout, or the line naming the orgs
-    whose refusals a pass skips."""
+    """Fails when `--status` drops the fingerprint timeout, counts an org-unit table's
+    changes as scopes, leaves the orgs out of the rows line, or drops the line naming
+    the orgs whose refusals a pass skips."""
     import argparse
 
     seen: list[Any] = []
@@ -1462,7 +1463,11 @@ async def test_status_passes_the_fingerprint_timeout(
     async def status(*a: Any) -> mover.Status:
         seen.append(a)
         return mover.Status(
-            changed={}, rows=0, fingerprint_seconds=0.0, last_rate=None, unstorable_orgs=["o\x00"]
+            changed={"memory": 2, "memory_refusals": 1},
+            rows=7,
+            fingerprint_seconds=1.5,
+            last_rate=None,
+            unstorable_orgs=["o\x00"],
         )
 
     monkeypatch.setattr(mover, "check_settings", lambda: None)
@@ -1471,8 +1476,14 @@ async def test_status_passes_the_fingerprint_timeout(
     args = argparse.Namespace(threads=2, fingerprint_timeout=60.0)
     assert await authority_migrate._status(None, args) == 0
     assert seen == [(None, 2, "d", 60.0)]
-    out = capsys.readouterr().out
-    assert "orgs Postgres cannot store, whose refusals a pass skips: ['o\\x00']" in out
+    assert capsys.readouterr().out == (
+        "memory: 2 scopes changed since their last copy\n"
+        "memory_refusals: 1 orgs changed since their last copy\n"
+        "rows in the changed scopes and orgs: 7\n"
+        "orgs Postgres cannot store, whose refusals a pass skips: ['o\\x00']\n"
+        "fingerprint pass: 1.5 s\n"
+        "predicted window: unknown until a pre-copy pass has copied rows\n"
+    )
 
 
 @pytest.mark.asyncio
@@ -1670,7 +1681,8 @@ async def test_a_live_process_of_an_older_build_refuses_the_pass(
     with pytest.raises(
         mover.Refused,
         match=f"^these live processes run a build before migration {mover.COPY_MIGRATION}, "
-        "whose erasures and org deletions do not reach the copy: i2; roll this build out first$",
+        "whose erasures, redactions and org deletions do not reach the copy: i2; roll this "
+        "build out first$",
     ):
         await mover.check_live_builds(None)
 

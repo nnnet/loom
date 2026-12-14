@@ -325,8 +325,8 @@ async def check_live_builds(ch: Any) -> None:
     if old:
         raise Refused(
             f"these live processes run a build before migration {COPY_MIGRATION}, whose "
-            f"erasures and org deletions do not reach the copy: {', '.join(old)}; roll this "
-            "build out first"
+            f"erasures, redactions and org deletions do not reach the copy: {', '.join(old)}; "
+            "roll this build out first"
         )
 
 
@@ -420,13 +420,13 @@ def _check_copy(held: str | None, marked: authority_copy.Marker | None) -> None:
 
 async def _check_unmarked(held: str | None, marked: authority_copy.Marker | None) -> None:
     """Refuse a Postgres holding a copy with copied rows that ClickHouse marks no more:
-    an erasure since the marker went did not reach it. A copy with no rows yet is the
-    one a pass bound before it could mark it."""
+    an erasure, a redaction or an org's deletion since the marker went did not reach it.
+    A copy with no rows yet is the one a pass bound before it could mark it."""
     if marked is None and held is not None and await _holds_copied(pg.fetchval):
         raise Refused(
             f"this Postgres holds the pre-copy {held} with copied rows, and ClickHouse marks no "
-            "pre-copy: erasures since the marker went did not reach it; start from an empty "
-            "Postgres"
+            "pre-copy: erasures, redactions and org deletions since the marker went did not "
+            "reach it; start from an empty Postgres"
         )
 
 
