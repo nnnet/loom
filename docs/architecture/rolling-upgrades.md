@@ -38,6 +38,15 @@ longer writes or has dropped. One short stop takes the place of those release bo
 rule below that names a step for a later release stays as written: for this one upgrade the
 full stop covers it.
 
+That release also moves tables from ClickHouse to Postgres under the Postgres authority
+without dual writes or a flip: its Postgres migrations create them, and the new build's
+first boot copies each one's live ClickHouse rows before the process serves or leads
+workers (`server/core/pg_copy.py`, [how a table
+moves](storage-layout.md#how-a-table-moves)). The copy runs once, a page per transaction
+from the last key copied, so a boot cut short goes on where it stopped and processes booting
+together share it; `loom migrate` runs it too. ClickHouse-only reads and writes those tables
+in ClickHouse as before.
+
 ## The rules
 
 1. **Migrations are additive** and run at boot under the migration lock. N-1 keeps

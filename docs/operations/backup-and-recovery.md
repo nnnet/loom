@@ -785,9 +785,10 @@ another time is a [one-store restore](#restoring-one-store). Carry these:
   name leaves every download and erasure pointed at the old one.
 
 Everything else comes back from ClickHouse: document originals stored in it, signing keys,
-runtime overrides, the supervisor lease, revocations, sign-in attempt counts and
-graph-walk invalidation marks. Git mirrors re-clone from their recorded remotes on the
-next ingest pass, or on the first history read on the new host.
+runtime overrides, the supervisor lease, revocations, sign-in attempt counts (from
+Postgres under the Postgres authority) and graph-walk invalidation marks. Git mirrors
+re-clone from their recorded remotes on the next ingest pass, or on the first history read
+on the new host.
 
 Bounded exceptions:
 

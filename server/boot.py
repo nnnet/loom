@@ -430,6 +430,31 @@ async def require_storage_authority(ch: Any) -> None:
         cell.set_deployment_id(await pg_profile.deployment_id())
 
 
+def table_copies() -> list[Any]:
+    """The ClickHouse tables whose rows the upgrade's boot copies into the Postgres tables
+    that replace them under the Postgres authority (`server.core.pg_copy`)."""
+    from server.auth import attempts
+
+    return [attempts.COPY]
+
+
+async def copy_tables(ch: Any) -> int:
+    """Under the Postgres authority, copy each of `table_copies` an earlier boot or
+    `loom migrate` did not, before this process or a worker it leads serves them."""
+    from server.core import pg_copy
+
+    return await pg_copy.copy_at_boot(ch, table_copies())
+
+
+async def copy_to_postgres(ch: Any) -> None:
+    """The boot's copies into Postgres: the regression suites a ClickHouse-only
+    deployment left (`suites_boot`), then the tables this release moves (`copy_tables`)."""
+    from server.knowledge.app import suites_boot
+
+    await suites_boot.copy_at_boot(ch)
+    await copy_tables(ch)
+
+
 async def open_storage_authority() -> None:
     """A worker process's Postgres pool; the server process checked the rest."""
     from server.core import pg

@@ -17,13 +17,13 @@ exchanges one, fails until its row and the guard change.
 
 from __future__ import annotations
 
-import ast
 import re
 from pathlib import Path
 
 from server.core.schema import pg_migrate
 from server.core.schema.migrate_lease import LOCK_DDL, RUNNER_TABLES
 from server.erasure.store import census
+from tests.unit._table_mentions import names_table
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "architecture" / "storage-layout.md"
@@ -42,9 +42,6 @@ _PG_RENAME = re.compile(
     r'ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?[`"]?loom[`"]?\.[`"]?(\w+)[`"]?'
     r'\s+RENAME\s+TO\s+[`"]?(\w+)',
     re.IGNORECASE,
-)
-_SQL = re.compile(
-    r"\b(SELECT|INSERT|FROM|INTO|ALTER|TABLE|JOIN|UPDATE|DELETE|OPTIMIZE|EXCHANGE|RENAME)\b"
 )
 _ABBREVIATIONS = (
     ("ReplacingMergeTree", "RMT"),
@@ -201,61 +198,8 @@ def test_clickhouse_rows_match_the_tables() -> None:
     assert not rows - tables, f"remove the row from {PAGE.name} for: {sorted(rows - tables)}"
 
 
-def _code_strings(path: Path) -> list[str]:
-    """The string literals of a module, docstrings and logger names left out."""
-    tree = ast.parse(path.read_text())
-    skipped = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
-            first = node.body[0] if node.body else None
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
-                skipped.add(id(first.value))
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute | ast.Name)
-            and getattr(node.func, "attr", getattr(node.func, "id", "")) == "getLogger"
-        ):
-            skipped.update(id(arg) for arg in node.args)
-    return [
-        node.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and id(node) not in skipped
-    ]
-
-
-def _module_constants(path: Path) -> set[str]:
-    """The strings a module assigns to its module-level `...TABLE` names."""
-    tree = ast.parse(path.read_text())
-    values = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        named = any(isinstance(t, ast.Name) and t.id.endswith("TABLE") for t in targets)
-        if named and isinstance(value, ast.Constant) and isinstance(value.value, str):
-            values.add(value.value)
-    return values
-
-
 def _names_table(path: Path, table: str, in_postgres: bool) -> bool:
-    """Whether a statement, a table-name literal or a table constant of the module names it."""
-    # A table in both stores counts only in a module with no `pg` part in its file name,
-    # whichever store the statement is for.
-    if in_postgres and "pg" in re.split(r"[_.]", path.name):
-        return False
-    qualified = table if "." in table else f"loom.{table}"
-    mention = re.compile(re.escape(qualified) + r"(?!\w)")
-    for text in _code_strings(path):
-        if mention.search(text) and _SQL.search(text):
-            return True
-        if text.strip() in (qualified, f"{qualified} FINAL"):
-            return True
-    return table.rsplit(".", 1)[-1] in _module_constants(path)
+    return names_table(path, table, in_postgres)
 
 
 def test_clickhouse_rows_cite_code_that_names_the_table() -> None:

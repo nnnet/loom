@@ -1595,6 +1595,7 @@ jobs:
           tests/integration/test_pg_durable_publish.py
           tests/integration/test_pg_pipeline_metrics.py
           tests/integration/test_pg_retention_sweeps.py
+          tests/integration/test_auth_attempts_pg.py
           tests/integration/test_audit_verifier.py
           tests/integration/test_bench_drain_rate.py
           tests/integration/test_worker_refused_picks.py
