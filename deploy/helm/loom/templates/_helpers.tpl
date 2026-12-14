@@ -417,14 +417,15 @@ pgDedicatedLongMax: {{ dig "pgDedicatedLongMax" 2 $w }}
 
 {{/* The Postgres connections the release's pods can open, from its values
 (docs/operations/postgres.md#connection-budget). One process opens at most its pool, its
-two session caps and one retirement proof session, and a web process 2 more for the pool's
-tenant reserve (server/core/pg.py RESERVED_CONNECTIONS). A web pod runs webWorkers processes
+two session caps and one retirement proof session, and a web process 3 more: 2 for the
+pool's tenant reserve and 1 for its session-protection proofs (server/core/pg.py
+RESERVED_CONNECTIONS, PROOF_CONNECTIONS). A web pod runs webWorkers processes
 (8 when the image sizes them itself: web_workers.MAX_WORKERS, which
 scripts/gates/helm_postgres.py pins), and with workers.enabled false one web pod also
 runs the workers child. `web` and `workers` are each Deployment's figure with one
 ReplicaSet running, `webPod` and `workersPod` one pod's, `jobs` the chart's Job pods (a
-hook at a time, and the analytics export), all at the web values without the reserved
-connections, which only a process serving requests opens. Only the lease holder
+hook at a time, and the analytics export), all at the web values without those 3, which
+only a process serving requests opens. Only the lease holder
 runs the child, so `webPod` leaves it out and `web` counts it once (`child`). `pods` is
 the web pods `web` counts. Beside
 postgres.host the sizes are rendered, so they are refused below the floors boot
@@ -441,7 +442,7 @@ refuses (server/settings/catalog.py), which the figures would otherwise miscount
 {{- end }}
 {{- end -}}
 {{- $job := add (int $s.poolMaxSize) (int $s.dedicatedMax) (int $s.dedicatedLongMax) 1 -}}
-{{- $web := add $job 2 -}}
+{{- $web := add $job 3 -}}
 {{- $worker := add (int $s.pgPoolMaxSize) (int $s.pgDedicatedMax) (int $s.pgDedicatedLongMax) 1 -}}
 {{- $processes := int (.Values.webWorkers | default 8) -}}
 {{- $pods := int (ternary .Values.autoscaling.maxReplicas .Values.replicaCount .Values.autoscaling.enabled) -}}

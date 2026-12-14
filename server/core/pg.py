@@ -148,6 +148,10 @@ class PgSessionBusyError(OverloadedError):
 # not a setting: the connections a web process opens beside pg_pool_max_size for the pool's
 # tenant reserve (`server.core.tenant_pool`), two since one request holds two at once
 RESERVED_CONNECTIONS = 2
+# not a setting: the pooled connection a server process opens beside pg_pool_max_size for
+# its session-protection proofs (`proof_place`), which take it in turn: a pool full of
+# requests never refuses the proof that admits them
+PROOF_CONNECTIONS = 1
 
 
 def _reserved_now() -> int:
@@ -175,6 +179,14 @@ _class_places_by_loop: weakref.WeakKeyDictionary[
 # oldest first; each keeps the short place it opened on.
 _idle_locks_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[_IdleLock]] = (
     weakref.WeakKeyDictionary()
+)
+# Per event loop, the places of the session-protection proofs (`proof_place`), and whether
+# the running task holds one: its pooled connection then takes no request place.
+_proof_places_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+_on_proof_place: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "loom_pg_proof_place", default=False
 )
 # Refusals by kind (pool, short, long, proof) since the process started.
 _overloaded: dict[str, int] = {"pool": 0, "short": 0, "long": 0, "proof": 0}
@@ -256,6 +268,24 @@ def _pool_places() -> TenantPool:
             _pool_size, reserve=lambda _size: _reserved_now(), floor=2
         )
     return places
+
+
+@asynccontextmanager
+async def proof_place() -> AsyncIterator[None]:
+    """One of the `PROOF_CONNECTIONS` places for a session-protection proof
+    (`server.knowledge.store.pg_mirror_latch`), held for the block and waited for as long
+    as it takes: the caller bounds the wait. The block's one pooled connection counts
+    against this place instead of a request place, so the pool always has it."""
+    loop = asyncio.get_running_loop()
+    places = _proof_places_by_loop.get(loop)
+    if places is None:
+        places = _proof_places_by_loop[loop] = asyncio.Semaphore(PROOF_CONNECTIONS)
+    async with places:
+        token = _on_proof_place.set(True)
+        try:
+            yield
+        finally:
+            _on_proof_place.reset(token)
 
 
 def _class_caps() -> dict[str, int]:
@@ -464,9 +494,10 @@ async def _pool_for_loop() -> Any:
                     settings.pg_dsn,
                     min_size=settings.pg_pool_min_size,
                     # A server process can open the 2 reserved connections; its places use
-                    # them only while LOOM_TENANT_POOL_RESERVE is above 0.
+                    # them only while LOOM_TENANT_POOL_RESERVE is above 0. Its proofs' is
+                    # beside them (`proof_place`): no other process runs a proof.
                     max_size=settings.pg_pool_max_size
-                    + (RESERVED_CONNECTIONS if tenant_pool.serving() else 0),
+                    + (RESERVED_CONNECTIONS + PROOF_CONNECTIONS if tenant_pool.serving() else 0),
                     connect=_pool_connect,
                     server_settings={
                         **_session_settings(settings.pg_statement_timeout_ms),
@@ -499,16 +530,19 @@ async def _keep_session(conn: Any) -> None:
 async def _acquire(pool: Any) -> AsyncIterator[Any]:
     """A pooled connection. The wait for a free one is bounded by `acquire_wait_s` and
     answers PgPoolBusyError; opening one (connect, codecs) by the statement timeout, and
-    its failure is an outage."""
+    its failure is an outage. A task that holds a `proof_place` takes no request place."""
     _check_process()
+    on_proof = _on_proof_place.get()
     places = _pool_places()
     key = tenant_pool.current_key()
     started = time.monotonic()
-    if not await places.enter(acquire_wait_s(), key):
+    if not on_proof and not await places.enter(acquire_wait_s(), key):
         # A wait that got no connection counts too: it is what an exhausted pool costs.
         request_work.note_pg_wait((time.monotonic() - started) * 1000)
         _overloaded["pool"] += 1
         raise PgPoolBusyError("every pooled Postgres connection of this process is in use")
+    # The proof's place is its holder's to give back.
+    give: Callable[[], None] = (lambda: None) if on_proof else functools.partial(places.give, key)
     conn = None
     try:
         with _opening_scope() as gate:
@@ -525,16 +559,16 @@ async def _acquire(pool: Any) -> AsyncIterator[Any]:
                 with suppress(BaseException):
                     _terminate(conn)
                 with suppress(BaseException):
-                    await _release(pool, conn, places, key)  # gives the place back
+                    await _release(pool, conn, give)  # gives the place back
                 raise
     except BaseException:
         if conn is None:
-            places.give(key)
+            give()
         raise
     try:
         yield conn
     finally:
-        await _release(pool, conn, places, key)
+        await _release(pool, conn, give)
 
 
 # Postgres ends a session whose client vanished within about a minute, idle or
@@ -911,11 +945,11 @@ async def close_owned(conn: Any, *, end: float) -> None:
     await _wait_owned(closing, end=end, abort=lambda: _terminate(conn))
 
 
-async def _release(pool: Any, conn: Any, places: TenantPool, key: str) -> None:
+async def _release(pool: Any, conn: Any, give: Callable[[], None]) -> None:
     """Back to the pool within a bound (a statement in flight is cancelled and an open
     transaction rolled back, or asyncpg closes the connection), never changing the block's
-    outcome; `key`'s place is given back once the release ends, after a cancel too."""
-    await _finish(_return(pool, conn), functools.partial(places.give, key))
+    outcome; the place is given back (`give`) once the release ends, after a cancel too."""
+    await _finish(_return(pool, conn), give)
 
 
 async def _return(pool: Any, conn: Any) -> None:

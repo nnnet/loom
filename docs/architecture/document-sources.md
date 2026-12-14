@@ -2151,15 +2151,16 @@ nothing. An assistant answer token carries its caller's declaration in the Boole
 cannot replace that claim with its own header, and ordinary delegation does not inherit
 the claim. A client that does not make
 it (a third-party MCP client connected straight to Loom) is refused like any other. The
-condition is the one row of `loom.knowledge_mirror_latch` or the process's own switch: a
-process refuses while its switch is on, row or no row, and writes the row whenever it
-reads the switch on and finds it absent, so neither a lost write nor a restore of a copy
-without it lifts the refusal. Only the mirror-erase command deletes the row, last, once
-no namespace of the `acl-` form holds rows in any store, and it refuses while any live
-process reports the switch on. The check fails closed: a process that cannot read the
-row refuses within 5 seconds of its last read of it (below), and the first mirrored `add`
-waits until every live process reports the switch on, as the schema check does. Since the
-refusal lifts only then, it says nothing of when another org's mirrors went.
+condition is the one row of `loom.knowledge_mirror_latch` (under the Postgres authority,
+its Postgres row, [below](#the-latch-under-the-postgres-authority)) or the process's own
+switch: a process refuses while its switch is on, row or no row, and writes the row
+whenever it reads the switch on and finds it absent, so neither a lost write nor a restore
+of a copy without it lifts the refusal. Only the mirror-erase command deletes the row,
+last, once no namespace of the `acl-` form holds rows in any store, and it refuses while
+any live process reports the switch on. The check fails closed: a process that cannot read
+the row refuses within 5 seconds of its last read of it (below), and the first mirrored
+`add` waits until every live process reports the switch on, as the schema check does. Since
+the refusal lifts only then, it says nothing of when another org's mirrors went.
 
 A process with the switch on confirms durable protection before startup can admit
 clients or start workers. Its existing instance heartbeat reasserts that state, so a
@@ -2169,20 +2170,26 @@ charge. HTTP checks once the body is parsed, before the body is checked or valid
 MCP checks after resolving the operation and before
 content validation, identity defaults, history, replay or implicit session runs. Its fixed `SESSION_PROTECTION_REQUIRED` refusal is HTTP 409 and is not
 retryable without changing the client or completing the documented cleanup. It answers
-a latch that was read as set, and a proof that failed in any way but the two below: one
-that distrusts what it read (a wrong engine, a changed Keeper identity, a nonce
-mismatch, a missing row), a connection failure, a lost coordination session, a
-statement that met its own memory limit, and a state of the latch's own store that may
-need an operator (Keeper unreachable or its session expired, a read-only table, an
-insert of unknown status).
+a latch that was read as set, and a proof that failed in any way but the two below. Under
+the ClickHouse authority that is one that distrusts what it read (a wrong engine, a
+changed Keeper identity, a nonce mismatch, a missing row), a connection failure, a lost
+coordination session, a statement that met its own memory limit, and a state of the
+latch's own store that may need an operator (Keeper unreachable or its session expired, a
+read-only table, an insert of unknown status); under the Postgres authority, a missing
+table, a statement Postgres refused (a data or privilege error) and a row of the wrong
+shape. A request under an analyst identity or inside a coordination session is refused
+this way in both.
 
-A proof that ran past its 5-second deadline, or one of whose statements the store was
-too busy to run (ClickHouse short of the memory its queries share or at its limit of
-simultaneous queries, or, for the latch write a process sends between its two sessions,
-every pooled connection of the process in use), ended
-without a decision about the latch, whichever statement of the proof met it. So did a
-request that waited 5 seconds from its arrival without an answer. The gate
-refuses that request too, before the body is validated, with 503 `BACKEND_UNAVAILABLE`,
+A proof that ran past its 5-second deadline, or one of whose statements the store could
+not run, ended without a decision about the latch, whichever statement of the proof met
+it. Under the ClickHouse authority that is ClickHouse short of the memory its queries
+share or at its limit of simultaneous queries, or, for the latch write a process sends
+between its two sessions, every pooled connection of the process in use. Under the
+Postgres authority it is Postgres unavailable: a lost or refused connection, a retryable
+SQLSTATE (a statement timeout, a read-only node), a server short of a resource or in
+recovery, or a standby wait cancelled or failed; a connection failure therefore answers
+503 there. So did a request that waited 5 seconds from its arrival without an answer. The
+gate refuses that request too, before the body is validated, with 503 `BACKEND_UNAVAILABLE`,
 `Retry-After: 5` and `retryable: true`; over MCP it is a JSON-RPC error with the same
 code and class. The answers differ because their remedies do: a 409 resent unchanged
 cannot pass, while a busy store clears and the same request can then be admitted. The
@@ -2196,9 +2203,10 @@ the decision, and a refusal's log line names the stage it ended in.
 
 Requests that wait at the same time share one proof. A request joins the group whose
 proof has not started, or starts one. A group's proof starts when it takes one of the
-process's four proof slots, and from then no request joins it: every statement of the
-proof that answers a request was sent after that request arrived, so a latch set and
-acknowledged before the request arrived is always read by that proof. Outside the window
+process's four proof slots (under the Postgres authority, its one proof connection), and
+from then no request joins it: every statement of the proof that answers a request was
+sent after that request arrived, so a latch set and acknowledged before the request
+arrived is always read by that proof. Outside the window
 below, a request that arrives after a proof started waits for the next one, and with no
 request waiting no proof runs. Each request keeps 5 seconds of its own from its arrival,
 which cover the wait for a slot and the proof; the proof has 5 seconds from its start. A
@@ -2229,8 +2237,10 @@ more each time its latch write frees a slot. `loom.knowledge.session_proof.kept`
 the requests that took the kept answer
 ([telemetry](../features/observability/telemetry.md#session-protection)). A process with
 the switch on writes the latch for its requests only through those `ensure` proofs, and on
-every heartbeat whatever it read. A proof that reads the latch absent sends five
-statements with two KeeperMap writes; the window bounds them per process.
+every heartbeat whatever it read. Under the ClickHouse authority a proof that reads the
+latch absent sends five statements with two KeeperMap writes; under the Postgres authority
+a proof is one Postgres read, or for `ensure` one transaction. The window bounds them per
+process.
 
 A latch another process sets is read by every request that arrives 5 seconds or more
 after the write was acknowledged, and a latch the mirror-erase command deletes refuses
@@ -2252,16 +2262,18 @@ the proof to the others; a group whose requests have all left before its proof s
 runs none, and a proof that has started finishes, answering nobody. A request under an
 analyst identity, or inside a coordination session, is refused with the 409 before it
 joins a group. A proof task that ends without a decision, as when the process disconnects
-from ClickHouse, answers its requests the 503. Each coordination session of a proof needs
-one of the four slots, so a process holds at most four proof sessions at a time at any
-request rate: at most four `enabled` proofs, and more `ensure` proofs only while some send
-their latch write, which holds no slot. `loom.knowledge.session_proof.members` records the
+from ClickHouse, answers its requests the 503. Under the ClickHouse authority each
+coordination session of a proof needs one of the four slots, so a process holds at most
+four proof sessions at a time at any request rate: at most four `enabled` proofs, and
+more `ensure` proofs only while some send their latch write, which holds no slot.
+`loom.knowledge.session_proof.members` records the
 requests each proof was started for that still waited when it decided ([why it drops while
 traffic does not](../features/observability/telemetry.md#session-protection)).
 
-A proof holds a slot from the entry of each coordination session to its exit. A group
-waits for a slot outside its proof's deadline and inside each of its requests' own, so a
-request that gets no proof in time is refused with the 503 above. No other work holds
+Under the ClickHouse authority a proof holds a slot from the entry of each coordination
+session to its exit. A group waits for a slot outside its proof's deadline and inside each
+of its requests' own, so a request that gets no proof in time is refused with the 503
+above. No other work holds
 those slots: streamed reads, which keep theirs for as long as their clients read, the
 request pool and the heartbeat each have a gate of their own
 ([the client's gates](clickhouse.md#statement-classes-deadlines-and-traffic-classes)).
@@ -2275,7 +2287,8 @@ It waits up to `LOOM_CH_POOL_WAIT_MS` for a slot, inside the proof's deadline, a
 on without the read when it gets none. A connection a proof returns is kept for the
 next, up to four, and a process that never runs a proof opens none.
 
-The latch is one fixed `id = 0` KeeperMap row on the default Keeper ensemble, with
+Under the ClickHouse authority the latch is one fixed `id = 0` KeeperMap row on the default
+Keeper ensemble, with
 `set_at` and no TTL, tenant identity or content. It is deployment protection, so tenant
 erasure never removes it. A fresh negative check sends five statements in one checked
 HTTP session under the service principal:
@@ -2313,6 +2326,42 @@ Mirrored sources are off for a deployment until an operator turns them on, after
 Loom client and hook that sends session content honours the flag. Each pull request that
 adds a mirror leg, writer, client or hook lists what it writes and tests each against
 these rules.
+
+#### The latch under the Postgres authority
+
+Under the Postgres authority the latch is the one `id = 0` row of the Postgres table
+`loom.knowledge_mirror_latch` (`server/knowledge/store/pg_mirror_latch.py`), and no proof
+sends a ClickHouse statement. A missing row and a NULL `set_at` both read absent; an erase
+clears `set_at` and keeps the row. A proof is one primary-key read. `ensure` is one
+transaction that sets the row where it is absent and whose commit writes a logical message,
+so it waits for the synchronous standbys whether or not it wrote: that is what confirms
+durable protection here, since a row another commit left on the primary alone would be lost
+by a failover. The window, the shared groups, the kept answers and the deadlines are the
+ones above.
+
+A proof waits for the process's one proof connection, a pooled connection beside
+`LOOM_PG_POOL_MAX_SIZE` that no request takes ([connection
+budget](../operations/postgres.md#connection-budget)): that wait is its gate, outside its
+deadline and inside its requests', so proofs take the connection in turn and the requests
+that arrive meanwhile join the one group that waits. A pool full of requests never refuses a
+proof. While Postgres is unreachable, during a failover for example, every op the gate
+covers answers the 503 above to a caller whose process must run a proof, the code-plane
+reads that send no Postgres statement included
+([failure](storage-authority.md#failure)); a declared caller with the switch off runs no
+proof. Under the ClickHouse authority the same callers depend on Keeper instead, and an
+unreachable Keeper refuses them with the 409.
+
+A deployment upgraded from 1.4, or moved from the ClickHouse authority, may hold the latch
+set in its KeeperMap row, which no build writes or deletes under the Postgres authority. A
+boot that finds the Postgres row's `keeper_copied_at` unset reads the KeeperMap latch once
+by the five-statement proof above and records it with the marker in one statement, before
+the process serves (`server/knowledge/app/latch_boot.py`); a marked boot sends nothing to
+ClickHouse. An eraser sets the marker as it clears `set_at`, so no boot copies a KeeperMap
+latch back over an erasure. A Postgres restore takes back a latch set after its point, which
+no other store keeps: `loom reconcile --restored postgres --apply` sets it again while
+ClickHouse holds a live mirror (one in `loom.knowledge_mirrors` not written `deleted`), and
+a process with its switch on sets it again at its boot
+([backup and recovery](../operations/backup-and-recovery.md#restoring-one-store)).
 
 ### The permission list
 
@@ -2777,15 +2826,15 @@ requests. That design has to answer what this page found:
 
 ClickHouse, additive migrations:
 
-| Table                              | Key                                                           | Holds                                                                                                                                                                                                                                                           |
-| ---------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `loom.knowledge_sources` (columns) | `(org, namespace, name)`                                      | `source_kind`, `credential_mode` (default `shared`), `access` (default `namespace`), `owner_subject`, `items_json`, `options_json` (a crawl's `directory_subject` and `subjects`; `mine_decisions: false` on a shared source whose mining is off), `secret_enc` |
-| `loom.knowledge_mirrors`           | `(org, namespace, mirror)`                                    | `deleted` (written once a namespace erasure or the mirror-erase command has erased the mirror); at most one live mirror per namespace                                                                                                                           |
-| `loom.knowledge_mirror_latch`      | one row                                                       | `set_at`: the deployment once had the switch on; the mirror-erase command deletes it last. It stays in ClickHouse and holds no memory content.                                                                                                                  |
-| `loom.documents` (column)          | as today; in a mirror `source_uri` is `<address>#<source id>` | `access_json`: a mirrored document's permission list (`emails`, `owner`, `groups`, `domains`, `anyone`, `unread`); empty elsewhere; under the Postgres authority it rides in the head's `row` jsonb, no migration                                               |
-| `loom.knowledge_source_listings`   | `(org, namespace, source_id)`                                 | `name`, `started_at` (the start of the source's last complete listing), `version`; `namespace` is the mirror                                                                                                                                                    |
-| `loom.knowledge_group_members`     | `(org, namespace, source_id, group)`                          | `name`, `members`, `read_at`, `deleted`, `version`; `namespace` is the mirror                                                                                                                                                                                   |
-| `loom.connected_accounts`          | `(org, subject, kind)`                                        | `connection_id`, `account_id`, `workspace_id`, `account_email_enc`, `scopes`, `credential_enc`, `active`, `refresh_id`, `connected_at`, `disconnected_at`, `version`                                                                                            |
+| Table                              | Key                                                           | Holds                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `loom.knowledge_sources` (columns) | `(org, namespace, name)`                                      | `source_kind`, `credential_mode` (default `shared`), `access` (default `namespace`), `owner_subject`, `items_json`, `options_json` (a crawl's `directory_subject` and `subjects`; `mine_decisions: false` on a shared source whose mining is off), `secret_enc`                                                                                                     |
+| `loom.knowledge_mirrors`           | `(org, namespace, mirror)`                                    | `deleted` (written once a namespace erasure or the mirror-erase command has erased the mirror); at most one live mirror per namespace                                                                                                                                                                                                                               |
+| `loom.knowledge_mirror_latch`      | one row                                                       | `set_at`: the deployment once had the switch on; the mirror-erase command deletes it last. It holds no memory content. Under the Postgres authority it is a Postgres row, which also holds the boot copy's `keeper_copied_at`, and the erase clears `set_at` and keeps the row ([the latch under the Postgres authority](#the-latch-under-the-postgres-authority)). |
+| `loom.documents` (column)          | as today; in a mirror `source_uri` is `<address>#<source id>` | `access_json`: a mirrored document's permission list (`emails`, `owner`, `groups`, `domains`, `anyone`, `unread`); empty elsewhere; under the Postgres authority it rides in the head's `row` jsonb, no migration                                                                                                                                                   |
+| `loom.knowledge_source_listings`   | `(org, namespace, source_id)`                                 | `name`, `started_at` (the start of the source's last complete listing), `version`; `namespace` is the mirror                                                                                                                                                                                                                                                        |
+| `loom.knowledge_group_members`     | `(org, namespace, source_id, group)`                          | `name`, `members`, `read_at`, `deleted`, `version`; `namespace` is the mirror                                                                                                                                                                                                                                                                                       |
+| `loom.connected_accounts`          | `(org, subject, kind)`                                        | `connection_id`, `account_id`, `workspace_id`, `account_email_enc`, `scopes`, `credential_enc`, `active`, `refresh_id`, `connected_at`, `disconnected_at`, `version`                                                                                                                                                                                                |
 
 This is an authentication control registry, keyed by canonical sign-in owner across
 namespaces, like the sign-in and revocation registries. It is not a memory-content row:

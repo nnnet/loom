@@ -591,6 +591,17 @@ pending-migration set a minute old makes it, and that statement may be a proof's
 `ensure`, `statements` also counts the latch write between its two sessions, which does
 wait for a pooled connection.
 
+Under the Postgres authority a proof opens no session, and the stages and attributes keep
+their names with these meanings: `gate_wait` is the wait for the process's one proof
+connection, which only proofs take, outside the deadline; `channel_open` is taking that
+pooled connection (idle, or a new one when none is) and, for `ensure`, its `BEGIN`;
+`statements` is an `enabled` proof's one read, or an `ensure` proof's write, logical
+message and commit with its wait for the synchronous standbys. `ensure` holds the
+connection once and enters no session. A high `gate_wait` is proofs slower than their
+rate, a high `channel_open` a Postgres slow to accept connections, and a high `statements`
+a busy Postgres or, for `ensure`, a slow synchronous standby; the migration-ledger read and
+the latch write between two sessions are the ClickHouse authority's alone.
+
 ### Retrieval quality
 
 These catch a search that is fast and wrong, which HTTP metrics cannot see.

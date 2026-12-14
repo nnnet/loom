@@ -656,7 +656,10 @@ HEARTBEAT_SLOTS = 1
 # Requests share a proof (`server.knowledge.store.mirror_latch`), so the depth bounds a
 # request's wait and not the proofs a second: a request waits for a slot and then for
 # its proof, inside five seconds. More slots shorten the wait for one when proofs are
-# slow: two serve a proof of up to two seconds, and a slower one needs four.
+# slow: two serve a proof of up to two seconds, and a slower one needs four. Under the
+# Postgres authority a proof opens no session and takes no slot: it waits for the Postgres
+# proof connection instead (`pg.proof_place`), and the boot's one KeeperMap read alone
+# enters a session.
 PROOF_SLOTS = 4
 
 _heartbeat_slot_var: ContextVar[bool] = ContextVar("ch_heartbeat_slot", default=False)

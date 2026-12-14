@@ -400,7 +400,10 @@ says. Once a clearing pass has run, run step 4's `loom reconcile` with a build t
    which prints what it would run again; then the same with `--apply`. After a Postgres
    restore, `--apply` first empties `loom.leases`, since no process holds a lease across the
    restore, and moves its token sequence above every token drawn before it
-   ([leases](../architecture/storage-layout.md#leases)).
+   ([leases](../architecture/storage-layout.md#leases)). It then sets the knowledge mirror
+   latch again while ClickHouse holds a live mirror, since the restore may have taken back
+   a latch set after its point
+   ([the session rule](../architecture/document-sources.md#the-latch-under-the-postgres-authority)).
 5. Start the deployment. For a cell step 3 closed, reopen it with
    `loom cell limit --cell <cell> --open` with the router operator credential, after attach
    for a cell that is still attaching

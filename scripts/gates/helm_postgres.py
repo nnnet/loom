@@ -161,9 +161,10 @@ def budgeted(budget: int, *args: str) -> tuple[str, ...]:
 
 def check_budget() -> None:
     """The figures the chart records and the totals it refuses, at the chart's sizes:
-    a web process opens 4 pooled + 2 reserved + 3 + 1 sessions + 1 proof = 11, a Job pod
-    the same without the reserved 2 = 9, a workers process 8 + 2 + 2 + 1 = 13, and each pod
-    runs webWorkers processes (the image's most when unset, server/core/web_workers.py).
+    a web process opens 4 pooled + 2 reserved + 1 for its session-protection proofs + 3 + 1
+    sessions + 1 retirement proof = 12, a Job pod the same without those 3 = 9, a workers
+    process 8 + 2 + 2 + 1 = 13, and each pod runs webWorkers processes (the image's most
+    when unset, server/core/web_workers.py).
     A rollout holds the web pods plus twice the surge and the pods it may take down
     first, at most twice the pods (`loom.pgRolloutPods`)."""
     # Under the ClickHouse authority no pod connects to Postgres, and none records a figure.
@@ -171,65 +172,65 @@ def check_budget() -> None:
         assert not figures(doc), (doc["metadata"]["name"], figures(doc))
     # webWorkers unset: 3 pods of MAX_WORKERS processes.
     unset = deployments(*CLOUD, *sets("webWorkers="))["loom"]
-    assert annotation(unset) == (3 * MAX_WORKERS * 11, MAX_WORKERS * 11), annotation(unset)
+    assert annotation(unset) == (3 * MAX_WORKERS * 12, MAX_WORKERS * 12), annotation(unset)
     # The cloud overlay over the EKS one: 3 pods of 2 processes and the EKS overlay's two
-    # workers pods, 92 in all. A rollout of maxSurge 1 adds 2 web pods, 44 (the new one and
+    # workers pods, 98 in all. A rollout of maxSurge 1 adds 2 web pods, 48 (the new one and
     # an old one still exiting), and no workers pod (the StatefulSet stops each before
     # starting its replacement); a hook Job adds 9 and the operator reserve 16.
     cloud = deployments(*CLOUD, *sets("networkPolicy.enabled=false"))
-    assert annotation(cloud["loom"]) == (66, 22), annotation(cloud["loom"])
+    assert annotation(cloud["loom"]) == (72, 24), annotation(cloud["loom"])
     assert cloud["loom"]["metadata"]["annotations"][PODS] == "3"
     assert annotation(cloud["loom-workers"]) == (26, 13), annotation(cloud["loom-workers"])
-    render(*budgeted(161))
+    render(*budgeted(171))
     refused(
-        "postgres.connectionBudget 160 is below 161: "
-        "web 110 through a rollout + workers 26 + jobs 9 + operator 16",
-        *budgeted(160),
+        "postgres.connectionBudget 170 is below 171: "
+        "web 120 through a rollout + workers 26 + jobs 9 + operator 16",
+        *budgeted(170),
     )
     # The analytics export is a second Job pod at the web values.
-    refused("is below 170", *budgeted(169, *EXPORT))
-    render(*budgeted(170, *EXPORT))
+    refused("is below 180", *budgeted(179, *EXPORT))
+    render(*budgeted(180, *EXPORT))
     # Autoscaling counts the most pods it may run.
-    refused("web 176 through a rollout + workers 26", *budgeted(161, "autoscaling.enabled=true"))
+    refused("web 192 through a rollout + workers 26", *budgeted(171, "autoscaling.enabled=true"))
     # The surge and the pods a rollout may take down first count twice and once, as
     # Kubernetes rounds them, up to every pod twice; a publish replaces every pod at once.
     # An unset value is Kubernetes' 25%: 2 of 8 pods surge, and 2 may stop first.
     for strategy, web in (
-        (("strategy.rollingUpdate.maxSurge=25%",), 110),
-        (("strategy.rollingUpdate.maxSurge=34%",), 132),
-        (("strategy.rollingUpdate.maxUnavailable=1",), 132),
-        (("strategy.rollingUpdate.maxSurge=3",), 132),
-        (("mustMatchChange.publish=ci",), 132),
-        (("replicaCount=8", "strategy.rollingUpdate.maxSurge=null"), 12 * 22),
-        (("replicaCount=8", "strategy.rollingUpdate=null"), 14 * 22),
+        (("strategy.rollingUpdate.maxSurge=25%",), 120),
+        (("strategy.rollingUpdate.maxSurge=34%",), 144),
+        (("strategy.rollingUpdate.maxUnavailable=1",), 144),
+        (("strategy.rollingUpdate.maxSurge=3",), 144),
+        (("mustMatchChange.publish=ci",), 144),
+        (("replicaCount=8", "strategy.rollingUpdate.maxSurge=null"), 12 * 24),
+        (("replicaCount=8", "strategy.rollingUpdate=null"), 14 * 24),
     ):
         steady = web + 26 + 9 + 16
         render(*budgeted(steady, *strategy))
         refused(f"is below {steady}: web {web} through a rollout", *budgeted(steady - 1, *strategy))
     # With a budget a new pod is available only after the grace period an old one may take
     # to exit, so the old pods still exiting are at most what the surge took down.
-    budgeted_web = deployments(*budgeted(161))["loom"]["spec"]
+    budgeted_web = deployments(*budgeted(171))["loom"]["spec"]
     grace = budgeted_web["template"]["spec"]["terminationGracePeriodSeconds"]
     assert budgeted_web["minReadySeconds"] == grace, budgeted_web.get("minReadySeconds")
     # The API refuses a Deployment whose progress deadline is not above minReadySeconds.
-    long_grace = deployments(*budgeted(161, "shutdown.drainSeconds=2000"))["loom"]["spec"]
+    long_grace = deployments(*budgeted(171, "shutdown.drainSeconds=2000"))["loom"]["spec"]
     assert long_grace["progressDeadlineSeconds"] > long_grace["minReadySeconds"], long_grace
     assert "minReadySeconds" not in cloud["loom"]["spec"]
     # A render without the cluster counts the old pods at postgres.previousConnections, each
     # beside a new one; unset, the running pods are these values.
     refused(
-        "during this rollout: the running pods' 120 + the new web pods' 66 + workers 26 + jobs 9",
-        *budgeted(183, "postgres.previousConnections=120"),
+        "during this rollout: the running pods' 120 + the new web pods' 72 + workers 26 + jobs 9",
+        *budgeted(195, "postgres.previousConnections=120"),
     )
-    refused("is below 183 during this rollout", *budgeted(182, "postgres.previousConnections=66"))
-    render(*budgeted(183, "postgres.previousConnections=66"))
+    refused("is below 195 during this rollout", *budgeted(194, "postgres.previousConnections=72"))
+    render(*budgeted(195, "postgres.previousConnections=72"))
     # The upgrade that replaces a workers Deployment also counts that Deployment's 13.
-    refused("is below 196 during this rollout", *budgeted(195, "postgres.previousConnections=79"))
-    render(*budgeted(196, "postgres.previousConnections=79"))
+    refused("is below 208 during this rollout", *budgeted(207, "postgres.previousConnections=85"))
+    render(*budgeted(208, "postgres.previousConnections=85"))
     # Without the workers StatefulSet, one web pod runs the child at the workers sizes:
     # the Deployment counts it once, and no pod's own figure does.
     off = deployments(*CLOUD, *sets("workers.enabled=false"))
-    assert annotation(off["loom"]) == (66 + 13, 22) and "loom-workers" not in off
+    assert annotation(off["loom"]) == (72 + 13, 24) and "loom-workers" not in off
     # Sizes below the floors boot refuses fail the render, rather than a pod at start.
     for value, want in (
         ("postgres.poolMaxSize=1", "postgres.poolMaxSize must be at least 2"),
@@ -249,7 +250,7 @@ def check_budget() -> None:
         "workers.pgDedicatedMax=null",
         "workers.pgDedicatedLongMax=null",
     )
-    assert render(*budgeted(161, *unset)) == render(*budgeted(161)), "sizes unset"
+    assert render(*budgeted(171, *unset)) == render(*budgeted(171)), "sizes unset"
     # The budget's preconditions, and the names that would change what it counts.
     refused(
         "postgres.connectionBudget needs postgres.host",

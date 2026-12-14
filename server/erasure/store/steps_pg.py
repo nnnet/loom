@@ -1006,6 +1006,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "pool row and a time per slot; no content. The org's own rows are deleted with it; "
         "a pool row names its last holder until another claim takes it."
     ),
+    "loom.knowledge_mirror_latch": (
+        "one deployment-wide row: when the knowledge mirror latch was set and when a boot "
+        "copied the KeeperMap latch; no tenant identity or content, so no tenant erasure "
+        "lifts it."
+    ),
     "loom.suites_backfill": (
         "when the boot's copy of the ClickHouse suite rows ended, or the copy in progress "
         "with the last (org, namespace) it copied; no content."

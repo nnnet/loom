@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 
 from server.core.ch import PROOF_SLOTS
+from server.core.pg import PROOF_CONNECTIONS
 from server.knowledge.store import mirror_latch
 
 A = "11111111-1111-4111-8111-111111111111"
@@ -34,6 +35,10 @@ class KeeperWorld:
         self.kept_answers = {}
         self.slots = asyncio.Semaphore(slots)
         self.running = self.peak = 0
+        # The Postgres half (`pg_mirror_latch.read` and `ensure`): the same latch, behind
+        # the process's proof connection.
+        self.pg_calls = []
+        self.pg_places = asyncio.Semaphore(PROOF_CONNECTIONS)
 
     def coordination_refused(self):
         return False
@@ -53,6 +58,38 @@ class KeeperWorld:
         finally:
             self.running -= 1
             self.slots.release()
+
+    @asynccontextmanager
+    async def pg_place(self, stage):
+        stage("gate")
+        async with self.pg_places:
+            self.running += 1
+            self.peak = max(self.peak, self.running)
+            try:
+                stage("channel")
+                yield
+            finally:
+                self.running -= 1
+
+    async def pg_read(self, *, stage):
+        async with self.pg_place(stage):
+            stage("read")
+            # What the statement read; its answer is on its way while `pg_statement` runs.
+            latched = self.enabled
+            await self.pg_statement("read")
+            return latched
+
+    async def pg_ensure(self, *, stage):
+        async with self.pg_place(stage):
+            stage("set")
+            await self.pg_statement("set")
+            self.enabled = True
+            stage("commit")
+            await self.pg_statement("commit")
+
+    async def pg_statement(self, name):
+        """A test's seam: the time a Postgres statement takes, or its failure."""
+        self.pg_calls.append(name)
 
     def report(self, stage, name):
         if stage is not None:

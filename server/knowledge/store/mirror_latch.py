@@ -15,6 +15,13 @@ the backend), the barrier write of the proof's own key, the ordered read (the la
 that key), the release of the key, and the tail (the key is gone, on the Keeper client the
 head read). A latch the head reads as set answers with that one statement. `ensure` sends
 a head, the latch write on the request pool and a head in a second session.
+
+Under the Postgres authority a proof sends no ClickHouse statement: the latch is the
+Postgres row `pg_mirror_latch` reads and sets, on the process's one proof connection, whose
+wait is the proof's gate as a slot is for a ClickHouse proof. The boot copies the KeeperMap
+latch into it once (`server/knowledge/app/latch_boot.py`, through `keeper_enabled`).
+Everything else here, the groups, the kept answers and the deadlines, is the same in both
+modes.
 """
 
 from __future__ import annotations
@@ -29,12 +36,14 @@ from functools import partial
 from time import monotonic
 from typing import Any, Literal, NamedTuple
 
+from server.core import pg
 from server.core.ch import CHClient, CoordinationSessionLost, get_client, query_tag
 from server.core.ch_errors import error_code, is_shared_memory_limit, is_too_many_queries
 from server.core.ch_names import database, qualify
 from server.core.errors import OverloadedError
 from server.core.leases import LOCK_INSERT, LOCK_RELEASE, key_exists
 from server.core.logging_config import request_id_var
+from server.knowledge.store import pg_mirror_latch
 
 log = logging.getLogger(__name__)
 
@@ -123,6 +132,16 @@ def _refusal(error: Exception) -> LatchUnavailable:
     return LatchUnavailable()
 
 
+def _pg_refusal(error: Exception) -> LatchUnavailable:
+    # Out of time, or Postgres could not answer (a lost or refused connection, a retryable
+    # SQLSTATE, a server in recovery, a cancelled or failed standby wait): a later proof
+    # may decide. A missing table, a statement Postgres refused or a row of the wrong
+    # shape refuses as a set latch does. It never falls back to the KeeperMap latch.
+    if isinstance(error, TimeoutError | pg.PostgresUnavailableError) or pg.is_outage(error):
+        return LatchUnreadable()
+    return LatchUnavailable()
+
+
 def _outcome(refusal: LatchUnavailable) -> str:
     return "unreadable" if isinstance(refusal, LatchUnreadable) else "unavailable"
 
@@ -163,7 +182,8 @@ class _ProofProgress:
         its name."""
 
         def entering(part: str) -> None:
-            timed = "gate_wait" if part == "gate" else "channel_open"
+            # A Postgres proof also reports the statements it sends.
+            timed = {"gate": "gate_wait", "channel": "channel_open"}.get(part, "statements")
             self.enter(prefix + part if prefix else self.stage, timed)
 
         return entering
@@ -350,6 +370,14 @@ async def ensure(*, ch: CHClient | None = None, reuse_kept: bool = False) -> Non
     await _member(ch or get_client(), "ensure", reuse_kept=reuse_kept)
 
 
+async def keeper_enabled(ch: CHClient) -> bool:
+    """Whether the KeeperMap latch is set, by one ordered proof with no group and no kept
+    answer, under the same 5-second deadline: the boot copy's read under the Postgres
+    authority (`server/knowledge/app/latch_boot.py`). A refused proof raises
+    `LatchUnavailable`."""
+    return await _enabled(ch, _ProofProgress("enabled.gate"), lambda: None)
+
+
 async def _member(ch: CHClient, proof: str, *, reuse_kept: bool) -> str:
     """One request's answer, `absent` or `set`: with `reuse_kept`, the kept answer while the
     request is inside its window, otherwise a proof that started after the request
@@ -443,11 +471,17 @@ async def _prove(ch: CHClient, proof: str, group: _Group) -> None:
         if ch.proof_waiting.get(proof) is group:
             del ch.proof_waiting[proof]
 
-    first = "enabled.gate" if proof == "enabled" else "ensure.coordination_before"
+    postgres = pg.enabled()
+    if postgres or proof == "enabled":
+        first = proof + ".gate"
+    else:
+        first = "ensure.coordination_before"
     progress = _ProofProgress(first)
     try:
-        if proof == "enabled":
-            decided: Answer = "set" if await _enabled(ch, progress, begun) else "absent"
+        if postgres:
+            decided: Answer = "set" if await _pg_proof(proof, progress, begun) else "absent"
+        elif proof == "enabled":
+            decided = "set" if await _enabled(ch, progress, begun) else "absent"
         else:
             await _ensure(ch, progress, begun)
             decided = "set"
@@ -499,6 +533,24 @@ def _starting(
         entering(part)
 
     return report
+
+
+async def _pg_proof(proof: str, progress: _ProofProgress, begun: Callable[[], None]) -> bool:
+    """A proof under the Postgres authority: `enabled` reads the row and answers what it
+    holds, `ensure` sets it and answers True once the standbys hold it. Its wait for the
+    proof connection is outside its deadline and inside each waiting request's, as a
+    ClickHouse proof's wait for a slot is."""
+    deadline: asyncio.Timeout | None = None
+    try:
+        async with asyncio.timeout(None) as deadline:
+            stage = _starting(progress.session(proof + "."), deadline, begun)
+            if proof == "enabled":
+                return await pg_mirror_latch.read(stage=stage)
+            await pg_mirror_latch.ensure(stage=stage)
+            return True
+    except Exception as error:  # noqa: BLE001 — uncertain privacy state refuses without public backend diagnostics
+        _log_unavailable(progress, error, deadline)
+        raise _pg_refusal(error) from None
 
 
 def _started(deadline: asyncio.Timeout) -> None:

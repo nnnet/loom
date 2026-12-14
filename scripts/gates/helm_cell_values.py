@@ -54,14 +54,15 @@ POSTGRES_CELL = (*CELL, "-f", str(POSTGRES_CELL_FILE))
 # that keeps a get's wait behind loop work short (docs/benchmarks/results.md).
 PEAK_PROCESSES = 421
 RHO = 0.15
-# A web process's Postgres connections: a pool of 2, the tenant reserve's 2, a short and a
-# long session and the retirement proof. A hook Job's process opens all but the reserve's 2.
-PROCESS_CONNECTIONS = 7
-TENANT_RESERVE = 2
+# A web process's Postgres connections: a pool of 2, the tenant reserve's 2, the
+# session-protection proofs' 1, a short and a long session and the retirement proof. A hook
+# Job's process opens all but the reserve's 2 and the proofs' 1, which only a server opens.
+PROCESS_CONNECTIONS = 8
+SERVER_ONLY = 3
 # The connections the budget keeps for operator commands (postgres.operatorReserve).
 OPERATOR_RESERVE = 16
 # The pods the cell administration page lowers maxReplicas to for a publish, which replaces
-# every web pod at once: the most the budget holds with the analytics export on.
+# every web pod at once: the most the budget holds, with or without the analytics export.
 PUBLISH_PODS = 131
 EXPORT = (
     "analyticsExport.enabled=true",
@@ -289,8 +290,8 @@ def check_postgres_cell_routes(docs: list[dict[str, Any]]) -> None:
 
 
 def check_postgres_cell_sizes(cell: PostgresCell) -> None:
-    """Each web process at most RHO busy, with enough pods for the peak and no more; 7
-    connections a process and a budget of 1.25 x processes x 7 + 50; a web pod's cache on
+    """Each web process at most RHO busy, with enough pods for the peak and no more; 8
+    connections a process and a budget of 1.25 x processes x 8 + 50; a web pod's cache on
     its node; and the prices file's web and volume inputs are what the render provisions."""
     processes = int(cell.env["LOOM_WEB_WORKERS"])
     rho = cell.utilization / 100 * cell.cpu / processes
@@ -326,7 +327,7 @@ def check_postgres_cell_budget(cell: PostgresCell) -> None:
     25%, and a publish one pod past the most the budget holds."""
     pods, pod_figure = cell.pods, cell.pod_figure
     workers = int(cell.workers["metadata"]["annotations"][FIGURE])
-    job = PROCESS_CONNECTIONS - TENANT_RESERVE
+    job = PROCESS_CONNECTIONS - SERVER_ONLY
     budget = cell.overlay["postgres"]["connectionBudget"]
     share = int(cell.overlay["strategy"]["rollingUpdate"]["maxSurge"].rstrip("%"))
     surge = math.ceil(share * pods / 100)
@@ -356,7 +357,7 @@ def check_postgres_cell_budget(cell: PostgresCell) -> None:
             *sets(*publish, f"autoscaling.maxReplicas={most[export] + 1}"),
             overlays=POSTGRES_CELL,
         )
-    assert most == {(): PUBLISH_PODS + 1, EXPORT: PUBLISH_PODS}, most
+    assert most == {(): PUBLISH_PODS, EXPORT: PUBLISH_PODS}, most
 
 
 def check_no_web_sizing(overlays: tuple[str, ...], what: str) -> None:

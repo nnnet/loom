@@ -279,6 +279,9 @@ def _child(ch_client: Any, mode: str) -> dict[str, Any]:
         env = {
             **os.environ,
             "LOOM_ENV_FILE": "",
+            # The ClickHouse-only latch: this job may run the Postgres authority.
+            "LOOM_STORAGE_AUTHORITY": "clickhouse",
+            "LOOM_PG_DSN": "",
             "LOOM_CH_DATABASE": name,
             "LOOM_CH_TELEMETRY_DATABASE": name + "_telemetry",
             "LOOM_CH_HOST": str(settings.ch_host),

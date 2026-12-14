@@ -1780,6 +1780,7 @@ jobs:
           tests/integration/test_worker_copy_withhold.py
           tests/integration/test_mirror_reader_evidence.py
           tests/integration/test_mirror_session_latch_native.py
+          tests/integration/test_mirror_latch_pg.py
           tests/integration/test_mirror_search_chunk_keys.py
           tests/integration/test_mirror_title_projection.py
           tests/integration/test_mirror_ask_http.py

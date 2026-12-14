@@ -8,6 +8,7 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -22,6 +23,7 @@ from server.erasure.app.saga_steps import (
     USER_STEPS,
 )
 from server.erasure.store.ledger import trusted_row as _trusted_row
+from server.knowledge.app import latch_boot
 from server.knowledge.app import restore_reconcile as knowledge_reconcile
 from server.knowledge.domain.restore import RestoreRefused
 from server.memory.store import pg_memory
@@ -525,6 +527,7 @@ def _erasure_order(monkeypatch: pytest.MonkeyPatch, order: list[str]) -> None:
         return 3
 
     monkeypatch.setattr(leases, "forget_rows_after_restore", adding("leases", None))
+    monkeypatch.setattr(latch_boot, "reassert_after_restore", adding("latch", False))
     monkeypatch.setattr(replay, "completed_since", adding("list", [completed]))
     monkeypatch.setattr(replay, "still_open", adding("list", [still_open]))
     monkeypatch.setattr(replay, "copy_refusals", copy)
@@ -554,7 +557,7 @@ def test_a_postgres_restore_copies_the_refusals_back_before_any_erasure_runs_aga
     assert rc == 0
     ran = [name for name in order if name not in ("list", "hold", "publish")]
     if restored == "postgres":
-        assert ran == ["leases", "copy", "erase", "requeue"]
+        assert ran == ["leases", "latch", "copy", "erase", "requeue"]
         assert "refusal rows in ClickHouse's twin: 3" in capsys.readouterr().out
     else:
         assert ran == ["erase", "requeue"]
@@ -578,7 +581,13 @@ def test_refusals_not_copied_back_run_no_erasure(
     )
     assert rc == 1
     assert "erase" not in order and "requeue" not in order
-    assert [step.step for step in steps] == ["leases", "list", "source_cleanup", "refusals"]
+    assert [step.step for step in steps] == [
+        "leases",
+        "mirror_latch",
+        "list",
+        "source_cleanup",
+        "refusals",
+    ]
     assert "refusals not copied back; run again" in capsys.readouterr().err
 
 
@@ -696,6 +705,7 @@ def _timed_steps(monkeypatch: pytest.MonkeyPatch, clock: ManualClock) -> None:
     monkeypatch.setattr(knowledge_reconcile, "publish_held", taking(0, 1))
     monkeypatch.setattr(restore_reconcile, "replay_redaction", taking(7, "redacted"))
     monkeypatch.setattr(leases, "forget_rows_after_restore", taking(0, None))
+    monkeypatch.setattr(latch_boot, "reassert_after_restore", taking(0, False))
 
 
 def test_a_reconcile_ends_with_each_steps_seconds_and_rows(
@@ -740,6 +750,7 @@ def test_a_step_time_keeps_its_width_on_a_whole_second(monkeypatch: pytest.Monke
             True,
             [
                 "leases",
+                "mirror_latch",
                 "list",
                 "source_cleanup",
                 "refusals",
@@ -764,6 +775,32 @@ def test_each_step_that_runs_is_timed(
     assert [step.step for step in steps] == names
 
 
+@pytest.mark.parametrize(
+    "restored, apply, ran",
+    [("postgres", True, True), ("postgres", False, False), ("clickhouse", True, False)],
+)
+def test_only_an_applied_postgres_reconcile_sets_the_mirror_latch_again(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    restored: str,
+    apply: bool,
+    ran: bool,
+) -> None:
+    """Fails when a Postgres restore that took back the latch leaves it absent beside a live
+    mirror, or when a dry run or a ClickHouse restore writes it."""
+    _timed_steps(monkeypatch, ManualClock(t=100.0))
+    reassert = AsyncMock(return_value=True)
+    monkeypatch.setattr(latch_boot, "reassert_after_restore", reassert)
+    ch = _CH()
+    rc = asyncio.run(
+        cli_restore.reconcile(restored, _now(), apply=apply, live=True, ch=ch, steps=[])
+    )
+    assert rc == 0
+    assert reassert.await_args_list == ([((ch,),)] if ran else [])
+    out = capsys.readouterr().out
+    assert ("knowledge mirror latch: set, since ClickHouse holds a live mirror" in out) is ran
+
+
 def test_a_step_that_stops_the_run_is_still_timed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -778,7 +815,7 @@ def test_a_step_that_stops_the_run_is_still_timed(
         cli_restore.reconcile("postgres", _now(), apply=True, live=True, ch=_CH(), steps=steps)
     )
     assert rc == 1
-    assert [step.step for step in steps] == ["leases", "list", "source_cleanup"]
+    assert [step.step for step in steps] == ["leases", "mirror_latch", "list", "source_cleanup"]
     assert "  source_cleanup: 0.000 s" in capsys.readouterr().out
 
 

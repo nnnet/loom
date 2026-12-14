@@ -402,9 +402,9 @@ by operation and status.
    a read by an assistant answer's token or by a token of another org, both answered
    `denied`, adds none.
 2. **The deployment's session-protection latch.** One row for the whole deployment
-   (`loom.knowledge_mirror_latch`): the time mirrored sources were first served. It is
-   written once, by whichever request or process first needs it, and names no caller,
-   source or request.
+   (`loom.knowledge_mirror_latch`, a KeeperMap row, or under the Postgres authority a
+   Postgres row): the time mirrored sources were first served. It is written once, by
+   whichever request or process first needs it, and names no caller, source or request.
 3. **Postgres.** The read checks the collection's approval, the reader's worker account
    and, for a team source, the reader's link, and locks those rows shared while a frame
    is sent. It writes no row.

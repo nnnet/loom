@@ -68,8 +68,9 @@ postgres:
   # synchronous_standby_names is empty; local accepts commits the primary alone holds.
   durability: synchronous
   # LOOM_PG_POOL_MAX_SIZE of each web process and the chart's Job pods: pooled
-  # connections per process, at least 2 (boot refuses fewer). A web process opens 2 more
-  # for the tenant reserve (LOOM_TENANT_POOL_RESERVE), which the budget counts.
+  # connections per process, at least 2 (boot refuses fewer). A web process opens 3 more,
+  # 2 for the tenant reserve (LOOM_TENANT_POOL_RESERVE) and 1 for its session-protection
+  # proofs, which the budget counts.
   poolMaxSize: 4
   # LOOM_PG_DEDICATED_MAX_SESSIONS and LOOM_PG_DEDICATED_LONG_MAX_SESSIONS of the same
   # processes: sessions outside the pool for request-bounded work and for work with no

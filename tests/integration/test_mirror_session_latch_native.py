@@ -35,6 +35,9 @@ def test_physical_session_latch(ch_client, mode):
         env = {
             **os.environ,
             "LOOM_ENV_FILE": "",
+            # The ClickHouse-only latch: this job may run the Postgres authority.
+            "LOOM_STORAGE_AUTHORITY": "clickhouse",
+            "LOOM_PG_DSN": "",
             "LOOM_CH_DATABASE": database,
             "LOOM_CH_TELEMETRY_DATABASE": database + "_telemetry",
             "LOOM_CH_HOST": str(settings.ch_host),

@@ -585,6 +585,8 @@ OUTSIDE_RESERVE = {
     ("server/core/ch.py", "_heartbeat_slots"): "the process's own liveness statements: no org's",
     ("server/core/ch.py", "_proof_slots"): "a coordination proof is shared by every request "
     "waiting on it",
+    ("server/core/pg.py", "_proof_places_by_loop"): "a Postgres session-protection proof is "
+    "shared by every request waiting on it",
 }
 FILES = (
     "server/core/admission.py",

@@ -283,6 +283,7 @@ async def reconcile(
     try:
         if apply and restored == "postgres":
             await _forget_leases(steps)
+            await _reassert_latch(ch, steps)
         return await _reconcile(restored, point, apply=apply, ch=ch, steps=steps)
     finally:
         _print_times(steps)
@@ -295,6 +296,18 @@ async def _forget_leases(steps: list[StepTime]) -> None:
     with _timed(steps, "leases"):
         await leases.forget_rows_after_restore()
     print("lease rows: emptied; tokens continue above any drawn before the restore")
+
+
+async def _reassert_latch(ch: Any, steps: list[StepTime]) -> None:
+    """A Postgres restore takes back a knowledge mirror latch set after its point
+    (`server.knowledge.app.latch_boot`)."""
+    from server.knowledge.app import latch_boot
+
+    with _timed(steps, "mirror_latch"):
+        if await latch_boot.reassert_after_restore(ch):
+            print("knowledge mirror latch: set, since ClickHouse holds a live mirror")
+        else:
+            print("knowledge mirror latch: as restored; ClickHouse holds no live mirror")
 
 
 async def _reconcile(
