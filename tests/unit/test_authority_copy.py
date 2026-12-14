@@ -185,6 +185,8 @@ async def test_a_removal_deletes_the_namespaces_from_every_copied_table_under_th
     deleted = [s.split()[2] for s in sql if s.startswith("DELETE")]
     assert deleted == [f"loom.{t}" for t in authority_copy.SCOPE_TABLES]
     assert all(args == ("o", ["a", "b"]) for s, args in statements if s.startswith("DELETE"))
+    # An erasure's removal runs to the end: its step fails, and retries, while it does not.
+    assert not any(s.startswith("SET LOCAL statement_timeout") for s in sql)
     marked = statements[-1]
     assert "authority_mover_scopes SET fingerprint = $3, parts = ''" in marked[0]
     assert marked[1] == ("o", ["a", "b"], authority_copy.FORGOTTEN)
@@ -208,6 +210,7 @@ async def test_a_users_removal_takes_every_namespace_the_copy_holds_them_in(
         for t in authority_copy.SCOPE_TABLES
     )
     assert statements[-1][1] == ("o", ["n1", "n2"], authority_copy.FORGOTTEN)
+    assert not any(s.startswith("SET LOCAL statement_timeout") for s in sql)
 
 
 def _batch(table: str, after: bool = False) -> str:
@@ -279,7 +282,8 @@ async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_a_batch_at_a_ti
     millions of revisions; when a batch does not go on past the last key the one before
     it removed; or when it holds its long Postgres place between transactions."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
-    rows = {"memory_current": 250, "memory_revisions": 100, "memory_refusals": 5}
+    # The refusals one row short of a batch: that batch is their last.
+    rows = {"memory_current": 250, "memory_revisions": 100, "memory_refusals": 99}
     conn = _Conn(rows={**rows, "authority_mover_scopes": 3})
     opened = _dedicated(monkeypatch, conn)
     assert authority_copy.ORG_TABLES == ("memory_refusals",)
@@ -885,6 +889,8 @@ async def test_the_residue_counts_the_copy_only_while_it_exists(
         # Counted under the org's lock, after any copy in flight commits.
         sql = [s for s, _ in statements]
         assert sql.index("SELECT pg_advisory_xact_lock($1, hashtext($2))") < sql.index(counts[0][0])
+        # An erasure's count runs to the end, as its removal does.
+        assert not any(s.startswith("SET LOCAL statement_timeout") for s in sql)
 
 
 class _UnmigratedCH:

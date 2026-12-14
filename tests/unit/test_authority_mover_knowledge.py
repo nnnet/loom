@@ -588,7 +588,8 @@ async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transacti
 
 
 class _ReadBack:
-    """A dedicated connection whose cursor reads back `rows`."""
+    """A dedicated connection whose cursor reads back `rows`, less the copy's hints
+    (`unmarked`) when the read leaves them out."""
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
@@ -602,7 +603,8 @@ class _ReadBack:
 
     async def cursor(self, sql: str, *args: Any, prefetch: int) -> Any:
         for r in self.rows:
-            yield r
+            if r.get("kind") != "unmarked" or "kind <> 'unmarked'" not in sql:
+                yield r
 
 
 def _read_back(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]]) -> None:
@@ -624,7 +626,8 @@ async def test_a_refusal_key_the_read_lacks_fails_verification(
     assert row is not None
     key = mover.refusal_key(row)
     copied = mover.Copied(refusals=1, refusal_digest=mover.digest(key))
-    _read_back(monkeypatch, [key])
+    # A hint the copy added (`unmarked`) is not a refusal ClickHouse holds.
+    _read_back(monkeypatch, [key, key | {"kind": "unmarked"}])
     assert await mover.verify_refusals("o", copied) == []
     _read_back(monkeypatch, [key, key | {"units": 9}])
     assert await mover.verify_refusals("o", copied) == [
