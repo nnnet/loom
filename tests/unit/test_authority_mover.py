@@ -1971,7 +1971,9 @@ async def test_a_refusal_copy_reads_under_a_bounded_idle_and_the_org_lock(
     """Fails when an org's refusal copy holds no idle bound before its first read, or
     reads before it holds the org's lock, which the org's deletion takes to remove the
     org's refusals from the copy: a copy that read them before the deletion would commit
-    them after the removal, and every later pass would fail their verification."""
+    them after the removal, and every later pass would fail their verification. Fails
+    too when a ClickHouse read, the mutation check included, is not followed by a
+    Postgres statement, which keeps the transaction from idling across two reads."""
     from contextlib import asynccontextmanager
 
     events: list[Any] = []

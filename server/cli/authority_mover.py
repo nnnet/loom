@@ -163,7 +163,7 @@ def check_settings() -> None:
     if not 0 < settings.ch_timeout_read_s < math.inf:
         raise Refused(
             "LOOM_CH_TIMEOUT_READ_S must bound ClickHouse reads: it bounds how long a copy "
-            "that stopped holds the org lock erasures and redactions wait on"
+            "that stopped holds the org lock removals from the copy wait on"
         )
     if (
         settings.retention_memory_days
@@ -1529,8 +1529,8 @@ async def copy_scope(
     set_query_tag("authority.migrate.copy")
     # A connection without the pool's statement timeout: one statement covers the scope.
     # The transaction stays open across the ClickHouse reads (`_Touching`); a mover that
-    # stops mid-copy releases the org's lock, which erasures wait on, once its idle
-    # timeout has passed.
+    # stops mid-copy releases the org's lock, which removals from the copy wait on, once
+    # its idle timeout has passed.
     async with pg.dedicated() as conn, conn.transaction():
         await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
         # Held to the commit: an erasure's removal from the copy waits for this copy, which

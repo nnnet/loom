@@ -205,14 +205,34 @@ async def _session() -> AsyncIterator[Any]:
             yield conn
 
 
+class OutOfTime(Exception):
+    """A removal or a count of an org ran out of the time its caller had left, before a
+    transaction or waiting for a lock in one: most often a copy of the org in flight."""
+
+
 @asynccontextmanager
-async def _locked(conn: Any, copy: Marker, org: str) -> AsyncIterator[None]:
+async def _locked(
+    conn: Any, copy: Marker, org: str, left_s: Callable[[], float] | None = None
+) -> AsyncIterator[None]:
     """A transaction on `conn`, bound to `copy`, holding the org's lock: any copy of the
-    org in flight has committed."""
+    org in flight has committed. With `left_s`, it waits for a lock only as long as
+    `left_s()` says is left, and raises `OutOfTime` past that."""
+    import asyncpg
+
     async with conn.transaction():
-        await _bound(conn, copy)
-        await lock_org(conn, org)
-        yield
+        try:
+            if left_s is not None:
+                ms = int(left_s() * 1000)
+                if ms <= 0:
+                    raise OutOfTime(org)
+                await conn.execute(f"SET LOCAL lock_timeout = {ms}")
+            await _bound(conn, copy)
+            await lock_org(conn, org)
+            yield
+        except asyncpg.exceptions.LockNotAvailableError as e:
+            if left_s is None:
+                raise
+            raise OutOfTime(org) from e
 
 
 @asynccontextmanager
@@ -274,17 +294,20 @@ async def forget_user(copy: Marker, org: str, user_id: str) -> int:
         return sum(int(r["n"]) for r in rows)
 
 
-async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> bool:
+async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> None:
     """Delete every row the copy holds of `org`, its refusals included, and mark all its
     mover rows to be copied again: the org's deletion removed its ClickHouse rows, and a
     pass only ever adds refusals. One namespace a transaction, as an erasure removes
     them, each one a scope's copy recorded mover rows of; then one for the refusals and
-    whatever else of the org is left. False when `left_s()` ran out first: a call again
-    goes on from the namespaces not yet removed."""
+    whatever else of the org is left. Raises `OutOfTime` once `left_s()` runs out,
+    before a transaction or in its wait for the lock: a call again goes on from the
+    namespaces not removed yet."""
     if pg.unstorable(org):
-        return True
+        return
+    if left_s() <= 0:
+        raise OutOfTime(org)
     async with _session() as conn:
-        async with _locked(conn, copy, org):
+        async with _locked(conn, copy, org, left_s):
             rows = await conn.fetch(
                 "SELECT DISTINCT namespace FROM loom.authority_mover_scopes "
                 "WHERE org = $1 AND namespace <> '' AND fingerprint <> $2",
@@ -292,32 +315,29 @@ async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> boo
                 FORGOTTEN,
             )
         for name in sorted(r["namespace"] for r in rows):
-            if left_s() <= 0:
-                return False
-            async with _locked(conn, copy, org):
+            async with _locked(conn, copy, org, left_s):
                 await _forget(conn, org, [name])
-        if left_s() <= 0:
-            return False
-        async with _locked(conn, copy, org):
+        async with _locked(conn, copy, org, left_s):
             for table in (*SCOPE_TABLES, *ORG_TABLES):
                 await conn.execute(f"DELETE FROM loom.{table} WHERE org = $1", org)
             await conn.execute(
                 "UPDATE loom.authority_mover_scopes SET fingerprint = $2, parts = '' "
-                "WHERE org = $1",
+                "WHERE org = $1 AND fingerprint <> $2",
                 org,
                 FORGOTTEN,
             )
-    return True
 
 
-async def org_residue(copy: Marker, org: str) -> dict[str, int]:
+async def org_residue(copy: Marker, org: str, left_s: Callable[[], float]) -> dict[str, int]:
     """The rows the copy still holds of `org`, per table that holds some
     (`copy:loom.<table>`). Counted under the org's lock, so a copy in flight counts once
-    it commits."""
+    it commits; `OutOfTime` as for `forget_org`."""
     if pg.unstorable(org):
         return {}
+    if left_s() <= 0:
+        raise OutOfTime(org)
     out: dict[str, int] = {}
-    async with _copy(copy, org) as conn:
+    async with _session() as conn, _locked(conn, copy, org, left_s):
         for table in (*SCOPE_TABLES, *ORG_TABLES):
             n = int(await conn.fetchval(f"SELECT count(*) FROM loom.{table} WHERE org = $1", org))
             if n:

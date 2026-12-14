@@ -255,10 +255,11 @@ heads and catalog rows, and mark those namespaces to be copied again. Refusals s
 an erasure under the Postgres authority keeps them. An org's deletion (the `org_delete`
 worker), once ClickHouse holds none of the org's rows, deletes all of them from the
 copy, its refusals too, and marks all its mover rows: one namespace a transaction, then
-one for the refusals and whatever else of the org is left, going on at its next pass
-when the pass's time runs out. A deletion that cannot reach the copy counts a round and
-is not closed, and its count step counts the copy's rows of the org too, sending the org
-round again while any remain. Each removal runs in a Postgres transaction that:
+one for the refusals and whatever else of the org is left. Its count step counts the
+copy's rows of the org too, sending the org round again while any remain. Both wait for
+the org's lock only while the pass has time left, going on at the next pass once it runs
+out, and a deletion that cannot reach the copy counts a round and is not closed. Each
+removal runs in a Postgres transaction that:
 
 - refuses unless `loom.authority` records `migrating` for the marker's deployment and
   the Postgres holds the marker's copy id, so a `LOOM_PG_DSN` naming another database,
@@ -270,10 +271,10 @@ round again while any remain. Each removal runs in a Postgres transaction that:
 
 A process without `LOOM_PG_DSN`, or with one naming another database, fails the step,
 which the saga retries; the census counts the copy's rows too (`copy:loom.<table>`,
-under the same lock) and reopens the step while they remain. A redaction or an erasure
-of an org waits for that org's copy in flight, a scope's or the org's refusals, so the
-largest namespace, or the org's refusals, bound that wait too. A build before this one
-has neither the marker nor the step: `--precopy` refuses while a live process of any
+under the same lock) and reopens the step while they remain. A removal from the copy
+waits for its org's copy in flight, a scope's or the org's refusals, so the largest
+namespace, or the org's refusals, bound that wait too. A build before this one has
+neither the marker nor the step: `--precopy` refuses while a live process of any
 deployment sharing the database runs one, every replica runs this build with
 `LOOM_PG_DSN` set to the mover's Postgres before the first pass, and no command of an
 earlier build (an erasure resumed from an older install, say) runs until the move ends.
@@ -309,7 +310,7 @@ rows each use a Postgres connection of their own, without the pool's statement t
 the copy's transaction stays open across the ClickHouse reads, and a statement on it
 follows each read, so it is never idle across more than one, however many pages store
 nothing. Its idle-in-transaction timeout covers one read with its retries twice over: a
-mover that stops mid-copy releases the org's lock, which erasures and redactions wait
+mover that stops mid-copy releases the org's lock, which removals from the copy wait
 on, within that time. Promoting a unit's verified mover rows takes the org's lock too,
 as a removal from the copy marks the same rows. An org's refusal copy holds the same
 bound and the org's lock, which the org's deletion takes to remove its refusals: a copy

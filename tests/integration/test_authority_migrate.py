@@ -1088,7 +1088,7 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
     copy = await authority_copy.marker(stores)
     assert copy is not None
     # The deletion's count reads what the copy holds of the org.
-    assert await authority_copy.org_residue(copy, org) == {
+    assert await authority_copy.org_residue(copy, org, lambda: 60.0) == {
         f"copy:loom.{t}": n for t, n in (await held()).items()
     }
     # The org's deletion: its ClickHouse rows go, then its rows of the copy.
@@ -1100,9 +1100,9 @@ async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_v
         )
     record = Deletion(org=org, stop_from=datetime.now(UTC), d_s=0.0, step="delete")
     work = org_delete._Pass([record], 600.0, datetime.now(UTC))
-    assert await org_delete._forget_copy(work, [record]) == set()
+    assert await org_delete._forget_copy(work, copy, record)
     assert not any((await held()).values())
-    assert await authority_copy.org_residue(copy, org) == {}
+    assert await authority_copy.org_residue(copy, org, work.left_s) == {}
     await _pass(stores)
     assert not any((await held()).values())
     # The pass copied the org's units empty and dropped their mover rows.
@@ -1418,11 +1418,11 @@ def _words(rnd: random.Random, n: int) -> str:
 async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> None:
     """Fails when the copy's Postgres bytes exceed what `check_capacity` estimates from
     the ClickHouse bytes, each source table's grown by its own `GROWTH` factor; the
-    measured Postgres bytes per ClickHouse byte are printed for the comment on `GROWTH`. The tables are memory,
-    documents (from a sentence to several kilobytes), catalog rows and refusals. Each is
-    measured over a batch of its own after a first batch of all four, each batch in a
-    namespace of its own so no scope is copied twice, so the tables' fixed page and index
-    overhead cancels."""
+    measured Postgres bytes per ClickHouse byte are printed for the comment on `GROWTH`.
+    The tables are memory, documents (from a sentence to several kilobytes), catalog rows
+    and refusals. Each is measured over a batch of its own after a first batch of all
+    four, each batch in a namespace of its own so no scope is copied twice, so the
+    tables' fixed page and index overhead cancels."""
     from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry
     from server.memory.app.bulk_set import handle_memory_bulk_set
 

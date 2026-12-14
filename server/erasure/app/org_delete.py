@@ -282,14 +282,18 @@ async def _delete(work: _Pass) -> int:
             log.error("org_delete: the delete on %s failed: %s", table, e)
             finished, failed = False, f"the delete on {table} failed"
     if finished:
-        kept = await _forget_copy(work, batch)
-        now = await store.clock()
-        for record in batch:
-            if record.org in kept:
+        try:
+            copy = await authority_copy.marker()
+        except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
+            _marker_failed(batch, e)
+            for record in batch:
                 await store.save(record)
-                continue
-            record.step = COUNT
-            record.quiet_at = now + timedelta(seconds=float(settings.ch_timeout_write_s))
+            return waiting
+        now = await store.clock()  # the insert bound runs from the ClickHouse deletes
+        for record in batch:
+            if copy is None or await _forget_copy(work, copy, record):
+                record.step = COUNT
+                record.quiet_at = now + timedelta(seconds=float(settings.ch_timeout_write_s))
             await store.save(record)
     elif failed:
         for record in batch:
@@ -298,34 +302,48 @@ async def _delete(work: _Pass) -> int:
     return waiting
 
 
-async def _forget_copy(work: _Pass, batch: list[Deletion]) -> set[str]:
-    """Delete each org of `batch` from a `loom authority migrate` pre-copy while a marker
-    names one, now that ClickHouse holds none of its rows for a pass to copy back: a pass
-    copies a deleted scope again only once it reads it, and never deletes a refusal. The
-    orgs not removed yet stay at this step: a failed one with a round counted, one the
-    pass's time ran out on with none."""
-    held: set[str] = set()
-
-    def failed(record: Deletion, e: Exception) -> None:
-        log.warning("org_delete: removing org %r from the pre-copy failed: %s", record.org, e)
-        why = caller_text(e)  # the log line above has the whole text
-        _another_round(record, {"failed": why}, why, then=_COPY_FIRST)
-        held.add(record.org)
-
+async def _forget_copy(work: _Pass, copy: authority_copy.Marker, record: Deletion) -> bool:
+    """Delete `record`'s org from the `loom authority migrate` pre-copy, now that ClickHouse
+    holds none of its rows for a pass to copy back: a pass copies a deleted scope again
+    only once it reads it, and never deletes a refusal. False when the org is not removed
+    yet: a failure counts a round, the pass's time running out none."""
     try:
-        copy = await authority_copy.marker()
-    except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
-        for record in batch:
-            failed(record, e)
-        return held
-    if copy is not None:
-        for record in batch:
-            try:
-                if not await authority_copy.forget_org(copy, record.org, work.left_s):
-                    held.add(record.org)
-            except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
-                failed(record, e)
-    return held
+        await authority_copy.forget_org(copy, record.org, work.left_s)
+    except authority_copy.OutOfTime:
+        return False
+    except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
+        log.warning("org_delete: removing org %r from the pre-copy failed: %s", record.org, e)
+        _copy_round(record, e)
+        return False
+    return True
+
+
+async def _copy_residue(
+    work: _Pass, copy: authority_copy.Marker, record: Deletion
+) -> dict[str, int] | None:
+    """The rows the pre-copy still holds of `record`'s org. None when they are not counted:
+    a failure counts a round, the pass's time running out none."""
+    try:
+        return await authority_copy.org_residue(copy, record.org, work.left_s)
+    except authority_copy.OutOfTime:
+        return None
+    except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
+        log.warning("org_delete: counting org %r in the pre-copy failed: %s", record.org, e)
+        _copy_round(record, e)
+        return None
+
+
+def _marker_failed(batch: list[Deletion], e: Exception) -> None:
+    """Count a round for each org of `batch`: its step could not read the `loom authority
+    migrate` marker."""
+    log.warning("org_delete: reading the `loom authority migrate` marker failed: %s", e)
+    for record in batch:
+        _copy_round(record, e)
+
+
+def _copy_round(record: Deletion, e: Exception) -> None:
+    why = caller_text(e)  # the warning logged before has the whole text
+    _another_round(record, {"failed": why}, why, then=_COPY_FIRST)
 
 
 async def _count(work: _Pass) -> None:
@@ -340,16 +358,25 @@ async def _count(work: _Pass) -> None:
         for org, n in (await org_scope.count_orgs(table, orgs)).items():
             left[org][table] = n
     # A pass reading a replica the delete had not reached may have copied some back.
-    copy = await authority_copy.marker()
-    for org in orgs:
-        if not org_admins.local():
-            left[org].update(await org_scope.pg_counts(org))
-        if copy is not None:
-            left[org].update(await authority_copy.org_residue(copy, org))
-        if objects := await org_scope.object_residue(org):
-            left[org][org_scope.bucket_prefix(org)] = objects
+    try:
+        copy = await authority_copy.marker()
+    except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
+        _marker_failed(batch, e)
+        for record in batch:
+            await store.save(record)
+        return
     for record in batch:
         found = left[record.org]
+        if not org_admins.local():
+            found.update(await org_scope.pg_counts(record.org))
+        if copy is not None:
+            residue = await _copy_residue(work, copy, record)
+            if residue is None:
+                await store.save(record)
+                continue
+            found.update(residue)
+        if objects := await org_scope.object_residue(record.org):
+            found[org_scope.bucket_prefix(record.org)] = objects
         if not found:
             record.step, record.cursor = CLOSE, None
         else:
