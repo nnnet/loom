@@ -706,6 +706,72 @@ async def test_native_erasure_keeps_cleared_revision_identity_without_fingerprin
     assert dependents == ([identity, head] if user_id else [])
 
 
+@pytest.mark.parametrize("user_id", [None, "u"])
+async def test_an_erasure_refuses_a_scopes_held_text_a_batch_at_a_time_before_deleting_it(
+    monkeypatch, user_id
+):
+    """Each batch's refusals go to Postgres and the refusal twin before the delete, which
+    removes the rows they come from."""
+    from types import SimpleNamespace
+
+    from server.erasure.store import consent, refusals, steps_pg
+    from server.memory.store.refusals import held_text_rows
+
+    identity = {"org": "o", "namespace": "n", "agent": "a", "user_id": "u", "memory_key": "k"}
+    events = []
+
+    class Connection:
+        async def cursor(self, sql, *args):
+            # The scope's undecided held writes only.
+            assert "FROM loom.memory_held_writes WHERE org=$1 AND verdict = 'held'" in sql
+            assert args == ("o",)
+            for i in range(1001):
+                yield {**identity, "session_id": "s", "v": f"held fact {i}"}
+
+        async def fetchval(self, sql, *args):
+            # Decided rows too: a verdict kept past its write goes with the scope.
+            assert "DELETE FROM loom.memory_held_writes WHERE org=$1" in sql
+            assert "verdict" not in sql
+            assert args == ("o",)
+            events.append("delete")
+            return 1001
+
+    async def record(conn, rows, **kwargs):
+        # The held text is refused in the erasure's own scope, as the committed rows' is.
+        assert kwargs == {
+            "scope_kind": "user_id" if user_id else "namespace",
+            "scope_value": user_id,
+        }
+        events.append(rows)
+        return rows
+
+    async def twin(ch, rows):
+        events.append(f"twin {len(rows)}")
+
+    policy = SimpleNamespace(
+        record_postgres=record, insert_clickhouse=twin, held_text_rows=held_text_rows
+    )
+    monkeypatch.setattr(consent, "current_policy", lambda: policy)
+    monkeypatch.setattr(refusals, "current_policy", lambda: policy)
+    monkeypatch.setattr(refusals, "_default_client", lambda: None)
+    assert await steps_pg._erase_held(Connection(), "org=$1", ["o"], user_id) == 1001
+    assert [e if isinstance(e, str) else len(e) for e in events] == [
+        1000,
+        "twin 1000",
+        1,
+        "twin 1",
+        "delete",
+    ]
+    # In the shape a commit's refusal check reads.
+    assert events[0][0] == {
+        **identity,
+        "session_id": "s",
+        "value_json": '"held fact 0"',
+        "value": '"held fact 0"',
+        "tombstoned_at": None,
+    }
+
+
 @pytest.mark.parametrize("value", [None, "", 0, False, {"b": 2, "a": 1}, [1, 2]])
 def test_canonical_values_are_refused(value):
     assert matches(value, fingerprint(value))

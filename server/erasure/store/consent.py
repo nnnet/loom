@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +21,7 @@ class ConsentPolicy:
     record_postgres: Callable[..., Awaitable[list[dict[str, Any]]]]
     insert_clickhouse: Callable[..., Awaitable[None]]
     insert_postgres: Callable[..., Awaitable[None]]
+    held_text_rows: Callable[[Sequence[Mapping[str, Any]]], list[dict[str, Any]]]
 
 
 _policy: ConsentPolicy | None = None

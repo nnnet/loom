@@ -27,7 +27,7 @@ from server.memory.api.models_crud import (
     MemorySetInput,
     MemorySetOutput,
 )
-from server.memory.app import blacklist_guard, pg_admission, scan_ceiling
+from server.memory.app import blacklist_guard, held_writes, pg_admission, scan_ceiling
 from server.memory.app import provenance as app_provenance
 from server.memory.app.reused_vectors import ReusedVectors
 from server.memory.app.set_commit import (
@@ -47,7 +47,6 @@ from server.memory.app.set_commit import (
     settled,
 )
 from server.memory.domain import lock as _lock
-from server.memory.domain import provenance as _prov
 from server.memory.domain import review_policy
 from server.memory.domain.entity_sentinels import PARSE_FAILED_SENTINEL
 from server.memory.domain.expire_reasons import carried_reason
@@ -56,9 +55,13 @@ from server.memory.domain.graph_quality import canonical_entities
 from server.memory.domain.procedural_contract import retype_for as _procedural_retype
 from server.memory.domain.resolved_head import stale_hash_refusal
 from server.memory.domain.value_shape import value_shape_advisories
-from server.memory.store import key_write_lock, pg_memory, review_gate
+from server.memory.store import key_write_lock, pg_memory, pg_publish, review_gate
 from server.memory.store.lifecycle import finish_followups
-from server.memory.store.pg_memory import ContendedBeforeCommitError, HeadMoved
+from server.memory.store.pg_memory import (
+    AdmissionDeadlineError,
+    ContendedBeforeCommitError,
+    HeadMoved,
+)
 from server.memory.store.rows import next_version, version_over
 from server.observability import degradations
 from server.settings import settings
@@ -163,8 +166,32 @@ def _pinned_dry_run_output(
     )
 
 
+def _failure_outcome(error: Exception) -> str:
+    """The write outcome a failure counts as: its mapped code's, else `rejected` for a 4xx
+    and `error` for anything else."""
+    if not isinstance(error, HTTPException):
+        return _WRITE_OUTCOME_UNMAPPED
+    code = error.detail.get("code", "") if isinstance(error.detail, dict) else ""
+    status = error.status_code
+    outcome = _WRITE_OUTCOME_BY_ERROR_CODE.get(str(code))
+    if outcome is None:
+        outcome = "rejected" if 400 <= status < 500 else _WRITE_OUTCOME_UNMAPPED
+    return outcome
+
+
+async def handle_memory_set_op(input: MemorySetInput) -> MemorySetOutput:
+    """The `memory.set` op: memory.set, holding a write that can be held
+    (`held_writes`) and did not commit."""
+    with pg_publish.watching():
+        return await handle_memory_set(input, holds=True)
+
+
 async def handle_memory_set(
-    input: MemorySetInput, *, op: str = "memory.set", retry_what: str = "the write"
+    input: MemorySetInput,
+    *,
+    op: str = "memory.set",
+    retry_what: str = "the write",
+    holds: bool = False,
 ) -> MemorySetOutput:
     """Count the write outcome for every terminal shape, then delegate; a write that stored
     a row flags its namespace's scan ceiling (`scan_ceiling.flag_write`).
@@ -174,20 +201,24 @@ async def handle_memory_set(
     silently stop being counted: mapped codes get their specific outcome, an
     unmapped 4xx and a required suite's refusal are a `rejected` refusal, and
     anything else — including the non-HTTPException failures a ClickHouse outage
-    actually raises — is `error`.
+    actually raises — is `error`. With `holds`, a write `held_writes` can hold is held
+    instead of failing, and counted `held`.
     """
     try:
         out = await _handle_memory_set(input, op=op, retry_what=retry_what)
+    except held_writes.HOLDABLE as e:
+        if not holds:
+            count_write(_failure_outcome(e))
+            raise
+        try:
+            held = await held_writes.hold_set(input, e)
+        except Exception as hold_error:  # counted, then re-raised: a hold that failed
+            count_write(_failure_outcome(hold_error))
+            raise
+        count_write("held")
+        return held  # a held answer carries its own advisories and adds no row
     except HTTPException as e:
-        code = e.detail.get("code", "") if isinstance(e.detail, dict) else ""
-        outcome = _WRITE_OUTCOME_BY_ERROR_CODE.get(str(code))
-        if outcome is None:
-            # Classify an UNMAPPED shape on the HTTP status, not the code string. A 4xx is
-            # still a caller/policy refusal even when its code is not one of the four we map;
-            # only 5xx is infrastructure, so a policy problem never points the operator at
-            # infrastructure.
-            outcome = "rejected" if 400 <= e.status_code < 500 else _WRITE_OUTCOME_UNMAPPED
-        count_write(outcome)
+        count_write(_failure_outcome(e))
         raise
     except ChecksRequiredError as e:
         # A required suite's refusal is the namespace's rule, not a failure of the store.
@@ -584,13 +615,8 @@ def _set_build_memory_row(w: _SetWrite) -> None:
     # Server-decided provenance: the writer from the token, the class from the op +
     # source_trace convention; the body may only downgrade to external / imported.
     writer_actor = app_provenance.writer_actor()
-    # The server's own trace (`MemorySetInput._trace`) stands in for the caller's.
-    source_trace = getattr(input, "_trace", "") or input.source_trace
-    source_class = _prov.source_class_for(
-        default="asserted",
-        requested=getattr(input, "source_class", None),
-        source_trace=source_trace,
-    )
+    source_trace = app_provenance.set_source_trace(input)
+    source_class = app_provenance.set_source_class(input)
 
     memory_row = {
         "org": input.org,
@@ -747,7 +773,10 @@ async def _verdict_generations(w: _SetWrite) -> dict[tuple[str, str], int]:
     the policy's: no commit to the namespace in between can move it."""
     if is_definition(w.input):
         return dict(w.policy)
-    captured = await pg_admission.capture(w.input.org, w.input.namespace)
+    assert w.admission_deadline is not None  # set where its verdict rounds start
+    captured = await pg_admission.capture(
+        w.input.org, w.input.namespace, deadline=w.admission_deadline
+    )
     return {**captured, **w.policy}
 
 
@@ -888,10 +917,11 @@ async def _set_decided(
             conflict_result = await settled(w, _set_dual_write(w, ch, _cfg, conflict_result))
             break
         except VerdictStale:
-            # Writes that are each other's peers commit one at a time; past the
-            # deadline the namespace is busier than its admissions can follow.
+            # Writes that are each other's peers commit one at a time; past the deadline the
+            # namespace is busier than its admissions can follow, which is the contention a
+            # write is held on.
             if time.monotonic() >= deadline:
-                raise ContendedBeforeCommitError(
+                raise AdmissionDeadlineError(
                     f"commits to {input.namespace!r} kept changing this write's verdict"
                 ) from None
             _set_build_memory_row(w)  # the next verdict stamps a fresh row

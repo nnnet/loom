@@ -102,6 +102,7 @@ def count_write(outcome: str) -> None:
       refused   rejected / blacklisted / too_large / precondition_failed
       failed    error            (infrastructure; see handle_memory_set)
       bulk-only unchanged        (byte-identical restatement)
+      deferred  held             (stored for a later admission; see held_writes)
 
     Keep this list in step with `_WRITE_OUTCOME_BY_ERROR_CODE`, the instrument
     description in `observability/metrics`, and the table in
@@ -294,7 +295,8 @@ class _SetWrite:
     policy: dict[tuple[str, str], int] = field(default_factory=dict)
     peer_rows: list[dict[str, Any]] | None = None
     # time.monotonic() past which its verdict rounds stop (LOOM_PG_ADMISSION_DEADLINE_MS
-    # from the first): a commit's wait to measure its gap on ClickHouse ends there too.
+    # from the first): its waits for ClickHouse's copy (the gap measure, the catch-up) end
+    # there too.
     admission_deadline: float | None = None
     # A committed write's publication or receipt failure, raised after its follow-ups.
     pending: pg_lease.PublicationPending | BackendUnavailableError | None = None

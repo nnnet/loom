@@ -328,6 +328,7 @@ pub(crate) const OP_POLICIES: &[OperationPolicy] = &[
         &["agent", "run_id", "session_id", "user_id"],
     ),
     ("memory.get_by_id", true, true, &["org"], &[]),
+    ("memory.held_status", true, true, &["org"], &[]),
     (
         "memory.update",
         false,
@@ -6445,6 +6446,17 @@ pub enum MemoryGetOutputWithheld {
     Refused,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HeldVersion {
+    pub held_id: String,
+    pub held_at: String,
+    #[serde(default = "default_held_version_content_sha256")]
+    pub content_sha256: String,
+    #[serde(default = "default_held_version_operation")]
+    pub operation: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum EventRefKind {
@@ -6859,6 +6871,12 @@ pub struct MemoryGetOutput {
         deserialize_with = "present_value"
     )]
     pub unchanged: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub held_version: Option<Option<HeldVersion>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -9083,6 +9101,10 @@ pub struct MemorySetOutput {
     pub advisories: Vec<String>,
     #[serde(default = "default_memory_set_output_chunks_written")]
     pub chunks_written: Integer,
+    #[serde(default = "default_memory_set_output_admission")]
+    pub admission: String,
+    #[serde(default = "default_memory_set_output_held_id")]
+    pub held_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53891,6 +53913,12 @@ pub struct MemoryBulkGetOutputMemoryGetOutput {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub held_version: Option<Option<HeldVersion>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "present_value"
     )]
     pub memory_id: Option<String>,
@@ -59144,6 +59172,97 @@ impl MemoryHealthInput {
         options: crate::CallOptions,
     ) -> Result<crate::CallResult<MemoryHealthOutput>, crate::CallFailure> {
         client.call("memory.health", &self, options).await
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MemoryHeldStatusOutput {
+    pub found: bool,
+    #[serde(default = "default_memory_held_status_output_held_id")]
+    pub held_id: String,
+    #[serde(default = "default_memory_held_status_output_status")]
+    pub status: String,
+    #[serde(default = "default_memory_held_status_output_namespace")]
+    pub namespace: String,
+    #[serde(default = "default_memory_held_status_output_memory_key")]
+    pub memory_key: String,
+    #[serde(default = "default_memory_held_status_output_operation")]
+    pub operation: String,
+    #[serde(default = "default_memory_held_status_output_content_sha256")]
+    pub content_sha256: String,
+    #[serde(default = "default_memory_held_status_output_reason")]
+    pub reason: String,
+    #[serde(default = "default_memory_held_status_output_held_at")]
+    pub held_at: Option<String>,
+    #[serde(default = "default_memory_held_status_output_decided_at")]
+    pub decided_at: Option<String>,
+    #[serde(default = "default_memory_held_status_output_memory_id")]
+    pub memory_id: String,
+    #[serde(default = "default_memory_held_status_output_version")]
+    pub version: Integer,
+    #[serde(default = "default_memory_held_status_output_detail")]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MemoryHeldStatusInput {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub org: Option<String>,
+    pub held_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub user_id: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub session_id: Option<Option<String>>,
+}
+impl MemoryHeldStatusInput {
+    pub fn new(held_id: impl Into<String>) -> Self {
+        Self {
+            org: None,
+            held_id: held_id.into(),
+            user_id: None,
+            session_id: None,
+        }
+    }
+    pub fn org(mut self, org: impl Into<String>) -> Self {
+        self.org = Some(org.into());
+        self
+    }
+    pub fn user_id(mut self, user_id: impl Into<String>) -> Self {
+        self.user_id = Some(Some(user_id.into()));
+        self
+    }
+    pub fn user_id_null(mut self) -> Self {
+        self.user_id = Some(None);
+        self
+    }
+    pub fn session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(Some(session_id.into()));
+        self
+    }
+    pub fn session_id_null(mut self) -> Self {
+        self.session_id = Some(None);
+        self
+    }
+    pub async fn send(
+        self,
+        client: &crate::Client,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<MemoryHeldStatusOutput>, crate::CallFailure> {
+        client.call("memory.held_status", &self, options).await
     }
 }
 
@@ -69570,6 +69689,10 @@ pub struct MemoryUpdateByIdOutput {
     pub conflict_peers: Integer,
     #[serde(default = "default_memory_update_by_id_output_duplicate_of")]
     pub duplicate_of: String,
+    #[serde(default = "default_memory_update_by_id_output_admission")]
+    pub admission: String,
+    #[serde(default = "default_memory_update_by_id_output_held_id")]
+    pub held_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95950,6 +96073,12 @@ fn default_memory_delete_output_dependents_tombstoned() -> Integer {
 fn default_memory_delete_output_dependents_downgraded() -> Integer {
     serde_json::from_str("0").expect("schema default")
 }
+fn default_held_version_content_sha256() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_held_version_operation() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
 fn default_event_ref_state_reason() -> String {
     serde_json::from_str("\"\"").expect("schema default")
 }
@@ -96491,6 +96620,12 @@ fn default_memory_set_output_advisories() -> Vec<String> {
 }
 fn default_memory_set_output_chunks_written() -> Integer {
     serde_json::from_str("0").expect("schema default")
+}
+fn default_memory_set_output_admission() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_set_output_held_id() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
 }
 fn default_ops_capabilities_output_build_commit() -> String {
     serde_json::from_str("\"\"").expect("schema default")
@@ -105174,6 +105309,42 @@ fn default_memory_health_identity_swept_at() -> Option<String> {
 fn default_memory_health_output_identity() -> Option<MemoryHealthIdentity> {
     serde_json::from_str("null").expect("schema default")
 }
+fn default_memory_held_status_output_held_id() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_status() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_namespace() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_memory_key() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_operation() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_content_sha256() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_reason() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_held_at() -> Option<String> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_memory_held_status_output_decided_at() -> Option<String> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_memory_held_status_output_memory_id() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_held_status_output_version() -> Integer {
+    serde_json::from_str("0").expect("schema default")
+}
+fn default_memory_held_status_output_detail() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
 fn default_memory_history_row_version_text() -> String {
     serde_json::from_str("\"\"").expect("schema default")
 }
@@ -106554,6 +106725,12 @@ fn default_memory_update_by_id_output_conflict_peers() -> Integer {
     serde_json::from_str("0").expect("schema default")
 }
 fn default_memory_update_by_id_output_duplicate_of() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_update_by_id_output_admission() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_memory_update_by_id_output_held_id() -> String {
     serde_json::from_str("\"\"").expect("schema default")
 }
 fn default_user_corrections_accept_output_memory_key() -> String {

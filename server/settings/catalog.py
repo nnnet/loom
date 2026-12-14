@@ -6659,11 +6659,18 @@ class StorageSettings(BaseModel):
     # Milliseconds a memory.set or memory.bulk_set keeps re-reaching its verdict while
     # writes commit in its namespace (each round adds only those writes) before answering
     # 503 ADMISSION_CONTENDED: the bound on how far a namespace's admissions may queue.
-    # Its wait to measure the gap on ClickHouse's copy ends there too (503
+    # Its wait to measure the gap on ClickHouse's copy, and a memory.set's catch-up of a
+    # copy more than LOOM_PG_ADMISSION_GAP_ROWS behind, end there too (503
     # PROJECTION_BEHIND). Every Postgres memory commit (a write, update, delete, pin,
     # merge or background writer) also judges and writes again within it while other
     # commits land in its namespaces, then answers 503 ADMISSION_CONTENDED.
     pg_admission_deadline_ms: int = Field(default=3000, ge=100)
+    # Writes a namespace may hold for a later admission at once; 0 holds none, the only
+    # value this build accepts.
+    pg_held_writes_per_namespace: Annotated[int, LIVE] = Field(default=0, ge=0, le=0)
+    # Writes an org may hold at once, across its namespaces; 0 holds none, the only value
+    # this build accepts.
+    pg_held_writes_per_org: Annotated[int, LIVE] = Field(default=0, ge=0, le=0)
     # Revisions committed in a write's namespace during its check that its commit
     # reads to clear them; a longer gap sends the write back to its check.
     pg_admission_gap_rows: int = Field(default=200, ge=1)
@@ -6680,7 +6687,8 @@ class StorageSettings(BaseModel):
     # Milliseconds a read or a check waits for earlier commits in its scope to reach
     # search before answering 503 PROJECTION_BEHIND; a diagnostic report waits as long,
     # then reads on and names `projection` in `skipped`. A write's wait to measure its
-    # gap on ClickHouse's copy ends at LOOM_PG_ADMISSION_DEADLINE_MS instead.
+    # gap on ClickHouse's copy, and a memory.set's catch-up of that copy, end at
+    # LOOM_PG_ADMISSION_DEADLINE_MS instead.
     pg_projection_wait_ms: int = Field(default=2000, ge=0)
     # The most deliveries one backlog reading counts per source (`loom.pg.backlog`, health's
     # `postgres.backlog`); past it the reading stops counting and says so (`capped`).
@@ -6755,10 +6763,10 @@ class StorageSettings(BaseModel):
     pg_erasure_evidence_page_rows: int = Field(default=10_000, ge=1)
     # Heads and revisions one transaction of an erasure's Postgres step removes. Each page
     # holds the scope's refusal locks, and a user page those of the namespaces it removes
-    # rows from, so a page should end well inside pg_commit_lock_timeout_ms, which a
-    # commit queued behind a migration's ALTER waits. A memory with more revisions is a
-    # page of its own, and a user page also scans the consolidated heads of those
-    # namespaces.
+    # rows from, so a page should end well inside pg_commit_lock_timeout_ms, which a commit
+    # queued behind a migration's ALTER waits. A memory with more revisions is a page of its
+    # own, and a user page also scans the consolidated heads and every held write of those
+    # namespaces. The last page deletes every held write left in the scope, however many.
     pg_erasure_page_rows: Annotated[int, LIVE] = Field(default=2000, ge=1)
 
     # ---- timeouts, budgets and caches ----
@@ -7902,6 +7910,7 @@ OP_BUDGETS_P99_MS: dict[str, int] = {
     "memory.changes": 1500,
     "memory.get": 25,
     "memory.get_by_id": 50,
+    "memory.held_status": 50,
     "memory.health": 400,
     "memory.history": 80,
     # Up to 200 items in one embed batch, each conflict-checked, then the insert, as for

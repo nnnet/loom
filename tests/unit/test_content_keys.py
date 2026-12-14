@@ -135,6 +135,12 @@ class _Conn:
         self.log.append(sql)
         return {"n": 1, "live": 1, "left_s": []}
 
+    async def cursor(self, sql: str, *args: Any) -> AsyncIterator[Any]:
+        """No held write in the scope (`steps_pg._erase_held`)."""
+        self.log.append(sql)
+        for row in ():
+            yield row
+
 
 async def test_an_erasure_page_deletes_the_keys_in_its_transaction_after_the_rows(
     monkeypatch: pytest.MonkeyPatch,

@@ -6269,6 +6269,38 @@ full stop covers it.
      state N wrote is in Postgres alone. `tests/unit/test_source_states_pg.py` checks the
      reads, writes and erasure, `tests/unit/test_source_states_boot.py` the copy, and
      `tests/integration/test_source_states_postgres.py` all of them on a live ClickHouse and
+
+323. **Held writes** (`loom.memory_held_writes`, Postgres migration
+     `053_memory_held_writes.sql`; `admission`, `held_id` on the `memory.set` and
+     `memory.update_by_id` answers, `held_version` on `memory.get`, the op
+     `memory.held_status`): N stores no held write, since it accepts only 0 for both bounds
+     (`LOOM_PG_HELD_WRITES_PER_NAMESPACE`, `LOOM_PG_HELD_WRITES_PER_ORG`), and its erasure,
+     redaction and `memory.delete` reach the table, so the rows a later build holds, and
+     those a rollback from it leaves, are never missed. The build that raises the bounds
+     holds, under the Postgres authority, a write whose embedder is unreachable or whose
+     check passed its deadline, where N answers the 503 it failed with, and holds nothing
+     while a live replica's schema version is below that build's own migration or no
+     heartbeat has been read, so no replica of this build, whose `erasure.export` and
+     `instance.export` do not read the table, serves while it holds. N-1 never reads the
+     table, and a held write is no revision and owes no delivery, so no publisher of either
+     build sends it. N-1's erasure, redaction, `memory.delete` and residue census do not
+     reach the table: a held write of a scope N-1 erased, or of a key N-1 deleted, would
+     keep its row and its request, and no build serves its value (`held_version` carries
+     none). A held `memory.update_by_id` answers `updated: false`, which a client that does
+     not read `admission` takes for an update not made. An N-1 replica answers
+     `memory.held_status` as an unknown op, omits `held_version` from a `memory.get`, and
+     refuses (422) one whose `fields` names it, so a client reading through a mixed fleet
+     leaves `held_version` out of `fields`. A rollback to this build from the one that
+     raises the bounds first sets both to 0 there and waits until no held write is
+     undecided: this build admits none, so one left would stay held, be answered by
+     `held_version` and `memory.held_status`, and be missing from this build's
+     `erasure.export` and `instance.export`, which do not read the table, until the fleet
+     rolls forward. A decided write keeps no request and no claims, so after the drain those
+     exports leave out no content Loom stores. The rollback then unsets both bounds in the
+     environment, since this build refuses to start with either above 0 (a live override
+     above 0 it ignores with a warning). `tests/unit/test_pg_held_writes.py` checks which
+     writes are held and what a delete supersedes, and
+     `tests/integration/test_pg_held_writes.py` the hold, its replay and its erasure against
      Postgres; the mixed-version gate does not check this rule.
 
 ## What checks them

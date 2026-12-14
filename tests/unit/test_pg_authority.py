@@ -1438,9 +1438,9 @@ async def test_a_watermark_far_behind_is_brought_up_to_date_before_the_check(
 ) -> None:
     from server.settings import settings
 
-    waited: list[tuple[str, str, int]] = []
+    waited: list[tuple[str, str, int, float | None]] = []
     # Each read's (generations, namespace's current generation): the second check's
-    # watermark is far behind, so it waits and reads again.
+    # watermark is far behind, so it waits, until the write's deadline, and reads again.
     reads = iter(
         [
             ({("o", "*"): 3, ("o", "n"): 10}, 15),
@@ -1452,19 +1452,21 @@ async def test_a_watermark_far_behind_is_brought_up_to_date_before_the_check(
     async def _capture(org: str, ns: str) -> Any:
         return next(reads)
 
-    async def _wait_searchable(org: str, ns: str, through: int) -> None:
-        waited.append((org, ns, through))
+    async def _wait_searchable(
+        org: str, ns: str, through: int, *, deadline: float | None = None
+    ) -> None:
+        waited.append((org, ns, through, deadline))
 
     monkeypatch.setattr(settings, "pg_admission_gap_rows", 5)
     monkeypatch.setattr(pg_memory, "capture", _capture)
     monkeypatch.setattr(pg_admission, "wait_searchable", _wait_searchable)
     # Current 15 is 5 past the watermark 10, within the 5-row gap: kept as captured.
-    assert await pg_admission.capture("o", "n") == {("o", "*"): 3, ("o", "n"): 10}
+    assert await pg_admission.capture("o", "n", deadline=12.5) == {("o", "*"): 3, ("o", "n"): 10}
     assert waited == []
     # Current 50 is 40 past it: only the namespace's watermark moves; the policy stays
     # the one first captured.
-    assert await pg_admission.capture("o", "n") == {("o", "*"): 3, ("o", "n"): 50}
-    assert waited == [("o", "n", 50)]
+    assert await pg_admission.capture("o", "n", deadline=12.5) == {("o", "*"): 3, ("o", "n"): 50}
+    assert waited == [("o", "n", 50, 12.5)]
 
 
 @pytest.mark.asyncio
@@ -1478,7 +1480,7 @@ async def test_a_postgres_batch_catches_up_to_the_generation_after_its_lookups(
     from server.memory.app.bulk_rows import _BulkWriteState
     from server.settings import settings
 
-    waited: list[int] = []
+    waited: list[tuple[int, float | None]] = []
 
     async def generation(org: str, namespace: str) -> int:
         return 50
@@ -1487,8 +1489,10 @@ async def test_a_postgres_batch_catches_up_to_the_generation_after_its_lookups(
     async def capture(org: str, namespace: str) -> Any:
         return {("o", "*"): 4, ("o", "n"): 50}, 9
 
-    async def wait_searchable(org: str, namespace: str, through: int) -> None:
-        waited.append(through)
+    async def wait_searchable(
+        org: str, namespace: str, through: int, *, deadline: float | None = None
+    ) -> None:
+        waited.append((through, deadline))
 
     async def verdicts(*a: Any, **kw: Any) -> dict[int, Any]:
         return {}
@@ -1507,7 +1511,7 @@ async def test_a_postgres_batch_catches_up_to_the_generation_after_its_lookups(
     state.pending = [(0, "text", "excerpt", "key text")]
     clock = SimpleNamespace(mark=lambda _stage: None)
     await bulk_set._bulk_verdicts(SimpleNamespace(org="o", namespace="n"), state, [], [], clock)
-    assert waited == [50]
+    assert waited == [(50, None)]  # a batch waits LOOM_PG_PROJECTION_WAIT_MS
     # Only the namespace's watermark moves; the policy stays the one first captured.
     assert state.generations == {("o", "*"): 3, ("o", "n"): 50}
 
@@ -1900,9 +1904,11 @@ async def test_a_head_that_keeps_moving_is_contended_after_the_rounds(
 
     monkeypatch.setattr(write, "_memory_set_once", _once)
     inp = MemorySetInput(org="o", namespace="n", agent="a", memory_key="k", value="v")
-    with pytest.raises(pg_memory.AdmissionContendedError):
+    with pytest.raises(pg_memory.AdmissionContendedError) as raised:
         await write._memory_set_phases(inp)
     assert len(passes) == 2
+    # Not the verdict deadline's error, a contention a write is held on.
+    assert type(raised.value) is pg_memory.ContendedBeforeCommitError
 
 
 def _bulk_input() -> Any:
@@ -9948,7 +9954,9 @@ async def test_an_absorb_answers_projection_behind_at_the_writes_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A measured row still unpublished at the write's admission deadline answers
-    PROJECTION_BEHIND there, well inside LOOM_PG_PROJECTION_WAIT_MS."""
+    PROJECTION_BEHIND there, well inside LOOM_PG_PROJECTION_WAIT_MS, in the error a held
+    write is held on."""
+    from server.memory.app import held_writes
     from server.settings import settings
 
     _gap_publication(
@@ -9960,8 +9968,73 @@ async def test_an_absorb_answers_projection_behind_at_the_writes_deadline(
     )
     monkeypatch.setattr(settings, "pg_projection_wait_ms", 10_000)
 
-    with pytest.raises(pg_admission.ProjectionBehindError):
+    with pytest.raises(pg_admission.AdmissionBehindError) as raised:
         await asyncio.wait_for(_absorb_gap(time.monotonic() + 0.05), 2)
+    assert isinstance(raised.value, held_writes.HOLDABLE)
+    assert (raised.value.status_code, raised.value.code) == (503, "PROJECTION_BEHIND")
+
+
+async def test_a_sets_catch_up_past_its_admission_deadline_raises_the_holdable_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A check that starts with ClickHouse's copy further behind than a commit reads waits
+    for it until the write's admission deadline, not LOOM_PG_PROJECTION_WAIT_MS, and ends
+    there in the error a held write is held on; a batch's catch-up keeps the plain 503."""
+    from server.memory.app import held_writes
+    from server.settings import settings
+
+    waited: list[float | None] = []
+
+    async def _capture(org: str, ns: str) -> tuple[dict[tuple[str, str], int], int]:
+        return {(org, ns): 10}, 10 + settings.pg_admission_gap_rows + 1
+
+    async def _behind(*_a: object, deadline: float | None = None, **_k: object) -> None:
+        waited.append(deadline)
+        raise pg_admission.ProjectionBehindError("behind")
+
+    monkeypatch.setattr(pg_memory, "capture", _capture)
+    monkeypatch.setattr(pg_admission, "wait_searchable", _behind)
+    with pytest.raises(pg_admission.AdmissionBehindError) as raised:
+        await pg_admission.capture("o", "n", deadline=12.5)
+    assert isinstance(raised.value, held_writes.HOLDABLE)
+    assert (raised.value.status_code, raised.value.code) == (503, "PROJECTION_BEHIND")
+    with pytest.raises(pg_admission.ProjectionBehindError) as plain:
+        await pg_admission.catch_up(
+            "o", "n", {("o", "n"): 10}, 10 + settings.pg_admission_gap_rows + 1
+        )
+    assert type(plain.value) is pg_admission.ProjectionBehindError
+    assert waited == [12.5, None]
+
+
+async def test_a_batch_answers_the_plain_projection_behind_at_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch is never held: a row it measures still unpublished at its deadline answers
+    the plain PROJECTION_BEHIND, not the error a held write is held on."""
+    from server.settings import settings
+
+    _gap_publication(
+        monkeypatch,
+        [_gap_peer("near", seq=12)],
+        {12},
+        lands_on_help=None,
+        vector=lambda: [1.0, 0.0],
+    )
+    monkeypatch.setattr(settings, "pg_projection_wait_ms", 10_000)
+    entry = pg_admission.BatchEntry("semantic", "mine", [1.0, 0.0], 0.3, EVERYWHERE_KEY)
+    clear = pg_admission.gap_is_clear(
+        captured={("o", "n"): 10},
+        moved={("o", "n"): 12},
+        org="o",
+        namespace="n",
+        entries=[entry],
+        peer_ids=set(),
+        user_id="-",
+        deadline=time.monotonic() + 0.05,
+    )
+    with pytest.raises(pg_admission.ProjectionBehindError) as raised:
+        await asyncio.wait_for(clear, 2)
+    assert type(raised.value) is pg_admission.ProjectionBehindError
 
 
 async def test_an_absorb_waits_for_every_gap_revision_of_a_key_it_measures(

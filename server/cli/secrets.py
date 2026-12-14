@@ -64,6 +64,9 @@ PG_SEALED: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
 )
 # not a setting: rows per transaction of a one-off operator command
 _PG_BATCH = 500
+# Under the Postgres memory authority, the signing key identity the undecided held writes'
+# claims keep (`pg_held.reseal_signing`).
+HELD_WRITES = "loom.memory_held_writes.principal"
 # Each table's key, to name a row whose value opens with neither root.
 _KEYS = {
     "loom.signing_keys": ("kid",),
@@ -219,11 +222,13 @@ async def reseal_all(
 
 async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, list[str]]]:
     """`PG_SEALED`'s values that open only with the previous root, sealed again (unless
-    `dry_run`), up to `_PG_BATCH` rows a transaction: per table and column how many, and
-    the keys of the rows neither root opens. A row is written only while it still holds
-    the value read, so an edit made meanwhile, sealed under the new root, stands. Nothing
-    without the Postgres authority."""
+    `dry_run`), up to `_PG_BATCH` rows a transaction, then the held writes' signing key
+    identities (`pg_held.reseal_signing`): per table and column how many, and the keys of
+    the rows neither root opens. A row is written only while it still holds the value
+    read, so an edit made meanwhile, sealed under the new root, stands. Nothing without
+    the Postgres authority."""
     from server.core import pg
+    from server.memory.store import pg_held
 
     counts: dict[str, int] = {}
     lost: dict[str, list[str]] = {}
@@ -254,6 +259,9 @@ async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, l
         for start in range(0, len(changes), _PG_BATCH):
             async with pg.transaction() as conn:
                 await conn.executemany(update, changes[start : start + _PG_BATCH])
+    counts[HELD_WRITES], held_lost = await pg_held.reseal_signing(dry_run=dry_run)
+    if held_lost:
+        lost[HELD_WRITES] = held_lost
     return counts, lost
 
 
@@ -395,7 +403,14 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
                 f"under the previous root, the last expiring at {last}"
             )
         for where, keys in lost.items():
-            print(f"! {where}: opens with neither root, enter it again: {', '.join(keys)}")
+            if where == HELD_WRITES:
+                # Nothing to enter again: a build that admits held writes refuses such a
+                # write, which its writer then sends again (this build admits none).
+                print(
+                    f"! {where}: opens with neither root, refused at admission: {', '.join(keys)}"
+                )
+            else:
+                print(f"! {where}: opens with neither root, enter it again: {', '.join(keys)}")
         if lost and not checked:
             print("✗ no recorded root to check LOOM_JWT_SECRET_PREVIOUS against", file=sys.stderr)
             return 1

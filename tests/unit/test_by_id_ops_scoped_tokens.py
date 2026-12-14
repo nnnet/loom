@@ -6,14 +6,14 @@ reads (`audit.list`, `erasure.list`), whose handlers scope the statement, and
 `code.why`, whose `repo` names a repository whose code namespace its handler
 authorizes.
 
-`memory.get_by_id`, `memory.update_by_id`, `memory.redact`, `erasure.status`
-and `blacklist.remove` carry no `namespace` field: the id names the row, and
-the handler finds the row's namespace and checks it (`row_in_scope`);
-`memory.apply_everywhere` and `memory.verify` read their `namespace` only with
-a key. The transport's gate must not answer a scoped (ns_roles) token
-IDENTITY_INCOMPLETE before the handler runs — these are the ops the MCP core
-roster hands a conflict-resolution flow (`loom_memory_update_by_id`). A
-scoped token must reach the handler, and the
+`memory.get_by_id`, `memory.update_by_id`, `memory.held_status`,
+`memory.redact`, `erasure.status` and `blacklist.remove` carry no `namespace`
+field: the id names the row, and the handler finds the row's namespace and
+checks it (`row_in_scope`); `memory.apply_everywhere` and `memory.verify` read
+their `namespace` only with a key. The transport's gate must not answer a
+scoped (ns_roles) token IDENTITY_INCOMPLETE before the handler runs — these
+are the ops the MCP core roster hands a conflict-resolution flow
+(`loom_memory_update_by_id`). A scoped token must reach the handler, and the
 handler's check must stay the only thing that decides: a token scoped to
 namespace A never reads, updates or redacts a row in namespace B, and a
 foreign row answers exactly like an unknown id."""
@@ -54,6 +54,7 @@ _ROW_SCOPED = [
     "knowledge.source.worker.claim",
     "memory.apply_everywhere",
     "memory.get_by_id",
+    "memory.held_status",
     "memory.instructions_plan",
     "memory.instructions_sync",
     "memory.redact",
@@ -206,10 +207,15 @@ def test_every_row_scoped_handler_authorizes_the_rows_namespace() -> None:
         "_list_scope",
         "readable_repository",
     )
-    # memory.apply_everywhere authorizes where it resolves the head it revises.
+    # memory.apply_everywhere authorizes where it resolves the head it revises, and
+    # memory.update_by_id in the write path its op handler wraps (holding what it can).
     from server.memory.app import apply_everywhere
 
-    gated_in = {"memory.apply_everywhere": apply_everywhere._resolve}
+    gated_in = {
+        "memory.apply_everywhere": apply_everywhere._resolve,
+        "memory.update_by_id": update_mod.handle_memory_update_by_id,
+    }
+    assert _op("memory.update_by_id").handler is update_mod.handle_memory_update_by_id_op
     for name in _ROW_SCOPED:
         src = inspect.getsource(gated_in.get(name, _op(name).handler))
         assert any(g in src for g in gates), name

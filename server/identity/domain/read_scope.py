@@ -303,6 +303,7 @@ SCOPED_OPS = frozenset(
         "memory.extraction_status_mine",
         "memory.get",
         "memory.get_by_id",
+        "memory.held_status",
         "memory.history",
         # The locate carries the scope, and the refs it uses are kept only when their user
         # and session lie inside it.

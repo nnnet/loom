@@ -854,6 +854,13 @@ async def check_postgres(
             raise _refused()
 
 
+def held_text_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Held writes (their key columns and `v`, the held value) as the rows a refusal
+    records, in the shape a commit's check reads, so their text is refused as a committed
+    row's."""
+    return [content_policy_row(h, h["v"]) for h in rows]
+
+
 async def record_postgres(
     conn: Any,
     rows: Sequence[Mapping[str, Any]],

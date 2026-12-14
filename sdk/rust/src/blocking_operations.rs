@@ -732,6 +732,23 @@ impl crate::blocking::Client {
     ) -> Result<crate::CallResult<crate::MemoryGetByIdOutput>, crate::CallFailure> {
         self.call("memory.get_by_id", &request, options)
     }
+    /// Call `memory.held_status`.
+    pub fn memory_held_status(
+        &self,
+        request: crate::MemoryHeldStatusInput,
+    ) -> Result<crate::MemoryHeldStatusOutput, crate::Error> {
+        self.memory_held_status_with_options(request, crate::CallOptions::default())
+            .map(|result| result.data)
+            .map_err(|failure| failure.error)
+    }
+    /// Call `memory.held_status` with per-request options and metadata.
+    pub fn memory_held_status_with_options(
+        &self,
+        request: crate::MemoryHeldStatusInput,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<crate::MemoryHeldStatusOutput>, crate::CallFailure> {
+        self.call("memory.held_status", &request, options)
+    }
     /// Call `memory.update`.
     pub fn memory_update(
         &self,

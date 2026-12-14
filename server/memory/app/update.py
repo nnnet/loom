@@ -18,7 +18,11 @@ from server.code.app.member_writes import assert_own_row
 from server.core import pg, pg_lease
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now
-from server.core.errors import ChecksRequiredError, PreconditionFailedError
+from server.core.errors import (
+    ChecksRequiredError,
+    PreconditionFailedError,
+    ProviderUnavailableError,
+)
 from server.core.hashing import served_content_sha256
 from server.core.hashing import sha256_value as _content_sha256
 from server.core.naming import named
@@ -34,7 +38,7 @@ from server.memory.api.models_crud import (
     MemoryUpdateInput,
     MemoryUpdateOutput,
 )
-from server.memory.app import after_write, graph_write_marks, restates, webhooks
+from server.memory.app import after_write, graph_write_marks, held_writes, restates, webhooks
 from server.memory.app import provenance as app_provenance
 from server.memory.app.auto_resolution import Follow, follow_beside_response
 from server.memory.app.conflicts import same_key_mark
@@ -63,7 +67,7 @@ from server.memory.domain.memory_types import is_embedded
 from server.memory.domain.resolved_head import stale_hash_refusal
 from server.memory.domain.temporal_sql import SERVED_STATUSES
 from server.memory.domain.trust import attests, row_content_sha256
-from server.memory.store import key_write_lock, pg_memory
+from server.memory.store import key_write_lock, pg_memory, pg_publish
 from server.memory.store.inserts import insert_memory_versions
 from server.memory.store.lifecycle import finish_followups
 from server.memory.store.pg_memory import AdmissionContendedError, ContendedBeforeCommitError
@@ -198,14 +202,24 @@ async def _supersede_and_probe(
     await after_write.await_followups(jobs)
 
 
-async def handle_memory_update_by_id(input: MemoryUpdateByIdInput) -> MemoryUpdateByIdOutput:
+async def handle_memory_update_by_id_op(input: MemoryUpdateByIdInput) -> MemoryUpdateByIdOutput:
+    """The `memory.update_by_id` op: the update, holding a revision that can be held
+    (`held_writes`)."""
+    with pg_publish.watching():
+        return await handle_memory_update_by_id(input, holds=True)
+
+
+async def handle_memory_update_by_id(
+    input: MemoryUpdateByIdInput, *, holds: bool = False
+) -> MemoryUpdateByIdOutput:
     """Update a memory's `value` by memory_id. Re-uses the existing
     memory_key + identity tuple; writes a new ReplacingMergeTree row
     with a bumped version so FINAL collapses to the updated content.
 
     Embedding row is also rewritten when the memory_type is searchable,
     so memory.search picks up the new content. Returns updated=False
-    when memory_id doesn't resolve to a live row.
+    when memory_id doesn't resolve to a live row. With `holds` (the op's), a revision
+    `held_writes` can hold is held instead of failing.
     """
     import server.memory.store as memory_repo
     from server.memory.app.id_namespace import namespace_for_id
@@ -228,8 +242,13 @@ async def handle_memory_update_by_id(input: MemoryUpdateByIdInput) -> MemoryUpda
     )
     if existing is None:
         return MemoryUpdateByIdOutput(updated=False)
-    with _value_carried(input.value is not None):
-        return await _update_live_row(input, existing, ch, op="memory.update_by_id")
+    try:
+        with _value_carried(input.value is not None):
+            return await _update_live_row(input, existing, ch, op="memory.update_by_id")
+    except ProviderUnavailableError as e:  # an update reaches no admission deadline
+        if not holds:
+            raise
+        return await held_writes.hold_update_by_id(input, existing, e)
 
 
 async def revise_fetched_row(
@@ -281,7 +300,8 @@ async def revise_as_pipeline(
     `owed_ok` (an extraction adopting an undecided memory a user decided) a `clear`
     revision that owes the resolver a judgement is written with its owed mark, so the
     resolver judges it as any decided write. The version stays its writer's row and is
-    never promoted (`_authorship`); the audit row names the enclosing `pipeline_actor`."""
+    never promoted (`app_provenance.revision_authorship`); the audit row names the enclosing
+    `pipeline_actor`."""
     import server.memory.store as memory_repo
 
     existing = await memory_repo.get_by_id(
@@ -740,20 +760,6 @@ def _status_columns(conflict_result: Any) -> tuple[str, dict[str, Any]]:
     return duplicate_of_id, status_cols
 
 
-def _authorship(existing: MemoryRow, pipeline: bool) -> dict[str, str]:
-    """The `actor` of a revision of `existing`, and the `source_class` of a pipeline's.
-
-    A caller's version is the reviser's, not the original writer's, and keeps the row's
-    class. A pipeline's stays its writer's row (a member still revises and deletes the
-    rule they wrote) and is never promoted: what its writer asserted becomes `derived`,
-    since the text is no longer what they stated, and every other class is kept, so an
-    `external` row stays on probation."""
-    if not pipeline:
-        return {"actor": app_provenance.writer_actor(fallback=existing.actor)}
-    source_class = "derived" if existing.source_class == "asserted" else existing.source_class
-    return {"actor": str(existing.actor or ""), "source_class": str(source_class or "")}
-
-
 def _revised_trace(existing: MemoryRow, new_value: Any) -> dict[str, str]:
     """The `source_trace` of a revision that holds another text than `existing`: the
     row's, less the marker of a copy rule's run or of an accepted plan, which says who
@@ -1121,7 +1127,6 @@ async def _commit_revision(
     the head it replaces). Nothing reaches ClickHouse unless it commits: a head or a
     policy that moved rolls the commit back and raises `ContendedBeforeCommitError`."""
     from server.memory.app import pg_admission
-    from server.memory.store import pg_publish
 
     owed = pg_memory.SEARCH_DOC if emb_rows else 0
     try:
@@ -1146,8 +1151,6 @@ async def _publish_revision(
     committed: pg_memory.Committed, emb_rows: list[dict[str, Any]], ch: Any
 ) -> pg_lease.PublicationPending | None:
     """A committed revision published with its search document: the failure, as pending."""
-    from server.memory.store import pg_publish
-
     try:
         await pg_publish.publish(committed, documents=emb_rows, ch=ch)
     except pg_lease.PublicationPending as e:
@@ -1301,7 +1304,7 @@ async def _write_revision(
         version=new_version,
         updated_at=memory_repo.written_now(),
         run_id=revision_run_id,
-        **_authorship(existing, pipeline),
+        **app_provenance.revision_authorship(existing, pipeline),
         **_revised_trace(existing, new_value),
         **_saved_support(input, existing, pipeline),
         tombstoned_at=None,

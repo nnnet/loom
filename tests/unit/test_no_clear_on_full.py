@@ -37,7 +37,6 @@ CLEAR_ON_FULL: dict[str, str] = {
     "server/cli/instance_import.py::rows": "a write batch flushed at _BATCH, not a cache",
     "server/code/app/index/sandbox.py::buf": "an output buffer dropped past its limit",
     "server/core/runtime_overrides.py::_unparsed": "a warn-once set: a clear repeats a log line",
-    "server/erasure/store/steps_pg.py::batch": "one call's capture batch, flushed at 1000 rows",
     "server/llm/client.py::cache": "built clients per override model: a miss reads nothing",
     "server/core/ratelimit_shared.py::self._memo": "a slot-index memo: a miss rehashes",
     "server/observability/otel_exporters.py::self._last": "metric-point dedup",

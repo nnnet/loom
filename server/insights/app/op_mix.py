@@ -42,6 +42,7 @@ _READ = {
     "memory.recall",
     "memory.export_evidence",
     "memory.get_by_id",
+    "memory.held_status",
     "memory.statuses",
     "memory.auto_retirements",
     "memory.definitions.disputes",

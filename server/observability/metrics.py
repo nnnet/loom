@@ -285,7 +285,7 @@ def _init_memory_instruments(meter: Any) -> None:
         description=(
             "Memory write outcomes (created/updated/merged/duplicate/"
             "conflicted/rejected/blacklisted/too_large/precondition_failed/"
-            "error/unchanged)"
+            "error/unchanged/held)"
         ),
         unit="1",
     )

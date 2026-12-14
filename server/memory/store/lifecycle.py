@@ -375,6 +375,7 @@ async def insert_versions_over_heads(
     exact: bool = False,
     refuse_values: bool = False,
     guard_heads: Mapping[IdentityKey, MemoryRow | None] | None = None,
+    forget_held: pg_memory.HeldForget | None = None,
 ) -> int:
     """Write `rows`, each a copy of the authority's head beside it in `read`, drawn above
     it (`rows.version_over`) or, to yield to a write since, before the read: a copy below
@@ -398,7 +399,8 @@ async def insert_versions_over_heads(
     settle read runs. `sources`: the revisions the rows copy (`Admission.sources`), with
     `live_sources` each still its key's live head. `on_commit` is called once the rows
     are in, before holder cleanup or publication can fail. A commit whose publication is
-    pending is done."""
+    pending is done. `forget_held` (a memory.delete's tombstones, under Postgres): the
+    held writes superseded in the commit."""
     if not pg.enabled() or not rows:
         return await _insert_clickhouse_copies(
             rows,
@@ -425,7 +427,11 @@ async def insert_versions_over_heads(
     owed = [plain | (pg_memory.SEARCH_DOC if d else 0) for d in documented or [False] * len(rows)]
     try:
         committed = await pg_publish.commit(
-            rows, targets=owed, admission=admission, refuse_values=refuse_values
+            rows,
+            targets=owed,
+            admission=admission,
+            refuse_values=refuse_values,
+            forget_held=forget_held,
         )
     except pg_memory.HeadMoved:
         raise pg_memory.AdmissionContendedError("the memory changed while it was read") from None

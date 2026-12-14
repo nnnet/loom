@@ -1225,6 +1225,8 @@
  "pg_erasure_evidence_hours": 24,
  "pg_erasure_evidence_page_rows": 10000,
  "pg_erasure_page_rows": 2000,
+ "pg_held_writes_per_namespace": 0,
+ "pg_held_writes_per_org": 0,
  "pg_lease_margin_seconds": 1.0,
  "pg_payload_clear_enabled": false,
  "pg_payload_clear_interval_seconds": 60,

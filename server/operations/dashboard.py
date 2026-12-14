@@ -126,6 +126,7 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "memory.extraction_retry_mine",
             "memory.extraction_status_mine",
             "memory.for_file",
+            "memory.held_status",
             "memory.outcome_run",
             "memory.outline",
             "memory.record.write",

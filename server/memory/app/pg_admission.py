@@ -84,6 +84,17 @@ class ProjectionBehindError(LoomServerError):
         super().__init__(message, retry_after_s=1)
 
 
+class AdmissionBehindError(ProjectionBehindError):
+    """The 503 a `memory.set` answers when the commits its check waits for (`capture`,
+    `absorb`) did not reach ClickHouse before its admission deadline: a contention a write
+    is held on, as `AdmissionDeadlineError` is."""
+
+    def __init__(self, namespace: str) -> None:
+        super().__init__(
+            f"earlier writes to {namespace!r} did not reach search by this write's deadline"
+        )
+
+
 def restart_on_policy(moved: dict[tuple[str, str], int]) -> None:
     """A policy generation in `moved` (a blacklist or access change since the capture)
     restarts the write from its guards, against patterns read afresh: HeadMoved."""
@@ -234,23 +245,32 @@ async def wait_key_published(
         await wait_searchable(org, namespace, through, owed=owed, seqs=seqs, deadline=deadline)
 
 
-async def capture(org: str, namespace: str) -> dict[tuple[str, str], int]:
-    """The generations a check in (org, namespace) runs at: everything through them is
-    in ClickHouse, and the commit checks what commits later. A watermark held far back
-    (a writer that stopped before publishing) is first brought up to date."""
+async def capture(org: str, namespace: str, *, deadline: float) -> dict[tuple[str, str], int]:
+    """The generations a `memory.set`'s check in (org, namespace) runs at: everything
+    through them is in ClickHouse, and the commit checks what commits later. A watermark
+    held far back (a writer that stopped before publishing) is first brought up to date,
+    by the write's admission `deadline` (AdmissionBehindError past it)."""
     generations, current = await pg_memory.capture(org, namespace)
-    return await catch_up(org, namespace, generations, current)
+    try:
+        return await catch_up(org, namespace, generations, current, deadline=deadline)
+    except ProjectionBehindError:
+        raise AdmissionBehindError(namespace) from None
 
 
 async def catch_up(
-    org: str, namespace: str, generations: dict[tuple[str, str], int], current: int
+    org: str,
+    namespace: str,
+    generations: dict[tuple[str, str], int],
+    current: int,
+    *,
+    deadline: float | None = None,
 ) -> dict[tuple[str, str], int]:
     """`generations`, with the namespace's watermark brought up to date first when it is
     more than `pg_admission_gap_rows` behind `current`, too far for a commit to read its
-    gap."""
+    gap (`wait_searchable`, `deadline` as there)."""
     if current - generations[(org, namespace)] <= settings.pg_admission_gap_rows:
         return generations
-    await wait_searchable(org, namespace, current)
+    await wait_searchable(org, namespace, current, deadline=deadline)
     # Only the namespace's watermark moves: the policy stays the one the guards saw.
     fresh, _ = await pg_memory.capture(org, namespace)
     return {**generations, (org, namespace): fresh[(org, namespace)]}
@@ -371,7 +391,7 @@ async def absorb(
     on ClickHouse's copy). None when the write must read its peers anew: a policy
     change, a long gap, or a peer dropped from a full list (a farther row may take its
     place). A gap revision of a key to measure still unpublished at the write's
-    admission `deadline` raises ProjectionBehindError (`_measure`)."""
+    admission `deadline` raises AdmissionBehindError."""
     from server.memory.app.conflicts import _own_keys, could_be_peer, peer_row, trim_peers
     from server.memory.store.conflict_candidates import PEER_LIMIT
 
@@ -404,7 +424,12 @@ async def absorb(
         if d is None or d <= max_distance + _LOCAL_MARGIN
     ]
     if candidates:
-        measured = await _measure(org, namespace, through, candidates, gap=rows, deadline=deadline)
+        try:
+            measured = await _measure(
+                org, namespace, through, candidates, gap=rows, deadline=deadline
+            )
+        except ProjectionBehindError:
+            raise AdmissionBehindError(namespace) from None
         stored = distances(measured, embedding)
         for r, d in zip(candidates, stored, strict=True):
             if d is None:

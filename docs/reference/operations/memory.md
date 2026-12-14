@@ -1188,6 +1188,7 @@ WHAT: Fetch one memory by exact `memory_key`.
 | `found` | `bool` | False when no live, unexpired row of this user holds the key. |
 | `coverage` | `Coverage \| None` | What an answer for another time covers and what it may leave out; only on an answer to a request that sent a time field. |
 | `unchanged` | `bool` | True when `if_version` matched the live row: version below, no body. |
+| `held_version` | `HeldVersion \| None` | The newest write to the key still held for its admission, under the reader's user in any session (only its own for a token that reads its own session); on the answer only while one is held, found or not. |
 | `memory_id` | `str` | Stable row id, surfaced so a key-recalled row can record an outcome without a second lookup. |
 | `value` | `dict[str, Any] \| list[Any] \| str \| int \| float \| bool \| None` | The stored value as written (text, object, list or scalar). |
 | `memory_type` | `str \| None` | The row's memory type; None when not found. |
@@ -1355,6 +1356,35 @@ Knowledge-base health for (org, namespace): how much of what is stored is ever r
 | `store_writes` | `MemoryHealthStoreWrites \| None` | Where the coding agents saved, over the sessions closed in the last `silent_after_days` days (from 00:00 UTC): null with no counted session, with `events_only`, or when the totals could not be read. |
 | `user_corrections` | `UserCorrectionRate \| None` | The weekly user-correction rate over `correction_weeks`. |
 | `identity` | `MemoryHealthIdentity \| None` | The one-time identity pass in this namespace. |
+
+## `memory.held_status`
+
+What became of a held memory write: still held, or its admission's verdict.
+
+`POST /v1/memory.held_status` · MCP `loom_memory_held_status` · role `viewer` · read · not listed under the MCP `all` toolset
+
+| Input field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `org` | `str` | required | The tenant (first element of the identity tuple). |
+| `held_id` | `str` | required | The `held_id` a memory.set or memory.update_by_id answered with `admission: "held"`. |
+| `user_id` | `str \| None` | `None` | The user a token whose read scope is its own user reads as, when the token does not pin one, as on memory.get; a held write of another user answers as not found. |
+| `session_id` | `str \| None` | `None` | The session a token whose read scope is its own session reads as, when the token does not pin one; a held write of another session answers as not found. |
+
+| Output field | Type | Meaning |
+| --- | --- | --- |
+| `found` | `bool` | False when no held write of that id is in a namespace the caller reads and in its read scope. |
+| `held_id` | `str` | The id asked about, when found. |
+| `status` | `str` | held, admitted, merged, refused or superseded; `detail` says why a write was refused or superseded. |
+| `namespace` | `str` | The namespace the write was to. |
+| `memory_key` | `str` | The key the write was to. |
+| `operation` | `str` | The op that was held: memory.set or memory.update_by_id. |
+| `content_sha256` | `str` | SHA-256 of the held value. |
+| `reason` | `str` | Why it was held: `embedder_unreachable` or `deadline`. |
+| `held_at` | `datetime \| None` | When the write was held. |
+| `decided_at` | `datetime \| None` | When the verdict was recorded; None while it is held. |
+| `memory_id` | `str` | The memory an admission committed or merged into; "" otherwise. |
+| `version` | `int` | The version an admission committed; 0 otherwise. |
+| `detail` | `str` | Why a write was refused or superseded (`redacted`, `deleted`); "" otherwise. |
 
 ## `memory.history`
 
@@ -1922,7 +1952,7 @@ WHAT: Save a standing fact and protect it.
 | `version` | `int` | nanosecond version assigned by the server |
 | `pinned` | `bool` | True when the stored row is pinned: a write with `pinned=true`, or a restatement of a pinned row. |
 | `memory_id` | `str` | UUID assigned to this insert; usable with memory.get_by_id |
-| `content_sha256` | `str` | SHA-256 of the just-written value; usable as if_match_sha256 on next write. |
+| `content_sha256` | `str` | SHA-256 of the row the write left, for if_match_sha256 on the next write: on a merge the row it merged into, for a held write the value sent (it matches once committed). |
 | `status` | `str` | The written row's lifecycle status (`active`, `duplicate`, `proposed`); "" on a write that stored no row (merge, dry run). |
 | `duplicate_of` | `str` | Set when this write was tagged status='duplicate': memory_id of the canonical semantically-identical row. |
 | `namespace` | `str` | Echoed so a tool-call response carries citable factual data. |
@@ -1937,6 +1967,8 @@ WHAT: Save a standing fact and protect it.
 | `dry_run` | `bool` | Echo of the request's dry_run so a tool-call transcript is unambiguous. |
 | `advisories` | `list[str]` | One line per thing the writer should know about the write: a shape of the value to fix on the agent's side (base64, JSON inside a string, an oversized value), and `review_required: ...` when the namespace's review rule stored the write as… |
 | `chunks_written` | `int` | Verbatim chunk rows this write added to the chunk plane for a long searchable value (0 for a short value, a non-searchable type, a merge or a dry run). |
+| `admission` | `str` | "held" when memory.set stored the write for a later admission instead of committing it (`version` 0; memory.held_status says what became of it), else "". memory.pin never holds, so its answer is always "". |
+| `held_id` | `str` | The held write's id for memory.held_status; "" unless `admission` is "held". |
 
 ## `memory.promote`
 
@@ -2628,7 +2660,7 @@ Save a durable fact to Loom, which teammates and the user's other tools share.
 | `version` | `int` | nanosecond version assigned by the server |
 | `pinned` | `bool` | True when the stored row is pinned: a write with `pinned=true`, or a restatement of a pinned row. |
 | `memory_id` | `str` | UUID assigned to this insert; usable with memory.get_by_id |
-| `content_sha256` | `str` | SHA-256 of the just-written value; usable as if_match_sha256 on next write. |
+| `content_sha256` | `str` | SHA-256 of the row the write left, for if_match_sha256 on the next write: on a merge the row it merged into, for a held write the value sent (it matches once committed). |
 | `status` | `str` | The written row's lifecycle status (`active`, `duplicate`, `proposed`); "" on a write that stored no row (merge, dry run). |
 | `duplicate_of` | `str` | Set when this write was tagged status='duplicate': memory_id of the canonical semantically-identical row. |
 | `namespace` | `str` | Echoed so a tool-call response carries citable factual data. |
@@ -2643,6 +2675,8 @@ Save a durable fact to Loom, which teammates and the user's other tools share.
 | `dry_run` | `bool` | Echo of the request's dry_run so a tool-call transcript is unambiguous. |
 | `advisories` | `list[str]` | One line per thing the writer should know about the write: a shape of the value to fix on the agent's side (base64, JSON inside a string, an oversized value), and `review_required: ...` when the namespace's review rule stored the write as… |
 | `chunks_written` | `int` | Verbatim chunk rows this write added to the chunk plane for a long searchable value (0 for a short value, a non-searchable type, a merge or a dry run). |
+| `admission` | `str` | "held" when memory.set stored the write for a later admission instead of committing it (`version` 0; memory.held_status says what became of it), else "". memory.pin never holds, so its answer is always "". |
+| `held_id` | `str` | The held write's id for memory.held_status; "" unless `admission` is "held". |
 
 ## `memory.set_from_messages`
 
@@ -2958,12 +2992,14 @@ Update a row by id; retryable 503 `ADMISSION_CONTENDED` if the row changes durin
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
-| `updated` | `bool` | False when memory_id has no live row in a namespace the caller can write, or when the caller can write more than one namespace holding a live row of it (a restored namespace keeps the ids; use memory.update by key there). |
+| `updated` | `bool` | False when the revision was held (`admission`), when memory_id has no live row in a namespace the caller can write, or has one in several (a restored namespace keeps the ids; use memory.update by key there). |
 | `new_version` | `int` | Nanosecond version of the written row; 0 when nothing was written. |
-| `content_sha256` | `str` | SHA-256 of the just-written value |
+| `content_sha256` | `str` | SHA-256 of the revision's value: the one sent, or the kept one when none is sent. |
 | `conflict_verdict` | `str` | The semantic conflict verdict on the new value, as memory.set computes it — "" when the check did not run (flag off or a non-searchable type), else clear \| duplicate \| merge \| conflict \| refines. |
 | `conflict_peers` | `int` | How many existing rows the conflict check matched the new value to. |
 | `duplicate_of` | `str` | Set when the new value restates or near-duplicates another row: that row's memory_id (mirrors MemorySetOutput.duplicate_of). |
+| `admission` | `str` | "held" when the revision was stored for a later admission (`updated` is false; memory.held_status says what became of it), else "". |
+| `held_id` | `str` | The held revision's id for memory.held_status; "" unless `admission` is "held". |
 
 ## `memory.user_corrections.accept`
 

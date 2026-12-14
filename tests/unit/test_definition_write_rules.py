@@ -205,7 +205,8 @@ async def test_a_postgres_definition_verdict_captures_only_the_policy(
     from server.memory.app import pg_admission, write
     from server.memory.store import pg_memory
 
-    async def capture(org: str, namespace: str) -> dict[tuple[str, str], int]:
+    async def capture(org: str, namespace: str, *, deadline: float) -> dict[tuple[str, str], int]:
+        assert deadline == 5.0  # the write's admission deadline
         return {("o", "n"): 7}
 
     monkeypatch.setattr(pg_admission, "capture", capture)
@@ -213,7 +214,9 @@ async def test_a_postgres_definition_verdict_captures_only_the_policy(
 
     def w(memory_type: str) -> Any:
         return SimpleNamespace(
-            input=SimpleNamespace(org="o", namespace="n", memory_type=memory_type), policy=policy
+            input=SimpleNamespace(org="o", namespace="n", memory_type=memory_type),
+            policy=policy,
+            admission_deadline=5.0,
         )
 
     # A commit to the namespace cannot move a definition's verdict, so none is watched.

@@ -78,6 +78,12 @@ def bound_key() -> tuple[str, str, int] | None:
     return _bound.get() if _bound_op.get() in COMMITTED_REPLAY_OPS else None
 
 
+def claim_of(operation: str) -> tuple[str, str, int] | None:
+    """The claim this request holds for `operation`, whatever its replay: a held write
+    stores its answer under it in the same transaction (`pg_held.hold`)."""
+    return _bound.get() if _bound_op.get() == operation else None
+
+
 def unbind() -> None:
     """Forget the claim of the previous call in this context (an MCP batch runs its
     calls in one), so a call without a key commits under none."""
