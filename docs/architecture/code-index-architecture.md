@@ -619,8 +619,12 @@ through the same path `code.scip_ingest` uses. One pass covers every merge since
 watermark.
 
 An external producer such as a CI job can upload a delta in parts with
-`code.scip_ingest`; parts are staged in `code_scip_batches` / `code_scip_parts` and
-applied by `code_scip_apply`. Every compiler-tier pass takes a per-entry lock file in
+`code.scip_ingest`; parts are staged in `code_scip_parts` and applied by
+`code_scip_apply`. Under the ClickHouse authority a batch is a row of
+`code_scip_batches`; under the Postgres authority it is a `code_scip` job with a hash
+row per part, claimed by one applier at a time per namespace
+([jobs](storage-layout.md#jobs)), and a batch's parts are capped at
+`LOOM_CODE_SCIP_MAX_BATCH_BYTES`. Every compiler-tier pass takes a per-entry lock file in
 `LOOM_CODE_SCIP_LOCK_DIR` and a ClickHouse lease, so a full re-index and a delta never
 run on one entry at once. `loom code scip-full` rebuilds
 the C++ tier; `loom code scip-delta` runs one delta pass.

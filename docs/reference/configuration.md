@@ -504,6 +504,7 @@ The code index's network git (clone, fetch, ls-remote, submodule update) through
 | `LOOM_CODE_SCIP_APPLY_INTERVAL_SECONDS` | `int` | `60` |  | Seconds between SCIP apply passes. |
 | `LOOM_CODE_SCIP_MAX_PART_BYTES` | `int` | `8388608` |  | Max bytes of one code.scip_ingest payload part; a larger part is refused. |
 | `LOOM_CODE_SCIP_MAX_PARTS` | `int` | `512` |  | Max `total_parts` of one code.scip_ingest upload; more is refused. |
+| `LOOM_CODE_SCIP_MAX_BATCH_BYTES` | `int` | `268435456` | live | Under the Postgres authority, max bytes of the parts one code.scip_ingest batch has recorded; a part that would take the batch past it is refused. The apply worker holds a batch whole while it parses it, about 20 times this in memory. The ClickHouse authority keeps the bound of the two settings above. |
 | `LOOM_CODE_SCIP_DELTA_ENABLED` | `bool` | `True` |  | C++ compiler-tier per-merge deltas: scip-clang over changed TUs when git_head outruns scip_commit. Needs the configured checkout and a scip-clang binary; CPU-heavy in bursts. |
 | `LOOM_CODE_SCIP_DELTA_INTERVAL_SECONDS` | `int` | `300` |  | Seconds between C++ delta passes. |
 | `LOOM_CODE_SCIP_CHECKOUT_DIR` | `str` | `'var/code_repos/checkout'` |  | The scalar entry's working tree the compiler tiers index; other entries default to a sibling named after their namespace, and an entry's `scip_checkout_dir` wins. |

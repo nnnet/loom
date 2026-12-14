@@ -1085,9 +1085,10 @@ class OverloadedError(LoomServerError):
     stayed busy past `ch_pool_wait_ms` (`reason: "grep_busy"`); an agent's document change
     while its namespace's review rules cannot be read (`reason: "rules_unread"`,
     `retry_after_s` 5; nothing was written); turning protection on while a live replica runs
-    a build that does not enforce it (`reason: "rollout_incomplete"`, `retry_after_s` 30).
-    Safe to resend on an idempotent op, or when it came before the handler ran;
-    `retry_after_s` is the wait."""
+    a build that does not enforce it (`reason: "rollout_incomplete"`, `retry_after_s` 30); a
+    `code.scip_ingest` part whose upload lease ended before it was stored (`retry_after_s`
+    1; nothing was stored). Safe to resend on an idempotent op, or when it came before the
+    handler ran; `retry_after_s` is the wait."""
 
     code = "OVERLOADED"
     status_code = 503

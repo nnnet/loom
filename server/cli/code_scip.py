@@ -11,6 +11,7 @@ import math
 import signal
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -555,10 +556,18 @@ async def _scip_delta(args: argparse.Namespace) -> int:
 
 
 async def _scip_retry(args: argparse.Namespace) -> int:
-    from server.code.store.index import CodeRepo
+    from server.code.store.index import CodeRepo, pg_scip_jobs
+    from server.core import pg
     from server.core.ch import get_client
 
     org, ns = _identity(args)
+    if pg.enabled():
+        # The batch is the namespace's `code_scip` job: one statement makes it due again.
+        if not _is_uuid(args.batch_id) or not await pg_scip_jobs.retry(org, ns, args.batch_id):
+            print(f"batch not found: {args.batch_id}", file=sys.stderr)
+            return 2
+        print(f"batch {args.batch_id} reset to pending")
+        return 0
     # The batch is read before the org is declared (on the client `code_run` connected):
     # a mistyped --org has none, and a `recording` cell records nothing for it.
     repo = CodeRepo()
@@ -580,3 +589,11 @@ async def _scip_retry(args: argparse.Namespace) -> int:
     )
     print(f"batch {args.batch_id} reset to pending")
     return 0
+
+
+def _is_uuid(text: str) -> bool:
+    try:
+        uuid.UUID(text)
+    except ValueError:
+        return False
+    return True

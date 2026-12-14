@@ -368,6 +368,7 @@
  "code_scip_go_path": "scip-go",
  "code_scip_go_private": "",
  "code_scip_lock_dir": "var/cron/locks",
+ "code_scip_max_batch_bytes": 268435456,
  "code_scip_max_part_bytes": 8388608,
  "code_scip_max_parts": 512,
  "code_scip_py_delta_enabled": true,

@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import logging
 import math
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
@@ -28,10 +29,17 @@ from server.code.app.index import erasing
 from server.code.app.index.entry_lock import entry_lease_ttl_s
 from server.code.app.spans import set_code_span_attributes
 from server.code.domain.index.blame_range import sha_text
-from server.code.store.index import CodeRepo
-from server.core import errors, leases, pg
+from server.code.store.index import CodeRepo, pg_scip_jobs
+from server.core import errors, leases, pg, pg_lease, rmt_carry
 from server.core.background import TaskSet
-from server.core.errors import LoomServerError, NotFoundError, ValidationError, stored_caller_text
+from server.core.datetimes import to_naive_utc
+from server.core.errors import (
+    LoomServerError,
+    NotFoundError,
+    OverloadedError,
+    ValidationError,
+    stored_caller_text,
+)
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
@@ -370,6 +378,8 @@ async def handle_code_scip_ingest(input: CodeScipIngestInput) -> CodeScipIngestO
 
     repo = CodeRepo()
     payload_hash = hashlib.sha256(input.payload.encode("utf-8")).hexdigest()
+    if pg.enabled():
+        return await _ingest_job(repo, org, ns, input, payload_hash, payload_bytes)
     await repo.insert_scip_part(org, ns, input.batch_id, input.seq, input.payload, payload_hash)
     # Upsert the batch bookkeeping row (idempotent re-uploads refresh it).
     existing = await repo.get_scip_batch(org, ns, input.batch_id)
@@ -394,11 +404,79 @@ async def handle_code_scip_ingest(input: CodeScipIngestInput) -> CodeScipIngestO
     )
 
 
+def _batch_of(input: CodeScipIngestInput) -> pg_scip_jobs.Batch:
+    return pg_scip_jobs.Batch(
+        batch_id=input.batch_id,
+        commit_sha=input.commit_sha,
+        base_sha=input.base_sha,
+        total_parts=input.total_parts,
+        producer=input.producer,
+    )
+
+
+def _batch_gone(batch_id: str) -> NotFoundError:
+    return NotFoundError(f"scip batch {batch_id} takes no parts: an erasure has cancelled it")
+
+
+async def _ingest_job(
+    repo: CodeRepo, org: str, ns: str, input: CodeScipIngestInput, payload_hash: str, size: int
+) -> CodeScipIngestOutput:
+    """Under the Postgres authority the batch is a `code_scip` job (`pg_scip_jobs`): the job
+    takes the part under an upload lease, the part is stored before that lease ends, and
+    the job then records it. An erasure's fence reports the lease, so it waits for a part
+    in flight before it purges; one recorded after the fence asked the ledger again
+    under the lease, so no part of a namespace being erased lands after its purge. A
+    refused upload leaves the job as it is: a concurrent upload's lease is on its row."""
+    batch = _batch_of(input)
+    what = "the batch's parts"
+    await erasing.refuse_erased(org, ns, what)
+    cap = settings.code_scip_max_batch_bytes
+    started = time.monotonic()
+    begun = await pg_scip_jobs.begin_part(org, ns, batch, input.seq)
+    if begun is None:
+        raise _batch_gone(input.batch_id)
+    if begun.bytes - begun.seq_bytes + size > cap:
+        raise _over_cap(cap)
+    ends_at = pg_lease.lease_deadline(pg_scip_jobs.UPLOAD_LEASE_S, started)
+    with rmt_carry.under_lease(ends_at):
+        await erasing.refuse_erased(org, ns, what)
+        if time.monotonic() >= ends_at:
+            raise OverloadedError(
+                "the part's upload lease ended before it was stored; send it again",
+                retry_after_s=1,
+            )
+        await repo.insert_scip_part(org, ns, input.batch_id, input.seq, input.payload, payload_hash)
+    try:
+        recorded = await pg_scip_jobs.record_part(
+            org, ns, batch, input.seq, payload_hash, size, cap=cap
+        )
+    except pg_scip_jobs.OverCap:
+        raise _over_cap(cap) from None
+    if recorded is None:
+        raise _batch_gone(input.batch_id)
+    received, total = recorded
+    return CodeScipIngestOutput(
+        batch_id=input.batch_id,
+        parts_received=received,
+        total_parts=total,
+        complete=received >= total,
+    )
+
+
+def _over_cap(cap: int) -> ValidationError:
+    return ValidationError(
+        f"the batch's parts would pass {cap} bytes (code_scip_max_batch_bytes); "
+        "split the delta into smaller batches"
+    )
+
+
 async def handle_code_scip_status(input: CodeScipStatusInput) -> CodeScipStatusOutput:
     """Report the progress of a SCIP upload batch: parts received and apply status."""
     require_code_intel()
     _require_uuid(input.batch_id)
     org, ns = resolve_code_identity(input.org, input.namespace)
+    if pg.enabled():
+        return await _status_job(org, ns, input.batch_id)
     repo = CodeRepo()
     batch = await repo.get_scip_batch(org, ns, input.batch_id)
     if batch is None:
@@ -414,6 +492,31 @@ async def handle_code_scip_status(input: CodeScipStatusInput) -> CodeScipStatusO
         error=_shown_batch_error(str(batch.get("error") or "")),
         commit_sha=sha_text(batch.get("commit_sha")),
         applied_at=str(batch.get("applied_at") or ""),
+    )
+
+
+# A job's state as `code.scip_status` names a batch's.
+_JOB_STATUS = {"ready": "pending", "running": "pending", "done": "applied", "failed": "failed"}
+
+
+async def _status_job(org: str, ns: str, batch_id: str) -> CodeScipStatusOutput:
+    found = await pg_scip_jobs.status(org, ns, batch_id)
+    if found is None:
+        raise NotFoundError(f"scip batch not found: {batch_id}")
+    status = _JOB_STATUS[found.state]
+    received = int(found.payload["received"])
+    set_code_span_attributes(route=status, results=received)
+    applied_at = ""
+    if status == "applied" and found.finished_at is not None:
+        applied_at = str(to_naive_utc(found.finished_at).replace(microsecond=0))
+    return CodeScipStatusOutput(
+        batch_id=batch_id,
+        status=status,
+        parts_received=received,
+        total_parts=int(found.payload["total_parts"]),
+        error=_shown_batch_error(found.error if status == "failed" else ""),
+        commit_sha=sha_text(found.payload.get("commit_sha")),
+        applied_at=applied_at,
     )
 
 

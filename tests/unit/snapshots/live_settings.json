@@ -70,6 +70,7 @@
  "code_scip_delta_max_nodes",
  "code_scip_delta_round_max_nodes",
  "code_scip_full_retry_s",
+ "code_scip_max_batch_bytes",
  "code_status_building_counts_ttl_s",
  "code_status_ledger_passes_ttl_s",
  "code_status_recent_commits_ttl_s",

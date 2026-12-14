@@ -169,6 +169,24 @@ class ScipStagingMixin(CodeRepoBase):
         )
         return cast(list[ScipPart], rows)
 
+    async def scip_parts_named(
+        self, org: str, ns: str, batch_id: str, hashes: Sequence[str]
+    ) -> list[ScipPart]:
+        """The batch's stored parts whose content hash is among `hashes`, once per seq and
+        hash, read as every replica has them: a part another replica stored a moment ago is
+        found (`select_sequential_consistency`)."""
+        rows = await self._ch.query_all(
+            """
+            SELECT seq, payload, payload_hash FROM loom.code_scip_parts
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND batch_id = {bid:UUID} AND payload_hash IN {hashes:Array(String)}
+            LIMIT 1 BY seq, payload_hash
+            SETTINGS select_sequential_consistency = 1
+            """,
+            {"org": org, "ns": ns, "bid": batch_id, "hashes": sorted(set(hashes))},
+        )
+        return cast(list[ScipPart], rows)
+
     async def scip_parts_received(self, org: str, ns: str, batch_id: str) -> int:
         row = await self._ch.query_one(
             """
