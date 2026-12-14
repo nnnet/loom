@@ -507,7 +507,7 @@ kept serving are served no more ([document heads](#document-heads)).
 `--status` refuses a Postgres the mover has not bound to this deployment, and prints the
 changed-unit count per table (scopes, or orgs for the refusals), the last pass's rate
 and the predicted window. A `--precopy` pass prints the scopes and orgs it copied and
-the scopes left for the next pass, the deleted document heads it left out, the rows
-Postgres cannot store and the refusals it stored with `'-'`, and records an
+the scopes and orgs left for the next pass, the deleted document heads it left out, the
+rows Postgres cannot store and the refusals it stored with `'-'`, and records an
 `authority.migrate.precopy` event in `loom.agent_events` with those counts, whose copy
 rate `--status` reads.

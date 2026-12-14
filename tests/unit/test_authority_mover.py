@@ -2259,9 +2259,9 @@ async def test_the_last_rate_reads_what_a_pass_records() -> None:
 @pytest.mark.asyncio
 async def test_a_pass_event_records_what_the_pass_did_not_copy() -> None:
     """Fails when the pass event leaves out a count the pass reports: the scopes and orgs
-    copied, the scopes left for the next pass, the refusals added, the orgs Postgres
-    cannot store, the deleted heads left out, the rows skipped per table or the refusals
-    stored with '-'."""
+    copied, the scopes and orgs left for the next pass, the refusals added, the orgs
+    Postgres cannot store, the deleted heads left out, the rows skipped per table or the
+    refusals stored with '-'."""
     recorded = _Recorded()
     report = mover.Report(
         scopes=8,

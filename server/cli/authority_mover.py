@@ -1724,9 +1724,9 @@ async def _verified(scope: Scope) -> None:
 @dataclass
 class Report:
     """One pass: the units that changed in each table, the scopes and orgs copied, the
-    rows they sent and the refusals Postgres did not hold yet, the scopes left for the
-    next pass, the orgs whose name Postgres cannot store, what the copies read and did
-    not store (`Copied`), how long the pass took and how long its copies and
+    rows they sent and the refusals Postgres did not hold yet, the scopes and orgs left
+    for the next pass, the orgs whose name Postgres cannot store, what the copies read
+    and did not store (`Copied`), how long the pass took and how long its copies and
     verifications took."""
 
     changed: dict[str, int] = field(default_factory=dict)
