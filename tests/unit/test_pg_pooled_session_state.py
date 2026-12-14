@@ -26,6 +26,7 @@ _DEDICATED = {
     "server/cli/authority_mover.py": 1,  # the pre-copy pass lock (`pg.dedicated`)
     "server/cli/cell_attach_pg.py": 4,  # the attach session (`connect_dedicated`)
     "server/cli/cell_restore.py": 2,  # the restore session (`connect_dedicated`)
+    "server/core/mode_steps.py": 1,  # a one-time step's lock (`pg.migration_session`)
     "server/core/schema/pg_migrate.py": 4,  # the migration session (`pg.dedicated`)
     "server/core/schema/pg_online_index.py": 2,  # the migration session (`pg.dedicated`)
     "server/core/usage_counts.py": 1,  # the recount lock (`pg.dedicated`)

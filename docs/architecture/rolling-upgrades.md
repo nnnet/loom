@@ -5630,6 +5630,20 @@ full stop covers it.
      report until its next reported run. A rollback leaves the rows; nothing reads
      them, and N reads them again with their own time.
 
+289. **The one-time steps of the first Postgres-mode boot** (`loom.mode_step_passes`,
+     Postgres migration `050_mode_step_passes.sql`): under the Postgres authority, before
+     a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
+     passed, and N's CLI refuses a command that runs an erasure saga until every one has
+     (`loom namespaces-gc --erase`, `loom erasure-re-verify --resume` or `--erase`); a
+     write that runs no saga, such as the chart's upgrade hooks, is not held back. N
+     names no step yet: each release that moves a table adds its own. N-1 neither reads
+     nor writes the table, and its CLI would run a saga while a step is open: N is the
+     first release after 1.4, whose upgrade is a full stop, so no N-1 process runs beside
+     N's first boot. Under the ClickHouse authority N runs no step and reads no record. A
+     rollback is the full stop's restore; N-1 ignores the table.
+     `tests/unit/test_mode_steps.py` and `tests/integration/test_mode_steps_pg.py` check
+     the steps and the gate; the mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

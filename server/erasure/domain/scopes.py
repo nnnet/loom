@@ -4,13 +4,14 @@ placeholder a user erasure writes over what it scrubs.
 Pure and I/O-free: the erasure plane validates and runs its sagas by them, and a plane
 that waits for an erasure's scope judges by `may_cover` whether an unfinished erasure may
 reach the namespace its work touches (memory intake by `may_cover_intake`, the one reader
-a session scope fences).
+a session scope fences). A one-time copy of the first Postgres-mode boot leaves out the
+rows `Unfinished` covers (`server/core/mode_steps.py`).
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -197,3 +198,50 @@ def names_purge(scope_value: str) -> bool:
     """Whether a `namespace_list` object still carries the removed `purge` key, which the
     request names in `ignored_args`: every erasure deletes."""
     return "purge" in (_scope_object(scope_value) or {})
+
+
+@dataclass(frozen=True, slots=True)
+class Unfinished:
+    """The scopes of the sagas the erasure ledger has not completed, abandoned ones
+    included: the rows a one-time copy of the first Postgres-mode boot leaves out, so a
+    saga resumed after it meets none it brought back. An org whose scope cannot be read
+    is left out whole."""
+
+    orgs: frozenset[str] = frozenset()
+    namespaces: frozenset[tuple[str, str]] = frozenset()
+    users: frozenset[tuple[str, str]] = frozenset()
+    sessions: frozenset[tuple[str, str, str]] = frozenset()
+
+    def covers(self, org: str, namespace: str, user_id: str, session_id: str = "-") -> bool:
+        """Whether a row of this identity is in one of the scopes."""
+        return (
+            org in self.orgs
+            or (org, namespace) in self.namespaces
+            or (org, user_id) in self.users
+            or (org, namespace, session_id) in self.sessions
+        )
+
+
+def unfinished(rows: Iterable[Mapping[str, Any]]) -> Unfinished:
+    """The scopes of these ledger rows (`org`, `scope_type`, `scope_value`)."""
+    orgs: set[str] = set()
+    namespaces: set[tuple[str, str]] = set()
+    users: set[tuple[str, str]] = set()
+    sessions: set[tuple[str, str, str]] = set()
+    for row in rows:
+        org, scope_type, value = str(row["org"]), row["scope_type"], str(row["scope_value"])
+        try:
+            if scope_type == "user_id":
+                users.add((org, value))
+            elif scope_type == "namespace":
+                namespaces.add((org, value))
+            elif scope_type == "namespace_list":
+                namespaces.update((org, ns) for ns in parse_namespace_list(value))
+            elif scope_type == "session":
+                session = parse_session_scope(value)
+                sessions.add((org, session.namespace, session.session_id))
+            else:
+                orgs.add(org)
+        except ValueError:
+            orgs.add(org)
+    return Unfinished(frozenset(orgs), frozenset(namespaces), frozenset(users), frozenset(sessions))
