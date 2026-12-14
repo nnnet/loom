@@ -387,18 +387,19 @@ async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> Non
     of its statements: a call again goes on from the rows not removed yet."""
     if pg.unstorable(org):
         return
-    _ms_left(org, left_s)  # no session for an org the time ran out on
     limit = settings.org_delete_batch_rows
-    async with _session() as conn:
-        for table in (*ORG_TABLES, *SCOPE_TABLES, _MOVER_SCOPES):
-            marked = [FORGOTTEN] if table == _MOVER_SCOPES else []
-            n, after = limit, None
-            while n == limit:  # fewer rows than a batch: none of them left
-                async with _locked(conn, copy, org, left_s):
-                    row = await conn.fetchrow(
-                        _batch_sql(table, after is not None), org, limit, *marked, *(after or [])
-                    )
-                n, after = int(row["n"]), row["last"]
+    for table in (*ORG_TABLES, *SCOPE_TABLES, _MOVER_SCOPES):
+        marked = [FORGOTTEN] if table == _MOVER_SCOPES else []
+        n, after = limit, None
+        while n == limit:  # fewer rows than a batch: none of them left
+            _ms_left(org, left_s)  # no session once the time ran out
+            # A session a transaction: the long place is free between them for an
+            # erasure's or a redaction's removal from the copy.
+            async with _session() as conn, _locked(conn, copy, org, left_s):
+                row = await conn.fetchrow(
+                    _batch_sql(table, after is not None), org, limit, *marked, *(after or [])
+                )
+            n, after = int(row["n"]), row["last"]
 
 
 async def org_residue(copy: Marker, org: str, left_s: Callable[[], float]) -> dict[str, int]:

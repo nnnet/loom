@@ -270,17 +270,19 @@ async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_a_batch_at_a_ti
     row a copy recorded in between; when it works outside the org's lock, where a copy
     in flight could commit the org's rows after it; when a transaction deletes more than
     a batch, which the pass's deadline would cut short every pass on a namespace of
-    millions of revisions; or when a batch does not go on past the last key the one
-    before it removed."""
+    millions of revisions; when a batch does not go on past the last key the one before
+    it removed; or when it holds its long Postgres place between transactions."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
     rows = {"memory_current": 250, "memory_revisions": 100, "memory_refusals": 5}
     conn = _Conn(rows={**rows, "authority_mover_scopes": 3})
     opened = _dedicated(monkeypatch, conn)
     assert authority_copy.ORG_TABLES == ("memory_refusals",)
     await authority_copy.forget_org(COPY, "o", lambda: 1.0)
-    assert opened == ["long"]  # one session for all its transactions
     assert all(n == 0 for n in conn.rows.values())
     transactions = conn.transactions()
+    # A long place a transaction, free between them for an erasure's or a redaction's
+    # removal, which would otherwise wait for the org's whole share of the pass.
+    assert opened == ["long"] * len(transactions)
     assert all(
         args == (authority_copy.ORG_LOCK, "o")
         for statements in transactions

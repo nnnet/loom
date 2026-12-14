@@ -629,13 +629,27 @@ async def test_a_deleted_org_leaves_a_pre_copy_once_clickhouse_holds_none_of_it(
     assert store.records["acme"].step == "count"
 
 
-@pytest.mark.parametrize(("counting", "share"), [(False, 300.0), (True, 200.0)])
+@pytest.mark.parametrize(
+    ("counting", "quick", "shares_s"),
+    [
+        (False, False, (300.0, 300.0)),
+        (True, False, (200.0, 200.0)),
+        (False, True, (300.0, 600.0)),
+        (True, True, (200.0, 300.0)),
+    ],
+)
 async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
-    job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch, counting: bool, share: float
+    job: tuple[_Store, _Tables],
+    monkeypatch: pytest.MonkeyPatch,
+    counting: bool,
+    quick: bool,
+    shares_s: tuple[float, float],
 ) -> None:
     """Fails when one org's removal from the pre-copy may take all the time a pass has
     left: an org of tens of millions of rows would hold every org after it, and every
-    org at the count step, for each of the passes its removal takes."""
+    org at the count step, for each of the passes its removal takes. Fails too when an
+    org's share is not taken from the time left when it starts, so the time an org that
+    finished at once (`quick`) left goes to no other."""
     clock = [0.0]
     monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     shares: list[tuple[str, float]] = []
@@ -645,6 +659,8 @@ async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
 
     async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> None:
         shares.append((org, left_s()))
+        if quick and org == "acme":
+            return  # removed at once
         clock[0] += left_s()  # the removal takes all of its share
         raise authority_copy.OutOfTime(org)
 
@@ -654,8 +670,8 @@ async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
     if counting:
         records.append(Deletion(org="gamma", stop_from=NOW, d_s=0.0, step="count"))
     await org_delete._delete(org_delete._Pass(records, 600, NOW))
-    assert shares == [("acme", share), ("beta", share)]
-    assert [r.step for r in records[:2]] == ["delete", "delete"]
+    assert shares == [("acme", shares_s[0]), ("beta", shares_s[1])]
+    assert [r.step for r in records[:2]] == ["count" if quick else "delete", "delete"]
 
 
 @pytest.mark.parametrize(
