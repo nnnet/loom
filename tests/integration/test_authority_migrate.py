@@ -1044,6 +1044,74 @@ async def test_a_removal_with_clickhouse_unchanged_is_copied_again(
 
 
 @pytest.mark.asyncio
+async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_verifies(
+    stores: Any,
+) -> None:
+    """Fails when an org's deletion leaves the org's rows in the copy, when its count
+    misses them, or when the pass after it refuses the org's refusals, which a pass only
+    adds, as missing from the server it read."""
+    from server.erasure.app import org_delete
+    from server.erasure.store.org_deletions import Deletion
+
+    org = unique_org("mover-org-deleted")
+    await _write(org)
+    await _write_knowledge(org, (NAMESPACES[0],))
+    refusal = {
+        "org": org,
+        "namespace": NAMESPACES[0],
+        "agent": AGENT,
+        "user_id": "-",
+        "session_id": "-",
+        "scope_kind": "identity",
+        "scope_value": NAMESPACES[0],
+        "actor": "process:memory_refusal",
+        "source_class": "derived",
+        "kind": "literal",
+        "units": 3,
+        "digest": "ab" * 32,
+    }
+    await stores.insert(
+        "loom.memory_refusals",
+        [refusal],
+        settings={"async_insert": 0, "wait_for_async_insert": 1},
+    )
+    await _pass(stores)
+    tables = (*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES)
+
+    async def held() -> dict[str, int]:
+        return {
+            t: await pg.fetchval(f"SELECT count(*) FROM loom.{t} WHERE org = $1", org)
+            for t in tables
+        }
+
+    assert all((await held()).values())
+    copy = await authority_copy.marker(stores)
+    assert copy is not None
+    # The deletion's count reads what the copy holds of the org.
+    assert await authority_copy.org_residue(copy, org) == {
+        f"copy:loom.{t}": n for t, n in (await held()).items()
+    }
+    # The org's deletion: its ClickHouse rows go, then its rows of the copy.
+    for table in mover.FINGERPRINTED:
+        await stores.execute(
+            f"ALTER TABLE loom.{table} DELETE WHERE org = {{org:String}} "
+            "SETTINGS mutations_sync = 2",
+            params={"org": org},
+        )
+    record = Deletion(org=org, stop_from=datetime.now(UTC), d_s=0.0, step="delete")
+    work = org_delete._Pass([record], 600.0, datetime.now(UTC))
+    assert await org_delete._forget_copy(work, [record]) == set()
+    assert not any((await held()).values())
+    assert await authority_copy.org_residue(copy, org) == {}
+    await _pass(stores)
+    assert not any((await held()).values())
+    # The pass copied the org's units empty and dropped their mover rows.
+    assert not await pg.fetchval(
+        "SELECT count(*) FROM loom.authority_mover_scopes WHERE org = $1", org
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope_type", ["user_id", "namespace_list"])
 async def test_an_erasure_saga_reaches_the_copy_and_completes(stores: Any, scope_type: str) -> None:
     """Fails when an erasure, run whole while a pre-copy is marked, fails, leaves the
@@ -1322,20 +1390,21 @@ async def test_the_command_copies_and_reports_against_real_stores(
             await stores.execute(f"DROP USER IF EXISTS {user}")
 
 
-async def _sizes(ch: Any) -> tuple[int, int]:
+async def _sizes(ch: Any) -> tuple[int, dict[str, int]]:
     """The bytes Postgres holds in the five tables the copy fills, and the ClickHouse
-    bytes `check_capacity` reads for their sources."""
+    bytes `check_capacity` reads for each of their sources."""
     held = await pg.fetchval(
         "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) FROM unnest($1::text[]) t",
         ["memory_current", "memory_revisions", "knowledge_heads", "knowledge_datasets"]
         + ["memory_refusals"],
     )
-    read = await ch.query_one(
-        "SELECT sum(data_uncompressed_bytes) AS b FROM system.parts "
-        "WHERE database = currentDatabase() AND active AND table IN {t:Array(String)}",
+    read = await ch.query_all(
+        "SELECT table, sum(data_uncompressed_bytes) AS b FROM system.parts "
+        "WHERE database = currentDatabase() AND active AND table IN {t:Array(String)} "
+        "GROUP BY table",
         params={"t": list(mover.FINGERPRINTED)},
     )
-    return int(held), int(read["b"])
+    return int(held), {str(r["table"]): int(r["b"]) for r in read}
 
 
 def _words(rnd: random.Random, n: int) -> str:
@@ -1347,9 +1416,9 @@ def _words(rnd: random.Random, n: int) -> str:
 
 @pytest.mark.asyncio
 async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> None:
-    """Fails when the copy's Postgres bytes per ClickHouse byte of a source table exceed
-    its `GROWTH` factor, which `check_capacity` grows that table's uncompressed bytes by;
-    the measured ratios are printed for the comment on `GROWTH`. The tables are memory,
+    """Fails when the copy's Postgres bytes exceed what `check_capacity` estimates from
+    the ClickHouse bytes, each source table's grown by its own `GROWTH` factor; the
+    measured Postgres bytes per ClickHouse byte are printed for the comment on `GROWTH`. The tables are memory,
     documents (from a sentence to several kilobytes), catalog rows and refusals. Each is
     measured over a batch of its own after a first batch of all four, each batch in a
     namespace of its own so no scope is copied twice, so the tables' fixed page and index
@@ -1424,15 +1493,20 @@ async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> No
     for write in kinds.values():
         await write("size-first")
     await _pass(stores)
-    ratios = {}
+    ratios, estimates = {}, {}
     for kind, write in kinds.items():
-        before = await _sizes(stores)
+        held, read = await _sizes(stores)
         await write(f"size-{kind}")
         await _pass(stores)
-        after = await _sizes(stores)
-        ratios[kind] = (after[0] - before[0]) / (after[1] - before[1])
+        held_after, read_after = await _sizes(stores)
+        grown = {t: b - read.get(t, 0) for t, b in read_after.items()}
+        ratios[kind] = (held_after - held) / sum(grown.values())
+        # Postgres's growth per byte `check_capacity` estimates: memory's batch weighs
+        # `loom.memory` and `loom.memory_versions` each by its own factor.
+        estimates[kind] = (held_after - held) / sum(b * mover.GROWTH[t] for t, b in grown.items())
     print(f"Postgres bytes per ClickHouse byte: {ratios}")
-    assert all(0 < r <= mover.GROWTH[k] for k, r in ratios.items()), ratios
+    assert all(r > 0 for r in ratios.values()), ratios
+    assert all(e <= 1 for e in estimates.values()), estimates
 
 
 @pytest.mark.asyncio

@@ -2057,19 +2057,23 @@ the org active again, and its name is never given to another org.
   it; a row parked after its attempts is left for the count to find. Then the steps no `org`
   column reaches (instance transfers, the document bucket, the external backends), the org's
   usage meter totals, kept in the record, and one delete a ClickHouse table naming every org
-  due, up to 1,000, never while the table's last one runs. The audit trail, the directory
-  row and the record are kept (`server/erasure/store/org_scope.py` classes every table).
+  due, up to 1,000, never while the table's last one runs. While a `loom authority migrate`
+  pre-copy exists, each org is then deleted from its Postgres too, refusals included
+  ([authority migration](authority-migration.md)); an org the step cannot reach counts a
+  round, and one the pass's time runs out on goes on at the next pass. The audit trail, the
+  directory row and the record are kept (`server/erasure/store/org_scope.py` classes every
+  table).
 - **The count.** Once the insert bound has passed after the delete, the worker counts the
-  org's rows in every org-keyed table, the Postgres batch tables, the outbox and the bucket.
-  Rows found send the org back to the erasure, and a step that failed for the org, or a
-  delete found still failing, runs again at the next pass; after three such rounds the org
-  stays, named in a log line and the `loom.org_delete.stuck` gauge, and
-  `loom org erase --org <org>` runs it again. A delete still failing is found again by
-  every org that reaches its table, so clear it first: fix its cause, or end it with
-  `KILL MUTATION` on the table's mutation whose command names `loom.org_delete`. One
-  org's failed erase step holds up no other org. The calls a deleting or deleted org's
-  clients still send are refused, and their request rows name no org, so the count does
-  not find them.
+  org's rows in every org-keyed table, the Postgres batch tables, the outbox and the bucket,
+  and in the pre-copy while one exists. Rows found send the org back to the erasure, and a
+  step that failed for the org, or a delete found still failing, runs again at the next
+  pass; after three such rounds the org stays, named in a log line and the
+  `loom.org_delete.stuck` gauge, and `loom org erase --org <org>` runs it again. A delete
+  still failing is found again by every org that reaches its table, so clear it first: fix
+  its cause, or end it with `KILL MUTATION` on the table's mutation whose command names
+  `loom.org_delete`. One org's failed erase step holds up no other org. The calls a deleting
+  or deleted org's clients still send are refused, and their request rows name no org, so
+  the count does not find them.
 - **The close.** The org's cell posts `POST /cells/v1/cells/<cell>/orgs/deleted` to the
   router, which moves the row to `deleted`, clears its display name and claim, frees its
   placement slot (`placed - 1`) and writes an `org_deleted` audit row. The placement stays,
@@ -2078,12 +2082,12 @@ the org active again, and its name is never given to another org.
   `org.deleted` audit row.
 - **With no router**, `org.delete` writes `deleting` to the deployment's own directory
   (ClickHouse migration `215_org_deletion.sql`), and the record is ClickHouse
-  `loom.org_deletions`. Nothing runs in Postgres, and the close writes `deleted` to the
-  directory row. The worker runs only where every process refuses what that directory holds
-  not active (auth on). A build before migration 215 has no worker and does not keep the
-  new columns when it rewrites the row, so `org.delete` answers 503 while a live replica
-  runs one. A Postgres deployment with no router has no directory, and its `org.delete`
-  answers 503 `ORG_REGISTRY_UNAVAILABLE`.
+  `loom.org_deletions`. Nothing runs in Postgres but the pre-copy's removal and count above,
+  and the close writes `deleted` to the directory row. The worker runs only where every
+  process refuses what that directory holds not active (auth on). A build before migration
+  215 has no worker and does not keep the new columns when it rewrites the row, so
+  `org.delete` answers 503 while a live replica runs one. A Postgres deployment with no
+  router has no directory, and its `org.delete` answers 503 `ORG_REGISTRY_UNAVAILABLE`.
 
 ### With no router
 

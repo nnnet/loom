@@ -1575,11 +1575,11 @@ async def test_recording_part_sets_takes_each_org_s_lock_first(
 async def test_promoting_a_verified_scope_takes_the_org_lock_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when `_verified` changes a scope's mover rows before it holds the org lock
-    an erasure's removal from the copy takes to mark the same rows (the two deadlock),
-    takes it for an org's rows, which no erasure marks, or touches rows other than the
-    scope's pending ones: a verified fingerprint in a skipped partition, cut out of its
-    form, would make every later pass copy it again."""
+    """Fails when `_verified` changes a unit's mover rows before it holds the org lock a
+    removal from the copy takes to mark the same rows (the two deadlock): an erasure's
+    marks a scope's rows, the org's deletion its refusal unit's (namespace '') too; or
+    when it touches rows other than the unit's pending ones: a verified fingerprint in a
+    skipped partition, cut out of its form, would make every later pass copy it again."""
     from contextlib import asynccontextmanager
 
     events: list[Any] = []
@@ -1607,10 +1607,14 @@ async def test_promoting_a_verified_scope_takes_the_org_lock_first(
     assert events[1][2] == ("o", "n", mover.PENDING)
     assert promoted.endswith("WHERE org = $1 AND namespace = $2 AND fingerprint LIKE $3")
     assert events[2][2] == ("o", "n", mover.PENDING + "%", len(mover.PENDING) + 1)
-    # An org's rows (namespace ''), which no erasure marks: no lock to wait on.
+    # An org's rows (namespace ''), which the org's deletion marks: under the lock too.
     events.clear()
     await mover._verified(("o", ""))
-    assert [e[1].split()[0] for e in events] == ["DELETE", "UPDATE"]
+    assert events[0][1:] == (
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+        (authority_copy.ORG_LOCK, "o"),
+    )
+    assert [e[1].split()[0] for e in events[1:]] == ["DELETE", "UPDATE"]
 
 
 @pytest.mark.asyncio
@@ -1961,12 +1965,13 @@ async def test_a_copy_locks_then_checks_mutations_before_it_touches_the_scope(
 
 
 @pytest.mark.asyncio
-async def test_a_refusal_copy_reads_under_a_bounded_idle_and_no_org_lock(
+async def test_a_refusal_copy_reads_under_a_bounded_idle_and_the_org_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an org's refusal copy holds no idle bound before its first read, or
-    takes the org's lock, which erasures wait on: an erasure's removal from the copy
-    marks no org's mover rows."""
+    reads before it holds the org's lock, which the org's deletion takes to remove the
+    org's refusals from the copy: a copy that read them before the deletion would commit
+    them after the removal, and every later pass would fail their verification."""
     from contextlib import asynccontextmanager
 
     events: list[Any] = []
@@ -1983,9 +1988,12 @@ async def test_a_refusal_copy_reads_under_a_bounded_idle_and_no_org_lock(
     rows = [e for e in events if e[0] == "pg" and "authority_mover_scopes" in e[1]]
     assert [e[2][:2] for e in rows] == [("o", ""), ("o", "")]
     assert events[0] == ("pg", "SET LOCAL idle_in_transaction_session_timeout = 2468", ())
-    assert events[1][0] == "ch"
-    assert events[2] == ("pg", "SELECT 1", ())
-    assert not [e for e in events if "pg_advisory" in e[1]]
+    lock = ("pg", "SELECT pg_advisory_xact_lock($1, hashtext($2))", (authority_copy.ORG_LOCK, "o"))
+    assert events[1] == lock
+    # The mutation check under the lock, then the page read, each followed by a statement.
+    assert events[2:4] == [("ch", "mutations"), ("pg", "SELECT 1", ())]
+    assert events[4][0] == "ch"
+    assert events[5] == ("pg", "SELECT 1", ())
 
 
 @pytest.mark.asyncio

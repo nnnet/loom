@@ -5,10 +5,11 @@ copy of a deployment's memory from ClickHouse into Postgres
 A scope, one `(org, namespace)`, is the copy unit of the memory heads and revisions, the
 document heads and the dataset catalog. Copying it deletes its Postgres rows and inserts
 them again from ClickHouse, in one Postgres transaction. An org is the unit of the
-refusals, which are keyed by org and only ever added. A pass copies only the units whose
-ClickHouse fingerprint changed since their last copy. The fingerprint recorded for a
-unit is the one computed before its copy read, so a write landing between them shows on
-the next pass."""
+refusals, which are keyed by org and only ever added: only the org's deletion removes
+one, and it removes the org from the copy too (`authority_copy.forget_org`). A pass
+copies only the units whose ClickHouse fingerprint changed since their last copy. The
+fingerprint recorded for a unit is the one computed before its copy read, so a write
+landing between them shows on the next pass."""
 
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from server.core import authority_copy, pg, usage_counters
+from server.core import authority_copy, ch_params, pg, usage_counters
 from server.core.cell_ch import WHOLE_SETTINGS
 from server.core.ch import as_analyst, set_query_tag, statement_timeout
 from server.core.errors import ValidationError
@@ -567,8 +568,9 @@ async def _pages(
     also stops at `PAGE_BYTES`: the keys and sizes are read first, then the rows up to
     the last key that fits (at least one), unless rows land in that range between the
     two reads. A probe reads at most twice the rows the last one fitted, and one more,
-    so a scope of large rows does not size `PAGE_ROWS` of them for each page (a part
-    written without a string's size stream reads its text to answer its length)."""
+    so a scope of large rows does not size `PAGE_ROWS` of them for each page. Under
+    `FINAL` a length reads the text itself, not its size stream, so a probe reads the
+    text it sizes: it bounds the mover's memory, not its reads."""
     params: dict[str, Any] = {
         "org": scope[0],
         "ns": scope[1],
@@ -1039,10 +1041,15 @@ class Torn(Exception):
 
 
 class Deferred(Exception):
-    """A mutation of a copied table is applying on the server a scope's copy reads. An
-    erasure on another replica waits for its own mutation, then removes the scope from
-    the copy, so the copy must not read rows this server has not rewritten yet: the
-    scope is left for the next pass."""
+    """A mutation of a copied table is applying on the server a scope's copy, or an
+    org's refusal copy, reads. An erasure or an org's deletion on another replica waits
+    for its own mutation, then removes the rows from the copy, so the copy must not read
+    rows this server has not rewritten yet: the unit is left for the next pass. `added`
+    counts the refusals an org's earlier tries added."""
+
+    def __init__(self, why: str, added: int = 0) -> None:
+        super().__init__(why)
+        self.added = added
 
 
 @dataclass
@@ -1281,12 +1288,17 @@ async def _insert(
 async def _erased_chunks(
     ch: Any, scope: Scope, uris: list[str], threads: int, pin: ServerPin
 ) -> set[str]:
-    (row,) = await ch.query_all(
-        _ERASED_CHUNKS,
-        params={"org": scope[0], "ns": scope[1], "uris": uris, "threads": threads},
-    )
-    pin.check(row["mover_host"])
-    return {str(u) for u in row["uris"]}
+    """Which of `uris` have a stamped chunk, read in lists that fit a parameter's field:
+    a page's deleted addresses have no bound on their length."""
+    reached: set[str] = set()
+    for part in ch_params.chunks(uris):
+        (row,) = await ch.query_all(
+            _ERASED_CHUNKS,
+            params={"org": scope[0], "ns": scope[1], "uris": part, "threads": threads},
+        )
+        pin.check(row["mover_host"])
+        reached.update(str(u) for u in row["uris"])
+    return reached
 
 
 async def _ledger(ch: Any, org: str, threads: int, pin: ServerPin) -> list[dict[str, Any]]:
@@ -1470,6 +1482,11 @@ class _Touching:
         await self._conn.execute("SELECT 1")
         return rows
 
+    async def query_one(self, sql: str, **kwargs: Any) -> Any:
+        row = await self._ch.query_one(sql, **kwargs)
+        await self._conn.execute("SELECT 1")
+        return row
+
 
 async def _record_pending(conn: Any, scope: Scope, recorded: Mapping[tuple[str, str], str]) -> None:
     """The unit's mover rows of the recomputed partitions, pending its verification."""
@@ -1554,15 +1571,20 @@ async def copy_refusals(
     ch: Any, org: str, recorded: Mapping[tuple[str, str], str], threads: int, pin: ServerPin
 ) -> Copied:
     """Add the org's refusals Postgres does not hold yet, one per key, in one
-    transaction, with its mover rows (namespace '') pending. Nothing deletes a refusal,
-    under either authority, so a key the copy holds keeps its row."""
+    transaction, with its mover rows (namespace '') pending. Only the org's deletion
+    deletes a refusal, and it deletes the org's from the copy too, so a key the copy
+    holds keeps its row. Under the org's lock, as that deletion's removal takes it: a
+    copy that read the refusals before the deletion commits before the removal, and one
+    after it is `Deferred` while its server still applies the deletion."""
     out = Copied()
     set_query_tag("authority.migrate.copy")
     async with pg.dedicated() as conn, conn.transaction():
         # As in `copy_scope`: the bound ends the transaction when a mover stops mid-copy.
-        # No org lock: an erasure's removal from the copy marks no org's mover rows.
         await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
+        await authority_copy.lock_org(conn, org)
         ch = _Touching(ch, conn)
+        if why := _held_back(await pending_mutations(ch, pin)):
+            raise Deferred(why)
         async for page in _refusal_pages(ch, org, threads, pin):
             rows = []
             for raw in page:
@@ -1676,12 +1698,11 @@ async def verify_refusals(org: str, copied: Copied) -> list[str]:
 
 async def _verified(scope: Scope) -> None:
     """The unit's pending mover rows become its fingerprints, and a pending empty one,
-    a partition the unit left, goes. A scope's under the org's lock, as an erasure's
-    removal from the copy marks the same rows: without it the two can deadlock. An org's
-    rows (namespace '') no erasure marks."""
+    a partition the unit left, goes. Under the org's lock, as a removal from the copy
+    marks the same rows (an erasure's a scope's, the org's deletion every one): without
+    it the two can deadlock."""
     async with pg.dedicated() as conn, conn.transaction():
-        if scope[1]:
-            await authority_copy.lock_org(conn, scope[0])
+        await authority_copy.lock_org(conn, scope[0])
         await conn.execute(
             "DELETE FROM loom.authority_mover_scopes WHERE org = $1 AND namespace = $2 "
             "AND fingerprint = $3",
@@ -1785,7 +1806,7 @@ def _changed_counts(passes: Mapping[str, Pass], unstorable: set[Scope]) -> dict[
 
 async def _settle_parts(passes: Mapping[str, Pass]) -> None:
     """Record the part set each recomputed partition was read at, once every changed
-    scope of the pass verified, so the next pass skips the partitions nothing changed
+    unit of the pass verified, so the next pass skips the partitions nothing changed
     in since. One org at a time, under its lock, as an erasure's removal from the copy
     marks the same rows: without it the two can deadlock."""
     read = [
@@ -1853,14 +1874,18 @@ async def _refusals_verified(
     a key the read lacked: a replica that has not fetched a refusal's part yet (an
     earlier pass may have read another server) catches up. `VERIFY_TRIES` failures in a
     row stop the run, the org's rows left pending. Each try commits what it adds, so the
-    copy returned counts the refusals every try added; its rows are the last try's, so
-    a retry lowers the copy rate, as it does for a scope."""
+    copy returned, or the `Deferred` a later try raises, counts the refusals every try
+    added; its rows are the last try's, so a retry lowers the copy rate, as it does for
+    a scope."""
     unit = (org, "")
     added = 0
     for attempt in range(VERIFY_TRIES):
-        copied = await copy_refusals(
-            ch, org, _fingerprints_for(unit, passes, ORG_SOURCES), threads, pin
-        )
+        try:
+            copied = await copy_refusals(
+                ch, org, _fingerprints_for(unit, passes, ORG_SOURCES), threads, pin
+            )
+        except Deferred as e:
+            raise Deferred(str(e), added) from None
         added += copied.added
         if not (problems := await verify_refusals(org, copied)):
             await _verified(unit)
@@ -1872,9 +1897,12 @@ async def _refusals_verified(
     raise Refused(
         f"org {org}'s refusals failed verification {VERIFY_TRIES} times: "
         + "; ".join(problems)
-        + ". A refusal is never deleted, so a key Postgres holds is missing from the server "
-        "this pass read: run the pass again once every replica has caught up, and start "
-        "from an empty Postgres only if the key is gone from every replica"
+        + ". A refusal is deleted only with its org, whose deletion removes it from the copy "
+        "too, so a key Postgres holds is missing from the server this pass read, or the org "
+        "was deleted and its deletion has not removed it from the copy yet: run the pass "
+        "again once every replica has caught up, or once the deletion has run (the org_delete "
+        f"worker needs LOOM_PG_DSN set to this Postgres; `loom org erase --org {org}` runs a "
+        "stuck one again), and start from an empty Postgres only if neither is the cause"
     )
 
 
@@ -1927,10 +1955,17 @@ async def precopy(
                 report.scopes += 1
                 report.add(copied)
             for org, _none in sorted(orgs):
-                report.add(await _refusals_verified(ch, org, passes, threads, pin))
+                try:
+                    copied = await _refusals_verified(ch, org, passes, threads, pin)
+                except Deferred as e:
+                    log.info("org %s's refusals left for the next pass (%s)", org, e)
+                    report.deferred += 1
+                    report.added += e.added
+                    continue
+                report.add(copied)
                 report.orgs += 1
             report.copy_seconds = time.monotonic() - copying
-            # A deferred scope may hold the fingerprints of an older copy, verified: its
+            # A deferred unit may hold the fingerprints of an older copy, verified: its
             # partitions must be read again.
             if not report.deferred:
                 await _settle_parts(passes)

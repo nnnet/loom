@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from server.auth import local_orgs, tenancy
-from server.core import instances, org_registry
+from server.core import authority_copy, instances, org_registry
 from server.core.errors import (
     BackendUnavailableError,
     OrgDeleteGraceError,
@@ -476,6 +476,10 @@ def job(local: _Reads, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[_Store
     async def _none(*_a: Any, **_k: Any) -> int:
         return 0
 
+    async def _no_copy() -> None:
+        return None
+
+    monkeypatch.setattr(authority_copy, "marker", _no_copy)  # no `loom authority migrate` copy
     monkeypatch.setattr(org_scope, "object_residue", _none)
     monkeypatch.setattr(org_scope, "delete_objects", _none)
     monkeypatch.setattr(org_delete, "drop_instance_transfers", _none)
@@ -581,6 +585,132 @@ async def test_rows_found_by_the_count_send_the_org_back_until_it_is_stuck(
     record = store.records["acme"]
     assert record.rounds == 3 and record.cursor == {"left": {"loom.chunks": 1}}
     assert store.closed == []
+
+
+_COPY = authority_copy.Marker("d-1", "c-1")
+
+
+async def test_a_deleted_org_leaves_a_pre_copy_once_clickhouse_holds_none_of_it(
+    job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when an org's deletion leaves its rows in a `loom authority migrate`
+    pre-copy, where a pass never removes its refusals, or removes them before ClickHouse's
+    delete has finished, when a pass could still copy them back."""
+    store, chs = job
+    store.states = {"acme": "deleting"}
+    chs.rows["loom.memory"] = {"acme": 1}
+    forgotten: list[tuple[str, dict[str, dict[str, int]]]] = []
+
+    async def marker() -> authority_copy.Marker:
+        return _COPY
+
+    async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> bool:
+        assert copy == _COPY and left_s() > 0  # the pass's own time left
+        forgotten.append((org, {t: dict(rows) for t, rows in chs.rows.items()}))
+        return True
+
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget_org", forget_org)
+    await _passes(store, 0, 4200)
+    assert forgotten == [("acme", {"loom.memory": {}, "loom.chunks": {}})]
+    assert store.records["acme"].step == "count"
+
+
+@pytest.mark.parametrize("failing", ["marker", "forget_org"])
+async def test_an_org_the_pre_copy_still_holds_is_not_counted_and_ends_stuck(
+    job: tuple[_Store, _Tables],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing: str,
+) -> None:
+    """Fails when an org whose removal from the pre-copy failed (the marker unread, or
+    LOOM_PG_DSN naming another Postgres) moves on to its count and is closed while the
+    copy holds its rows, or is retried forever instead of stuck."""
+    store, chs = job
+    store.states = {"acme": "deleting"}
+    chs.rows["loom.memory"] = {"acme": 1}
+
+    async def marker() -> authority_copy.Marker:
+        if failing == "marker":
+            raise RuntimeError("the marker could not be read")
+        return _COPY
+
+    async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> bool:
+        raise RuntimeError("LOOM_PG_DSN does not name the pre-copy")
+
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget_org", forget_org)
+    await _passes(store, 0, 4200)
+    assert (store.records["acme"].step, store.records["acme"].rounds) == ("delete", 1)
+    await _passes(store, 4300, 4400)
+    record = store.records["acme"]
+    assert record.step == "stuck" and record.rounds == 3
+    assert record.cursor == {"failed": "RuntimeError"}
+    why = "the marker could not be read" if failing == "marker" else "LOOM_PG_DSN does not"
+    assert f"removing org 'acme' from the pre-copy failed: {why}" in caplog.text
+    # The stuck line says what to fix before running it again.
+    assert "is stuck after 3 rounds (RuntimeError); fix what keeps this worker" in caplog.text
+    assert "LOOM_PG_DSN unset or naming another Postgres" in caplog.text
+    assert store.closed == []
+
+
+async def test_an_org_the_pass_had_no_time_to_remove_from_the_pre_copy_goes_on_with_no_round(
+    job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when an org whose removal from the pre-copy ran out of the pass's time moves
+    on to its count, or counts a round for it: a large org would end stuck, its removal
+    never finished."""
+    store, chs = job
+    store.states = {"acme": "deleting"}
+    chs.rows["loom.memory"] = {"acme": 1}
+    finished = iter([False, True])
+
+    async def marker() -> authority_copy.Marker:
+        return _COPY
+
+    async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> bool:
+        return next(finished)
+
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget_org", forget_org)
+    await _passes(store, 0, 4200)
+    assert (store.records["acme"].step, store.records["acme"].rounds) == ("delete", 0)
+    await _passes(store, 4300)
+    assert (store.records["acme"].step, store.records["acme"].rounds) == ("count", 0)
+
+
+async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
+    job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the count leaves the pre-copy out: a pass that read a replica the
+    delete had not reached yet may have copied the org's refusals back after their
+    removal, and the org would be closed with the copy holding them."""
+    store, chs = job
+    store.states = {"acme": "deleting"}
+    chs.rows["loom.memory"] = {"acme": 1}
+    residue = [{"copy:loom.memory_refusals": 2}, {}]
+    forgotten: list[str] = []
+
+    async def marker() -> authority_copy.Marker:
+        return _COPY
+
+    async def forget_org(copy: authority_copy.Marker, org: str, left_s: Any) -> bool:
+        forgotten.append(org)
+        return True
+
+    async def org_residue(copy: authority_copy.Marker, org: str) -> dict[str, int]:
+        assert copy == _COPY
+        return residue.pop(0)
+
+    monkeypatch.setattr(authority_copy, "marker", marker)
+    monkeypatch.setattr(authority_copy, "forget_org", forget_org)
+    monkeypatch.setattr(authority_copy, "org_residue", org_residue)
+    await _passes(store, 0, 4200, 4300)
+    record = store.records["acme"]
+    assert (record.step, record.rounds) == ("erase", 1)
+    await _passes(store, 4400, 4500)
+    assert forgotten == ["acme", "acme"]  # removed again before the next count
+    assert store.records["acme"].step == "done" and store.closed == ["acme"]
 
 
 async def test_a_failed_delete_counts_as_a_round_until_the_org_is_stuck(

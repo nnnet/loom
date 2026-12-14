@@ -18,7 +18,7 @@ from uuid import UUID
 import pytest
 
 from server.cli import authority_mover as mover
-from server.core import pg
+from server.core import ch_params, pg
 from server.knowledge.domain.serving import Serving, serves
 from server.knowledge.store import datasets, pg_datasets, pg_documents
 from server.knowledge.store.documents import DOCUMENT_COLUMNS, build_document_row
@@ -474,6 +474,32 @@ async def test_an_empty_erasure_answer_names_its_server() -> None:
         assert not await read(_Answers({"uris": [], "requests": [], "mover_host": "h"}))
 
 
+class _StampedOf:
+    """A ClickHouse answering each erased-chunk read with the stamped addresses of the
+    list it was sent."""
+
+    def __init__(self, stamped: set[str]) -> None:
+        self.stamped = stamped
+        self.sent: list[list[str]] = []
+
+    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        self.sent.append(params["uris"])
+        return [{"uris": [u for u in params["uris"] if u in self.stamped], "mover_host": "h"}]
+
+
+@pytest.mark.asyncio
+async def test_a_page_of_long_deleted_addresses_is_read_in_lists_that_fit_a_field() -> None:
+    """Fails when the erased-chunk read binds a page's deleted addresses as one list past
+    the field ClickHouse accepts (`ch_params.FIELD_BYTES`), or loses a list's answer."""
+    uris = [f"docs/{i}/" + "x" * 20_000 for i in range(10)]
+    ch = _StampedOf({uris[0], uris[7]})
+    pin = mover.ServerPin()
+    assert await mover._erased_chunks(ch, ("o", "n"), uris, 1, pin) == {uris[0], uris[7]}
+    assert len(ch.sent) > 1 and [u for part in ch.sent for u in part] == uris
+    for part in ch.sent:
+        assert sum(ch_params.rendered_width(u) for u in part) <= ch_params.FIELD_BYTES
+
+
 class _AddsOne:
     """A dedicated connection whose refusal insert adds one row, as when Postgres already
     held the other keys."""
@@ -652,10 +678,127 @@ async def test_a_lagging_replica_s_missing_refusal_is_read_again_before_the_run_
     assert copied.added == 2  # the first try's insert committed too
     tries.clear(), verified.clear(), sleeps.clear()
     lag = mover.VERIFY_TRIES + 1
-    with pytest.raises(mover.Refused, match="run the pass again once every replica"):
+    with pytest.raises(mover.Refused, match="run the pass again once every replica") as e:
         await mover._refusals_verified(None, "o", passes, 1, mover.ServerPin())
     # No wait after the last try.
     assert (len(tries), verified, len(sleeps)) == (mover.VERIFY_TRIES, [], mover.VERIFY_TRIES - 1)
+    # The other cause: an org deleted whose removal from the copy has not run yet.
+    assert "or the org was deleted and its deletion has not removed it" in str(e.value)
+    assert "LOOM_PG_DSN set to this Postgres; `loom org erase --org o`" in str(e.value)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_try_deferred_after_a_failed_one_carries_what_that_one_added(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the refusals an earlier try added go uncounted once a later try is
+    deferred: they are committed, and the next pass finds them held and counts none."""
+    tries: list[int] = []
+
+    async def copy(ch: Any, org: str, recorded: Any, threads: int, pin: Any) -> Any:
+        tries.append(1)
+        if len(tries) == 2:
+            raise mover.Deferred("mutation 1 is applying")
+        return mover.Copied(refusals=1, added=3)
+
+    async def verify(org: str, copied: Any) -> list[str]:
+        return ["short"]
+
+    async def sleep(s: float) -> None:
+        pass
+
+    monkeypatch.setattr(mover, "copy_refusals", copy)
+    monkeypatch.setattr(mover, "verify_refusals", verify)
+    monkeypatch.setattr(mover.asyncio, "sleep", sleep)
+    passes = {"memory_refusals": mover.Pass(scopes={"all": {("o", ""): "f1:1:0:1"}})}
+    with pytest.raises(mover.Deferred, match="mutation 1 is applying") as e:
+        await mover._refusals_verified(None, "o", passes, 1, mover.ServerPin())
+    assert (len(tries), e.value.added) == (2, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_copy_meeting_a_mutation_under_its_lock_is_deferred_having_written_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an org's refusal copy reads while its server still applies a mutation,
+    such as the org deletion's delete another replica already waited out before it
+    removed the org's refusals from the copy: the copy would add them back."""
+    events: list[Any] = []
+
+    class _Conn:
+        async def execute(self, sql: str, *args: Any) -> str:
+            events.append(("pg", sql))
+            return "INSERT 0 0"
+
+        @asynccontextmanager
+        async def transaction(self) -> Any:
+            yield
+
+    class _Applying:
+        async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
+            assert "FROM system.mutations" in sql
+            events.append(("ch", "mutations"))
+            return {"n": 1, "id": "0000000009", "failed": "", "degraded": 0, "mover_host": "h"}
+
+        async def query_all(self, sql: str, params: Any = None) -> list[Any]:
+            raise AssertionError("a deferred copy reads no refusal")
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        yield _Conn()
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    read = {("memory_refusals", "all"): "f1:1:1:1"}
+    with pytest.raises(mover.Deferred, match="mutation 0000000009 .* is applying"):
+        await mover.copy_refusals(_Applying(), "o", read, 1, mover.ServerPin())
+    lock = next(i for i, e in enumerate(events) if "pg_advisory_xact_lock" in e[1])
+    assert events.index(("ch", "mutations")) > lock  # checked under the org's lock
+    assert not [e for e in events if "INSERT" in e[1] or "authority_mover_scopes" in e[1]]
+
+
+@pytest.mark.asyncio
+async def test_a_pass_leaves_an_org_whose_refusal_copy_is_deferred_and_records_no_part_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a pass stops at an org whose refusal copy was deferred, records the
+    part sets the org's older fingerprints would then be skipped at, or leaves the
+    refusals that org's earlier tries added out of its count."""
+    calls: list[Any] = []
+
+    class _Lock:
+        async def fetchval(self, sql: str, *args: Any) -> bool:
+            return True
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            pass
+
+    @asynccontextmanager
+    async def dedicated(**_: Any) -> Any:
+        yield _Lock()
+
+    async def nothing(*_: Any) -> None:
+        pass
+
+    async def settle(*_: Any) -> None:
+        calls.append("settle")
+
+    async def fingerprints(*_: Any) -> dict[str, mover.Pass]:
+        return {"memory_refusals": mover.Pass(changed={("o", ""), ("p", "")})}
+
+    async def org(ch: Any, unit: Any, *_: Any) -> mover.Copied:
+        calls.append(unit)
+        if unit == "o":
+            raise mover.Deferred("mutation 1 is applying", 2)
+        return mover.Copied(refusals=4, added=1)
+
+    monkeypatch.setattr(pg, "dedicated", dedicated)
+    monkeypatch.setattr(mover, "wait_for_mutations", nothing)
+    monkeypatch.setattr(mover, "_settle_parts", settle)
+    monkeypatch.setattr(mover, "fingerprints", fingerprints)
+    monkeypatch.setattr(mover, "_refusals_verified", org)
+    report = await mover.precopy(None, 1)
+    assert calls == ["o", "p"]
+    assert (report.orgs, report.deferred, report.rows, report.added) == (1, 1, 4, 3)
 
 
 # ---- pages and fingerprints -------------------------------------------------------------
@@ -977,6 +1120,22 @@ async def test_documents_written_between_the_probe_and_the_page_do_not_end_the_r
     assert (ch.after, ch.answers) == ([None, None, "b", "b"], [])
 
 
+@pytest.mark.asyncio
+async def test_a_page_read_empty_after_its_probe_goes_on_after_the_probed_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a page that comes back empty, its probed documents deleted between the
+    two reads, stops the read with an error or starts the next probe anywhere but after
+    the probed key."""
+    monkeypatch.setattr(mover, "PAGE_ROWS", 3)
+    ch = _Scripted(["a", "b", "c"], [], [])
+    pages = await _drain(
+        mover._pages(ch, "documents", ("o", "n"), ("source_uri",), 1, mover.ServerPin(), size="1")
+    )
+    assert pages == []
+    assert (ch.after, ch.answers) == ([None, None, "c"], [])
+
+
 async def _fingerprint(table: str, partition: str, *setup: str) -> str:
     ch = LocalCH("USE loom", *setup)
     out = await mover._partition_fingerprints(ch, table, partition, 1, mover.ServerPin())
@@ -1083,8 +1242,8 @@ async def test_the_refusal_fingerprint_is_per_org_and_counts_a_duplicate() -> No
 @pytest.mark.asyncio
 async def test_the_erasure_reads_find_the_erased_chunks_and_the_orgs_ledger() -> None:
     """Fails when the reads the left-out rule takes miss an erased chunk of a deleted
-    head or an erasure of its org, name another org's, or read a request's earlier
-    version too."""
+    head or an erasure of its org, name another org's or another namespace's stamped
+    chunk, or read a request's earlier version too."""
     chunk = {
         "org": "o",
         "namespace": "n",
@@ -1110,7 +1269,14 @@ async def test_the_erasure_reads_find_the_erased_chunks_and_the_orgs_ledger() ->
         "USE loom",
         ddl("chunks"),
         ddl("erasure_requests"),
-        _insert("chunks", chunk, chunk | {"source_uri": "docs/b.md", "doc_superseded_at": None}),
+        _insert(
+            "chunks",
+            chunk,
+            chunk | {"source_uri": "docs/b.md", "doc_superseded_at": None},
+            # The same address stamped in another namespace and in another org.
+            chunk | {"source_uri": "docs/b.md", "namespace": "m"},
+            chunk | {"source_uri": "docs/b.md", "org": "x"},
+        ),
         # The request's earlier version, before it finished, in a part of its own.
         _insert(
             "erasure_requests",
@@ -1156,7 +1322,7 @@ async def test_a_pass_copies_changed_orgs_refusals_after_the_scopes(
     """Fails when a pass copies a refusal unit as a scope, skips it, leaves its counts
     out of the report, or copies, refuses on, or counts as changed an org whose name
     Postgres cannot store instead of counting it apart: no write the Postgres authority
-    accepts can match its refusals, and nothing deletes a refusal."""
+    accepts can match its refusals, and only the org's deletion clears them."""
     calls: list[Any] = []
     org_unit = ("o", "")
 

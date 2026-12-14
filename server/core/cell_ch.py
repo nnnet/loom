@@ -54,8 +54,10 @@ _CLUSTER = "skip_unavailable_shards = 0, prefer_localhost_replica = 1"
 # it throws past a limit rather than return what it has read so far (a `break` would shorten
 # a list or a scan silently), no setting cuts, filters or samples its rows (`limit`,
 # `offset`, the additional filters, `final` on a collapsing table, a parallel replica's
-# share of the parts, a cached result older than the rows), and an aggregate over no rows
-# answers its one row. `WHOLE_SETTINGS` is the list a SETTINGS clause with others takes.
+# share of the parts, a cached result older than the rows), no setting brings back a row a
+# lightweight delete removed or an update's old value (the deleted mask, the patch parts),
+# and an aggregate over no rows answers its one row. `WHOLE_SETTINGS` is the list a
+# SETTINGS clause with others takes.
 WHOLE = {
     "timeout_overflow_mode": "throw",
     "timeout_overflow_mode_leaf": "throw",
@@ -77,6 +79,8 @@ WHOLE = {
     "parallel_replicas_count": "0",
     "parallel_replica_offset": "0",
     "use_query_cache": "0",
+    "apply_deleted_mask": "1",
+    "apply_patch_parts": "1",
     "empty_result_for_aggregation_by_empty_set": "0",
 }
 WHOLE_SETTINGS = ", ".join(f"{k} = '{v}'" for k, v in WHOLE.items())

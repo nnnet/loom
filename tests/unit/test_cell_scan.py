@@ -683,7 +683,7 @@ async def test_every_read_throws_past_a_limit_rather_than_stopping_short() -> No
     assert "group_by_overflow_mode" in modes and len(modes) == 11
     for name in modes:
         assert settings[name] == "throw", name
-    # Nor does a setting cut, filter or sample the rows.
+    # Nor does a setting cut, filter or sample the rows, or bring back a deleted one.
     for name, value in (
         ("limit", "0"),
         ("offset", "0"),
@@ -694,6 +694,8 @@ async def test_every_read_throws_past_a_limit_rather_than_stopping_short() -> No
         ("parallel_replicas_count", "0"),
         ("parallel_replica_offset", "0"),
         ("use_query_cache", "0"),
+        ("apply_deleted_mask", "1"),
+        ("apply_patch_parts", "1"),
         ("empty_result_for_aggregation_by_empty_set", "0"),
     ):
         assert settings[name] == value, name

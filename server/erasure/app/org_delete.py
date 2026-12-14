@@ -8,7 +8,10 @@ keeps its place. A pass takes the steps in order:
 3. Postgres, a cell only: each worker account's token deleted at its source worker, the
    batch tables in key order, then the org's audit outbox.
 4. ClickHouse: what no `org` column reaches, then one delete a table for every org due.
-5. Count what is left; rows found, or a failed step, send the org round again, ROUNDS times.
+   While a `loom authority migrate` pre-copy exists, the org's rows are then deleted from
+   its Postgres too.
+5. Count what is left, in the pre-copy too; rows found, or a failed step, send the org
+   round again, ROUNDS times.
 6. Close: the router, or the deployment's directory, moves the org to `deleted`.
 """
 
@@ -20,7 +23,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from server.auth import local_orgs, tenancy
-from server.core import org_admins, org_registry, pg
+from server.core import authority_copy, org_admins, org_registry, pg
 from server.core.errors import caller_text
 from server.erasure.app import backends
 from server.erasure.store import org_deletions as store
@@ -279,8 +282,12 @@ async def _delete(work: _Pass) -> int:
             log.error("org_delete: the delete on %s failed: %s", table, e)
             finished, failed = False, f"the delete on {table} failed"
     if finished:
+        held = await _forget_copy(work, batch)
         now = await store.clock()
         for record in batch:
+            if record.org in held:
+                await store.save(record)
+                continue
             record.step = COUNT
             record.quiet_at = now + timedelta(seconds=float(settings.ch_timeout_write_s))
             await store.save(record)
@@ -289,6 +296,36 @@ async def _delete(work: _Pass) -> int:
             _another_round(record, {"failed": failed}, failed, then=_CLEAR_FIRST)
             await store.save(record)
     return waiting
+
+
+async def _forget_copy(work: _Pass, batch: list[Deletion]) -> set[str]:
+    """Delete each org of `batch` from a `loom authority migrate` pre-copy while a marker
+    names one, now that ClickHouse holds none of its rows for a pass to copy back: a pass
+    copies a deleted scope again only once it reads it, and never deletes a refusal. The
+    orgs not removed yet stay at this step: a failed one with a round counted, one the
+    pass's time ran out on with none."""
+    held: set[str] = set()
+
+    def failed(record: Deletion, e: Exception) -> None:
+        log.warning("org_delete: removing org %r from the pre-copy failed: %s", record.org, e)
+        why = caller_text(e)  # the log line above has the whole text
+        _another_round(record, {"failed": why}, why, then=_COPY_FIRST)
+        held.add(record.org)
+
+    try:
+        copy = await authority_copy.marker()
+    except Exception as e:  # noqa: BLE001 — an unread marker holds the batch, not the pass
+        for record in batch:
+            failed(record, e)
+        return held
+    if copy is not None:
+        for record in batch:
+            try:
+                if not await authority_copy.forget_org(copy, record.org, work.left_s):
+                    held.add(record.org)
+            except Exception as e:  # noqa: BLE001 — one org's failure must not stop the others
+                failed(record, e)
+    return held
 
 
 async def _count(work: _Pass) -> None:
@@ -302,9 +339,13 @@ async def _count(work: _Pass) -> None:
     for table in tables:
         for org, n in (await org_scope.count_orgs(table, orgs)).items():
             left[org][table] = n
+    # A pass reading a replica the delete had not reached may have copied some back.
+    copy = await authority_copy.marker()
     for org in orgs:
         if not org_admins.local():
             left[org].update(await org_scope.pg_counts(org))
+        if copy is not None:
+            left[org].update(await authority_copy.org_residue(copy, org))
         if objects := await org_scope.object_residue(org):
             left[org][org_scope.bucket_prefix(org)] = objects
     for record in batch:
@@ -318,6 +359,12 @@ async def _count(work: _Pass) -> None:
                 record.cursor = record.quiet_at = None
         await store.save(record)
 
+
+# The warnings before the stuck line name the failure.
+_COPY_FIRST = (
+    "fix what keeps this worker from the `loom authority migrate` pre-copy first (most "
+    "often LOOM_PG_DSN unset or naming another Postgres), then `loom org erase` runs it again"
+)
 
 # Erase alone meets the same failing delete again, so the log line says to clear it first.
 _CLEAR_FIRST = (
