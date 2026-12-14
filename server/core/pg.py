@@ -1679,6 +1679,11 @@ KNOWLEDGE_LOCK_KEY = "hashtextextended('loom.knowledge/' || $1::text || '/' || $
 # holds it shared, so no source change commits while a frame is handed off.
 SOURCES_LOCK_KEY = "hashtextextended('loom.sources/' || $1::text || '/' || $2::text, 0)"
 
+# The advisory lock of an org's learnings queue (`$1` the org): every write of
+# `loom.learning_candidates` and `loom.learning_supporters` holds it shared and each
+# transaction of their erasure step alone, so writers wait only for one erasure batch.
+DEFINITION_LOCK_KEY = "hashtextextended('loom.definition_writer/' || $1::text, 0)"
+
 
 async def lock_suites(
     conn: Any,

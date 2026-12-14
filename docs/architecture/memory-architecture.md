@@ -2653,6 +2653,17 @@ deleted, a decided one keeps its decision with its text blanked, and the census 
 one that still holds its text
 ([redaction and erasure](curator.md#redaction-and-erasure)).
 
+Under the Postgres authority the step `pg_learnings.delete` follows it and erases the same
+rows from Postgres's `loom.learning_candidates` and `loom.learning_supporters`, a page of
+at most 1,000 rows per transaction. A user's page of supporter rows takes their
+candidates' support counts down and removes, in the same transaction, each assistant rule
+it leaves with no supporter, so its census counts the user's supporter rows and the
+curator drafts whose report is gone, not unsupported rules. Every write of the two tables
+holds the org's definition lock shared and each of the step's transactions holds it alone;
+the step reads each page's keys before that transaction, so a row a filing commits behind
+the read is left to the census, which runs the step again
+([storage layout](storage-layout.md#the-postgres-tables)).
+
 Private definition candidates retain their original proposal time in every version.
 Claim, model-completion and review writes share an org lease with the namespace queue
 erasure step and historical candidate redaction. A private review holds this lease from
