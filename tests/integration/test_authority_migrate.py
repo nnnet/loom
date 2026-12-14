@@ -1402,28 +1402,51 @@ async def test_the_command_copies_and_reports_against_real_stores(
             await stores.execute(f"DROP USER IF EXISTS {user}")
 
 
-async def _sizes(ch: Any) -> tuple[int, dict[str, int]]:
-    """The bytes Postgres holds in the five tables the copy fills, and the ClickHouse
-    bytes `check_capacity` reads for each of their sources, once merged: a merge of small
-    parts can shed almost half of their uncompressed bytes and keep every row, so bytes
-    read between merges depend on when those ran, and a deployment's tables are mostly
-    merged. The OPTIMIZE may merge nothing in a partition: a part every row of which an
-    earlier test's lightweight delete removed carries no projection rows, and ClickHouse
-    merges no parts whose projections differ."""
-    for table in mover.FINGERPRINTED:
-        await ch.execute(f"OPTIMIZE TABLE {table} FINAL")
-    held = await pg.fetchval(
-        "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) FROM unnest($1::text[]) t",
-        ["memory_current", "memory_revisions", "knowledge_heads", "knowledge_datasets"]
-        + ["memory_refusals"],
+async def _held() -> int:
+    """The bytes Postgres holds in the five tables the copy fills."""
+    return int(
+        await pg.fetchval(
+            "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) "
+            "FROM unnest($1::text[]) t",
+            ["memory_current", "memory_revisions", "knowledge_heads", "knowledge_datasets"]
+            + ["memory_refusals"],
+        )
     )
-    read = await ch.query_all(
-        "SELECT table, sum(data_uncompressed_bytes) AS b FROM system.parts "
-        "WHERE database = currentDatabase() AND active AND table IN {t:Array(String)} "
-        "GROUP BY table",
-        params={"t": list(mover.FINGERPRINTED)},
-    )
-    return int(held), {str(r["table"]): int(r["b"]) for r in read}
+
+
+async def _merged(ch: Any, org: str, ns: str) -> dict[str, int]:
+    """The ClickHouse bytes `check_capacity` reads for the namespace `ns` of `org` in each
+    source of the copy, once merged: a merge of small parts can shed almost half of their
+    uncompressed bytes and keep every row, and a deployment's tables are mostly merged.
+    The rows are merged in a scratch copy of each table, as a shared one may hold parts
+    no merge joins: a part every row of which an earlier test's lightweight delete
+    removed carries no projection rows, and ClickHouse merges no parts whose projections
+    differ."""
+    scratch = "growth_" + uuid.uuid4().hex[:12]
+    await ch.execute(f"CREATE DATABASE {scratch} ENGINE = Atomic")
+    merged = {}
+    try:
+        for table in mover.FINGERPRINTED:
+            await ch.execute(f"CREATE TABLE {scratch}.{table} AS {table}")
+            await ch.execute(
+                f"INSERT INTO {scratch}.{table} SELECT * FROM {table} "
+                "WHERE org = {o:String} AND namespace = {n:String}",
+                {"o": org, "n": ns},
+            )
+            # One part when the rows are merged; a merge that does nothing fails.
+            await ch.execute(
+                f"OPTIMIZE TABLE {scratch}.{table} FINAL", settings={"optimize_throw_if_noop": 1}
+            )
+            row = await ch.query_one(
+                "SELECT sum(data_uncompressed_bytes) AS b, count() AS parts FROM system.parts "
+                "WHERE database = {d:String} AND table = {t:String} AND active",
+                params={"d": scratch, "t": table},
+            )
+            assert row is not None and int(row["parts"]) <= 1, (table, row)
+            merged[table] = int(row["b"])
+    finally:
+        await ch.execute(f"DROP DATABASE {scratch} SYNC")
+    return merged
 
 
 def _words(rnd: random.Random, n: int) -> str:
@@ -1514,11 +1537,11 @@ async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> No
     await _pass(stores)
     ratios, estimates = {}, {}
     for kind, write in kinds.items():
-        held, read = await _sizes(stores)
+        held = await _held()
         await write(f"size-{kind}")
         await _pass(stores)
-        held_after, read_after = await _sizes(stores)
-        grown = {t: b - read.get(t, 0) for t, b in read_after.items()}
+        held_after = await _held()
+        grown = await _merged(stores, org, f"size-{kind}")
         ratios[kind] = (held_after - held) / sum(grown.values())
         # Postgres's growth per byte `check_capacity` estimates: memory's batch weighs
         # `loom.memory` and `loom.memory_versions` each by its own factor.

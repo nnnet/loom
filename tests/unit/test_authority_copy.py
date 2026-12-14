@@ -185,7 +185,8 @@ async def test_a_removal_deletes_the_namespaces_from_every_copied_table_under_th
     deleted = [s.split()[2] for s in sql if s.startswith("DELETE")]
     assert deleted == [f"loom.{t}" for t in authority_copy.SCOPE_TABLES]
     assert all(args == ("o", ["a", "b"]) for s, args in statements if s.startswith("DELETE"))
-    # An erasure's removal runs to the end: its step fails, and retries, while it does not.
+    # An erasure's removal has no time bound of its own: until it ends, its step fails and
+    # retries.
     assert not any(s.startswith("SET LOCAL statement_timeout") for s in sql)
     marked = statements[-1]
     assert "authority_mover_scopes SET fingerprint = $3, parts = ''" in marked[0]
