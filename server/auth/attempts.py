@@ -13,6 +13,13 @@ over its limit is refused without a query for `_KNOWN_OVER_S`, and at most
 `auth_attempts_concurrency` checks run at once (`slot`), so a burst waits,
 then is refused (429; 503 for an exchange), instead of taking the ClickHouse
 pool every route shares.
+
+Under the Postgres authority the attempts are counts of `loom.auth_attempts` in
+Postgres, on its clock (`server.auth.pg_attempts`), copied from ClickHouse at the
+upgrade's boot. A key that holds no row in its window there is admitted only from
+a block of new-key admissions its process took for the kind (`admit_new`), so
+the rows the keys nobody has seen write are bounded per window, while a key that
+already holds a row is never refused by that bound.
 """
 
 from __future__ import annotations
@@ -26,9 +33,11 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+from server.auth import pg_attempts
+from server.core import pg, pg_copy
 from server.core.ch import sequential_reads
 from server.core.ch_writes import async_insert_settings
 from server.core.repo_base import _default_client
@@ -39,6 +48,12 @@ TABLE = "loom.auth_attempts"
 _KNOWN_OVER_S = 10.0
 # Seconds a check waits for a free slot before it is refused.
 _SLOT_WAIT_S = 1.0
+# The kinds that count over a day (a row's kind less a `.ok` suffix); every other kind
+# counts over at most an hour (`tests/unit/test_attempt_windows.py`). The upgrade's copy
+# and the Postgres sweeps keep each row that long.
+DAY_KINDS = frozenset({"invite.mail.address", "signup.org.identity", "signup.org.domain"})
+# How long a refused take of new-key admissions stays a health problem.
+_FULL_FOR_S = 900.0
 
 
 class Busy(Exception):
@@ -78,16 +93,26 @@ class Attempts:
             return True
         try:
             async with slot():
-                [n] = await _counts([(self, key)], released=False)
+                tallies = await _tallies([(self, key)], released=False)
         except Busy:
             return True
+        n = tallies.get(known, 0)
         if n >= self.limit:
             _remember_over(known)
-        return n >= self.limit
+        # Under Postgres a key with no row is refused while its kind's new keys are.
+        return n >= self.limit or (pg.enabled() and n == 0 and _new_keys_refused(self))
 
     async def record(self, key: str) -> None:
-        """Count one failed attempt of `key`."""
-        await _insert([(self.kind, key)], _at())
+        """Count one failed attempt of `key`. Under Postgres a key that holds no row
+        spends a new-key admission first, and with none left nothing is written."""
+        if not pg.enabled():
+            await _insert([(self.kind, key)], _at())
+            return
+        digest = _digest(key)
+        if await pg_attempts.record_held(self.kind, digest, self.window_s):
+            return
+        if await admit_new(self.kind, self.window_s, _new_keys_limit()):
+            await pg_attempts.insert([(self.kind, digest)])
 
 
 @dataclass(frozen=True)
@@ -121,7 +146,12 @@ async def admit(gates: list[tuple[Attempts, str]]) -> Admission | None:
 
 async def release(admission: Admission) -> None:
     """An admitted attempt that succeeded, or never reached its check."""
-    await _insert([(f"{g.kind}.ok", key) for g, key in admission.gates], admission.at)
+    kinds_keys = [(f"{g.kind}.ok", key) for g, key in admission.gates]
+    if pg.enabled():
+        # Its key holds the admission's row: no new-key admission.
+        await pg_attempts.insert([(k, _digest(key)) for k, key in kinds_keys], admission.at)
+        return
+    await _insert(kinds_keys, admission.at)
 
 
 @asynccontextmanager
@@ -174,10 +204,19 @@ async def _admit(gates: list[tuple[Attempts, str]], *, released: bool) -> Admiss
     now = _clock()
     if any(_known_over.get((g.kind, _digest(key)), 0.0) > now for g, key in gates):
         return None
-    if _over(gates, await _counts(gates, released=released), with_this_one=False):
+    tallies = await _tallies(gates, released=released)
+    if _over(gates, _net(gates, tallies, released=released), with_this_one=False):
         return None
-    admission = Admission(gates, _at())
-    await _insert([(g.kind, key) for g, key in gates], admission.at)
+    if pg.enabled():
+        for g, key in gates:
+            new = tallies.get((g.kind, _digest(key)), 0) == 0
+            if new and not await admit_new(g.kind, g.window_s, _new_keys_limit()):
+                return None
+        at = await pg_attempts.insert([(g.kind, _digest(key)) for g, key in gates])
+        admission = Admission(gates, at)
+    else:
+        admission = Admission(gates, _at())
+        await _insert([(g.kind, key) for g, key in gates], admission.at)
     if not _over(gates, await _counts(gates, released=released), with_this_one=True):
         return admission
     if released:
@@ -203,11 +242,32 @@ def _remember_over(key: tuple[str, str]) -> None:
 async def _counts(gates: list[tuple[Attempts, str]], *, released: bool) -> list[int]:
     """Each gate's attempts in its window, less its `.ok` releases when
     `released`."""
+    return _net(gates, await _tallies(gates, released=released), released=released)
+
+
+def _net(
+    gates: list[tuple[Attempts, str]], n: dict[tuple[str, str], int], *, released: bool
+) -> list[int]:
+    if not released:
+        return [n.get((g.kind, _digest(key)), 0) for g, key in gates]
+    return [
+        max(0, n.get((g.kind, _digest(key)), 0) - n.get((f"{g.kind}.ok", _digest(key)), 0))
+        for g, key in gates
+    ]
+
+
+async def _tallies(
+    gates: list[tuple[Attempts, str]], *, released: bool
+) -> dict[tuple[str, str], int]:
+    """The attempts in the gates' window of each (kind, key digest), the `.ok` releases'
+    kinds too when `released`."""
     windows = {g.window_s for g, _ in gates}
     if len(windows) != 1:
         raise ValueError("limits counted together share one window")
     kinds = [(g.kind, f"{g.kind}.ok") if released else (g.kind,) for g, _ in gates]
     pairs = [(k, _digest(key)) for ks, (_, key) in zip(kinds, gates, strict=True) for k in ks]
+    if pg.enabled():
+        return await pg_attempts.counts(pairs, windows.pop())
     # Sequential: on another replica a plain read may miss an acknowledged attempt.
     with sequential_reads():
         rows = await _default_client().query_all(
@@ -218,11 +278,7 @@ async def _counts(gates: list[tuple[Attempts, str]], *, released: bool) -> list[
             params={"pairs": pairs, "window": windows.pop()},
         )
     # key_sha256 is a FixedString: the driver hands it back as bytes.
-    n = {(str(r["kind"]), _text(r["key_sha256"])): int(r["n"]) for r in rows}
-    return [
-        max(0, n.get((g.kind, _digest(key)), 0) - n.get((f"{g.kind}.ok", _digest(key)), 0))
-        for g, key in gates
-    ]
+    return {(str(r["kind"]), _text(r["key_sha256"])): int(r["n"]) for r in rows}
 
 
 async def _insert(kinds_keys: list[tuple[str, str]], at: datetime) -> None:
@@ -232,6 +288,132 @@ async def _insert(kinds_keys: list[tuple[str, str]], at: datetime) -> None:
         # Answered once written: the recount sees the row, and a burst shares parts.
         settings=async_insert_settings(),
     )
+
+
+# -- new keys under Postgres ---------------------------------------------------------------
+
+
+@dataclass
+class _Block:
+    """A kind's new-key admissions this process holds, and its use of them."""
+
+    left: int = 0
+    # The monotonic time the slot they were taken in ends.
+    ends: float = 0.0
+    # Admissions used in that slot, and in the slot before it, which sizes the next take.
+    used: int = 0
+    used_before: int = 0
+    slot_s: float = 0.0
+    # The last take of that slot was refused.
+    refused: bool = False
+
+
+_blocks: dict[str, _Block] = {}
+# Kind -> the monotonic time its last take was refused, for `/v1/health`.
+_refused_at: dict[str, float] = {}
+
+
+def _new_keys_limit() -> int:
+    from server.settings import settings
+
+    return int(settings.auth_attempts_new_keys_per_window)
+
+
+def _block(kind: str, window_s: int) -> _Block:
+    """The kind's block, moved on to the current slot."""
+    b = _blocks.setdefault(kind, _Block())
+    now = time.monotonic()
+    if now >= b.ends:
+        # A slot ended: what is left of its block stays counted in Postgres.
+        b.used_before = b.used if now < b.ends + b.slot_s else 0
+        b.used, b.left, b.refused = 0, 0, False
+        b.ends, b.slot_s = math.inf, window_s / 15
+    return b
+
+
+def _new_keys_refused(gate: Attempts) -> bool:
+    """Whether this process's last take for the gate's kind was refused in the current
+    slot: a key with no row is then refused before it costs anything."""
+    return _block(gate.kind, gate.window_s).refused
+
+
+async def admit_new(kind: str, window_s: int, limit: int) -> bool:
+    """Spend one of the new-key admissions this process holds for `kind`, taking a block
+    first when it holds none: at most `limit` over the kind's last 16 slots, a slot being
+    a fifteenth of `window_s`, whatever the number of processes. A block is a quarter of
+    what the process used in its previous slot, at least 1 and at most 64 or a 256th of
+    the limit, so a block unused when its slot ends (it stays counted) refuses at most
+    that much early, never late. A refused take is not retried before the slot ends."""
+    b = _block(kind, window_s)
+    if not b.left:
+        if b.refused:
+            return False
+        want = max(1, min(b.used_before // 4, 64, limit // 256))
+        granted, left_s = await pg_attempts.take(kind, want, limit, window_s / 15)
+        b.ends = time.monotonic() + left_s
+        if not granted:
+            b.refused = True
+            _refused_at[kind] = time.monotonic()
+            return False
+        b.left = granted
+    b.left -= 1
+    b.used += 1
+    return True
+
+
+def full_kinds() -> list[str]:
+    """The kinds whose new keys this process was refused in the last `_FULL_FOR_S`."""
+    now = time.monotonic()
+    return sorted(k for k, at in _refused_at.items() if now - at < _FULL_FOR_S)
+
+
+# -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
+
+
+async def _copy_page(ch: Any, after: list[Any] | None, limit: int) -> list[dict[str, Any]]:
+    """The next `limit` buckets of the attempts each kind still counts (an hour, a day
+    for DAY_KINDS), after the key `after`, in key order."""
+    day = sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
+    kind, key, bucket = after or ("", "", 0)
+    with sequential_reads():
+        rows = await ch.query_all(
+            "SELECT kind, key_sha256, "
+            f"toUnixTimestamp(toStartOfInterval(at, toIntervalSecond({pg_attempts.BUCKET_S}))) "
+            f"AS b, count() AS n FROM {TABLE} "
+            "WHERE (at > now64(3) - toIntervalSecond({hour:UInt32}) "
+            "OR (kind IN {day:Array(String)} "
+            "AND at > now64(3) - toIntervalSecond({whole_day:UInt32}))) "
+            "AND (kind, key_sha256) >= ({kind:String}, {key:String}) "
+            "GROUP BY kind, key_sha256, b "
+            "HAVING (kind, key_sha256, b) > ({kind:String}, {key:String}, {after:UInt32}) "
+            "ORDER BY kind, key_sha256, b LIMIT {limit:UInt32}",
+            params={
+                "hour": pg_attempts.HOUR_S,
+                "whole_day": pg_attempts.DAY_S,
+                "day": day,
+                "kind": kind,
+                "key": key,
+                "after": int(bucket),
+                "limit": limit,
+            },
+        )
+    return [
+        {
+            "kind": str(r["kind"]),
+            "key_sha256": _text(r["key_sha256"]),
+            "bucket": datetime.fromtimestamp(int(r["b"]), UTC),
+            "n": int(r["n"]),
+        }
+        for r in rows
+    ]
+
+
+COPY = pg_copy.Copy(
+    name="auth_attempts",
+    page=_copy_page,
+    insert=pg_attempts.copy_rows,
+    key=lambda r: [r["kind"], r["key_sha256"], int(r["bucket"].timestamp())],
+)
 
 
 def _text(v: Any) -> str:

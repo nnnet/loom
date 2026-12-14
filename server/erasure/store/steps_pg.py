@@ -935,6 +935,18 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     "loom.cell_first": "whether this cell is the deployment's first, and its name; no tenant data.",
     "loom.tenancy_mode": "the cell's tenancy mode (recording or enforced); no tenant data.",
     "loom.cell_probe": "a nonce `loom cell prepare` writes and deletes; no tenant data.",
+    "loom.pg_copies": (
+        "a marker per ClickHouse table the upgrade's boot copies into Postgres: its name, "
+        "the last key copied and when it was done; no tenant data."
+    ),
+    "loom.auth_attempts": (
+        "counts of sign-in, sign-up and exchange attempts by kind, keyed HMACs of identifiers "
+        "and client addresses, and 10-second buckets; swept after a day at most."
+    ),
+    "loom.auth_attempt_slots": (
+        "per attempt kind, how many new keys each of its last 16 slots admitted; no keys "
+        "and no tenant data."
+    ),
     "loom.tenancy": (
         "the orgs this cell holds, by name and since when; no memory content, and kept "
         "after an erasure so an org's name never comes free for another cell."

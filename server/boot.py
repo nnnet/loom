@@ -444,6 +444,22 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await transfers_boot.carry_at_boot(ch)
 
 
+def table_copies() -> list[Any]:
+    """The ClickHouse tables whose rows the upgrade's boot copies into the Postgres tables
+    that replace them under the Postgres authority (`server.core.pg_copy`)."""
+    from server.auth import attempts
+
+    return [attempts.COPY]
+
+
+async def copy_tables(ch: Any) -> int:
+    """Under the Postgres authority, copy each of `table_copies` an earlier boot or
+    `loom migrate` did not, before this process or a worker it leads serves them."""
+    from server.core import pg_copy
+
+    return await pg_copy.copy_at_boot(ch, table_copies())
+
+
 async def open_storage_authority() -> None:
     """A worker process's Postgres pool; the server process checked the rest."""
     from server.core import pg

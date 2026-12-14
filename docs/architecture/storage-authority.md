@@ -222,6 +222,9 @@ that moves it.
 | `loom.mcp_worker_accounts`              | `(org, connection_id)`                                     | a source worker account: owner (`subject`), worker, profile digest, generation, resource realm digest, whether it is active, the deadline of a link in flight (`link_until`), and provenance; no credential ([source worker boundary](mcp-source-worker-boundary.md))                                                                                                                   |
 | `loom.mcp_worker_approvals`             | `(org, namespace, worker_id, profile_digest)`              | a collection's approval of a worker profile: allowed modes, team access, generation, whether it is active, and provenance ([source worker boundary](mcp-source-worker-boundary.md))                                                                                                                                                                                                     |
 | `loom.mcp_worker_source_readers`        | `(org, namespace, source_id, subject)`                     | a team reader's link to a worker source: the reader (`subject`), selection generation, connection and its generation, link generation, whether it is active, and provenance ([source worker boundary](mcp-source-worker-boundary.md))                                                                                                                                                   |
+| `loom.auth_attempts`                    | `(kind, key_sha256, bucket)`                               | the sign-in, sign-up and workload-token attempts of each kind and hashed key per 10 seconds, on the Postgres clock, copied from ClickHouse at the upgrade's boot; deleted once past the longest window the kind counts over ([retention sweeps](#retention-sweeps))                                                                                                                     |
+| `loom.auth_attempt_slots`               | `kind`                                                     | the new keys each attempt kind admitted over its last 16 slots, which bound the rows keys with no attempt in the window write                                                                                                                                                                                                                                                           |
+| `loom.pg_copies`                        | `name`                                                     | each moved table's copy from ClickHouse at the upgrade's boot: the last key a page copied, and when the copy was done (`server/core/pg_copy.py`)                                                                                                                                                                                                                                        |
 
 A head is the row `loom.memory FINAL` would serve: a commit replaces it only when its
 version is not older, as `ReplacingMergeTree(version)` decides. Holding the row
@@ -1529,16 +1532,18 @@ answers its retryable 503, as its own commit would while the standby is down.
 
 ### Retention sweeps
 
-Rows that have served their time are deleted by two always-on workers, not by the
+Rows that have served their time are deleted by always-on workers, not by the
 delivery passes: `pg_retention_sweep` deletes idempotency keys past their 24 hours,
 erased memories' ids past `LOOM_PG_ERASURE_EVIDENCE_HOURS` (with the usage counter row
 of each that no head holds) and taken-over settled deliveries past the insert bound;
 `knowledge_pg_retention_sweep` deletes erased documents' ids, settled knowledge
-deliveries and ingestion jobs no run has saved for 30 days. They run whatever
-`LOOM_PG_DELIVERY_ENABLED` says, so switching delivery off around a ClickHouse incident
-does not stop retention, on the delivery passes' busy and idle intervals, and run only
-under the Postgres authority. Two workers, one per plane, because each plane's sweeps
-live in its own store.
+deliveries and ingestion jobs no run has saved for 30 days; `auth_pg_retention_sweep`
+deletes sign-in and sign-up attempt counts once past the longest window their kind counts
+over, a day for the kinds that count over a day and an hour for every other. They run
+whatever `LOOM_PG_DELIVERY_ENABLED` says, so switching delivery off around a ClickHouse
+incident does not stop retention, on the delivery passes' busy and idle intervals, and run
+only under the Postgres authority. One worker per plane, because each plane's sweeps live
+in its own store.
 
 Each sweep is one statement in the module that owns its table (`DELETE ... WHERE ctid IN
 (SELECT ... ORDER BY <time> LIMIT n FOR UPDATE SKIP LOCKED)`), batches of

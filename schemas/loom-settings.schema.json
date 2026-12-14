@@ -222,6 +222,12 @@
           "type": "integer",
           "description": "Sign-ins, sign-ups and workload-token exchanges one process counts at once (each costs ClickHouse statements, a sign-in a password hash); past it a caller waits up to a second, then gets 429 (an exchange 503), so a burst cannot take the shared connection pool."
         },
+        "auth_attempts_new_keys_per_window": {
+          "default": 500000,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Under the Postgres authority, the attempts of one kind (a sign-in, sign-up, OIDC start or workload exchange) that keys with no attempt in the kind's window may make, deployment-wide, per window. Past it such an attempt answers 429 and /v1/health reports `auth_attempts_full`; a key that already made one is let in as before. It bounds the rows unseen addresses write; ClickHouse-only has no such bound."
+        },
         "auth_machine_discovery_ttl_s": {
           "default": 3600,
           "exclusiveMinimum": 0,

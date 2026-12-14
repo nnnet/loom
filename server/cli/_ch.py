@@ -489,6 +489,38 @@ def run_postgres_migrations() -> int:
     return run_interruptible(_go())
 
 
+def run_table_copies() -> int:
+    """Under Postgres, `loom migrate`'s last step, as at boot: the copy of each ClickHouse
+    table this release moves to Postgres that no boot has made (`boot.copy_tables`), so
+    the next boot has nothing to copy."""
+    from server import boot
+    from server.core import pg, pg_profile
+    from server.core.ch import get_client
+
+    async def _go() -> int:
+        ch = get_client()
+        try:
+            await ch.connect()
+        except Exception as e:  # noqa: BLE001 — any connect failure exits with a message
+            print(f"  ✗ could not connect to ClickHouse: {e}", file=sys.stderr)
+            return 1
+        try:
+            await pg_profile.check_recorded_deployment(ch)
+            copied = await boot.copy_tables(ch)
+        except pg.AuthorityMismatch as e:
+            print(f"  ✗ {e}", file=sys.stderr)
+            return 1
+        except Exception as e:  # noqa: BLE001 — any failure exits with a message
+            print(f"  ✗ the copy of ClickHouse's rows into Postgres failed: {e}", file=sys.stderr)
+            return 1
+        finally:
+            await disconnect(ch)
+        print(f"  ✓ Postgres: {copied} row(s) copied from ClickHouse")
+        return 0
+
+    return run_interruptible(_go())
+
+
 def run_fenced_migrations(
     apply: Callable[[], int], *, wait_s: float, discard_failed: bool = False
 ) -> int:

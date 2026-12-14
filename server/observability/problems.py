@@ -101,6 +101,9 @@ class HealthState:
     assistant_error: str = ""
     # Whether a sign-in lately found loom.oauth_signin_state at its key limit.
     oauth_signin_state_full: bool = False
+    # Under the Postgres authority, the attempt kinds whose new keys this process was
+    # refused lately (`attempts.full_kinds()`).
+    auth_attempts_full: tuple[str, ...] = ()
     # Provider participants this process's last sweep could not retire
     # (`provider_barrier.stale_participants()`): None = not swept yet.
     stale_participants: tuple[Mapping[str, str], ...] | None = None
@@ -1071,6 +1074,26 @@ def _oauth_claim_problems(settings: Any, state: HealthState) -> list[Problem]:
     ]
 
 
+def _auth_attempt_problems(state: HealthState) -> list[Problem]:
+    """Under the Postgres authority, attempts from keys with no attempt in their window
+    are bounded per kind; past the bound such attempts answer 429."""
+    if not state.auth_attempts_full:
+        return []
+    kinds = ", ".join(state.auth_attempts_full)
+    return [
+        Problem(
+            "auth_attempts_full",
+            "warn",
+            f"attempts from new addresses or identifiers reached their bound for {kinds} "
+            "(seen by this process within 15 minutes), so such attempts answer 429 until "
+            "older ones leave the window; keys that already made an attempt are let in.",
+            "Rate-limit the sign-in, sign-up and token routes by network at the proxy, or "
+            "raise LOOM_AUTH_ATTEMPTS_NEW_KEYS_PER_WINDOW when the traffic is real.",
+            source="runtime",
+        )
+    ]
+
+
 def _participant_problems(state: HealthState) -> list[Problem]:
     """A provider reconfiguration waits on every participant it cannot count as stopped."""
     if not state.stale_participants:
@@ -1341,6 +1364,7 @@ def collect_problems(settings: Any, state: HealthState | None = None) -> list[Pr
         + _analysis_problems(settings, st)
         + _assistant_problems(settings, st)
         + _oauth_claim_problems(settings, st)
+        + _auth_attempt_problems(st)
         + _participant_problems(st)
         + _code_tier_problems(st)
         + _memory_link_problems(st)
