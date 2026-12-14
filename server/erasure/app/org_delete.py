@@ -282,10 +282,10 @@ async def _delete(work: _Pass) -> int:
             log.error("org_delete: the delete on %s failed: %s", table, e)
             finished, failed = False, f"the delete on {table} failed"
     if finished:
-        held = await _forget_copy(work, batch)
+        kept = await _forget_copy(work, batch)
         now = await store.clock()
         for record in batch:
-            if record.org in held:
+            if record.org in kept:
                 await store.save(record)
                 continue
             record.step = COUNT
