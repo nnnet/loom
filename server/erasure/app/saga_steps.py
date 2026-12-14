@@ -746,7 +746,13 @@ _LATE_STEPS_USER: tuple[UserStep, ...] = (
 
 # The Postgres authority's own steps, each marking itself in `erasure_ledger.pg_steps`.
 PG_ONLY_STEPS = frozenset(
-    {"pg_memory.delete", "pg_knowledge.delete", "pg_cell_jobs.delete", "pg_suites.delete"}
+    {
+        "pg_memory.delete",
+        "pg_knowledge.delete",
+        "pg_threads.delete",
+        "pg_cell_jobs.delete",
+        "pg_suites.delete",
+    }
 )
 
 # The steps only a Postgres-authority saga runs: those, the capture of what the
@@ -781,6 +787,8 @@ USER_STEPS: tuple[UserStep, ...] = (
     # still land.
     ("memory.refusals.delivered", refusal_steps.capture_delivered_by_user),
     ("pg_knowledge.delete", pg_steps.delete_pg_knowledge_by_user),
+    # Before the jobs step, which fences the publications of the heads it deletes.
+    ("pg_threads.delete", pg_steps.delete_pg_threads_by_user),
     # The jobs carrying the user's content, before any ClickHouse step: it waits out the
     # leases of the runs it fences.
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_user),
@@ -901,6 +909,7 @@ NAMESPACE_STEPS: tuple[NamespaceStep, ...] = (
     # Before `pg_knowledge.delete` removes the account rows that name the tokens.
     ("worker_credentials.revoke", _step_revoke_worker_credentials_by_ns),
     ("pg_knowledge.delete", pg_steps.delete_pg_knowledge_by_namespace),
+    ("pg_threads.delete", pg_steps.delete_pg_threads_by_namespace),
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_namespace),
     ("query_history_sources.delete", ledger_steps.delete_query_history_by_namespace),
     ("memory.tombstone", memory_steps.delete_memory_by_namespace),
@@ -974,9 +983,11 @@ async def _step_drop_transfers_of_session(org: str, namespace: str, session_id: 
 
 # The steps of a session erasure over (org, namespace, session id), in saga order. The
 # names are those the namespace and user scopes use for the same tables, so a census row
-# has one owner name in every scope. None is an authority's own step: a session's raw
-# turns are only in ClickHouse, under either authority.
+# has one owner name in every scope. A session's raw turns are only in ClickHouse, under
+# either authority; the Postgres authority's own step deletes its thread head, first, and
+# waits out the head's publications, so `conversations.tombstone` finds every row they land.
 SESSION_STEPS: tuple[SessionStep, ...] = (
+    ("pg_threads.delete", pg_steps.delete_pg_threads_by_session),
     ("conversations.tombstone", ledger_steps.delete_conversations_by_session),
     ("raw_evidence.delete", memory_steps.delete_raw_evidence_by_session),
     ("run_ledger.delete", ledger_steps.delete_run_ledger_by_session),

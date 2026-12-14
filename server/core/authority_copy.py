@@ -49,6 +49,8 @@ TABLE_CLASSES: Mapping[str, str] = {
     "suite_drafts": "empty by design",
     "suites_backfill": "empty by design",
     "suite_sends": "empty by design",
+    "conversation_threads": "empty by design",
+    "threads_backfill": "empty by design",
     "idempotency": "copied in the window",
     "idempotency_fences": "empty by design",
     "erased_memories": "empty by design",

@@ -41,6 +41,17 @@ def with_title_refused(meta: dict[str, Any]) -> str:
     return json.dumps({**meta, TITLE_REFUSED: True}, sort_keys=True)
 
 
+def shows_titler_work(title: str, raw_metadata: object) -> bool:
+    """Whether a thread's metadata shows the titler's work: a title, or its refusal mark
+    (`TITLED_ROW` in ClickHouse)."""
+    return title != "" or title_refused(raw_metadata)
+
+
+# The jobs kind that publishes a conversation thread's Postgres head to its ClickHouse
+# projection. Each job names the thread's namespace and, under `users`, the head's user.
+THREAD_PUBLISH_KIND = "conversation_threads.publish"
+
+
 def without_title_refused(raw_metadata: str) -> str:
     """The thread metadata as JSON without the `TITLE_REFUSED` mark; as stored when it
     has none."""
