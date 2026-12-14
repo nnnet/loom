@@ -315,19 +315,20 @@ def _timeouts(statements: list[tuple[str, tuple[Any, ...]]]) -> list[int]:
 async def test_an_orgs_removal_out_of_time_stops_between_transactions_and_goes_on_later(
     monkeypatch: pytest.MonkeyPatch, last: float
 ) -> None:
-    """Fails when a removal starts a transaction once its caller's time ran out, or with
-    less than a millisecond left, which as a timeout would mean none, where the worker's
-    deadline would cut the pass short in it; when a transaction's timeout comes from the
-    time left before its own start, so its later batches carry the whole call's time; or
-    when it reports an org removed whose rows it has not deleted or whose mover rows it
-    has not marked."""
+    """Fails when a removal opens a session or starts a transaction once its caller's time
+    ran out, or with less than a millisecond left, which as a timeout would mean none,
+    where the worker's deadline would cut the pass short in it; when a transaction's
+    timeout comes from the time left before its own start, so its later batches carry
+    the whole call's time; or when it reports an org removed whose rows it has not
+    deleted or whose mover rows it has not marked."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
     conn = _Conn(rows={"memory_current": 250, "memory_refusals": 5}, batch_s=0.5)
-    _dedicated(monkeypatch, conn)
+    opened = _dedicated(monkeypatch, conn)
     with pytest.raises(authority_copy.OutOfTime):
         await authority_copy.forget_org(COPY, "o", lambda: 1.5 + last - conn.clock)
-    # The refusals, then two batches; the fourth transaction never began.
-    assert len(conn.transactions()) == 3
+    # The refusals, then two batches; the fourth transaction never began, nor its session,
+    # which could wait for a long place past the time.
+    assert len(conn.transactions()) == 3 and opened == ["long"] * 3
     assert _timeouts(conn.statements) == [1500] * 3 + [1000] * 3 + [500] * 3
     assert conn.rows == {"memory_current": 50, "memory_refusals": 0}
     # The next call goes on from the rows left and finishes.

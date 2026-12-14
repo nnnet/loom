@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import re
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -1733,7 +1734,7 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
 ) -> None:
     """Fails when a step of `--precopy` is dropped or reordered: the marker before the
     first copy, and every precondition before Postgres is bound or the marker set; or
-    when its report leaves out the refusals new to Postgres."""
+    when its report prints a count in another's place or leaves one out."""
     import argparse
 
     calls: list[str] = []
@@ -1758,9 +1759,23 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
         "check_fenceable": None,
         "check_next_user": None,
         "check_live_builds": None,
-        "check_capacity": 1,
+        "check_capacity": 2.5e9,
         "bind_postgres": authority_copy.Marker("d", "c"),
-        "precopy": mover.Report(added=3),
+        # A distinct count for each line of the report.
+        "precopy": mover.Report(
+            changed={"memory": 2, "memory_refusals": 1},
+            scopes=4,
+            orgs=5,
+            deferred=6,
+            unstorable_orgs=7,
+            rows=800,
+            added=3,
+            skipped=Counter({"memory": 9, "memory_versions": 0}),
+            left_out=10,
+            replaced=11,
+            seconds=12.0,
+            copy_seconds=4.0,
+        ),
         "record_pass": None,
     }.items():
         monkeypatch.setattr(mover, name, step(name, result))
@@ -1786,7 +1801,16 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
     )
     assert await authority_migrate._precopy(None, args) == 0
     assert passed["precopy"] == (None, 1, 60.0)
-    assert ", 3 refusals new to Postgres;" in capsys.readouterr().out
+    assert capsys.readouterr().out == (
+        "pre-copy: 4 scopes and 5 orgs' refusals copied and verified (memory 2, "
+        "memory_refusals 1 changed, 6 scopes or orgs' refusals left for the next pass while "
+        "their server could hold deleted rows), 800 rows sent in 12.0 s (200 rows/s copied), "
+        "3 refusals new to Postgres; estimated size 2.50 GB\n"
+        "not copied: 10 deleted document heads an erasure reached; rows Postgres cannot "
+        "store: memory 9; refusals read with text Postgres cannot store in a column no match "
+        "reads, stored as '-' if new: 11; orgs whose name Postgres cannot store, whose "
+        "refusals are skipped: 7\n"
+    )
     order = [
         "settings",
         "ch_record",

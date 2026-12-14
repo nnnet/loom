@@ -236,8 +236,6 @@ async def _locked(
         if left_s is not None:
             await conn.execute(f"SET LOCAL statement_timeout = {_ms_left(org, left_s)}")
 
-    if left_s is not None:
-        _ms_left(org, left_s)  # none begun with no time left
     async with conn.transaction():
         try:
             await limit()
