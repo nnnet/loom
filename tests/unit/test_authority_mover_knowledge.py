@@ -79,7 +79,7 @@ def _document(**over: Any) -> dict[str, Any]:
         "access_json": '{"anyone": true}',
     }
     fields.update(over)
-    return dict(build_document_row(**fields))
+    return dict(build_document_row(prior=None, **fields))
 
 
 def _from_clickhouse(row: dict[str, Any]) -> dict[str, Any]:

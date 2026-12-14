@@ -433,6 +433,7 @@ EXEMPT: dict[str, str | tuple[str, ...]] = {
 # statements take their WHERE from that APPLIES function, or their keys from a
 # statement that did) and reasons of REASONS.
 TABLE_MODULES: dict[str, str] = {
+    "server/cli/authority_mover.py": "offline",
     "server/cli/instance_export.py": "offline",
     "server/cli/instance_import.py": "offline",
     "server/core/hashing.py": "text",

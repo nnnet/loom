@@ -1062,6 +1062,7 @@ async def test_an_erasure_saga_reaches_the_copy_and_completes(stores: Any, scope
             content=f"a document of {uploader}",
             version=documents_repo.version_past(),
             user_id=uploader,
+            prior=None,
         )
         await documents_repo.insert_one(doc, admission=admitting(doc), over=0, sources_added=1)
         await datasets_repo.insert_catalog([_catalog(org, ns, doc["version"], user_id=uploader)])
