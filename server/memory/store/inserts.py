@@ -49,10 +49,10 @@ async def insert_memory_versions(
     MEMORY_PERSISTED_COLS before the insert (see `check_memory_rows`), and
     the insert is committed with `mirrored_insert_settings`, so a retried block lands
     once in the tables its views fill. Under the Postgres authority the rows are committed
-    there first and published from the commit (`pg_publish`), which inserts them
-    here with `published`; with `publish_now` False they are only committed, for the
-    delivery worker to publish. On ClickHouse all writers take the same per-key Keeper
-    fences; `expected_heads` checks source rows inside them before inserting.
+    there first and the publication lanes insert them here with `published`; with
+    `publish_now` False they are only committed, and nothing waits for the lanes. On
+    ClickHouse all writers take the same per-key Keeper fences; `expected_heads` checks
+    source rows inside them before inserting.
     `on_send` marks a direct ClickHouse insert that passed admission and may land.
     `on_inserted` marks its successful answer before holder cleanup can be cancelled.
     Returns the row count; an empty batch writes nothing."""
@@ -71,12 +71,10 @@ async def insert_memory_versions(
         try:
             if publish_now:
                 await pg_publish.commit_and_publish(
-                    rows, ch=ch, admission=admission, refuse_values=refuse_values
+                    rows, admission=admission, refuse_values=refuse_values
                 )
             else:
-                await pg_publish.commit(
-                    rows, publisher_lease=False, admission=admission, refuse_values=refuse_values
-                )
+                await pg_publish.commit(rows, admission=admission, refuse_values=refuse_values)
         except pg_memory.AdmissionMoved:
             raise pg_memory.AdmissionContendedError(
                 "the write policy changed while it was checked"

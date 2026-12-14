@@ -2670,7 +2670,6 @@
   "tests/unit/test_personalization_arm.py": 0.14,
   "tests/unit/test_personalization_skew_bench.py": 0.09,
   "tests/unit/test_pg_authority.py": 5.56,
-  "tests/unit/test_pg_batch.py": 1.6,
   "tests/unit/test_pg_clock.py": 2.18,
   "tests/unit/test_pg_close_owned.py": 1.14,
   "tests/unit/test_pg_connection_budget.py": 5.91,

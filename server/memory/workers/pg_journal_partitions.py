@@ -39,12 +39,7 @@ async def run_pass() -> dict[str, int]:
         pass_context.mark_idle()
         return outcome
     with record_pass(WORKER) as rec:
-        refused = ""
-        for hour in due:
-            if not await pg_journal.add_partition(hour):
-                refused = pg_journal.partition_name(hour)
-                break
-            outcome["added"] += 1
+        outcome["added"], refused = await pg_journal.add_due(found)
         if past and not refused:
             outcome["dropped"], refused = await pg_journal.drop_empty(past)
         if refused:

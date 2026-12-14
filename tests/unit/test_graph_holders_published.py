@@ -3,7 +3,7 @@ heads of the storage authority: under Postgres `memory_current`, current at the 
 commit, so it reads at once and sends ClickHouse nothing. The reads that join rows to
 their triple links read `loom.memory`: under the Postgres authority, where a write answers
 at its commit, a fence in that write's request reads once its publication has landed, so
-the write is not judged to have lost its value before its flush, and that write's entity
+the write is not judged to have lost its value before its publication, and that write's entity
 projection inserts its edges only after the same wait. No other wait."""
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from server.core import pg
 from server.core.datetimes import naive_utc_now
 from server.memory.app import graph_holders
 from server.memory.domain import triples_follow_rows as tfr
-from server.memory.store import pg_batch, pg_memory
+from server.memory.store import pg_memory, pg_publish
 from tests.unit import clickhouse_local
 
 _TRIPLE: tfr.Triple = ("alice", "meet", "bob")
@@ -49,15 +49,40 @@ _JOINS = [
 _JOIN_IDS = ["live_holders", "held_by_unlinked_rows"]
 
 
+_SEQS = [("o", "n", 1)]
+
+
+class _Owed:
+    """`pg_memory.owing` as a writer's wait reads it: its deliveries owe their targets
+    until `landed`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.landed = False
+
+        async def owing(seqs: Any, owed: int) -> bool:
+            return not self.landed
+
+        monkeypatch.setattr(pg_memory, "owing", owing)
+        monkeypatch.setattr(pg_publish, "POLL_S", 0.001)
+
+    def answered_at_commit(self, lease_s: float = 30) -> None:
+        """A write of this task that answered at its commit, its lease `lease_s` long."""
+        pg_publish._own_write.set((_SEQS, time.monotonic() + lease_s))
+
+
+@pytest.fixture
+def owed(monkeypatch: pytest.MonkeyPatch) -> _Owed:
+    return _Owed(monkeypatch)
+
+
 @pytest.mark.parametrize("read", _JOINS, ids=_JOIN_IDS)
-async def test_a_fence_reads_once_its_writes_publication_lands(read: Any) -> None:
+async def test_a_fence_reads_once_its_writes_publication_lands(read: Any, owed: _Owed) -> None:
     order: list[str] = []
-    published = asyncio.get_running_loop().create_future()
-    pg_batch._own_write.set((published, time.monotonic() + 30))
+    owed.answered_at_commit()
     fence = asyncio.ensure_future(read(_CH(order)))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.02)
     assert order == []
-    published.set_result(None)
+    owed.landed = True
     await fence
     assert order and set(order) == {"read"}
 
@@ -69,36 +94,32 @@ async def test_a_fence_with_no_write_of_its_own_pending_reads_at_once(read: Any)
     assert order and set(order) == {"read"}
 
 
-async def test_a_fence_waits_no_longer_than_its_writes_lease() -> None:
-    """A publication that has not landed by its lease's end is the delivery worker's: the
+async def test_a_fence_waits_no_longer_than_its_writes_lease(owed: _Owed) -> None:
+    """A publication that has not landed by its lease's end is left to the lanes: the
     fence then reads what ClickHouse holds, as on a write whose publication is pending."""
     order: list[str] = []
-    never = asyncio.get_running_loop().create_future()
-    pg_batch._own_write.set((never, time.monotonic() + 0.01))
+    owed.answered_at_commit(lease_s=0.01)
     assert await graph_holders.held_by_unlinked_rows("o", "n", [_TRIPLE], ch=_CH(order)) == set()
     assert order == ["read"]
 
 
-async def test_a_write_handed_off_holds_its_fences_until_its_flush_lands(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_write_handed_off_holds_its_fences_until_its_publication_lands(
+    owed: _Owed,
 ) -> None:
     """The real path: a write published without waiting records itself for its request,
     and a fence awaited in that task, or in a task it schedules, reads only once the
-    flush has landed it."""
-    from tests.unit.test_pg_batch import _Batching
-
-    batch = _Batching(monkeypatch)
-    batch.inserting.clear()
-    from server.memory.store import pg_publish
-
-    await pg_publish.publish(batch.committed("k", 1), ch=batch.ch, wait=False)
+    lanes have landed it."""
+    committed = pg_memory.Committed(
+        rows=[], audits=[], seqs=list(_SEQS), targets=[3], deadline=time.monotonic() + 30
+    )
+    await pg_publish.publish(committed, wait=False)
     order: list[str] = []
     scheduled = asyncio.get_running_loop().create_task(
         graph_holders.held_by_unlinked_rows("o", "n", [_TRIPLE], ch=_CH(order))
     )
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.02)
     assert order == []
-    asyncio.get_running_loop().call_soon(batch.inserting.set)
+    asyncio.get_running_loop().call_later(0.01, setattr, owed, "landed", True)
     # In the very task that published it.
     await graph_holders.held_by_unlinked_rows("o", "n", [_TRIPLE], ch=_CH(order))
     await scheduled
@@ -146,14 +167,13 @@ def pg_heads(monkeypatch: pytest.MonkeyPatch) -> _PgHeads:
 
 
 async def test_under_postgres_a_fence_on_named_values_reads_the_heads_at_once(
-    pg_heads: _PgHeads,
+    pg_heads: _PgHeads, owed: _Owed
 ) -> None:
     """No ClickHouse statement and no wait for the request's own publication: the head
     is current at its commit."""
     heads, calls = pg_heads
     heads.append(_head())
-    never = asyncio.get_running_loop().create_future()
-    pg_batch._own_write.set((never, time.monotonic() + 30))
+    owed.answered_at_commit()
     key = ("a", "u", "s", "k")
     # A fence that waited for `never` would time out here instead of after its lease.
     versions = graph_holders.versions_held("o", "n", [(_MID, _SHA)], ch=_NoCH(), key=key)
@@ -195,30 +215,28 @@ async def _project_write(
 
 
 async def test_a_first_writes_edges_go_in_once_its_publication_lands(
-    pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch
+    pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch, owed: _Owed
 ) -> None:
     """Another row's edge close judges a pair by the rows in `loom.memory`: edges inserted
     before their row would read as held by nobody and be ended."""
     pg_heads.heads.append(_head())
-    published = asyncio.get_running_loop().create_future()
-    pg_batch._own_write.set((published, time.monotonic() + 30))
+    owed.answered_at_commit()
     inserted: list[str] = []
     projection = asyncio.ensure_future(_project_write(monkeypatch, inserted))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.02)
     assert inserted == [] and pg_heads.calls == []
-    published.set_result(None)
+    owed.landed = True
     await projection
     assert inserted == ["edges"]
 
 
-async def test_a_first_write_whose_flush_does_not_land_projects_its_edges(
-    pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch
+async def test_a_first_write_whose_publication_does_not_land_projects_its_edges(
+    pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch, owed: _Owed
 ) -> None:
-    """Past its lease the row is the delivery worker's; the edges go in all the same, as
-    a `memory.bulk_set`'s do."""
+    """Past its lease the row is left to the lanes; the edges go in all the same, as a
+    `memory.bulk_set`'s do."""
     pg_heads.heads.append(_head())
-    never = asyncio.get_running_loop().create_future()
-    pg_batch._own_write.set((never, time.monotonic() + 0.01))
+    owed.answered_at_commit(lease_s=0.01)
     inserted: list[str] = []
     await _project_write(monkeypatch, inserted)
     assert inserted == ["edges"]
@@ -228,7 +246,8 @@ async def test_under_postgres_a_first_write_states_its_relations_from_its_head(
     pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The fence on a first write's relations reads its head on the authority, so they
-    are stated before its row is in `loom.memory`, and when its flush misses its lease."""
+    are stated before its row is in `loom.memory`, and when its publication misses its
+    lease."""
     from server.memory.app import triple_projections
 
     pg_heads.heads.append(_head())
@@ -249,10 +268,10 @@ async def test_under_postgres_a_first_write_states_its_relations_from_its_head(
 
 
 @pytest.mark.parametrize("held", [True, False])
-async def test_a_bulk_revision_whose_flush_is_pending_keeps_its_edges(
+async def test_a_bulk_revision_whose_publication_is_pending_keeps_its_edges(
     pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch, held: bool
 ) -> None:
-    """`memory.bulk_set` projects a revision's edges whatever its flush did, then ends
+    """`memory.bulk_set` projects a revision's edges whatever its publication did, then ends
     those of a version its row no longer holds. The new head is on the authority before
     its row is in `loom.memory`, so the version is held and its edges stay open; they end
     only once another write revised the row again."""
@@ -277,30 +296,25 @@ async def test_a_bulk_revision_whose_flush_is_pending_keeps_its_edges(
     assert ended == ([] if held else [(_MID, "k", sha)])
 
 
-@pytest.mark.parametrize("flush", ["refused", "in_flight"])
-async def test_a_revision_projects_its_edges_whatever_an_earlier_writes_flush_did(
-    pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch, flush: str
+@pytest.mark.parametrize("earlier", ["waited_out", "in_flight"])
+async def test_a_revision_projects_its_edges_whatever_an_earlier_writes_publication_did(
+    pg_heads: _PgHeads, monkeypatch: pytest.MonkeyPatch, owed: _Owed, earlier: str
 ) -> None:
     """One task can make several writes (an import calls memory.set per section): a first
-    write's flush stays in its context. A later revision waited for its own flush, so its
-    projection neither waits for the earlier one nor drops its edges when that one fails."""
-    from tests.unit.test_pg_batch import _Batching
-
-    batch = _Batching(monkeypatch)
-    if flush == "refused":
-        batch.refuse_memory = {"first"}
+    write's publication stays in its context. A later revision waited for its own, so its
+    projection neither waits for the earlier one nor drops its edges when that one is
+    pending."""
+    if earlier == "waited_out":
+        owed.answered_at_commit(lease_s=0.01)
+        await pg_publish.own_write_published()
     else:
-        batch.inserting.clear()
-    await batch.submit("first", 1, wait=False)
-    if flush == "refused":
-        await pg_batch.own_write_published()
+        owed.answered_at_commit()
     pg_heads.heads.append(_head())
     inserted: list[str] = []
-    # A projection that waited for the earlier flush would time out here, not at its lease.
+    # A projection that waited for the earlier write would time out here, not at its lease.
     projection = _project_write(monkeypatch, inserted, answered_at_commit=False)
     await asyncio.wait_for(projection, timeout=1)
     assert inserted == ["edges"]
-    batch.inserting.set()
 
 
 @pytest.mark.parametrize(

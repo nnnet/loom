@@ -684,7 +684,6 @@ async def test_stage_calls_real_commit_interface_with_due_fresh_targets(monkeypa
         "writer": gate.SUBJECT,
         "rules": {("org", "ns"): ""},
         "targets": 7,
-        "publisher_lease": False,
     }
     # The mock takes any call: the commit's own signature refuses one it cannot take.
     real.bind(*commit.await_args.args, **commit.await_args.kwargs)

@@ -387,15 +387,16 @@ async def insert_versions_over_heads(
     it, only the insert is fenced and the source may have moved before the fence.
 
     `then` runs once the rows are in and its count is returned; under Postgres within the
-    commit's lease, so a redaction waits out the ClickHouse writes it makes, and a failure
-    of it is raised once the commit is published. `landed` runs once the rows are in,
-    outside the lease: on ClickHouse right after the insert, before `then`; under Postgres
-    after the publish, whatever `then` did. `documented`: the rows that owe a live search
-    document, which `then` writes unless `documents` holds them; under Postgres only
-    documents ClickHouse holds at their row's version are settled, and the delivery
-    worker builds one it did not. `documents`, under Postgres: every documented row's
-    search document, sent after the rows in the publish's flush, which settles it; no
-    settle read runs. `sources`: the revisions the rows copy (`Admission.sources`), with
+    commit's lease, which holds the rows' deliveries from the lanes until it is done, so a
+    redaction waits out the ClickHouse writes it makes, and a failure of it is raised once
+    the commit is published. `landed` runs once the rows are in, outside the lease: on
+    ClickHouse right after the insert, before `then`; under Postgres after the publish,
+    whatever `then` did. `documented`: the rows that owe a live search document, which
+    `then` writes unless `documents` holds them; under Postgres only documents ClickHouse
+    holds at their row's version are settled, and the lanes send a stub of one it did
+    not. `documents`, under Postgres: every documented row's search document, whose
+    vectors the commit stages for the lanes, which send it after the rows; no settle read
+    runs. `sources`: the revisions the rows copy (`Admission.sources`), with
     `live_sources` each still its key's live head. `on_commit` is called once the rows
     are in, before holder cleanup or publication can fail. A commit whose publication is
     pending is done."""
@@ -425,7 +426,12 @@ async def insert_versions_over_heads(
     owed = [plain | (pg_memory.SEARCH_DOC if d else 0) for d in documented or [False] * len(rows)]
     try:
         committed = await pg_publish.commit(
-            rows, targets=owed, admission=admission, refuse_values=refuse_values
+            rows,
+            targets=owed,
+            admission=admission,
+            documents=documents,
+            follow_ups=then is not None,
+            refuse_values=refuse_values,
         )
     except pg_memory.HeadMoved:
         raise pg_memory.AdmissionContendedError("the memory changed while it was read") from None
@@ -446,10 +452,14 @@ async def insert_versions_over_heads(
             _log.warning("a copy's follow-up was left: its commit's lease ended first")
         except Exception as e:  # noqa: BLE001 — raised once the commit is published
             failed = e
+        try:
+            await pg_publish.hand_over(committed)
+        except Exception as e:  # noqa: BLE001 — the lanes take them once the lease ends
+            _log.warning("deliveries left to their lease's end: %s", error_summary(e))
     try:
-        await pg_publish.publish(committed, documents=documents, ch=ch)
+        await pg_publish.publish(committed)
     except pg_lease.PublicationPending:
-        _log.info("committed %d version row(s) left for the delivery worker", len(rows))
+        _log.info("committed %d version row(s) left for the publication lanes", len(rows))
     if landed is not None:
         await landed()
     if failed is not None:
@@ -466,10 +476,9 @@ async def insert_documented_versions(
 ) -> bool:
     """Write `rows` with their search documents (`documents`, one embedding row for each),
     rechecking no head. Whether the rows reached ClickHouse: False when their publication
-    is pending, which is done. Under Postgres the commit owes the documents and they are
-    published with the rows, within the commit's lease, so an erasure waits them out and
-    the delivery worker builds one a failure left; a refused document leaves the
-    publication pending, so False, though the rows may be in. On ClickHouse the rows,
+    is pending, which is done. Under Postgres the commit owes the documents and stages
+    their vectors, and the lanes publish them with the rows; a refused document leaves
+    the publication pending, so False, though the rows may be in. On ClickHouse the rows,
     then their documents; a failed document is logged, not raised."""
     if len(documents) != len(rows):
         raise ValueError("one search document per row")
@@ -483,11 +492,13 @@ async def insert_documented_versions(
     check_memory_rows(rows)
     owed = pg_memory.MEMORY_ROW | pg_memory.SEARCH_DOC | pg_memory.AUDIT_ROW
     admission = pg_memory.Admission(generations=dict(policy)) if policy else None
-    committed = await pg_publish.commit(rows, targets=owed, admission=admission)
+    committed = await pg_publish.commit(
+        rows, targets=owed, admission=admission, documents=documents
+    )
     try:
-        await pg_publish.publish(committed, documents=documents, ch=ch)
+        await pg_publish.publish(committed)
     except pg_lease.PublicationPending:
-        _log.info("committed %d version row(s) left for the delivery worker", len(rows))
+        _log.info("committed %d version row(s) left for the publication lanes", len(rows))
         return False
     return True
 
@@ -495,18 +506,19 @@ async def insert_documented_versions(
 async def _settle_documents(
     committed: Any, documented: Sequence[bool], *, ch: _CHClient | None = None
 ) -> None:
-    """Clear only documents ClickHouse holds at their row's version (`held_document_keys`).
-    Failing that, the delivery worker settles one it finds there and builds again one
-    written below it (an Undo's rows, re-emitted at their own)."""
+    """Clear only documents ClickHouse holds at their row's version (`held_document_keys`),
+    under the lease the writer holds (`FIRST_TOKEN`). Failing that, a lane settles one it
+    finds there and sends a stub of one written below it (an Undo's rows, re-emitted at
+    their own)."""
     owed = [(r, q) for r, q, d in zip(committed.rows, committed.seqs, documented, strict=True) if d]
     try:
         held = await pg_publish.held_document_keys(
             [pg_publish.document_key(r) for r, _ in owed], ch=ch or _default_client()
         )
         settled = [q for r, q in owed if pg_publish.document_key(r) in held]
-        await pg_memory.complete(settled, pg_memory.SEARCH_DOC)
+        await pg_memory.complete(settled, pg_memory.SEARCH_DOC, tokens=pg_memory.FIRST_TOKEN)
     except Exception as e:  # noqa: BLE001 — the commit stands; the worker settles or builds them
-        _log.warning("documents left owed for the delivery worker: %s", error_summary(e))
+        _log.warning("documents left owed for the publication lanes: %s", error_summary(e))
 
 
 async def _head_versions(
@@ -851,7 +863,7 @@ async def _write_dependents(
     downgrade copies only those of its head's own hash (none for a head written before
     hashes), so neither carries text a redaction of another version may be purging.
     Under Postgres an embedded downgrade owes its search document until ClickHouse holds
-    it, else the delivery worker builds it. Best effort: the keys written, and whether the
+    it, else a lane sends a stub of it. Best effort: the keys written, and whether the
     batch was refused because a head moved since its read (Postgres)."""
     if not keys:
         return set(), False
@@ -1207,10 +1219,10 @@ async def _tombstone_heads(
                     ) from None
                 continue  # a head of the page changed since it was read: read it again
             try:
-                await pg_publish.publish(committed, ch=ch)
+                await pg_publish.publish(committed)
             except pg_lease.PublicationPending:
                 # Committed, so done: search serves no hit of a tombstoned head meanwhile.
-                _log.info("a cleared page is left for the delivery worker")
+                _log.info("a cleared page is left for the publication lanes")
             total += len(rows)
         locked += len(heads) - len(rows)
         after, rereads = identity_key(page[-1]), 0

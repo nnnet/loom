@@ -1,19 +1,21 @@
-"""Commit loom.memory rows to the Postgres authority, then publish them to ClickHouse.
+"""Commit loom.memory rows to the Postgres authority; the publication lanes publish them
+to ClickHouse.
 
-The commit is the write: once it returns, the revision, its hash-only audit row
-and what it owes ClickHouse are durable. Publication goes through the process's
-batch (`pg_batch`), from the rows as committed, under the delivery lease the commit
-took (`COMMIT_TOKEN`). A publication cut off by a crash or a failed insert leaves the
-delivery for the delivery worker, which publishes the same rows again: loom.memory
-and loom.memory_embeddings are ReplacingMergeTree(version), so a second copy of a
-version collapses into the first, and an audit row already stored is skipped by
-its hash.
+The commit is the write: once it returns, the revision, its hash-only audit row, its
+journal row, its search document's vectors (the stage) and what it owes ClickHouse are
+durable, the stage until a crash of Postgres. The lanes (`server.memory.app.pg_lanes`)
+send what it owes from the rows as committed; a writer waits for them (`publish`). A
+send cut off by a crash or a failed insert leaves the delivery owed, and a lane sends the
+same rows again: loom.memory and loom.memory_embeddings are ReplacingMergeTree(version),
+so a second copy of a version collapses into the first, and an audit row already stored
+is skipped by its hash.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import re
 import time
@@ -145,13 +147,16 @@ async def commit(
     targets: int | Sequence[int] = MEMORY_ROW | AUDIT_ROW,
     admission: Admission | None = None,
     idempotent: bool = False,
-    publisher_lease: bool = True,
+    documents: Sequence[Mapping[str, Any]] = (),
+    follow_ups: bool = False,
     refuse_values: bool = False,
 ) -> Committed:
-    """The commit alone; `publish` sends it. `idempotent`: these are the op's own rows,
-    which the request's idempotency key records as committed (another write the request
-    makes is not the op's answer).
-    `publisher_lease` False: nobody publishes it here, so the delivery worker may at once.
+    """The commit; the lanes publish it, and `publish` waits for them. `idempotent`: these
+    are the op's own rows, which the request's idempotency key records as committed
+    (another write the request makes is not the op's answer). `documents`: the search
+    documents the writer built, whose vectors the commit stages for the lanes.
+    `follow_ups`: the writer makes ClickHouse writes of its own under the commit's lease,
+    and then hands the deliveries over (`hand_over`).
 
     A batch the namespace review rule judges holds its organisation's policy generations
     from before the read of the rule to the commit. A rule turned on in between moves
@@ -187,7 +192,8 @@ async def commit(
             admission=admission,
             request_id=rid,
             idempotency=idempotency.bound_key() if idempotent else None,
-            publisher_lease=publisher_lease,
+            documents=documents,
+            follow_ups=follow_ups,
             refuse_values=refuse_values,
         )
     except AdmissionMoved as moved:
@@ -199,25 +205,69 @@ async def commit(
         raise
 
 
-async def publish(
-    committed: Committed,
-    *,
-    ch: _CHClient | None = None,
-    retried: bool = False,
-    documents: Sequence[Mapping[str, Any]] = (),
-    wait: bool = True,
-) -> None:
-    """Publish a commit through this process's batch (`pg_batch`): its rows, audit rows
-    and the search `documents` its writer built, in one flush with every other commit
-    queued, then the old vectors it retires and the decision records. The commit stands
-    whatever fails there: a failed insert or vector retirement is PublicationPending
-    (`committed`), never an error a retry without an idempotency key would write again,
-    and leaves the rest to the delivery worker; a record left owed is the worker's
-    without a word to the caller. `wait` False: return at once, at the commit; the
-    flush's outcome is logged."""
-    from server.memory.store import pg_batch
+# What a read of ClickHouse sees of a commit, which its writer waits for: all it owes
+# but a deleted decision's record, which the lanes retire without a word to the writer.
+WAITED = pg_memory.MEMORY_ROW | AUDIT_ROW | pg_memory.SEARCH_DOC | pg_memory.OLD_VECTORS
+# not a setting: how often a writer reads whether the lanes published its commit
+POLL_S = 0.025
 
-    await pg_batch.submit(committed, documents=documents, retried=retried, ch=ch, wait=wait)
+# The commit this request answered before its publication, and its lease's end.
+_own_write: contextvars.ContextVar[tuple[list[tuple[str, str, int]], float] | None] = (
+    contextvars.ContextVar("pg_publish_own_write", default=None)
+)
+
+
+async def _published(
+    seqs: list[tuple[str, str, int]], deadline: float, *, after_s: float = 0.0
+) -> bool:
+    """Wait until these deliveries owe nothing `WAITED`, polled every `POLL_S` from
+    `after_s` on; False when they still do at `deadline` (monotonic)."""
+    await asyncio.sleep(max(0.0, min(after_s, deadline - time.monotonic())))
+    while await pg_memory.owing(seqs, WAITED):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        await asyncio.sleep(min(POLL_S, left))
+    return True
+
+
+async def publish(committed: Committed, *, wait: bool = True) -> None:
+    """Wait for the publication lanes to publish a commit: its memory rows, audit rows,
+    search documents and old vectors' retirement. The commit stands whatever happens
+    there: one not published by its lease's end (`Committed.deadline`) is
+    PublicationPending (`committed`), never an error a retry without an idempotency key
+    would write again; the lanes go on with it. `wait` False: return at once, at the
+    commit; the request's graph fences that read `loom.memory`, and its entity
+    projection, wait for it (`own_write_published`)."""
+    if not wait:
+        _own_write.set((list(committed.seqs), committed.deadline))
+        return
+    # No lane claims a delivery before it is due: the first read waits until then.
+    due_s = pg_memory.DUE_AFTER_S
+    if not await _published(list(committed.seqs), committed.deadline, after_s=due_s):
+        raise pg_lease.PublicationPending()
+
+
+async def own_write_published() -> None:
+    """Wait until the write this request answered at its commit is published, or its lease
+    runs out: what a read of ClickHouse that must see that write (a graph fence), or an
+    insert that must follow it (its edges), waits for. With none pending, returns at once;
+    never raises."""
+    own = _own_write.get()
+    if own is None:
+        return
+    seqs, deadline = own
+    try:
+        if await _published(seqs, deadline):
+            _own_write.set(None)
+    except Exception as e:  # noqa: BLE001 — the caller reads or writes on regardless
+        log.warning("own write's publication not confirmed: %s", error_summary(e))
+
+
+async def hand_over(committed: Committed) -> None:
+    """End a writer's lease on its commit's deliveries once its follow-ups are done
+    (`commit(follow_ups=True)`): the lanes take what is left at once."""
+    await pg_memory.hand_over(committed.seqs)
 
 
 async def publish_rows(
@@ -233,9 +283,9 @@ async def publish_rows(
 ) -> BaseException | None:
     """The memory rows and the audit rows of these deliveries into ClickHouse, then
     each target cleared under its holder's token. The audit rows are already durable
-    in Postgres: an audit row ClickHouse refuses stays owed and does not fail a
-    request's publish (the delivery worker sends it again); a memory row it refuses
-    fails the call; the audit rows' error is returned, for the delivery worker to count
+    in Postgres: an audit row ClickHouse refuses stays owed and does not fail the send
+    (a lane sends it again); a memory row it refuses fails the call; the audit rows'
+    error is returned, for the lane to count
     once its search documents are in (LOOM_PG_DELIVERY_MAX_ATTEMPTS). `retried`: an
     earlier attempt may have stored some of the audit rows, which are not inserted
     again. `partitions`: a partitioned table's rows go in blocks (`blocks`)."""
@@ -259,7 +309,7 @@ async def publish_rows(
     landed = MEMORY_ROW
     if isinstance(audit_done, BaseException):
         log.warning(
-            "audit rows not published yet; the delivery worker retries: %s",
+            "audit rows not published yet; a lane retries: %s",
             error_summary(audit_done),
         )
     else:
@@ -307,7 +357,7 @@ async def retire_decision_records(
     whatever its writer's answer was; the retirement keeps a record whose writer the
     authority holds live, or written since. A namespace that fails stays owed and the
     rest go on, but a Postgres outage stops the rest (they stay owed); the first error is
-    returned: the delivery worker counts a refusal, and releases its claims on an outage."""
+    returned: the lane counts a refusal, and releases its claims on an outage."""
     by_ns: dict[tuple[str, str], list[OwedRecord]] = {}
     for owed in owing:
         org, namespace, _ = owed.delivery
@@ -468,11 +518,10 @@ async def held_document_keys(
 async def commit_and_publish(
     rows: Sequence[Mapping[str, Any]],
     *,
-    ch: _CHClient | None = None,
     admission: Admission | None = None,
     refuse_values: bool = False,
 ) -> Committed:
     """`insert_memory_versions` under the Postgres authority, held to its admission."""
     committed = await commit(rows, admission=admission, refuse_values=refuse_values)
-    await publish(committed, ch=ch)
+    await publish(committed)
     return committed

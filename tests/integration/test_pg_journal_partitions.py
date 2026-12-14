@@ -28,7 +28,7 @@ pytestmark = pytest.mark.asyncio
 async def conn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
     import asyncpg
 
-    async with own_database() as target:
+    async with own_database(journal=False) as target:
         monkeypatch.setattr(settings, "pg_dsn", target)
         monkeypatch.setattr(settings, "storage_authority", "postgres")
         monkeypatch.setattr(settings, "cell", "")

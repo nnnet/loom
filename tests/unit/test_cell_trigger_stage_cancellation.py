@@ -132,7 +132,6 @@ def stage_case(monkeypatch, tmp_path, run_driver):
                 "writer": gate.SUBJECT,
                 "rules": {("owned", "scratch"): ""},
                 "targets": 7,
-                "publisher_lease": False,
             }
             if first is not None:
                 raise first

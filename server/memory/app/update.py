@@ -1062,7 +1062,7 @@ async def _land_committed(
         committed = await _commit_revision(existing, memory_row, emb_rows, policy)
         answer.mark_committed()
         try:
-            return await _publish_revision(committed, emb_rows, ch)
+            return await _publish_revision(committed)
         finally:
             await record()  # the revision is in, whatever its publication did
 
@@ -1128,6 +1128,7 @@ async def _commit_revision(
                 generations=dict(policy or {}),
                 recheck=pg_memory.heads_unchanged({identity_key(memory_row): existing}),
             ),
+            documents=emb_rows,
         )
     except (pg_memory.AdmissionMoved, pg_memory.HeadMoved):
         raise ContendedBeforeCommitError(
@@ -1138,14 +1139,12 @@ async def _commit_revision(
     return committed
 
 
-async def _publish_revision(
-    committed: pg_memory.Committed, emb_rows: list[dict[str, Any]], ch: Any
-) -> pg_lease.PublicationPending | None:
+async def _publish_revision(committed: pg_memory.Committed) -> pg_lease.PublicationPending | None:
     """A committed revision published with its search document: the failure, as pending."""
     from server.memory.store import pg_publish
 
     try:
-        await pg_publish.publish(committed, documents=emb_rows, ch=ch)
+        await pg_publish.publish(committed)
     except pg_lease.PublicationPending as e:
         return e
     return None
@@ -1380,8 +1379,9 @@ async def _write_revision(
         )
 
     try:
-        # Its version was drawn when the write began: a slow write indexes its own BM25 stats.
-        after_write.index_late_rows(emb_rows, ch=ch)
+        # Its version was drawn when the write began: a slow write indexes its own BM25 stats
+        if not pg.enabled():  # under Postgres the lane that sends it does
+            after_write.index_late_rows(emb_rows, ch=ch)
         conflict_result = await _update_post_write(input, existing, conflict_result, ch, follows)
         await _supersede_and_probe(
             existing,

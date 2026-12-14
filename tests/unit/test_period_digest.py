@@ -603,7 +603,7 @@ async def test_a_held_embedding_holds_the_identity_without_a_failure() -> None:
 async def test_a_documented_version_owes_its_document_and_publishes_it_with_its_row(
     monkeypatch: pytest.MonkeyPatch, published: bool
 ) -> None:
-    """The commit owes the document, which goes to the publication batch with the row;
+    """The commit owes the document and stages its vectors for the publication lanes;
     whether the row reached ClickHouse is the publication's outcome."""
     import time
 
@@ -614,8 +614,9 @@ async def test_a_documented_version_owes_its_document_and_publishes_it_with_its_
     sent: list[Any] = []
     owed = pg_memory.MEMORY_ROW | pg_memory.SEARCH_DOC | pg_memory.AUDIT_ROW
 
-    async def _commit(rows: Any, *, targets: int, **_: Any) -> Any:
+    async def _commit(rows: Any, *, targets: int, documents: Any, **_: Any) -> Any:
         assert targets == owed
+        sent.append(documents)
         return pg_memory.Committed(
             rows=rows,
             audits=[],
@@ -624,8 +625,7 @@ async def test_a_documented_version_owes_its_document_and_publishes_it_with_its_
             deadline=time.monotonic() + 60,
         )
 
-    async def _publish(committed: Any, *, documents: Any, ch: Any) -> None:
-        sent.append(documents)
+    async def _publish(committed: Any) -> None:
         if not published:
             raise pg_lease.PublicationPending()
 

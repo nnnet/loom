@@ -1,10 +1,11 @@
 """The lease a Postgres-authority commit holds while it is published to ClickHouse.
 
-Its publisher (the writer, or for memory its process's publication batch) sends nothing
-once the lease is about to end, and every insert it sends starts within the transit
-allowance of that end (`rmt_carry.under_lease`): an erasure that removed the delivery
-waits out the lease (`pg.wait_out`) and then finds every copy the publisher could land.
-Past it, the delivery worker publishes the committed rows, and a write still waiting for
+Its publisher (for memory a publication lane, or a writer that sends rows of its own; for
+knowledge the writer) sends nothing once the lease is about to end, and every insert it
+sends starts within the transit allowance of that end (`rmt_carry.under_lease`): an
+erasure that removed the delivery waits out the lease (`pg.wait_out`) and then finds
+every copy the publisher could land.
+Past it, another holder publishes the committed rows, and a write still waiting for
 them answers PUBLICATION_PENDING (the memory writes that answer at their commit:
 docs/architecture/storage-authority.md, "Publication"). Shared by the memory and
 knowledge authorities.

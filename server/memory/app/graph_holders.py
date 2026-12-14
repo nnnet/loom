@@ -1,8 +1,8 @@
 """Which rows hold a value, an edge or a fact now: the reads every graph write and
 repair fences on. A fence on named values reads the authority's heads; the joins to
 triple links read `loom.memory` after the request's own publication
-(`pg_batch.own_write_published`). docs/architecture/storage-authority.md, "Publication",
-says what each sees between a commit and its flush."""
+(`pg_publish.own_write_published`). docs/architecture/storage-authority.md, "Publication",
+says what each sees between a commit and its publication."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from server.memory.domain.temporal_sql import (
     edge_holder_sql,
 )
 from server.memory.store import pg_memory
-from server.memory.store.pg_batch import own_write_published
+from server.memory.store.pg_publish import own_write_published
 from server.memory.store.sql import final_sql, heads_sql
 
 log = logging.getLogger(__name__)

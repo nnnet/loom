@@ -95,7 +95,7 @@ def hold_again(rows: Iterable[Mapping[str, Any]]) -> None:
     schedules it once the rows are in ClickHouse, where the settle reads their holders:
     under the Postgres authority that is after their publication, or in a request that
     answered at its commit, whose tasks wait for its own publication
-    (`pg_batch.own_write_published`). Never raises."""
+    (`pg_publish.own_write_published`). Never raises."""
     try:
         for (org, ns), ids in _by_namespace(r for r in rows if holds_graph_facts(r)).items():
             after_write.schedule(

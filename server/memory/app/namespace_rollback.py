@@ -357,7 +357,7 @@ async def _write(
     stubs = [p.stub for p in batch if p.stub is not None]
     documents: list[dict[str, Any]] = []
     if pg.enabled():
-        # A live key's stub goes after its row, in the flush that settles the document the
+        # A live key's stub goes after its row, in the send that settles the document the
         # row owes: inserted before, the embedding worker would judge it by ClickHouse's
         # old head. A tombstone's owes none, and goes in with the follow-ups.
         documents = [s for s in live if s is not None]

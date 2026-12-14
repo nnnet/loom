@@ -565,3 +565,37 @@ async def test_online_validation_is_repeated_after_later_files(database, tmp_pat
     ).write_text("DROP INDEX loom_router.placements_by_cell_org;")
     with pytest.raises(ValueError, match="recorded online-index"):
         await _migrate(connect, tmp_path)
+
+
+_TABLE = "CREATE TABLE loom_router.retired (a bigint);"
+_INDEX = """-- loom:online-index loom_router.retired_by_a ON loom_router.retired (a)
+CREATE INDEX CONCURRENTLY retired_by_a ON loom_router.retired
+USING btree (a);
+"""
+_DROP = """-- loom:drop-online-index loom_router.retired_by_a
+DROP INDEX CONCURRENTLY IF EXISTS loom_router.retired_by_a;
+"""
+
+
+@pytest.mark.parametrize("built_first", [True, False])
+async def test_a_dropped_index_is_dropped_once_and_never_built_again(
+    database, tmp_path, built_first: bool
+) -> None:
+    """A database that built the index drops it; one that never ran its file records
+    that file without a build. Neither builds nor checks it on a later run."""
+    conn, connect = database
+    exists = "SELECT to_regclass('loom_router.retired_by_a') IS NOT NULL"
+    (tmp_path / "001_table.sql").write_text(_TABLE)
+    (tmp_path / "002_index.sql").write_text(_INDEX)
+    if built_first:
+        assert await _migrate(connect, tmp_path) == ["001_table.sql", "002_index.sql"]
+        assert await conn.fetchval(exists)
+    (tmp_path / "003_drop.sql").write_text(_DROP)
+    expected = (
+        ["003_drop.sql"] if built_first else ["001_table.sql", "002_index.sql", "003_drop.sql"]
+    )
+    assert await _migrate(connect, tmp_path) == expected
+    assert not await conn.fetchval(exists)
+    assert await _migrate(connect, tmp_path) == []
+    assert not await conn.fetchval(exists)
+    assert await conn.fetchval("SELECT count(*) FROM loom_router.pg_migrations") == 3

@@ -1,16 +1,17 @@
-"""Publication of committed revisions a request did not publish, under the Postgres
-authority: by the publication lanes (`server.memory.app.pg_lanes`, each pass
-`lane_pass`), by an admission waiting on them (`pg_admission.wait_searchable`) and by
-`loom reconcile`.
+"""Publication of committed revisions under the Postgres authority: by the publication
+lanes (`server.memory.app.pg_lanes`, each pass `lane_pass`), the first and only sender of
+a commit, by an admission waiting on them (`pg_admission.wait_searchable`) and by `loom
+reconcile`.
 
 A claim publishes from the committed revision: the memory row, its audit row and the search
-document, with the vectors its writer staged, or embedded here from the revision's text when
-it staged none and ClickHouse lacks the writer's document. A pass sends its claims of every
-namespace together, the suspects apart in two halves at once and each isolated claim alone;
-a send ClickHouse refuses goes again in halves by namespace, then one by one, so a revision
-that keeps failing holds back only itself. A send with no outcome counts an attempt only by
-the evidence rule (`_release_unanswered`). The attempts, stubs and parking rules are in
-docs/architecture/storage-authority.md, "Delivery".
+document, with the vectors its writer staged. One its writer staged none for (or under
+another model), and that ClickHouse lacks, is sent as a stub for the embedding worker,
+once its commit is `pg_memory.STAGE_MISS_AFTER_S` old; nothing is embedded here. A pass
+sends its claims of every namespace together, the suspects apart in two halves at once and
+each isolated claim alone; a send ClickHouse refuses goes again in halves by namespace,
+then one by one, so a revision that keeps failing holds back only itself. A send with no
+outcome counts an attempt only by the evidence rule (`_release_unanswered`). The attempts,
+stubs and parking rules are in docs/architecture/storage-authority.md, "Delivery".
 """
 
 from __future__ import annotations
@@ -40,65 +41,60 @@ from server.settings import settings
 log = logging.getLogger(__name__)
 
 
-async def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict[str, Any]]:
+# The row's fields a writer's search document carries beyond `search_document_row`'s.
+_CARRIED = ("concepts", "temporal_anchor", "temporal_confidence")
+
+
+def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict[str, Any]]:
     """The search documents of these claims, built from their revisions with the vectors
-    their writers staged, or embedded here for a claim with none; `stub`: with no vector
-    (`embedding_dim = 0`), for the embedding worker to fill."""
+    their writers staged; `stub`, or a claim with none staged under the embedder's model:
+    with no vector (`embedding_dim = 0`), for the embedding worker to fill."""
     from server.embedding import get_embedder
     from server.memory.domain.embed_text import embedding_texts
 
-    if not claims:
-        return []
     embedder = get_embedder()
-    texts: list[tuple[str, str, str]] = []
-    for c in claims:
-        raw = str(c.row.get("value") or "")
-        texts.append(
-            embedding_texts(c.row["memory_type"], parse_memory_value(raw), raw, c.row["memory_key"])
-        )
-    staged = {
-        _key(c): c.staged
-        for c in claims
-        if not stub and c.staged is not None and c.staged.embedding_model == embedder.model_name
-    }
-    vectors: dict[str, list[float]] = {}
-    if not stub:
-        wanted = sorted(
-            {
-                t
-                for c, (_, embed, key) in zip(claims, texts, strict=True)
-                if _key(c) not in staged
-                for t in (embed, key)
-                if t
-            }
-        )
-        if wanted:
-            vectors = dict(zip(wanted, await embedder.embed_many(wanted), strict=True))
-    # The writer's own document never landed, nor the resolver's mark it may have
-    # carried: one rebuilt here owes the resolver a judgement whenever it runs.
-    mark = None
+    # A stub built here never had its writer's resolver mark: it owes the resolver a
+    # judgement whenever it runs.
+    owed_mark = None
     if settings.memory_conflict_resolver_enabled:
         from server.memory.store.conflict_resolver import OWED_MARK
 
-        mark = OWED_MARK
+        owed_mark = OWED_MARK
     docs = []
-    for c, (excerpt, embed, key) in zip(claims, texts, strict=True):
-        embedding = vectors.get(embed, [])
-        key_embedding = vectors[key] if key in vectors else ([] if stub else [0.0] * embedder.dim)
-        if (s := staged.get(_key(c))) is not None:
-            embedding, key_embedding = s.embedding, s.key_embedding or key_embedding
-        docs.append(
-            search_document_row(
-                c.row,
-                conflict_checked_at=mark,
-                embedding_model=embedder.model_name,
-                embedding=embedding,
-                key_embedding=key_embedding,
-                key_text=key,
-                excerpt=excerpt,
-            )
+    for c in claims:
+        raw = str(c.row.get("value") or "")
+        excerpt, _, key = embedding_texts(
+            c.row["memory_type"], parse_memory_value(raw), raw, c.row["memory_key"]
         )
+        s = None if stub else _usable(c)
+        embedding = s.embedding if s else []
+        key_embedding = (s.key_embedding or [0.0] * len(embedding)) if s and key else []
+        doc = search_document_row(
+            c.row,
+            conflict_checked_at=s.mark if s else owed_mark,
+            embedding_model=embedder.model_name,
+            embedding=embedding,
+            key_embedding=key_embedding,
+            key_text=key,
+            excerpt=excerpt,
+        )
+        docs.append({**doc, **{f: c.row.get(f, doc[f]) for f in _CARRIED}})
     return docs
+
+
+def _usable(c: Claimed) -> pg_memory.Staged | None:
+    """The vectors `c`'s writer staged, when they are the embedder's model's."""
+    from server.embedding import get_embedder
+
+    if c.staged is None or c.staged.embedding_model != get_embedder().model_name:
+        return None
+    return c.staged
+
+
+def _stage_late(c: Claimed) -> bool:
+    """Whether `c` has no vectors staged yet and its commit is too young for the stage to
+    be lost (`pg_memory.STAGE_MISS_AFTER_S`): it is sent again shortly, not as a stub."""
+    return c.staged is None and c.age_s < pg_memory.STAGE_MISS_AFTER_S
 
 
 async def publish_audit_outbox(limit: int, *, org: str | None = None) -> int:
@@ -209,8 +205,8 @@ async def _publish(claims: list[Claimed], *, stub: bool = False) -> int:
     )
     # A restore's rows are committed with no search document owed, and a request queues
     # only a batch it published itself. Here, before anything below can fail: a retry
-    # no longer owes the memory row. Never raises.
-    await queue_written(_rows_to_queue(claims), ch=ch)
+    # no longer owes the memory row. The queue never raises.
+    await queue_written(await _rows_to_queue(claims), ch=ch)
     owed = [c for c in claims if c.targets & pg_memory.SEARCH_DOC]
     held = await pg_publish.held_document_keys(
         [pg_publish.document_key(c.row) for c in owed], ch=ch
@@ -218,7 +214,10 @@ async def _publish(claims: list[Claimed], *, stub: bool = False) -> int:
     build = await _still_heads(
         [c for c in owed if pg_publish.document_key(c.row) not in held], deadline
     )
-    docs = await _search_documents(build, stub=stub)
+    late = [] if stub else [c for c in build if _stage_late(c)]
+    if late:
+        build = [c for c in build if not _stage_late(c)]
+    docs = _search_documents(build, stub=stub)
     admitted: list[dict[str, Any]] = []
     if docs:
         with pg_lease.leased(deadline):
@@ -231,7 +230,8 @@ async def _publish(claims: list[Claimed], *, stub: bool = False) -> int:
         for c, row in zip(build, docs, strict=True)
         if pg_publish.document_key(row) not in received
     }
-    settled = [c for c in owed if _key(c) not in withheld]
+    waiting = {_key(c) for c in late}
+    settled = [c for c in owed if _key(c) not in withheld | waiting]
     await pg_memory.complete(
         [_key(c) for c in settled],
         pg_memory.SEARCH_DOC,
@@ -252,17 +252,21 @@ async def _publish(claims: list[Claimed], *, stub: bool = False) -> int:
     failed = refused or old_vectors or unretired
     if failed is not None:
         raise failed  # an attempt that failed, once the rest is in
-    if withheld:
-        await pg_memory.release([c for c in owed if _key(c) in withheld])
-    return len(claims) - len(withheld)
+    # Nothing of a withheld document was sent (its key's head moved between the reads, or
+    # it serves no more): due again shortly, like a late one, not at its lease's end, since
+    # its writer waits for it. The next claim builds it or settles it unsent.
+    await pg_memory.hold_back([*late, *(c for c in owed if _key(c) in withheld)])
+    return len(claims) - len(withheld) - len(late)
 
 
-def _rows_to_queue(claims: list[Claimed]) -> list[dict[str, Any]]:
+async def _rows_to_queue(claims: list[Claimed]) -> list[dict[str, Any]]:
     """The memory rows of this publish to queue for the embedding worker
     (`_stored_without_vector`), less those of a key whose newest revision here gets its
     document from a claim of this publish (`_served`): a `memory.set` and a pin of it,
-    or a restored row and a `memory.set` over it. The queue reads the key's head, so
-    its stub would land at that document's version just before the document does."""
+    or a restored row and a `memory.set` over it. Less, too, those of a key whose
+    document an earlier delivery still owes (`pg_memory.keys_owed_document`), which
+    another sender builds from this copy. The queue reads the key's head, so its stub
+    would land at that document's version, beside the document."""
     rows = [c.row for c in claims if _stored_without_vector(c)]
     if not rows:
         return rows
@@ -276,7 +280,11 @@ def _rows_to_queue(claims: list[Claimed]) -> list[dict[str, Any]]:
         for c in claims
         if c.targets & pg_memory.SEARCH_DOC and _served(c, newest) is not None
     }
-    return [row for row in rows if identity_key(row) not in documented]
+    rows = [row for row in rows if identity_key(row) not in documented]
+    if not rows:
+        return rows
+    owed = await pg_memory.keys_owed_document([identity_key(row) for row in rows])
+    return [row for row in rows if identity_key(row) not in owed]
 
 
 def _stored_without_vector(c: Claimed) -> bool:
@@ -407,7 +415,7 @@ class _Pass:
     # The lane stops starting publishes a lease into its pass, well inside its claims'
     # deadline. What it did not start waits for the next pass, uncounted.
     stop_at: float = field(
-        default_factory=lambda: time.monotonic() + settings.pg_delivery_lease_seconds
+        default_factory=lambda: time.monotonic() + settings.pg_publish_lease_seconds
     )
 
     def check_time(self) -> None:

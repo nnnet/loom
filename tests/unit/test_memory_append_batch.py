@@ -118,9 +118,11 @@ class _Authority:
         targets: list[int],
         admission: pg_memory.Admission,
         idempotent: bool,
+        documents: list[dict[str, Any]],
     ) -> pg_memory.Committed:
         self.commit_attempts += 1
         assert idempotent
+        assert not documents  # an episodic append embeds nothing to stage
         assert admission.recheck is not None
         for row in rows:
             key = identity_key(row)

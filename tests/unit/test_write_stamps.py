@@ -498,7 +498,7 @@ def _locked(namespace: str, targets: int) -> dict[str, Any]:
         "org": "o",
         "namespace": namespace,
         "targets": targets,
-        "lease_token": pg_memory.COMMIT_TOKEN,
+        "lease_token": pg_memory.FIRST_TOKEN,
         "lag_ms": 1.0,
     }
 
@@ -508,7 +508,7 @@ async def test_a_searched_clear_raises_its_deliveries_stamps_before_its_commit(
     conn: _Conn, log: list[tuple[str, Any]], done: int
 ) -> None:
     conn.locked = [_locked("n", pg_memory.MEMORY_ROW | pg_memory.SEARCH_DOC | pg_memory.AUDIT_ROW)]
-    await pg_memory.complete([("o", "n", 1)], done)
+    await pg_memory.complete([("o", "n", 1)], done, tokens=pg_memory.FIRST_TOKEN)
     assert _kinds(log) == ["BEGIN", "stamp", "COMMIT"]
     assert _stamps(log) == [[("o", "n")]]
     # The locking read, the delete and the update come first.
@@ -520,7 +520,7 @@ async def test_a_clear_of_no_searched_target_raises_none(
     conn: _Conn, log: list[tuple[str, Any]], targets: int
 ) -> None:
     conn.locked = [_locked("n", targets | pg_memory.MEMORY_ROW)]
-    await pg_memory.complete([("o", "n", 1)], targets)
+    await pg_memory.complete([("o", "n", 1)], targets, tokens=pg_memory.FIRST_TOKEN)
     assert _stamps(log) == []
 
 
@@ -540,17 +540,6 @@ async def test_deferred_audits_raise_none(conn: _Conn, log: list[tuple[str, Any]
     )
     await pg_memory.defer_audits([claim], 1.0)
     assert _stamps(log) == []
-
-
-async def test_complete_each_sends_one_stamp_statement_over_every_group(
-    conn: _Conn, log: list[tuple[str, Any]]
-) -> None:
-    conn.locked = [_locked("b", pg_memory.MEMORY_ROW), _locked("a", pg_memory.SEARCH_DOC)]
-    await pg_memory.complete_each(
-        [(("o", "b", 1), pg_memory.MEMORY_ROW), (("o", "a", 1), pg_memory.SEARCH_DOC)]
-    )
-    assert _kinds(log) == ["BEGIN", "stamp", "COMMIT"]
-    assert _stamps(log) == [[("o", "a"), ("o", "b")]]
 
 
 async def test_a_delivery_another_holder_took_raises_no_stamp(

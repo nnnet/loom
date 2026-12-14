@@ -1,9 +1,11 @@
 """Postgres migrations: numbered SQL files in `schemas/pg_migrations/`, applied in
 order at boot under a session advisory lock, each ordinary file in a transaction
-with its ledger row (`loom.pg_migrations`, the file's SHA-256). Declared online indexes
-run concurrently outside transactions under a separate session key. The router's directory
-(`schemas/router_migrations/`, `server/router/directory.py`) migrates the same way,
-on its own database, ledger schema and lock. For schema `loom`, `migrate` also marks
+with its ledger row (`loom.pg_migrations`, the file's SHA-256). Declared online
+indexes, and their drops, run concurrently outside transactions under a separate
+session key; an index a later file drops is recorded without a build and checked on no
+boot. The router's directory (`schemas/router_migrations/`,
+`server/router/directory.py`) migrates the same way, on its own database, ledger schema
+and lock. For schema `loom`, `migrate` also marks
 its session as one that ran the tenancy check and, after the files and before the lock
 goes, runs `cell_triggers.ensure` (docs/architecture/cells.md).
 
@@ -175,15 +177,28 @@ async def _failed_migration(
         release.add_done_callback(pg.retrieve_task)
 
 
-def _validated(
-    mig_dir: Path, schema: str
-) -> tuple[list[Path], dict[str, pg_online_index.OnlineIndex | None]]:
+Online = pg_online_index.OnlineIndex | pg_online_index.DroppedIndex
+
+
+def _validated(mig_dir: Path, schema: str) -> tuple[list[Path], dict[str, Online | None]]:
     files = migration_files(mig_dir)
     # Validate every online declaration before even creating the ledger.
-    indexes = {f.name: pg_online_index.parse(f.read_text()) for f in files}
+    indexes = {f.name: pg_online_index.declared(f.read_text()) for f in files}
     if any(index is not None and index.schema != schema for index in indexes.values()):
         raise ValueError("online-index target differs from its ledger schema")
+    built: set[str] = set()
+    for f in files:
+        index = indexes[f.name]
+        if isinstance(index, pg_online_index.OnlineIndex):
+            built.add(index.qualified)
+        elif index is not None and index.qualified not in built:
+            raise ValueError(f"{f.name} drops an online index no earlier file declares")
     return files, indexes
+
+
+def _retired(indexes: dict[str, Online | None]) -> set[str]:
+    """The online indexes a file drops."""
+    return {i.qualified for i in indexes.values() if isinstance(i, pg_online_index.DroppedIndex)}
 
 
 async def migrate_borrowed(
@@ -246,7 +261,7 @@ async def _record_online(conn: Any, path: Path, schema: str, *, pending: bool) -
 async def _online(
     conn: Any,
     path: Path,
-    index: pg_online_index.OnlineIndex,
+    index: Online,
     schema: str,
     lock_key: int,
     files: list[Path],
@@ -255,7 +270,11 @@ async def _online(
     online_key = _online_key(schema, lock_key)
     await lock(conn, online_key)
     applied = await _applied(conn, schema, files)
-    await pg_online_index.build(conn, index, recorded=path.name in applied)
+    if isinstance(index, pg_online_index.DroppedIndex):
+        if path.name not in applied:
+            await pg_online_index.drop(conn, index)
+    else:
+        await pg_online_index.build(conn, index, recorded=path.name in applied)
     # A shipped blocking migrator may wait here; the concurrent build is over.
     await lock(conn, lock_key)
     applied = await _applied(conn, schema, files)
@@ -268,11 +287,12 @@ async def _online(
 async def _migrate(
     conn: Any,
     files: list[Path],
-    indexes: dict[str, pg_online_index.OnlineIndex | None],
+    indexes: dict[str, Online | None],
     schema: str,
     lock_key: int,
 ) -> list[str]:
     done: list[str] = []
+    retired = _retired(indexes)
     await lock(conn, lock_key)
     if schema == "loom":
         await conn.execute(f"SET {pg.TENANCY_MARKER} = 'on'")
@@ -283,7 +303,12 @@ async def _migrate(
     for path in files:
         set_query_tag("migrate.postgres.apply")
         index = indexes[path.name]
-        if index is not None:
+        if isinstance(index, pg_online_index.OnlineIndex) and index.qualified in retired:
+            # A later file drops it: never built, its file recorded as it stands.
+            changed = path.name not in applied
+            if changed:
+                await _record_online(conn, path, schema, pending=True)
+        elif index is not None:
             changed = await _online(conn, path, index, schema, lock_key, files)
             applied = await _applied(conn, schema, files)
         else:
@@ -295,7 +320,9 @@ async def _migrate(
             done.append(path.name)
     for index in indexes.values():
         set_query_tag("migrate.postgres.verify")
-        if index is not None and await pg_online_index.ready(conn, index) is not True:
+        if not isinstance(index, pg_online_index.OnlineIndex) or index.qualified in retired:
+            continue
+        if await pg_online_index.ready(conn, index) is not True:
             raise ValueError(f"recorded online-index {index.qualified} is absent or invalid")
     if schema == "loom":
         from server.core import cell_triggers
