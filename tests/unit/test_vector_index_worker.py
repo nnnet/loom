@@ -323,9 +323,8 @@ class _CH:
             raise AssertionError(f"a statement the build should not issue: {sql}")
 
 
-@pytest.fixture
-def ch(monkeypatch: pytest.MonkeyPatch) -> _CH:
-    client = _CH()
+def _install(monkeypatch: pytest.MonkeyPatch, client: _CH) -> _CH:
+    """`client` as the build's ClickHouse, with the hooks that reach it."""
     monkeypatch.setattr("server.core.ch.get_client", lambda: client)
     monkeypatch.setattr(engine, "get_client", lambda: client)
     monkeypatch.setattr(build, "get_embedder", lambda: _Embedder())
@@ -337,6 +336,11 @@ def ch(monkeypatch: pytest.MonkeyPatch) -> _CH:
     hooks = replace(build.HOOKS, delete_build_row=delete_build_row)
     monkeypatch.setattr(build, "DOCUMENTS", replace(build.DOCUMENTS, hooks=hooks))
     return client
+
+
+@pytest.fixture
+def ch(monkeypatch: pytest.MonkeyPatch) -> _CH:
+    return _install(monkeypatch, _CH())
 
 
 def _batch(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
@@ -2265,3 +2269,42 @@ async def test_the_cap_at_zero_drops_again_what_a_late_writer_left(
     assert await build.run_once() == {"swept": 0}
 
     assert _drops(ch) == 1 and ch.index[SCOPE] == [] and ch.builds == []
+
+
+async def _life(ch: _CH) -> list[dict[str, int]]:
+    """Four passes a minute apart: an index built from nothing to `ready`, one turned
+    off, a `build` row whose `method` row is gone and index rows of a namespace with
+    none."""
+    ch.add(1, 2, 3)
+    ch.method(vi.HNSW, age_s=0)
+    ch.index[(ORG, "off")] = _doc(2)
+    ch.method(vi.BRUTE_FORCE, scope=(ORG, "off"))
+    ch.rows[(ORG, "off")]["build"] = vi.READY
+    ch.rows[(ORG, "gone")] = {**ch._row((ORG, "gone")), "build": vi.BUILDING}
+    ch.index[(ORG, "orphan")] = _doc(9)
+    outcomes = []
+    for _ in range(4):
+        outcomes.append(await build.run_once())
+        ch.elapse(60)
+    return outcomes
+
+
+async def test_a_namespace_that_holds_only_postings_rows_changes_no_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ClickHouse's build state groups every slot, so a namespace that holds only
+    postings rows is an all-empty state there; Postgres's build-slot reads leave it
+    out. Every pass, its own reads and its sweep answer, read and write the same with
+    or without those states."""
+    without = _install(monkeypatch, _CH())
+    outcomes = await _life(without)
+    padded = _CH()
+    for scope in ((ORG, "postings"), ("p", "postings")):
+        padded._row(scope)
+    _install(monkeypatch, padded)
+
+    assert await _life(padded) == outcomes
+    assert [c[:3] for c in padded.calls] == [c[:3] for c in without.calls]
+    assert padded.builds == without.builds and padded.index == without.index
+    assert without.state().build == vi.READY and outcomes[0]["swept"] == 2
+    assert padded.state((ORG, "off")).build == vi.OFF

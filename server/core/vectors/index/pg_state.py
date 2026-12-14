@@ -1,0 +1,356 @@
+"""The document vector index's state under the Postgres authority: every statement on
+`loom.chunk_vector_state` in Postgres (schemas/pg_migrations/050_chunk_vector_state.sql),
+for the index's slots and the postings' slots. The memory index's state stays in
+ClickHouse in both modes.
+
+A slot of a namespace is one row, updated in place. Each write is one autocommit
+`INSERT ... ON CONFLICT DO UPDATE`: Postgres locks the held row and decides the version,
+a reset's condition and the times a layered write keeps on the row's latest committed
+version, so no concurrent writer's fact is lost. ClickHouse's `INSERT ... SELECT` reads
+the held row without a lock instead. A version is a whole millisecond of Postgres's
+clock, and at least one millisecond after the held row's, so a slot's versions strictly
+increase whatever the clock did: a build row names its reset by that millisecond, and a
+terms row its terms_reset. A reset of several namespaces locks their rows in the byte
+order of the key, as a reset of every index does, so two resets that share rows queue
+instead of deadlocking.
+
+A detail keeps each value exactly. A string Postgres cannot store (a NUL character, a
+lone surrogate) is written as `pg.keep_text` writes it and read back: a build's cursor
+and sampled keys and a postings sweep's cursor copy a chunk's key, which chunks written
+under the ClickHouse authority may hold. A key Postgres cannot store is refused,
+and no writer builds one. No row holds a name Postgres cannot store: a read of one finds
+no state, a reset leaves it out and a write of one writes nothing.
+
+The reads return the rows and Postgres's clock; `domain`'s functions compute from them
+what ClickHouse's statements compute in SQL, so every decision on the state is shared.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from typing import Any
+
+from server.core import pg
+from server.core.vectors.index.domain import (
+    BUILD,
+    FILL_STARTED_AT,
+    HNSW,
+    METHOD,
+    PENDING_DETAIL,
+    READY,
+    READY_AT,
+    RESET,
+    IndexState,
+    build_rows,
+    fill_wait_ms,
+    graph_bytes,
+    index_state,
+)
+
+_INSERT = (
+    "INSERT INTO loom.chunk_vector_state AS t "
+    "(org, namespace, slot, value, detail, actor, written_at) "
+)
+# A new row's version, and the version of one that replaces `t`.
+_NOW = "date_trunc('milliseconds', clock_timestamp())"
+_VERSION = "greatest(EXCLUDED.written_at, t.written_at + interval '1 millisecond')"
+_REPLACE = (
+    "ON CONFLICT (org, namespace, slot) DO UPDATE SET value = EXCLUDED.value, "
+    f"detail = EXCLUDED.detail, actor = EXCLUDED.actor, written_at = {_VERSION}"
+)
+# Only an erasure's own reset (it carries `drop`) is written over an erasure's reset whose
+# partition drop is still to come: its resume finds the namespace by that row. Neither side
+# is ever NULL: a missing key is simply not contained.
+_PENDING = f"'{json.dumps(PENDING_DETAIL, sort_keys=True)}'::jsonb"
+_UNLESS_PENDING = f" WHERE EXCLUDED.detail ? 'drop' OR NOT t.detail @> {_PENDING}"
+
+WRITE_METHOD = _INSERT + f"VALUES ($1, $2, '{METHOD}', $3, '{{}}', $4, {_NOW}) " + _REPLACE
+# The namespaces sorted in the key's byte order, whatever the database's collation.
+WRITE_RESET = (
+    _INSERT
+    + f"SELECT $1, ns, '{RESET}', '', $3::jsonb, $4, {_NOW} "
+    + 'FROM unnest($2::text[]) AS ns ORDER BY ns COLLATE "C" '
+    + _REPLACE
+    + _UNLESS_PENDING
+)
+WRITE_RESET_EVERY_INDEX = (
+    _INSERT
+    + f"SELECT m.org, m.namespace, '{RESET}', '', $1::jsonb, $2, {_NOW} "
+    + f"FROM loom.chunk_vector_state m WHERE m.slot = '{METHOD}' AND m.value = '{HNSW}' "
+    + 'ORDER BY m.org COLLATE "C", m.namespace COLLATE "C" '
+    + _REPLACE
+    + _UNLESS_PENDING
+)
+# A `build`, `terms` or `terms_reset` row in three layers, the later over the earlier: the
+# held row's non-empty times named in `keep` ($6), read under its lock, the writer's detail
+# ($5), and Postgres's clock under each key of `stamp` ($7), in the form ClickHouse's
+# `toString(now64(3, 'UTC'))` gives. One clock read gives the stamps and a new row's
+# version.
+WRITE_LAYERED = (
+    _INSERT
+    + "SELECT $1, $2, $3, $4, $5::jsonb || coalesce((SELECT jsonb_object_agg(k, "
+    + "to_char(c.at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.MS')) "
+    + "FROM unnest($7::text[]) AS k), '{}'), $8, date_trunc('milliseconds', c.at) "
+    + "FROM (SELECT clock_timestamp() AS at) AS c "
+    + "ON CONFLICT (org, namespace, slot) DO UPDATE SET value = EXCLUDED.value, "
+    + "detail = coalesce((SELECT jsonb_object_agg(k, t.detail -> k) "
+    + "FROM unnest($6::text[]) AS k "
+    + "WHERE jsonb_typeof(t.detail -> k) = 'string' AND t.detail ->> k <> ''), '{}') "
+    + f"|| EXCLUDED.detail, actor = EXCLUDED.actor, written_at = {_VERSION}"
+)
+
+# The value of every slot of the org's namespaces: what the cached state holds.
+STATE = "SELECT namespace, slot, value FROM loom.chunk_vector_state WHERE org = $1"
+# Postgres's clock in epoch milliseconds, read once for the statement.
+_NOW_MS = "(SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS now_ms"
+_WRITTEN_MS = "floor(extract(epoch FROM written_at) * 1000)::bigint AS written_ms"
+# A raw row.
+_ROW = f"org, namespace, slot, value, detail, {_WRITTEN_MS}, {_NOW_MS}"
+# The index's slots, through the partial index that holds no postings row.
+_BUILD_ROWS = (
+    f"SELECT {_ROW} FROM loom.chunk_vector_state "
+    f"WHERE slot IN ('{METHOD}', '{RESET}', '{BUILD}')<of> ORDER BY org, namespace"
+)
+BUILD_STATES = _BUILD_ROWS.replace("<of>", "")
+ORG_BUILD_STATES = _BUILD_ROWS.replace("<of>", " AND org = $1")
+BUILD_STATE = _BUILD_ROWS.replace("<of>", " AND org = $1 AND namespace = $2")
+PENDING_DROPS = (
+    "SELECT namespace FROM loom.chunk_vector_state "
+    f"WHERE org = $1 AND slot = '{RESET}' AND detail @> {_PENDING} ORDER BY namespace"
+)
+# The fill start of each `$2` row of the org that holds one: a row without it waits nothing.
+_FILL_STARTS = (
+    f"SELECT detail -> '{FILL_STARTED_AT}' AS started, {_NOW_MS} "
+    "FROM loom.chunk_vector_state "
+    f"WHERE org = $1 AND slot = $2 AND detail ? '{FILL_STARTED_AT}'<of>"
+)
+FILL_STARTS_ORG = _FILL_STARTS.replace("<of>", "")
+FILL_STARTS = _FILL_STARTS.replace("<of>", " AND namespace = ANY($3::text[])")
+# The graph bytes of every build row that is ready, or has been and is catching up, of a
+# namespace whose method is `hnsw`.
+GRAPH_BYTES = (
+    "SELECT b.org, b.namespace, b.detail -> 'graph_bytes' AS graph_bytes "
+    "FROM loom.chunk_vector_state b "
+    f"WHERE b.slot = '{BUILD}' AND (b.value = '{READY}' OR b.detail ? '{READY_AT}') "
+    "AND EXISTS (SELECT 1 FROM loom.chunk_vector_state m WHERE m.org = b.org "
+    f"AND m.namespace = b.namespace AND m.slot = '{METHOD}' AND m.value = '{HNSW}')"
+)
+# Raw rows of the slots `$1`, a list in each detail under the key `$2` cut to its first
+# element: whether it is empty is read, not its length in bytes.
+_SAMPLED = (
+    "CASE WHEN jsonb_typeof(detail -> $2::text) = 'array' "
+    "AND jsonb_array_length(detail -> $2::text) > 1 "
+    "THEN jsonb_set(detail, ARRAY[$2::text], jsonb_build_array(detail -> $2::text -> 0)) "
+    "ELSE detail END"
+)
+_SLOT_ROWS = (
+    f"SELECT org, namespace, slot, value, {_SAMPLED} AS detail, {_WRITTEN_MS}, {_NOW_MS} "
+    "FROM loom.chunk_vector_state WHERE slot = ANY($1::text[])<of> "
+    "ORDER BY org, namespace, slot"
+)
+SLOT_ROWS = _SLOT_ROWS.replace("<of>", "")
+ORG_SLOT_ROWS = _SLOT_ROWS.replace("<of>", " AND org = $3")
+NAMESPACE_SLOT_ROWS = _SLOT_ROWS.replace("<of>", " AND org = $3 AND namespace = $4")
+
+
+# --- What a detail holds ---
+
+
+def _unstorable_key(val: Any) -> bool:
+    if isinstance(val, dict):
+        return any(pg.unstorable(k) or _unstorable_key(v) for k, v in val.items())
+    if isinstance(val, list):
+        return any(_unstorable_key(v) for v in val)
+    return False
+
+
+def _keep(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _keep(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_keep(v) for v in val]
+    return pg.keep_text(val)
+
+
+def _restore(val: Any) -> Any:
+    if isinstance(val, dict) and set(val) != {pg.ENCODED}:
+        return {k: _restore(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_restore(v) for v in val]
+    return pg.restore_text(val)
+
+
+def encoded(detail: str) -> dict[str, Any]:
+    """A writer's detail (JSON text) as the column keeps it. ValueError for one that is
+    not a JSON object, or has a key Postgres cannot store."""
+    parsed = json.loads(detail)
+    if not isinstance(parsed, dict):
+        raise ValueError("a vector index state detail is a JSON object")
+    if _unstorable_key(parsed):
+        raise ValueError("a vector index state detail has a key Postgres cannot store")
+    return {k: _keep(v) for k, v in parsed.items()}
+
+
+def _actor(actor: str) -> str:
+    # No decision reads the actor.
+    return "" if pg.unstorable(actor) else actor
+
+
+def _raw(records: Sequence[Any]) -> tuple[list[dict[str, Any]], int]:
+    rows = [
+        {
+            "org": r["org"],
+            "namespace": r["namespace"],
+            "slot": r["slot"],
+            "value": r["value"],
+            "detail": _restore(r["detail"]),
+            "written_ms": int(r["written_ms"]),
+        }
+        for r in records
+    ]
+    return rows, int(records[0]["now_ms"]) if records else 0
+
+
+# --- The statements ---
+
+
+async def read_state(org: str) -> list[dict[str, Any]]:
+    """The value of every slot of the org's namespaces (`namespace`, `slot`, `value`):
+    what a write and a search plan read of an org, with no detail."""
+    if pg.unstorable(org):
+        return []
+    return [dict(r) for r in await pg.fetch(STATE, org)]
+
+
+async def build_states() -> list[IndexState]:
+    """Every namespace of the deployment that holds a `method`, `reset` or `build`
+    row, as the index build reads it."""
+    return [index_state(row) for row in build_rows(*_raw(await pg.fetch(BUILD_STATES)))]
+
+
+async def org_build_states(org: str) -> list[IndexState]:
+    """The same of one org's namespaces."""
+    if pg.unstorable(org):
+        return []
+    rows, now_ms = _raw(await pg.fetch(ORG_BUILD_STATES, org))
+    return [index_state(row) for row in build_rows(rows, now_ms)]
+
+
+async def build_state(org: str, namespace: str) -> IndexState:
+    """One namespace now; every slot empty when it holds none of those rows."""
+    rows: list[dict[str, Any]] = []
+    if not pg.unstorable(org) and not pg.unstorable(namespace):
+        rows = build_rows(*_raw(await pg.fetch(BUILD_STATE, org, namespace)))
+    return index_state(rows[0] if rows else {"org": org, "namespace": namespace})
+
+
+async def pending_drops(org: str) -> list[str]:
+    """The org's namespaces whose reset is an erasure's with its drop still to come."""
+    if pg.unstorable(org):
+        return []
+    return [str(r["namespace"]) for r in await pg.fetch(PENDING_DROPS, org)]
+
+
+async def fill_wait_seconds(
+    org: str, namespaces: Sequence[str] | None, *, slot: str, limit_s: int
+) -> float:
+    """What is left of `limit_s` since the newest fill start (`FILL_STARTED_AT`) the
+    `slot` rows of these namespaces hold, or of every namespace of the org for None, by
+    Postgres's clock; 0.0 with none inside the limit. A fill start that is no time
+    waits the whole limit."""
+    if pg.unstorable(org):
+        return 0.0
+    if namespaces is None:
+        records = await pg.fetch(FILL_STARTS_ORG, org, slot)
+    else:
+        names = [n for n in set(namespaces) if not pg.unstorable(n)]
+        if not names:
+            return 0.0
+        records = await pg.fetch(FILL_STARTS, org, slot, names)
+    if not records:
+        return 0.0
+    now_ms = int(records[0]["now_ms"])
+    return fill_wait_ms((_restore(r["started"]) for r in records), now_ms, limit_s) / 1000
+
+
+async def graph_bytes_held(*, leave_out: tuple[str, str] | None = None) -> int:
+    """The graph bytes the builds recorded for every ready index of the deployment, or
+    one catching up, whose method is `hnsw`: the room they take in ClickHouse's index
+    cache. `leave_out` is an (org, namespace) not counted."""
+    return sum(
+        graph_bytes(_restore(r["graph_bytes"]))
+        for r in await pg.fetch(GRAPH_BYTES)
+        if (r["org"], r["namespace"]) != leave_out
+    )
+
+
+async def read_slots(
+    slots: Sequence[str],
+    *,
+    org: str | None = None,
+    namespace: str | None = None,
+    sample: str = "",
+) -> tuple[list[dict[str, Any]], int]:
+    """Raw rows of these slots, of the deployment, of one org or of one of its
+    namespaces, and Postgres's clock, in key order. A list a detail holds under
+    `sample` comes back cut to its first element, so a read of many rows says whether
+    it is empty without reading it."""
+    if org is None:
+        return _raw(await pg.fetch(SLOT_ROWS, list(slots), sample))
+    if pg.unstorable(org) or (namespace is not None and pg.unstorable(namespace)):
+        return [], 0
+    if namespace is None:
+        return _raw(await pg.fetch(ORG_SLOT_ROWS, list(slots), sample, org))
+    return _raw(await pg.fetch(NAMESPACE_SLOT_ROWS, list(slots), sample, org, namespace))
+
+
+async def write_method(org: str, namespace: str, value: str, *, actor: str) -> None:
+    """The namespace's `method` row."""
+    if pg.unstorable(org) or pg.unstorable(namespace):
+        return
+    await pg.execute(WRITE_METHOD, org, namespace, value, _actor(actor))
+
+
+async def write_reset(org: str, namespaces: Sequence[str], *, detail: str, actor: str) -> None:
+    """One `reset` row for each namespace, unless the one it holds is an erasure's
+    with its drop still to come and this one carries no `drop`."""
+    names = [n for n in set(namespaces) if not pg.unstorable(n)]
+    if not names or pg.unstorable(org):
+        return
+    await pg.execute(WRITE_RESET, org, names, encoded(detail), _actor(actor))
+
+
+async def write_reset_every_index(*, detail: str, actor: str) -> None:
+    """One `reset` row for every namespace of the deployment whose method is `hnsw`,
+    under the same condition."""
+    await pg.execute(WRITE_RESET_EVERY_INDEX, encoded(detail), _actor(actor))
+
+
+async def write_layered(
+    org: str,
+    namespace: str,
+    slot: str,
+    value: str,
+    *,
+    detail: str,
+    keep: Sequence[str] = (),
+    stamp: Sequence[str] = (),
+    actor: str,
+) -> None:
+    """The namespace's `slot` row (`build`, `terms` or `terms_reset`): `detail`, over the
+    times of the held row named in `keep`, with Postgres's clock under each key of
+    `stamp`."""
+    if pg.unstorable(org) or pg.unstorable(namespace):
+        return
+    await pg.execute(
+        WRITE_LAYERED,
+        org,
+        namespace,
+        slot,
+        value,
+        encoded(detail),
+        list(keep),
+        list(stamp),
+        _actor(actor),
+    )

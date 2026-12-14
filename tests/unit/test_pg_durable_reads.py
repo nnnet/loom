@@ -40,8 +40,8 @@ _NOT_READS = {
     "pg_documents": {
         "refuse_unstorable_keys", "encode_row", "decode_row", "commit", "complete",
         "complete_own", "drop_unbacked", "claim_due", "failed", "release", "drop_version",
-        "sweep_erasure_evidence", "sweep_settled", "keep_text", "restore_text",
-        "hold_for_republish", "hold_heads", "release_held",
+        "sweep_erasure_evidence", "sweep_settled", "hold_for_republish", "hold_heads",
+        "release_held",
     },
     # Writes, each in its own transaction, and the ClickHouse projection; `take` commits
     # the token it returns; `expire` is one autocommit delete.

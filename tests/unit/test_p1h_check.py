@@ -392,6 +392,27 @@ def test_windows_without_the_rebuild_counts_are_not_measured() -> None:
     assert any("not read (pass --prometheus)" in line for line in check.lines)
 
 
+def test_a_namespace_that_holds_only_postings_rows_changes_no_check() -> None:
+    """ClickHouse's build state groups every slot, so a namespace that holds only
+    postings rows is an all-empty state there; Postgres's build-slot reads leave it
+    out. Each check says the same of either."""
+    erased = state("erased", reset_s=600, reset_reason=vi.RESET_ERASURE, started_s=590, ready_s=200)
+    states = [ready(), state("old", age_s=601), erased]
+    padded = [*states, *(vi.index_state({"org": "acme", "namespace": f"p{i}"}) for i in range(3))]
+    replicas = [replica()]
+    rebuilds = p1h.Rebuilds({"erasure": 1.0})
+
+    def checks(of: list[IndexState]) -> list[p1h.Check]:
+        return [
+            p1h.check_freshness(of, [10.0], []),
+            p1h.check_cache(replicas, churn=1, states={DOCUMENT_INDEX: of}, hours=24),
+            p1h.check_window(of, NOW_MS, rebuilds, 1.0, 1.0, hours=24),
+        ]
+
+    assert checks(padded) == checks(states)
+    assert [c.verdict for c in checks(states)] == [p1h.FAIL, p1h.PASS, p1h.RECORDED]
+
+
 # The run, over a fake client
 
 

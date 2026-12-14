@@ -71,6 +71,7 @@ CORE_IO = (
     "server.core.leases",
     "server.core.object_store",
     "server.core.vectors.index.state",
+    "server.core.vectors.index.pg_state",
     "server.core.vectors.index.build",
 )
 

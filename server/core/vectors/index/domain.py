@@ -23,7 +23,10 @@ later of the clock of the ClickHouse replica that runs its insert and one millis
 after the slot's newest row, so the resets of a namespace order as they were written
 whatever the replicas' clocks, where the statement's sequentially consistent read sees
 every acknowledged insert (ClickHouse Cloud and a single server). Rows of two slots
-written on two replicas order by those replicas' clocks.
+written on two replicas order by those replicas' clocks. Under the Postgres authority
+the document index's state is one Postgres row per slot, whose version Postgres decides
+under the row's lock (`pg_state`); the functions at the end of this module compute from
+its rows what ClickHouse's statements compute in SQL.
 
 Pure: no I/O.
 """
@@ -31,9 +34,11 @@ Pure: no I/O.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, Final, NamedTuple
 
 
@@ -408,3 +413,131 @@ def build_targets(rows: Iterable[Mapping[str, Any]]) -> dict[str, tuple[str, int
             if isinstance(model, str) and model and type(width) is int and width > 0:
                 built[namespace] = (model, width)
     return {ns: target for ns, target in built.items() if method.get(ns) == HNSW}
+
+
+# --- The state as Postgres holds it ---
+#
+# A raw row is one slot of one namespace: `org`, `namespace`, `slot`, `value`, `detail` (the
+# parsed JSON) and `written_ms`, its version in epoch milliseconds. `now_ms` is Postgres's
+# clock when the read ran. Each function answers as ClickHouse's statement on the same rows
+# does, so every decision on the state stays the code above.
+
+EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+# The detail of an erasure's reset whose partition drop is still to come.
+PENDING_DETAIL: Final = {"reason": RESET_ERASURE, "drop": DROP_PENDING}
+# A number as ClickHouse's JSONExtractUInt reads one from a string.
+_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?")
+_UINT64_END = 2**64
+
+
+def json_text(detail: Any, key: str) -> str:
+    """The string a detail holds under `key`; '' for anything else. Writers store only
+    strings under the keys read this way; ClickHouse's JSONExtractString would read
+    another value as its JSON text."""
+    val = detail.get(key) if isinstance(detail, dict) else None
+    return val if isinstance(val, str) else ""
+
+
+def reset_pending(detail: Any) -> bool:
+    """Whether a reset's detail is an erasure's whose partition drop is still to come."""
+    return all(json_text(detail, key) == want for key, want in PENDING_DETAIL.items())
+
+
+def stamp_ms(val: Any) -> int | None:
+    """A time a writer stamped in a detail (`YYYY-MM-DD HH:MM:SS.mmm`, UTC) in epoch
+    milliseconds; None for a value that is no such time, as ClickHouse's
+    parseDateTime64BestEffortOrNull leaves it."""
+    if not isinstance(val, str):
+        return None
+    try:
+        at = datetime.fromisoformat(val)
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return (at - EPOCH) // timedelta(milliseconds=1)
+
+
+def stamp_age_ms(detail: Any, key: str, now_ms: int) -> int | None:
+    """Milliseconds since the time a detail holds under `key`; None with none that
+    parses."""
+    at = stamp_ms(detail.get(key) if isinstance(detail, dict) else None)
+    return None if at is None else now_ms - at
+
+
+def written_at(written_ms: int) -> datetime:
+    """A row's version as a time, exactly."""
+    return EPOCH + timedelta(milliseconds=written_ms)
+
+
+def build_rows(rows: Iterable[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
+    """The build's state read, one dict per namespace in the order of `rows`, with the
+    columns ClickHouse's statement gives (`index_state` reads either): each slot's value,
+    the reset's version, whether it is a pending erasure's and its reason, the build
+    row's detail and time, and every age by `now_ms`. A slot with no row reads as
+    ClickHouse's empty value. No purge is read: only the memory index requests one, and
+    its state stays in ClickHouse."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        key = (str(r["org"]), str(r["namespace"]))
+        row = out.get(key)
+        if row is None:
+            row = out[key] = {
+                "org": key[0],
+                "namespace": key[1],
+                "method": "",
+                "method_age_ms": 0,
+                "reset": 0,
+                "reset_pending": False,
+                "build": "",
+                "build_detail": "",
+                "build_age_ms": 0,
+                "build_written_at": None,
+                "reset_reason": "",
+                "purge_age_ms": None,
+                **{f"{t}_age_ms": None for t in BUILD_TIMES},
+            }
+        slot, detail, ms = r["slot"], r["detail"], int(r["written_ms"])
+        if slot == METHOD:
+            row.update(method=str(r["value"]), method_age_ms=now_ms - ms)
+        elif slot == RESET:
+            row.update(
+                reset=ms,
+                reset_pending=reset_pending(detail),
+                reset_reason=json_text(detail, "reason"),
+            )
+        elif slot == BUILD:
+            row.update(
+                build=str(r["value"]),
+                build_detail=json.dumps(detail),
+                build_age_ms=now_ms - ms,
+                build_written_at=written_at(ms),
+            )
+            row.update({f"{t}_age_ms": stamp_age_ms(detail, t, now_ms) for t in BUILD_TIMES})
+    return list(out.values())
+
+
+def fill_wait_ms(stamps: Iterable[Any], now_ms: int, limit_s: int) -> int:
+    """What is left of `limit_s` since the newest fill start, in milliseconds: `stamps`
+    are the values the rows that hold `FILL_STARTED_AT` hold under it. One that is no
+    time waits the whole limit; 0 with none."""
+    limit_ms = limit_s * 1000
+    waits = []
+    for val in stamps:
+        at = stamp_ms(val)
+        waits.append(limit_ms if at is None else min(limit_ms, max(0, limit_ms - (now_ms - at))))
+    return max(waits, default=0)
+
+
+def graph_bytes(val: Any) -> int:
+    """The graph bytes a build row's detail holds, as ClickHouse's JSONExtractUInt reads
+    them: a number, or a string that is one, without its fraction; 0 for anything else,
+    a negative number or one past an unsigned 64-bit integer."""
+    if isinstance(val, str) and _NUMBER.fullmatch(val):
+        val = Decimal(val)
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        return 0
+    if not isinstance(val, int) and not val < _UINT64_END:
+        return 0  # past the range, or not a number
+    n = int(val)
+    return n if 0 <= n < _UINT64_END else 0

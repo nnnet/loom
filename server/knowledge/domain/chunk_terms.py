@@ -28,11 +28,11 @@ Pure: no I/O."""
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Final, NamedTuple
 
 from server.core.bm25 import MIN_TERM_LEN
-from server.core.vectors.index.domain import FILL_STARTED_AT
+from server.core.vectors.index.domain import FILL_STARTED_AT, stamp_age_ms
 
 # A term is a word of `MIN_TERM_LEN` to this many bytes: the floor is the one the
 # document-frequency views and the query side share. A shorter or longer word is no
@@ -298,6 +298,40 @@ class TermsState(NamedTuple):
         of it started inside `COMPLETE_HOLD_SECONDS`."""
         filled = self.ages_ms.get(FILL_STARTED_AT)
         return filled is None or filled >= COMPLETE_HOLD_SECONDS * 1000
+
+
+def terms_rows(rows: Iterable[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
+    """The state half of the worker's read, one dict per namespace in the order of
+    `rows`, from the raw rows of the two slots Postgres holds under its authority
+    (`server.core.vectors.index.domain`) and its clock `now_ms`: the `terms` row's value,
+    detail and age, the `terms_reset` row's version and the age of each of TERMS_TIMES,
+    with the columns ClickHouse's statement gives. A slot with no row reads as
+    ClickHouse's empty value."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        key = (str(r["org"]), str(r["namespace"]))
+        row = out.get(key)
+        if row is None:
+            row = out[key] = {
+                "org": key[0],
+                "namespace": key[1],
+                "terms": "",
+                "terms_detail": "",
+                "terms_age_ms": 0,
+                "reset": 0,
+                **{f"{t}_age_ms": None for t in TERMS_TIMES},
+            }
+        if r["slot"] == TERMS:
+            detail = r["detail"]
+            row.update(
+                terms=str(r["value"]),
+                terms_detail=json.dumps(detail),
+                terms_age_ms=now_ms - int(r["written_ms"]),
+            )
+            row.update({f"{t}_age_ms": stamp_age_ms(detail, t, now_ms) for t in TERMS_TIMES})
+        elif r["slot"] == TERMS_RESET:
+            row["reset"] = int(r["written_ms"])
+    return list(out.values())
 
 
 def terms_state(row: Mapping[str, Any]) -> TermsState:
