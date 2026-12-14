@@ -861,7 +861,9 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
     chs.rows["loom.memory"] = {"acme": 1, "beta": 1}
     residue = {"acme": [{"copy:loom.memory_refusals": 2}, {}], "beta": [{}]}
     forgotten: list[str] = []
-    monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    clock = [0.0]
+    monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    left: list[tuple[float, float]] = []
 
     async def marker() -> authority_copy.Marker:
         return _COPY
@@ -871,7 +873,10 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
 
     async def org_residue(copy: authority_copy.Marker, org: str, left_s: Any) -> dict[str, int]:
         assert copy == _COPY
-        assert left_s() == 600  # the pass's own time left, not an org's share of it
+        before = left_s()
+        clock[0] += 100  # the count's lock wait
+        left.append((before, left_s()))
+        clock[0] -= 100  # so the next pass and org start where this one did
         return residue[org].pop(0)
 
     monkeypatch.setattr(authority_copy, "marker", marker)
@@ -884,6 +889,9 @@ async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
     await _passes(store, 4400, 4500)
     assert forgotten == ["acme", "beta", "acme"]  # acme removed again before its next count
     assert store.records["acme"].step == "done" and store.closed == ["beta", "acme"]
+    # The pass's own time left, not an org's share of it (300 s), read live: what the
+    # count's wait spent is gone from the statements after it.
+    assert left and set(left) == {(600.0, 500.0)}
 
 
 @pytest.mark.parametrize("failing", ["failed", "out of time", "sessions busy"])

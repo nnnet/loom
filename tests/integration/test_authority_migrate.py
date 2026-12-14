@@ -1409,7 +1409,7 @@ async def _sizes(ch: Any) -> tuple[int, dict[str, int]]:
     between merges depend on when those ran, and a deployment's tables are mostly
     merged."""
     for table in mover.FINGERPRINTED:
-        await ch.execute(f"OPTIMIZE TABLE {table} FINAL")
+        await ch.execute(f"OPTIMIZE TABLE {table} FINAL SETTINGS optimize_throw_if_noop = 1")
     held = await pg.fetchval(
         "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) FROM unnest($1::text[]) t",
         ["memory_current", "memory_revisions", "knowledge_heads", "knowledge_datasets"]

@@ -117,9 +117,7 @@ class _Conn:
             raise
         if self.commit_cancelled:
             self.statements.append(("ROLLBACK", ()))
-            raise asyncpg.exceptions.QueryCanceledError(
-                "canceling statement due to statement timeout"
-            )
+            raise asyncpg.exceptions.QueryCanceledError("canceling statement due to user request")
         self.statements.append(("COMMIT", ()))
 
     def in_one_transaction(self) -> list[tuple[str, tuple[Any, ...]]]:

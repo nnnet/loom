@@ -100,8 +100,8 @@ process: nothing else in it competes for its short places, so the reads and copi
 `loom authority migrate` pre-copy take short ones. The pass holds its lock on a long
 place, so they still open under a short cap of 1. An org deletion's removal from a
 pre-copy and its count there take long places too, a place a transaction so an
-erasure's removal can take it between two, with a statement timeout from the time left
-in the pass.
+erasure's removal can take it between two. The removal's statement timeout comes from
+the org's share of the pass's time, the count's from the time left in the pass.
 
 A regression suite write holds its short place for its namespace lock's wait (2 s at
 most) and its Postgres reads and insert. A publish that changes a suite's requirement

@@ -338,7 +338,7 @@ async def check_live_builds(ch: Any) -> None:
 # seven-column primary key, two more indexes over its columns, and the 'unmarked' hint
 # beside each long literal a build before the mark wrote alone), the higher figures with
 # other orgs' rows already in both stores, by
-# `test_postgres_grows_by_at_most_the_estimates_factor`. Each factor is a fifth to a third
+# `test_postgres_grows_by_at_most_the_estimates_factor`. Each factor is a fifth or more
 # above its highest measure, room for text Postgres cannot store, which a memory or document
 # row keeps in base64, a third larger than the text alone.
 GROWTH = {
