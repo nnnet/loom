@@ -356,9 +356,10 @@ _WORKERS: tuple[_Worker, ...] = (
         idle_interval="pg_delivery_idle_interval_seconds",
         runs_under="postgres",
     ),
-    # Postgres retention: idempotency keys, deletion evidence, settled deliveries and
-    # expired ingestion jobs. Always on under the Postgres authority, whatever
-    # pg_delivery_enabled says: switching delivery off must not stop retention.
+    # Postgres retention: idempotency keys, deletion evidence, settled deliveries,
+    # delete-version check jobs and expired ingestion jobs. Always on under the Postgres
+    # authority, whatever pg_delivery_enabled says: switching delivery off must not stop
+    # retention.
     _Worker(
         "pg_retention_sweep",
         "server.memory.workers.pg_retention_sweep",

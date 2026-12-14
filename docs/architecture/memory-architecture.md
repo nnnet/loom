@@ -2157,6 +2157,16 @@ a 503 writes the op's audit row itself, outcome `deferred`, after the key lock i
 on a best-effort basis; the worker that finishes the delete writes none, and
 a retry is its own call with its own row.
 
+Under the Postgres authority the check is a job of kind `delete_version_check` in
+`loom.jobs`, which the tombstone's commit inserts in place of the record: the two commit
+together or not at all, so a failed commit deleted nothing and leaves nothing owed, and
+the 503 asks for a retry. The finished check deletes its ready jobs, a retry finds an open
+one, and the worker claims each job and runs it under the job's lease, which bounds its
+ClickHouse writes, so an erasure that fenced the job waits out that lease
+(`memory/store/pg_delete_checks.py`). A run that ends past the lease is failed and runs
+again. `pg_retention_sweep` deletes a finished job, and one enqueued 30 days ago in any
+state, as the ClickHouse table's TTL drops its rows.
+
 A check whose tombstone is not in the key's history (its insert failed) runs against a
 retry's tombstone of the same version when one committed, or writes one first when nothing
 came after the removed version, at a new version so the namespace's watermark moves, and

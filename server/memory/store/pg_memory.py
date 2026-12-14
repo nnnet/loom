@@ -1348,11 +1348,13 @@ async def commit_versions(
     idempotency: tuple[str, str, int] | None = None,
     publisher_lease: bool = True,
     refuse_values: bool = False,
+    caused: Sequence[jobs.Spec] = (),
 ) -> Committed:
     """Commit `rows` (full loom.memory version rows): heads, revisions with
     `audits[i]` (row i's hash-only loom.audit_log row), deliveries (`targets`: one
-    for every row, or row i's; a deleted decision's also owes DECISION_RECORD) and the
-    idempotency key's committed state, in one transaction.
+    for every row, or row i's; a deleted decision's also owes DECISION_RECORD), the
+    idempotency key's committed state and the jobs the rows cause (`caused`, enqueued
+    after the heads, the lock order), in one transaction.
 
     The publisher of these rows holds their deliveries for
     LOOM_PG_REQUEST_LEASE_SECONDS under `COMMIT_TOKEN`; with `publisher_lease` False
@@ -1459,6 +1461,7 @@ async def commit_versions(
             kept = len(scopes) == 1
             if not kept:
                 await conn.execute(_RETRY)
+        await jobs.enqueue_all(caused, conn=conn)
     return Committed(
         rows=[decode_row(r) for r in stored],
         audits=[dict(a) for a in audits],

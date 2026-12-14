@@ -4,18 +4,22 @@ by a Keeper lease under the ClickHouse authority, within one process under Postg
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 import server.memory.store as memory_repo
+from server.core import jobs
 from server.core.errors import BackendUnavailableError, PreconditionFailedError
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.app import update as update_mod
 from server.memory.app import write as write_mod
 from server.memory.store import key_write_lock as kl
+from server.memory.store import pg_delete_checks
 from server.observability import provider_health
 from tests.unit.claims_fake import FakeLockTable
 
@@ -409,6 +413,28 @@ async def test_delete_version_and_its_owed_check_take_the_lease_under_clickhouse
     monkeypatch.setattr(handlers, "_delete_version_locked", checked)
     monkeypatch.setattr(handlers, "rerun_delete_check", rerun)
     monkeypatch.setattr(memory_repo, "pending_delete_checks", owed)
+    # Under Postgres the owed check is a job the pass claims.
+    (check,) = await owed()
+    job = jobs.Job(
+        org="org",
+        id=uuid4(),
+        kind="delete_version_check",
+        namespace="ns",
+        payload=pg_delete_checks.job({**check, "checked": 7, "tombstone": 8}).payload,
+        attempts=1,
+        token=1,
+        deadline=time.monotonic() + 60,
+    )
+    claims = [[job]]
+
+    async def claim(kind: str, **kw: Any) -> tuple[str | None, list[jobs.Job]]:
+        return ("org", claims.pop()) if claims else (None, [])
+
+    async def complete(done: jobs.Job, **kw: Any) -> None:
+        assert done is job
+
+    monkeypatch.setattr(jobs, "claim", claim)
+    monkeypatch.setattr(jobs, "complete", complete)
     delete = MemoryDeleteVersionInput(
         org="org", namespace="ns", agent="agent", memory_key=_IDENT[5], version=7
     )

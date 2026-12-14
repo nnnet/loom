@@ -21,7 +21,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
-from server.core import pg, pg_lease, rmt_carry
+from server.core import jobs, pg, pg_lease, rmt_carry
 from server.core.ch_writes import (
     Partition,
     batched_insert_settings,
@@ -127,11 +127,13 @@ async def commit(
     idempotent: bool = False,
     publisher_lease: bool = True,
     refuse_values: bool = False,
+    caused: Sequence[jobs.Spec] = (),
 ) -> Committed:
     """The commit alone; `publish` sends it. `idempotent`: these are the op's own rows,
     which the request's idempotency key records as committed (another write the request
     makes is not the op's answer).
     `publisher_lease` False: nobody publishes it here, so the delivery worker may at once.
+    `caused`: the jobs the rows cause, enqueued in the commit.
 
     A batch the namespace review rule judges holds its organisation's policy generations
     from before the read of the rule to the commit. A rule turned on in between moves
@@ -169,6 +171,7 @@ async def commit(
             idempotency=idempotency.bound_key() if idempotent else None,
             publisher_lease=publisher_lease,
             refuse_values=refuse_values,
+            caused=caused,
         )
     except AdmissionMoved as moved:
         # Generations the caller captured are the caller's to capture again.

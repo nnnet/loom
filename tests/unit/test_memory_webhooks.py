@@ -17,15 +17,18 @@ import hashlib
 import hmac
 import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 import server.memory.store as memory_repo
+from server.core import jobs
 from server.core import webhooks as signed
 from server.core.ch import sequential_reads_var
 from server.core.errors import ValidationError
@@ -372,6 +375,25 @@ async def test_a_pass_is_the_actor_of_a_row_another_principal_wrote(
 
 
 @pytest.mark.asyncio
+async def test_a_worker_run_past_its_leases_end_announces_nothing(
+    monkeypatch: pytest.MonkeyPatch, registry: dict[tuple[str, str], Any]
+) -> None:
+    """An erasure that fenced the run's job waits out only its lease: an event sent after it
+    could outlive the erasure's outbox step."""
+    registry[("acme", "chat")] = (("wh1", frozenset({"memory.tombstoned"})),)
+    ch = RecordingCH().install(monkeypatch)
+
+    def held(left_s: float) -> jobs.Job:
+        return jobs.Job(
+            "acme", uuid4(), "delete_version_check", "chat", {}, 1, 1, time.monotonic() + left_s
+        )
+
+    assert await app.announce([("memory.tombstoned", _change())], held=held(60)) is True
+    assert await app.announce([("memory.tombstoned", _change())], held=held(-1)) is False
+    assert len(ch.inserted("memory_webhook_outbox")) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_namespace_without_webhooks_pays_no_insert(
     monkeypatch: pytest.MonkeyPatch, registry: dict[tuple[str, str], Any]
 ) -> None:
@@ -499,7 +521,7 @@ def announced(
     calls: list[list[tuple[str, dict[str, Any]]]] = []
     sends = getattr(request, "param", True)
 
-    async def record(changes: Any) -> bool:
+    async def record(changes: Any, **_: Any) -> bool:
         if changes:
             calls.append([(event, dict(c)) for event, c in changes])
         return sends and bool(changes)
@@ -672,7 +694,7 @@ async def test_a_finished_delete_version_is_announced_with_its_tombstone(
 
     monkeypatch.setattr(handlers, "_key_moved_on", not_moved)
     monkeypatch.setattr(handlers, "_retire_derived", retire)
-    monkeypatch.setattr(memory_repo, "record_delete_check", record)
+    monkeypatch.setattr(memory_repo, "close_delete_check", record)
     note_budget_shape("")
     out = await handlers.finish_delete_check(_memory_row("k"), {"checked": 5, "tombstone": 9})
     assert out.tombstoned is True
@@ -695,7 +717,7 @@ async def test_a_delete_version_whose_key_moved_on_is_not_announced(
         return None
 
     monkeypatch.setattr(handlers, "_key_moved_on", moved)
-    monkeypatch.setattr(memory_repo, "record_delete_check", record)
+    monkeypatch.setattr(memory_repo, "close_delete_check", record)
     note_budget_shape("")
     await handlers.finish_delete_check(_memory_row("k"), {"checked": 5, "tombstone": 9})
     assert announced == [] and current_budget_shape() == ""

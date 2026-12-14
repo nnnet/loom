@@ -113,7 +113,8 @@ _SET = ("memory.set", "memory.set.if_match", "memory.pin")
 # A proposal skips the review policy and the suite holds, and checks its citations.
 _PROPOSED = "memory.set.proposed"
 _UPDATE = ("memory.update", "memory.update_by_id")
-_DELETE = ("memory.delete", "memory.apply.delete")
+# A delete_version of the head runs its check: it retires what the removed version derived.
+_DELETE = ("memory.delete", "memory.apply.delete", "memory.delete_version.head")
 _REDACT = ("memory.redact", "memory.redact.promoted")
 _DOCUMENT_READERS = (
     "knowledge.add",
@@ -241,6 +242,12 @@ P_KEPT: tuple[Kept, ...] = (
     *_kept((*_DELETE, "memory.demote", *_REDACT), ["final:memory_embeddings"], _REWRITE),
     *_kept(_REDACT, ["final:memory", "final:memory_chunks"], _REWRITE),
     *_kept(_DELETE, _seq("memory.app.set_chunks._key_chunks", "memory_chunks"), _REWRITE),
+    # A delete_version's check reads the key's history above the version it removed.
+    *_kept(
+        ("memory.delete_version.head",),
+        _seq("memory.app.handlers._after_checked", "memory_versions"),
+        _CH_ROWS,
+    ),
     *_kept(
         _REDACT,
         [

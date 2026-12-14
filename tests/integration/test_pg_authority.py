@@ -1584,6 +1584,223 @@ async def test_two_deletes_of_one_version_tombstone_it_once(
     assert (await _head(pg_conn, org, ns, "k"))["gone"] is not None
 
 
+async def _open_check_jobs(pg_conn: Any, org: str) -> list[Any]:
+    return await pg_conn.fetch(
+        "SELECT id, state FROM loom.jobs WHERE org = $1 AND kind = 'delete_version_check' "
+        "AND state IN ('ready', 'running')",
+        org,
+    )
+
+
+def _announced_to(monkeypatch: pytest.MonkeyPatch, org: str, ns: str) -> None:
+    """This process's webhook registry: one webhook of the namespace takes its
+    tombstones."""
+    from server.memory.app import webhooks
+
+    async def hooks() -> Any:
+        return {(org, ns): (("wh-delete-check", frozenset({"memory.tombstoned"})),)}
+
+    monkeypatch.setattr(webhooks, "_fresh_hooks", hooks)
+
+
+def _tombstoned_events(ch_client: Any, org: str, ns: str) -> int:
+    return int(
+        ch_client.query(
+            "SELECT count() FROM loom.memory_webhook_outbox WHERE org = {org:String} "
+            "AND namespace = {ns:String} AND event_type = 'memory.tombstoned'",
+            parameters={"org": org, "ns": ns},
+            settings={"select_sequential_consistency": 1},
+        ).first_row[0]
+    )
+
+
+async def _deferred_delete(
+    call: Any, monkeypatch: pytest.MonkeyPatch, org: str, ns: str, user_id: str = "-"
+) -> None:
+    """A delete_version of the head whose check's wait for ClickHouse runs out: it answers
+    503, its tombstone committed with the check's job. The server writes the head, with
+    its vectors."""
+    from server.core.errors import BackendUnavailableError
+    from server.memory.api.models_crud import MemoryDeleteVersionInput
+    from server.memory.app import handlers
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "delete_version_check_grace_seconds", 0)
+    written = await call(
+        "memory.set", _set(ns, "k", "the deploy window is friday", user_id=user_id)
+    )
+    assert written.status_code == 200, written.text
+    wait, ran_out = handlers._history_in_clickhouse, asyncio.Event()
+
+    async def runs_out_once(*args: Any, **kw: Any) -> None:
+        if not ran_out.is_set():
+            ran_out.set()
+            raise BackendUnavailableError("ClickHouse lags")
+        await wait(*args, **kw)
+
+    monkeypatch.setattr(handlers, "_history_in_clickhouse", runs_out_once)
+    delete = MemoryDeleteVersionInput(
+        org=org,
+        namespace=ns,
+        agent="a",
+        user_id=user_id,
+        memory_key="k",
+        version=written.json()["version"],
+    )
+    with pytest.raises(BackendUnavailableError, match="did not finish"):
+        await handlers.handle_memory_delete_version(delete)
+
+
+@pytest.mark.usefixtures("replica")
+async def test_a_deferred_delete_leaves_one_job_the_worker_finishes(
+    call: Any, pg_conn: Any, org: str, ch_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check's job is all the 503 leaves: no row of loom.delete_version_checks, and a
+    pass of the worker runs the check, retiring the removed version's vectors and
+    announcing the tombstone once, and leaves no open job."""
+    from server.memory.workers import delete_version_check
+
+    ns = f"pg-{uuid.uuid4().hex[:8]}"
+    _announced_to(monkeypatch, org, ns)
+    await _deferred_delete(call, monkeypatch, org, ns)
+
+    def live_vectors() -> int:
+        return int(
+            ch_client.query(
+                "SELECT countIf(tombstoned_at IS NULL) FROM loom.memory_embeddings FINAL "
+                "WHERE org = {org:String} AND namespace = {ns:String} AND memory_key = 'k'",
+                parameters={"org": org, "ns": ns},
+                settings={"select_sequential_consistency": 1},
+            ).first_row[0]
+        )
+
+    assert len(await _open_check_jobs(pg_conn, org)) == 1
+    assert (await _head(pg_conn, org, ns, "k"))["gone"] is not None
+    assert _tombstoned_events(ch_client, org, ns) == 0
+
+    async def published() -> bool:
+        return live_vectors() == 1
+
+    await eventually(published, max_wait=30, description="the removed version's vectors")
+    checks = ch_client.query(
+        "SELECT count() FROM loom.delete_version_checks WHERE org = {org:String}",
+        parameters={"org": org},
+        settings={"select_sequential_consistency": 1},
+    ).first_row[0]
+    assert checks == 0
+
+    assert await delete_version_check.run_pass() >= 1
+    assert await _open_check_jobs(pg_conn, org) == []
+    assert _tombstoned_events(ch_client, org, ns) == 1
+    assert live_vectors() == 0
+
+
+@pytest.mark.usefixtures("replica")
+async def test_a_delete_that_read_the_head_before_an_erasure_commits_no_job(
+    call: Any, pg_conn: Any, org: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the erasure removed the head, the tombstone's commit is refused, and its job
+    with it."""
+    from server.memory.app import handlers
+    from server.memory.app.write import handle_memory_set
+
+    ns = f"pg-{uuid.uuid4().hex[:8]}"
+    written = await handle_memory_set(_in(org, ns, "the deploy window is friday"))
+    reached, release = _pause_commit(monkeypatch, _tombstone)
+    delete = asyncio.create_task(
+        _outcome(handlers.handle_memory_delete_version(_delete_of(org, ns, written.version)))
+    )
+    try:
+        await _held(reached, delete, "tombstone")
+        erased = await call(
+            "erasure.request",
+            {"scope_type": "namespace", "scope_value": ns, "requester": "operator"},
+        )
+        assert erased.status_code == 200 and erased.json()["status"] == "completed", erased.text
+    finally:
+        release.set()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(delete, 60)
+    assert await pg_conn.fetchval("SELECT count(*) FROM loom.jobs WHERE org = $1", org) == 0
+    assert await _head(pg_conn, org, ns, "k") is None
+
+
+@pytest.mark.usefixtures("replica")
+@pytest.mark.parametrize(
+    ("scope", "resumed"),
+    [
+        ("namespace", "during_the_fence"),
+        ("user_id", "during_the_fence"),
+        # A run past its lease sends nothing, whatever the erasure's scope.
+        ("namespace", "after_the_erasure"),
+    ],
+)
+async def test_a_check_run_an_erasure_fenced_leaves_no_job_and_no_event(
+    call: Any,
+    pg_conn: Any,
+    org: str,
+    ch_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    resumed: str,
+) -> None:
+    """A worker run paused between its retirement and its announce, while an erasure of its
+    key's namespace or user runs: resumed while `pg_cell_jobs.delete` waits out its job's
+    lease, its event lands under the lease and the erasure's outbox step removes it;
+    resumed after the erasure, it is past its lease and sends nothing. Either way no job
+    of the kind and no memory.tombstoned event of the erased key is left."""
+    from server.memory.app import webhooks
+    from server.memory.workers import delete_version_check
+
+    ns, user = f"pg-{uuid.uuid4().hex[:8]}", f"u-{uuid.uuid4().hex[:6]}"
+    _announced_to(monkeypatch, org, ns)
+    await _deferred_delete(call, monkeypatch, org, ns, user_id=user)
+    ((job,),) = [await _open_check_jobs(pg_conn, org)]
+    announce, at_announce, resume = webhooks.announce, asyncio.Event(), asyncio.Event()
+
+    async def paused(changes: Any, **kw: Any) -> bool:
+        if kw.get("held") is not None:
+            at_announce.set()
+            await resume.wait()
+        return await announce(changes, **kw)
+
+    monkeypatch.setattr(webhooks, "announce", paused)
+    run = asyncio.create_task(delete_version_check.run_pass())
+    erasure: Any = None
+    try:
+        await _held(at_announce, run, "announce")
+        value = ns if scope == "namespace" else user
+        erasure = asyncio.create_task(
+            call(
+                "erasure.request",
+                {"scope_type": scope, "scope_value": value, "requester": "operator"},
+            )
+        )
+        if resumed == "during_the_fence":
+
+            async def fenced() -> bool:
+                state = await pg_conn.fetchval(
+                    "SELECT state FROM loom.jobs WHERE id = $1", job["id"]
+                )
+                return state == "cancelled"
+
+            # The fence comes after `pg_memory.delete` waited out its deliveries' leases.
+            await eventually(fenced, max_wait=300, description="the erasure fenced the job")
+            held = await pg_conn.fetchval(
+                "SELECT lease_until > now() FROM loom.jobs WHERE id = $1", job["id"]
+            )
+            assert held and not erasure.done()
+        else:
+            await asyncio.wait_for(asyncio.shield(erasure), 600)
+    finally:
+        resume.set()
+    assert await asyncio.wait_for(run, 120) == 0
+    erased = await asyncio.wait_for(erasure, 600)
+    assert erased.status_code == 200 and erased.json()["status"] == "completed", erased.text
+    assert await pg_conn.fetchval("SELECT count(*) FROM loom.jobs WHERE org = $1", org) == 0
+    assert _tombstoned_events(ch_client, org, ns) == 0
+
+
 async def test_concurrent_restatements_under_other_keys_see_each_other(
     call: Any, pg_conn: Any
 ) -> None:

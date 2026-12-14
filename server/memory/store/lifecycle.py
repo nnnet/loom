@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from server.core import pg, pg_lease
+from server.core import jobs, pg, pg_lease
 from server.core.ch import sequential_reads, set_query_tag
 from server.core.ch_writes import partition_blocks
 from server.core.datetimes import naive_utc_now, naive_utc_now_seconds
@@ -375,6 +375,7 @@ async def insert_versions_over_heads(
     exact: bool = False,
     refuse_values: bool = False,
     guard_heads: Mapping[IdentityKey, MemoryRow | None] | None = None,
+    caused: Sequence[jobs.Spec] = (),
 ) -> int:
     """Write `rows`, each a copy of the authority's head beside it in `read`, drawn above
     it (`rows.version_over`) or, to yield to a write since, before the read: a copy below
@@ -398,8 +399,11 @@ async def insert_versions_over_heads(
     settle read runs. `sources`: the revisions the rows copy (`Admission.sources`), with
     `live_sources` each still its key's live head. `on_commit` is called once the rows
     are in, before holder cleanup or publication can fail. A commit whose publication is
-    pending is done."""
+    pending is done. `caused`, under Postgres: the jobs the rows cause, enqueued in their
+    commit, so both land or neither does."""
     if not pg.enabled() or not rows:
+        if caused:
+            raise ValueError("only a Postgres commit enqueues the jobs it causes")
         return await _insert_clickhouse_copies(
             rows,
             read,
@@ -425,7 +429,7 @@ async def insert_versions_over_heads(
     owed = [plain | (pg_memory.SEARCH_DOC if d else 0) for d in documented or [False] * len(rows)]
     try:
         committed = await pg_publish.commit(
-            rows, targets=owed, admission=admission, refuse_values=refuse_values
+            rows, targets=owed, admission=admission, refuse_values=refuse_values, caused=caused
         )
     except pg_memory.HeadMoved:
         raise pg_memory.AdmissionContendedError("the memory changed while it was read") from None

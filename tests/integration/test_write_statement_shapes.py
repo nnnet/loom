@@ -90,6 +90,7 @@ WRITES = [
     "memory.amend",
     "memory.delete",
     "memory.delete_version",
+    "memory.delete_version.head",
     "memory.apply.delete",
     "memory.bulk_set",
     "memory.promote",
@@ -104,6 +105,7 @@ WRITES = [
 # A snapshot named for one case of an op, and the op it sends.
 _WIRE_OP = {
     "memory.apply.delete": "memory.apply",
+    "memory.delete_version.head": "memory.delete_version",
     "memory.redact.promoted": "memory.redact",
     "memory.set.if_match": "memory.set",
     "memory.set.proposed": "memory.set",
@@ -254,6 +256,16 @@ async def _delete_version(call: Call, ident: dict[str, str]) -> list[dict[str, A
     return [
         {**ident, "memory_key": key, "version": str(r["version"])}
         for key, r in zip(_KEYS, first, strict=True)
+    ]
+
+
+async def _delete_version_head(call: Call, ident: dict[str, str]) -> list[dict[str, Any]]:
+    """Each key at the version its set answered, its head: the delete tombstones it and
+    runs its check."""
+    rows = await _stored(call, ident, _KEYS)
+    return [
+        {**ident, "memory_key": key, "version": str(r["version"])}
+        for key, r in zip(_KEYS, rows, strict=True)
     ]
 
 
@@ -408,6 +420,7 @@ _BODIES: dict[str, Bodies] = {
     "memory.amend": _amend,
     "memory.delete": _by_key,
     "memory.delete_version": _delete_version,
+    "memory.delete_version.head": _delete_version_head,
     "memory.apply.delete": _apply_delete,
     "memory.bulk_set": _bulk_set,
     "memory.promote": _by_key,

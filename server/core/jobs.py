@@ -165,12 +165,13 @@ _LEFT_S = (
 )
 # The sweeps leave a job to a later pass while a run of it may still send, as an erasure
 # would wait it out (`_LEFT_S` plus the insert bound, $2): its row is the only record of
-# that run's lease, and a running job's row holds its serial key.
-_QUIET = f"coalesce({_LEFT_S} + $2::float8, 0) <= 0"
+# that run's lease, and a running job's row holds its serial key. A kind's own delete of
+# its jobs (`server/memory/store/pg_delete_checks.py`) binds $2 the same way.
+QUIET = f"coalesce({_LEFT_S} + $2::float8, 0) <= 0"
 _SWEEP_FINISHED = f"""
 WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
     SELECT ctid FROM loom.jobs j WHERE j.kind = $1 AND j.state = ANY($3::text[])
-      AND j.finished_at < now() - make_interval(secs => $4) AND {_QUIET}
+      AND j.finished_at < now() - make_interval(secs => $4) AND {QUIET}
     ORDER BY j.finished_at LIMIT $5 FOR UPDATE SKIP LOCKED) RETURNING 1)
 SELECT count(*) FROM gone
 """
@@ -180,14 +181,14 @@ _SWEEP_EXPIRED = f"""
 WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
     SELECT ctid FROM loom.jobs j WHERE j.kind = $1
       AND (j.payload->>'expires_at')::timestamptz < now() - make_interval(secs => $3)
-      AND {_QUIET}
+      AND {QUIET}
     ORDER BY j.created_at LIMIT $4 FOR UPDATE SKIP LOCKED) RETURNING 1)
 SELECT count(*) FROM gone
 """
 _SWEEP_ENQUEUED = f"""
 WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
     SELECT ctid FROM loom.jobs j WHERE j.kind = $1
-      AND j.created_at < now() - make_interval(secs => $3) AND {_QUIET}
+      AND j.created_at < now() - make_interval(secs => $3) AND {QUIET}
     ORDER BY j.created_at LIMIT $4 FOR UPDATE SKIP LOCKED) RETURNING 1)
 SELECT count(*) FROM gone
 """
@@ -460,6 +461,35 @@ async def enqueue(
         return UUID(str(await conn.fetchval(_INSERT, *args)))
     async with pg.transaction() as own:
         return UUID(str(await own.fetchval(_INSERT, *args)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Spec:
+    """A job a commit causes, which that commit enqueues (`enqueue_all`): what `enqueue`
+    takes. It has no id: `enqueue` draws one, and nothing after the commit needs it."""
+
+    org: str
+    kind: str
+    payload: Mapping[str, Any]
+    namespace: str = ""
+    dedup_key: str | None = None
+    fair_key: str = ""
+    delay_s: float = 0
+
+
+async def enqueue_all(specs: Sequence[Spec], *, conn: Any) -> None:
+    """Each job of `specs`, in `conn`'s transaction: the commit that causes them."""
+    for s in specs:
+        await enqueue(
+            s.org,
+            s.kind,
+            s.payload,
+            namespace=s.namespace,
+            dedup_key=s.dedup_key,
+            fair_key=s.fair_key,
+            delay_s=s.delay_s,
+            conn=conn,
+        )
 
 
 async def claim(
