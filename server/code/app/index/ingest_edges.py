@@ -8,7 +8,7 @@ import asyncio
 import logging
 import posixpath
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -898,7 +898,8 @@ async def _ts_reference_edges(
 async def _lane_site_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> list[Any]:
     """A `LANE_UNIT_LANGS` lane's reference sites (an rpc's request type, a Ruby call)
     bound by `lane_units.bind_lane_sites` over the lane's gated name table — same-file
-    unique at 1.0, repository-unique at 0.6, nothing when ambiguous."""
+    unique at 1.0, repository-unique at 0.6, nothing when ambiguous; a lane's type sites
+    only to a type in a file their name can come from, read against the live path set."""
     from server.code.domain.extract.lane_units import bind_lane_sites
 
     lane = lane_module(pf.lang)
@@ -909,7 +910,12 @@ async def _lane_site_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) ->
     # a site that binds only inside its file needs no repository-wide candidates
     names = sorted({s[1] for s in sites if s[2] in rules and rules[s[2]].allow_repo_wide})
     table = gate_name_table(await repo.name_candidates(org, ns, names), pf.lang) if names else {}
-    return bind_lane_sites(pf, lane, sites, table)
+    present: Collection[str] = frozenset()
+    if hasattr(lane, "type_origins"):
+        live = await _live_paths(repo, org, ns, pf)
+        # a fake without the live set: fewer edges, never a wrong one
+        present = live if live is not None else set(pf.includes)
+    return bind_lane_sites(pf, lane, sites, table, present)
 
 
 async def _java_heritage_edges(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> list[Any]:

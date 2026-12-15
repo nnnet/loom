@@ -1,6 +1,7 @@
-"""The JVM import ladder (`jvm_imports`): the source root a Java or Kotlin file sits under,
-the roots beside it and, from a test source set, the main ones, the files an import may
-name, and Java's imports read from the tree and resolved through the ingest."""
+"""The JVM import ladder (`jvm_imports`): the source root a Java, Kotlin or Scala file sits
+under, the roots beside it and, from a test source set, the main ones, the files an import
+may name, Java's imports read from the tree and resolved through the ingest, and Scala's
+rule of where a type name can come from."""
 
 from __future__ import annotations
 
@@ -102,6 +103,112 @@ def test_roots_add_the_sibling_jvm_dirs_and_main_for_a_test_set() -> None:
     assert jvm_imports.roots("") == [""]
     # a set's directory that is no JVM language directory has no siblings and no main roots
     assert jvm_imports.roots("svc/src/test/resources") == ["svc/src/test/resources"]
+
+
+def test_versioned_sbt_root() -> None:
+    path = "app/src/main/scala-2.13/a/B.scala"
+    root, left_out = jvm_imports.source_root(path, "a")
+    assert (root, left_out) == ("app/src/main/scala-2.13", "")
+    assert jvm_imports.roots(root) == [
+        "app/src/main/scala-2.13",
+        "app/src/main/java",
+        "app/src/main/kotlin",
+        "app/src/main/scala",
+    ]
+    assert jvm_imports.roots("app/src/test/scala-3")[4:] == [
+        "app/src/main/java",
+        "app/src/main/kotlin",
+        "app/src/main/scala",
+    ]
+    assert jvm_imports.roots("app/src/main/scalaz") == ["app/src/main/scalaz"]
+
+
+SCALA = "src/main/scala/com/acme/billing/Use.scala"
+
+
+def _scala_origins(
+    imports: list[jvm_imports.JvmImport],
+    table: dict[str, list[tuple[str, str, str]]],
+    present: set[str],
+    *,
+    path: str = SCALA,
+    packages: tuple[str, ...] = ("com.acme.billing",),
+    includes: tuple[str, ...] = (),
+    has_error: bool = False,
+) -> jvm_imports.TypeOrigins:
+    return jvm_imports.TypeOrigins(
+        path,
+        "scala",
+        packages,
+        imports,
+        includes,
+        present,
+        has_error=has_error,
+        type_table=table,
+    )
+
+
+def _wildcard(path: str, dotted: str) -> jvm_imports.JvmImport:
+    specs = jvm_imports.import_specs(path, "com.acme.billing", dotted)
+    return jvm_imports.JvmImport("", dotted, tuple(f"{s}/*" for s in specs))
+
+
+def test_scala_names_come_from_the_packages_in_force_and_repository_wildcards() -> None:
+    own = ("own", "src.main.scala.com.acme.billing.Item::Item", "class")
+    model = ("model", "src.main.scala.com.acme.model.Item::Item", "class")
+    other = ("other", "src.main.scala.com.acme.other.Item::Item", "class")
+    table = {"Item": [own, model, other]}
+    present = {
+        "src/main/scala/com/acme/billing/Item.scala",
+        "src/main/scala/com/acme/model/Item.scala",
+        "src/main/java/com/acme/other/Item.java",
+    }
+    # the own package's file; another package's is not
+    assert _scala_origins([], table, present).candidates("Item", [own, other]) == [own]
+    # a wildcard whose directory declares a candidate opens it beside the own package
+    model_wildcard = _wildcard(SCALA, "com.acme.model")
+    origins = _scala_origins([model_wildcard], table, present)
+    assert origins.candidates("Item", [own, model, other]) == [own, model]
+    # a type of package scala or java.lang has none; nor does a tree with an error
+    assert (
+        origins.candidates(
+            "Option", [("o", "src.main.scala.com.acme.billing.Option::Option", "class")]
+        )
+        == []
+    )
+    assert _scala_origins([], table, present, has_error=True).candidates("Item", [own]) == []
+    # a library's wildcard and a platform one shadow the own package
+    for imp in (
+        _wildcard(SCALA, "cats.effect"),
+        jvm_imports.JvmImport("", "scala.concurrent", ()),
+    ):
+        assert _scala_origins([imp], table, present).candidates("Item", [own]) == []
+
+
+def test_scala_object_wildcard_opens_its_file_once_it_resolves() -> None:
+    syntax = "src/main/scala/com/acme/syntax.scala"
+    inner = ("in", "src.main.scala.com.acme.syntax::syntax.Item", "class")
+    own = ("own", "src.main.scala.com.acme.billing.Item::Item", "class")
+    present = {syntax, "src/main/scala/com/acme/billing/Item.scala"}
+    imp = _wildcard(SCALA, "com.acme.syntax")
+    # its directory declares no candidate: foreign until the object's file resolves
+    unresolved = _scala_origins([imp], {"Item": [own, inner]}, present)
+    assert unresolved.candidates("Item", [own, inner]) == []
+    resolved = _scala_origins([imp], {"Item": [own, inner]}, present, includes=(syntax,))
+    assert resolved.candidates("Item", [own, inner]) == [own, inner]
+
+
+def test_scala_directory_scopes_read_as_written() -> None:
+    path = "app/src/main/scala-2.13/a/Use.scala"
+    cand = ("b", "app.src.main.scala-2.13.a.B::B", "class")
+    origins = _scala_origins(
+        [], {"B": [cand]}, {"app/src/main/scala-2.13/a/B.scala"}, path=path, packages=("a",)
+    )
+    assert origins.candidates("B", [cand]) == [cand]
+    # a file of the empty package reads the root's files
+    root = ("r", "root.B::B", "class")
+    top = _scala_origins([], {"B": [root]}, {"B.scala"}, path="Use.scala", packages=("",))
+    assert top.candidates("B", [root]) == [root]
 
 
 def test_candidates_try_three_extensions_and_an_upper_case_parent() -> None:

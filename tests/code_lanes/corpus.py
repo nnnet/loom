@@ -227,9 +227,14 @@ LANES: tuple[Lane, ...] = (
         "member, an enum, an opaque type, a class with a secondary constructor, a package "
         "object, a top-level extension, calls bound within the file and across it (a Java "
         "class's too), a test suite and a script's top-level calls bound from the file",
-        limits="a construction or a supertype binds nothing in this build; a method call binds "
-        "by its own name; a Scala 3 top-level definition is a member of its file, not of the "
-        "JVM compiler tier's synthetic object",
+        limits="a type name binds only to a type in a file it can come from: an import "
+        "resolves to no file, so an imported type name has no edge; a wildcard import whose "
+        "directory declares none of the file's type names, a library's or a repository "
+        "object's, leaves every type name the file neither declares nor imports with no edge, "
+        "its own package's included; a type of package scala or java.lang has no edge; a file "
+        "whose tree has a syntax error binds a type name only to a type it declares; a method "
+        "call binds by its own name; a Scala 3 top-level definition is a member of its file, "
+        "not of the JVM compiler tier's synthetic object",
         manifests=((".java", frozenset({"java"})),),
     ),
     Lane("proto/", "proto", "a package, an import, messages, an enum, a service and its RPCs"),
@@ -678,7 +683,7 @@ def _summarize() -> dict[str, Any]:
         if pf.lang in LANE_UNIT_LANGS:
             # The reference sites over the lane's table, as `ingest._lane_site_edges`
             lane = lane_module(pf.lang)
-            es = [*es, *bind_lane_sites(pf, lane, lane.reference_sites(pf), gated)]
+            es = [*es, *bind_lane_sites(pf, lane, lane.reference_sites(pf), gated, present_all)]
         if pf.lang in ("tla", "tla_config", "flatbuffers", "cmake", "doc"):
             # In-file edges plus the references bound
             # through the corpus's own name table, as `ingest._simple_lane_edges`

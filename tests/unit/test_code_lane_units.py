@@ -144,6 +144,54 @@ def test_bind_lane_sites_reads_TOP_LEVEL_UNIT() -> None:
     assert bind_lane_sites(pf, SimpleNamespace(SITE_RULES=_RULES), sites, {}) == []
 
 
+def test_bind_lane_sites_filters_type_sites_through_type_origins() -> None:
+    # a `new` site `Widget` and a `call` site `render`, read from a method of `A`
+    pf = _pf("class A { void M() { } }\n", _sym("src.A::A", "class", 1, 1))
+    pf.symbols.append(_sym("src.A::A::M", "function", 1, 1))
+    rules = {
+        "new": SiteRule("calls", frozenset({"class"})),
+        "call": SiteRule("calls", frozenset({"function"})),
+    }
+    sites = [(1, "Widget", "new", 1), (1, "render", "call", 1)]
+    table = {
+        "Widget": [
+            ("w1", "lib.ok.Widget::Widget", "class"),
+            ("w2", "lib.no.Widget::Widget", "class"),
+        ],
+        "render": [
+            ("r1", "lib.ok.R::R::render", "function"),
+            ("r2", "lib.no.R::R::render", "function"),
+        ],
+    }
+    given: list[object] = []
+
+    class _Origins:
+        def candidates(self, name: str, cands: list[tuple[str, str, str]]) -> list:
+            return [c for c in cands if c[1].startswith("lib.ok.")]
+
+    def type_origins(pf: ParsedFile, sites: object, name_table: object, present: object) -> object:
+        given.append(present)
+        return _Origins()
+
+    lane = SimpleNamespace(
+        SITE_RULES=rules, TYPE_SITE_KINDS=frozenset({"new"}), type_origins=type_origins
+    )
+    present = {"lib/ok/Widget.scala"}
+    edges = bind_lane_sites(pf, lane, sites, table, present)
+    # the type site binds the allowed candidate; the call site reads both and binds neither
+    assert [(e.to_qualified_name, e.confidence) for e in edges] == [("lib.ok.Widget::Widget", 0.6)]
+    assert given == [present]
+    # a type the file declares binds in the file, whatever `candidates` keeps
+    pf.symbols.append(_sym("src.A::Widget", "class", 1, 1))
+    edges = bind_lane_sites(pf, lane, sites, table, present)
+    assert [(e.to_qualified_name, e.confidence) for e in edges] == [("src.A::Widget", 1.0)]
+    pf.symbols.pop()
+    # a lane without `type_origins` keeps both candidates, so neither binds, and the path
+    # set is not read
+    plain = SimpleNamespace(SITE_RULES=rules, TYPE_SITE_KINDS=frozenset({"new"}))
+    assert bind_lane_sites(pf, plain, sites, table, present) == []
+
+
 _TYPES = """enum Status
 {
     Draft,

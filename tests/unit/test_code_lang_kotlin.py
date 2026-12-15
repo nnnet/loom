@@ -432,6 +432,18 @@ def test_supertypes_inherit_and_set_no_pf_inherits() -> None:
     }
 
 
+def test_kotlin_binding_is_unchanged() -> None:
+    # Kotlin has no `type_origins`: the live path set the Scala lane's F1 reads changes none
+    # of its edges
+    base = parse_kotlin("src/Base.kt", b"open class Base\n")
+    pf = _parse(f"{ROOT}/com/acme/inventory/Item.kt", ITEM)
+    table = gate_name_table(_table(pf, base), pf.lang)
+    edges = bind_lane_sites(pf, lang_kotlin, reference_sites(pf), table)
+    assert ("inherits", _qn("Item"), "src.Base::Base", 0.6) in _calls(edges)
+    present = {pf.path}
+    assert bind_lane_sites(pf, lang_kotlin, reference_sites(pf), table, present) == edges
+
+
 def test_imports_are_specifiers_under_the_source_root_and_the_jvm_ones_beside_it() -> None:
     pf = _parse(f"{ROOT}/com/acme/inventory/Item.kt", ITEM)
     assert pf.includes == [

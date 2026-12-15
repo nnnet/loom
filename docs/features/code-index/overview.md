@@ -157,7 +157,7 @@ still gets file-level impact.
 | Ruby (`.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile`)                               | yes                   | calls, `require` includes, inherits (superclasses, mixins); SQL islands                                             | —                              |
 | C# (`.cs`)                                                                             | yes                   | calls (including `new`), inherits (base lists); no import edges                                                     | —                              |
 | Kotlin (`.kt`, `.kts`)                                                                 | yes                   | calls, `import` includes (Kotlin, Java and Scala files), inherits                                                   | —                              |
-| Scala (`.scala`, `.sc`)                                                                | yes                   | calls                                                                                                               | `semanticdb-scalac` (uploaded) |
+| Scala (`.scala`, `.sc`)                                                                | yes                   | calls (including constructions), inherits                                                                           | `semanticdb-scalac` (uploaded) |
 | Swift (`.swift`)                                                                       | yes                   | calls, inherits (superclasses, protocols, extensions); no import edges                                              | —                              |
 | PHP (`.php`)                                                                           | yes                   | calls (including `new`), `use`/`require` includes, inherits (bases, traits)                                         | —                              |
 | GraphQL schemas (`.graphql`, `.gql`)                                                   | yes                   | type uses, inherits (`implements`)                                                                                  | —                              |
@@ -259,7 +259,18 @@ definition can make a call in another language that bound by a repository-wide n
 ambiguous, so that call is then listed as a candidate site, not as a caller. A Java or
 Kotlin call or base that names a Scala definition binds only when its own file is re-read
 after the Scala files ("After upgrading", below;
-[code index operations](../../operations/code-index-operations.md#repairs)).
+[code index operations](../../operations/code-index-operations.md#repairs)). A Scala type
+name, in a construction or a supertype, binds only to a type in a file it can come from: the
+file its import names, or one in the file's own package or a package it imports with a
+wildcard. A name a library import, a library wildcard or Scala's implicit imports (`scala`,
+`Predef`, `java.lang`) give binds nothing. Because Scala lets a wildcard import shadow the
+file's own package, a wildcard not known to be a repository package leaves every type name
+the file neither declares nor imports by name without an edge, its own package's included. A
+type name imported by name has no edge, and a wildcard is known to be a repository package
+only when its directory declares one of the file's type names, so a repository object's
+wildcard (`import com.acme.syntax._`) also leaves those names without an edge. A file
+holding syntax the parser does not read binds a type name only to a type it declares, and
+`code.index_errors` does not list it.
 
 A PHP `use` resolves to the file PSR-4 would load, guessed without the autoload map:
 `App\Models\Order` is `App/Models/Order.php`, `app/Models/Order.php`, `Models/Order.php`,

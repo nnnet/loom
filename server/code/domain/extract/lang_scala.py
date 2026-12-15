@@ -10,16 +10,19 @@ case class and its companion object share one name as two symbols; a secondary
 constructor (`def this(...)`) is named after its class, as Java names a constructor; a
 package object is a class named `package`; the `def`s of an `extension` are members of the
 definition around it. Code outside every definition (a `.sc` script, a Scala 3 top-level
-statement) calls from the file's own unit.
+statement) calls from the file's own unit. A construction or a supertype binds repository-wide
+only to a type in a file its name can come from (`type_origins`, F1): the file's imports
+decide it, and Scala lets a wildcard import shadow the file's own package.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import functools
+from collections.abc import Collection, Sequence
 from typing import Any
 
-from server.code.domain.extract import bounded_parse
+from server.code.domain.extract import bounded_parse, jvm_imports
 from server.code.domain.extract.lane_tree import (
     KIND_FUNCTION,
     SITE_BARE,
@@ -33,7 +36,7 @@ from server.code.domain.extract.lane_tree import (
     squash,
 )
 from server.code.domain.extract.lane_units import OwnedSite, SiteRule
-from server.code.domain.extract.treesitter import ParsedFile, Symbol
+from server.code.domain.extract.treesitter import ParsedFile, Symbol, node_text
 
 LANG_SCALA = "scala"
 # a `.sc` script's and a Scala 3 file's top-level code binds from the file's own unit
@@ -45,12 +48,20 @@ KIND_ENUM = "enum"
 KIND_TYPE = "type"  # a type alias or an opaque type
 
 # The receiver's type is unknown, so a method the caller's class defines under the same
-# name is as likely a target as another class's. A construction and a supertype have no
-# rule: which type their name means depends on the file's imports, which no rule reads yet
+# name is as likely a target as another class's
 SITE_RULES: dict[str, SiteRule] = {
     SITE_CALL: SiteRule("calls", frozenset({KIND_FUNCTION}), caller_counts=True),
     SITE_BARE: SiteRule("calls", frozenset({KIND_FUNCTION}), caller_counts=True),
+    # an upper-case call constructs a case class through its companion's `apply`, or calls
+    # a function named like one; a class wins over the secondary constructors named after it
+    SITE_NEW: SiteRule(
+        "calls", frozenset({KIND_CLASS, KIND_FUNCTION}), prefer_kinds=frozenset({KIND_CLASS})
+    ),
+    SITE_HERITAGE: SiteRule("inherits", frozenset({KIND_CLASS, KIND_INTERFACE})),
 }
+# The site kinds that name a type: `bind_lane_sites` keeps their repository candidates to the
+# files `type_origins` allows (F1)
+TYPE_SITE_KINDS = frozenset({SITE_NEW, SITE_HERITAGE})
 
 # how `lane_units.span_chunks` cuts a Scala file: one chunk per bodied function, and one
 # per type that holds none (a case class, a trait of abstract members, an enum)
@@ -93,6 +104,10 @@ _TYPES: dict[str, tuple[str, str]] = {
 }
 _FUNCTIONS = frozenset({"function_definition", "function_declaration"})
 _VALUES = frozenset({"val_definition", "var_definition"})
+# the nodes whose `name` binds a value an import may start from (`import ctx.implicits._`)
+_NAMED_VALUES = frozenset(
+    {"parameter", "class_parameter", "binding", "val_declaration", "var_declaration"}
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -363,6 +378,152 @@ class _ScalaWalk(LaneWalk):
         )
 
 
+def _bound_names(node: Any, source: bytes) -> list[str]:
+    """The identifiers a pattern, a parameter or a value declaration binds."""
+    out: list[str] = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n.type == "identifier":
+            out.append(node_text(n, source).strip("`"))
+        else:
+            stack.extend(n.named_children)
+    return out
+
+
+def _import_record(
+    pf: ParsedFile, package: str, segs: list[str], name: str, values: Collection[str]
+) -> jvm_imports.JvmImport | None:
+    """The F1 record of one imported path (`name` '' for a wildcard): its specifiers are the
+    path's own and, inside a package, the package-relative one; none for a platform path or
+    one that starts at a value the file binds. None for an Ammonite directive (`$ivy`)."""
+    rooted = bool(segs) and segs[0] == "_root_"
+    segs = segs[1:] if rooted else segs
+    if not segs or segs[0].startswith("$"):
+        return None
+    dotted = ".".join(segs)
+    if (not rooted and segs[0] in values) or jvm_imports.is_platform(dotted):
+        return jvm_imports.JvmImport(name, dotted, ())
+    specs = jvm_imports.import_specs(pf.path, package, dotted)
+    if package and not rooted and not dotted.startswith(f"{package}."):
+        specs += jvm_imports.import_specs(pf.path, package, f"{package}.{dotted}")
+    tail = "" if name else "/*"
+    return jvm_imports.JvmImport(name, dotted, tuple(dict.fromkeys(f"{s}{tail}" for s in specs)))
+
+
+def _selector_records(
+    pf: ParsedFile, package: str, segs: list[str], sel: Any, values: Collection[str]
+) -> list[jvm_imports.JvmImport | None]:
+    """The records of one selector after `segs`: a name, a rename (`D => E`, `F as G`; one
+    to `_` hides a name and binds none), a wildcard (`_`, `*`), or a group of them. A
+    `given` selector imports instances, never a type."""
+    t = sel.type
+    if t == "identifier":
+        name = node_text(sel, pf.source).strip("`")
+        return [_import_record(pf, package, [*segs, name], name, values)]
+    if t in ("arrow_renamed_identifier", "as_renamed_identifier"):
+        name, alias = sel.child_by_field_name("name"), sel.child_by_field_name("alias")
+        if name is None or alias is None or alias.type == "wildcard":
+            return []
+        bound = node_text(alias, pf.source).strip("`")
+        written = node_text(name, pf.source).strip("`")
+        return [_import_record(pf, package, [*segs, written], bound, values)]
+    if t == "namespace_wildcard":
+        given = node_text(sel, pf.source) == "given"
+        return [] if given else [_import_record(pf, package, segs, "", values)]
+    if t == "namespace_selectors":
+        return [
+            r for c in sel.named_children for r in _selector_records(pf, package, segs, c, values)
+        ]
+    return []
+
+
+def _declaration_records(
+    pf: ParsedFile, node: Any, package: str, values: Collection[str]
+) -> list[jvm_imports.JvmImport]:
+    """The records of one `import_declaration`, whose comma-separated paths are its
+    children: a plain path imports its last name."""
+    out: list[jvm_imports.JvmImport | None] = []
+    segs: list[str] = []
+    for child in node.children:
+        if child.type == "identifier":
+            segs.append(node_text(child, pf.source).strip("`"))
+        elif child.type == ",":
+            if segs:
+                out.append(_import_record(pf, package, segs, segs[-1], values))
+            segs = []
+        elif child.is_named:
+            out.extend(_selector_records(pf, package, segs, child, values))
+            segs = []
+    if segs:
+        out.append(_import_record(pf, package, segs, segs[-1], values))
+    return [r for r in out if r is not None]
+
+
+def import_list(pf: ParsedFile) -> tuple[list[str], list[jvm_imports.JvmImport]]:
+    """(packages in force, import records) for F1, file-wide whatever an import's scope.
+    The packages: the file-level package (`package a.b` then `package c` is `a.b.c`, '' with
+    no clause), the outer ones of its chain (`a.b`), then each packaging block's. Each
+    import's specifiers are built under the package in force where it is written."""
+    if pf.tree is None:
+        return [""], []
+    chain: list[str] = []
+    blocks: list[str] = []
+    found: list[tuple[Any, str]] = []
+    values: set[str] = {"this", "super"}
+    stack: list[tuple[Any, str, bool]] = [(pf.tree.root_node, "", True)]
+    while stack:
+        node, package, top = stack.pop()
+        t = node.type
+        if t == "import_declaration":
+            found.append((node, package))
+            continue
+        if t in _NAMED_VALUES or t in _VALUES:
+            bound = node.child_by_field_name("name" if t in _NAMED_VALUES else "pattern")
+            values.update(_bound_names(bound, pf.source) if bound is not None else ())
+        later: list[tuple[Any, str, bool]] = []
+        for child in node.named_children:
+            if child.type != "package_clause":
+                later.append((child, package, False))
+                continue
+            name_node = child.child_by_field_name("name")
+            name = node_text(name_node, pf.source).replace(" ", "") if name_node else ""
+            inner = ".".join(p for p in (package, name) if p)
+            body = child.child_by_field_name("body")
+            if body is not None:
+                blocks.append(inner)
+                later.append((body, inner, False))
+            else:  # the clause holds for the rest of the file or block
+                package = inner
+                (chain if top else blocks).append(inner)
+        stack.extend(reversed(later))
+    packages = list(dict.fromkeys([*(reversed(chain) if chain else [""]), *blocks]))
+    return packages, [r for n, pk in found for r in _declaration_records(pf, n, pk, values)]
+
+
+def type_origins(
+    pf: ParsedFile,
+    sites: Sequence[OwnedSite],
+    name_table: dict[str, list[tuple[str, str, str]]],
+    present: Collection[str],
+) -> jvm_imports.TypeOrigins:
+    """F1 for the file's type sites (`jvm_imports.TypeOrigins`): its packages and imports,
+    the live path set, and the candidates of its type names, which tell a repository
+    package's wildcard from a library's. A file whose tree has an error allows no file."""
+    packages, records = import_list(pf)
+    typed = {s[1] for s in sites if s[2] in TYPE_SITE_KINDS}
+    return jvm_imports.TypeOrigins(
+        pf.path,
+        LANG_SCALA,
+        packages,
+        records,
+        pf.includes,
+        present,
+        has_error=pf.tree is None or pf.tree.root_node.has_error,
+        type_table={n: name_table[n] for n in typed if n in name_table},
+    )
+
+
 def parse_scala(path: str, source: bytes) -> ParsedFile:
     """Every type, object, named given and function of one Scala file. The tree stays on the
     result for the sites; read node text with `node_text(node, pf.source)`, not
@@ -394,6 +555,9 @@ __all__ = [
     "LANG_SCALA",
     "SITE_RULES",
     "TOP_LEVEL_UNIT",
+    "TYPE_SITE_KINDS",
+    "import_list",
     "parse_scala",
     "reference_sites",
+    "type_origins",
 ]

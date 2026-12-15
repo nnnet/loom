@@ -1,5 +1,6 @@
 """Scala fast-tier parsing: types, objects, named givens and functions as symbols under the
-JVM's member spelling (`<scope>::Type.member`), call sites bound by `lane_units`, top-level
+JVM's member spelling (`<scope>::Type.member`), call, construction and supertype sites bound
+by `lane_units`, a type name bound only to a type in a file it can come from (F1), top-level
 code calling from the file's own unit, and chunks cut on the function spans."""
 
 from __future__ import annotations
@@ -14,10 +15,12 @@ pytest.importorskip("tree_sitter_scala")
 from server.code.app.index.ingest_chunks import _chunks_for
 from server.code.app.index.ingest_edges import _lane_site_edges
 from server.code.app.index.ingest_parse import parse_for_ingest
-from server.code.domain.extract import lang_scala
+from server.code.app.index.ingest_resolve import _LIVE_PATHS_CACHE
+from server.code.domain.extract import jvm_imports, lang_scala
+from server.code.domain.extract.lane_units import bind_lane_sites
 from server.code.domain.extract.lang_detect import detect_by_extension
-from server.code.domain.extract.lang_scala import parse_scala, reference_sites
-from server.code.domain.extract.name_scope import SCRIPT, qualified_name_class
+from server.code.domain.extract.lang_scala import import_list, parse_scala, reference_sites
+from server.code.domain.extract.name_scope import SCRIPT, gate_name_table, qualified_name_class
 from server.code.domain.extract.treesitter import ParsedFile, file_symbol_id
 from tests.unit.lane_walks import NameRepo, edge_rows, lane_edges, name_table
 
@@ -28,6 +31,10 @@ BILLING = f"{PKG}/Billing.scala"
 DAYBOOK = "src/main/java/com/acme/billing/legacy/Daybook.java"
 SPEC = "src/test/scala/com/acme/billing/FolioSpec.scala"
 REPORT = "scripts/report.sc"
+USE = f"{PKG}/Use.scala"
+# an `IO` of the file's own package, declared in a file of its directory
+OWN_IO = ("own-io", "src.main.scala.com.acme.billing.IO::IO", "class")
+OWN_IO_FILE = f"{PKG}/IO.scala"
 
 
 def _fixture(rel: str) -> ParsedFile:
@@ -48,6 +55,30 @@ def _site_edges(pf: ParsedFile, *others: ParsedFile) -> tuple[set, NameRepo]:
     repo = NameRepo(name_table(pf, *others))
     edges = asyncio.run(_lane_site_edges(repo, "o", "n", pf))  # type: ignore[arg-type]
     return edge_rows(edges), repo
+
+
+def _bound(
+    pf: ParsedFile, table: dict[str, list[tuple[str, str, str]]], present: set[str]
+) -> set[tuple[str, str, str, float]]:
+    """The file's edges over the gated `table`, F1 reading the live path set `present`."""
+    gated = gate_name_table(table, pf.lang)
+    return edge_rows(bind_lane_sites(pf, lang_scala, reference_sites(pf), gated, present))
+
+
+def _use(body: str, *, head: str = "") -> ParsedFile:
+    """`Use.scala` of the fixture's package, its imports `head` and its code `body`."""
+    return parse_scala(USE, f"package com.acme.billing\n{head}\n{body}\n".encode())
+
+
+class _LiveRepo(NameRepo):
+    """`NameRepo` with the namespace's live path set."""
+
+    def __init__(self, table: dict[str, list[tuple[str, str, str]]], live: set[str]) -> None:
+        super().__init__(table)
+        self.live = live
+
+    async def live_path_set(self, org: str, ns: str) -> list[str]:
+        return sorted(self.live)
 
 
 def test_detects_scala_and_sc() -> None:
@@ -101,11 +132,26 @@ def test_root_script_scope_is_dotted() -> None:
     assert qualified_name_class("root.report::run") == SCRIPT
 
 
+def test_same_file_new_binds_the_class_at_1() -> None:
+    folio = _fixture(FOLIO)
+    rows = [
+        (e.from_qualified_name, e.to_symbol_id, e.confidence, e.line)
+        for e in lane_edges(lang_scala, folio)
+        if e.to_qualified_name == _qn("Folio")
+    ]
+    # `Folio(id, Nil)` and `Folio(id, lines.toList)`: the case class, not its companion
+    case_class = folio.symbols[1].id
+    assert rows == [
+        (_qn("Folio.blank"), case_class, 1.0, 13),
+        (_qn("Folio.folioOf"), case_class, 1.0, 14),
+    ]
+
+
 def test_member_call_binds_repo_unique_at_0_6() -> None:
     rows, repo = _site_edges(_fixture(FOLIO), _fixture(DAYBOOK))
     recorded = "src.main.java.com.acme.billing.legacy.Daybook::Daybook.recordEntry"
-    assert rows == {("calls", _qn("Folio.postTo"), recorded, 0.6)}
-    assert repo.asked == ["recordEntry"]
+    assert {r for r in rows if r[2] == recorded} == {("calls", _qn("Folio.postTo"), recorded, 0.6)}
+    assert "recordEntry" in repo.asked
 
 
 def test_noise_paramless_and_symbolic_give_no_site() -> None:
@@ -146,10 +192,188 @@ def test_test_framework_words_bind_nothing() -> None:
     }
     repo = NameRepo(table)
     assert asyncio.run(_lane_site_edges(repo, "o", "n", pf)) == []  # type: ignore[arg-type]
-    assert repo.asked == ["reset"]
+    assert repo.asked == ["AnyFunSuite", "reset"]
     # the fixture's suite keeps its one call into the code it tests
     rows, _repo = _site_edges(_fixture(SPEC), _fixture(FOLIO))
     assert rows == {("calls", _qn("FolioSpec", SPEC), _qn("Folio.blank"), 0.6)}
+
+
+def test_heritage_and_f1_implicit_types() -> None:
+    folio, billing = _fixture(FOLIO), _fixture(BILLING)
+    library_name = ("ser", "src.main.scala.com.acme.billing.Serializable::Serializable", "class")
+    table = {**name_table(folio, billing), "Serializable": [library_name]}
+    present = {FOLIO, BILLING, f"{PKG}/Serializable.scala"}
+    chargeable = ("inherits", _qn("Folio"), _qn("Chargeable", BILLING), 0.6)
+    # `extends Chargeable with Serializable`: the own package's trait; `Serializable` is
+    # Scala's own, whatever the repository declares
+    assert {r for r in _bound(folio, table, present) if r[0] == "inherits"} == {chargeable}
+    # the ingest reads the live path set for it
+    _LIVE_PATHS_CACHE.clear()
+    repo = _LiveRepo(table, present)
+    edges = asyncio.run(_lane_site_edges(repo, "o", "scala-heritage", folio))  # type: ignore[arg-type]
+    assert chargeable in edge_rows(edges)
+    own = parse_scala(
+        f"{PKG}/Own.scala",
+        b"package com.acme.billing\n\nclass Serializable\nclass Own extends Serializable\n",
+    )
+    assert _bound(own, table, present) == {
+        ("inherits", _qn("Own", f"{PKG}/Own.scala"), _qn("Serializable", f"{PKG}/Own.scala"), 1.0)
+    }
+
+
+def test_f1_a_single_import_binds_nothing_until_s2() -> None:
+    item = ("item", "src.main.scala.com.acme.model.Item::Item", "class")
+    pf = _use("object Use { val i = Item(1) }", head="import com.acme.model.Item")
+    assert _bound(pf, {"Item": [item]}, {"src/main/scala/com/acme/model/Item.scala"}) == set()
+
+
+def test_f1_a_library_wildcard_shadows_the_package() -> None:
+    table = {
+        "IO": [OWN_IO],
+        "Promise": [("p", "src.main.scala.com.acme.billing.Promise::Promise", "class")],
+    }
+    present = {OWN_IO_FILE, f"{PKG}/Promise.scala"}
+    body = "object Use { val io = IO(1) }"
+    assert _bound(_use(body, head="import cats.effect._"), table, present) == set()
+    promise = _use("object Use { val p = new Promise[Int] }", head="import scala.concurrent._")
+    assert _bound(promise, table, present) == set()
+    assert _bound(_use(body), table, present) == {("calls", _qn("Use", USE), OWN_IO[1], 0.6)}
+
+
+def test_f1_a_repository_wildcard_is_read_through_its_directory() -> None:
+    model = ("model", "src.main.scala.com.acme.model.Item::Item", "class")
+    other = ("other", "src.main.scala.com.acme.other.Item::Item", "class")
+    table = {"Item": [model, other]}
+    present = {
+        "src/main/scala/com/acme/model/Item.scala",
+        "src/main/scala/com/acme/other/Item.scala",
+    }
+    body = "object Use { val i = Item(1) }"
+    assert _bound(_use(body, head="import com.acme.model._"), table, present) == {
+        ("calls", _qn("Use", USE), model[1], 0.6)
+    }
+    # a `given` import brings instances, never a type: the own package alone, which holds
+    # no `Item`
+    assert _bound(_use(body, head="import com.acme.model.given"), table, present) == set()
+
+
+def test_f1_another_language_of_the_same_name_binds_nothing() -> None:
+    table = {
+        "Widget": [
+            ("ts", "packages.web.src.Widget::Widget", "class"),
+            ("py", "app.models::Widget", "class"),
+        ]
+    }
+    present = {"packages/web/src/Widget.ts", "app/models.py"}
+    assert _bound(_use("object Use { val w = new Widget() }"), table, present) == set()
+
+
+def test_f1_reads_type_sites_only() -> None:
+    pf = _use("object Use { def run(x: Int) = IO.delay(x) }", head="import cats.effect.IO")
+    # `IO` is the receiver: no site; the method binds by its own name
+    assert [(name, kind) for _l, name, kind, _o in reference_sites(pf)] == [("delay", "call")]
+    table = {"delay": [("d", "src.main.scala.com.acme.Effects::Effects.delay", "function")]}
+    assert _bound(pf, table, set()) == {
+        ("calls", _qn("Use.run", USE), "src.main.scala.com.acme.Effects::Effects.delay", 0.6)
+    }
+
+
+def test_f1_local_rooted_wildcard() -> None:
+    table = {"Table": [("t", "src.main.scala.com.acme.billing.Table::Table", "class")]}
+    pf = _use(
+        "class Use(profile: Profile) {\n  import profile.api._\n  val t = Table(1)\n}",
+    )
+    (record,) = import_list(pf)[1]
+    assert (record.name, record.dotted, record.specs) == ("", "profile.api", ())
+    assert _bound(pf, table, {f"{PKG}/Table.scala"}) == set()
+
+
+def test_qualified_types_give_no_site() -> None:
+    src = (
+        "class A extends cats.Monad[F]\n"
+        "class B extends Base[F]\n"
+        "object C { val a = new p.Foo(); val b = new Outer.Inner() }\n"
+    )
+    sites = [(name, kind) for _l, name, kind, _o in reference_sites(_use(src))]
+    assert sites == [("Base", "heritage")]
+
+
+def test_f1_a_repository_object_wildcard_is_foreign_until_s2() -> None:
+    item = ("item", "src.main.scala.com.acme.billing.Item::Item", "class")
+    present = {f"{PKG}/Item.scala", "src/main/scala/com/acme/syntax.scala"}
+    body = "object Use { val i = Item(1) }"
+    # `object syntax` of extension methods declares no `Item`: its wildcard is foreign
+    assert _bound(_use(body, head="import com.acme.syntax._"), {"Item": [item]}, present) == set()
+    assert _bound(_use(body), {"Item": [item]}, present) == {
+        ("calls", _qn("Use", USE), item[1], 0.6)
+    }
+
+
+def test_f1_allows_no_file_on_a_tree_with_an_error() -> None:
+    table, present = {"IO": [OWN_IO]}, {OWN_IO_FILE}
+    # a template directive around the import: recovery leaves no `import_declaration`
+    lost = parse_scala(
+        USE,
+        b"package com.acme.billing\n<#if x>import cats.effect._</#if>\n\n"
+        b"object Boot { val io = IO(1) }\n",
+    )
+    assert lost.tree.root_node.has_error
+    assert [r for r in import_list(lost)[1] if not r.name] == []
+    assert _bound(lost, table, present) == set()
+    clean = b"package com.acme.billing\n\nobject Boot { val io = IO(1) }\n"
+    boot = ("calls", _qn("Boot", USE), OWN_IO[1], 0.6)
+    assert _bound(parse_scala(USE, clean), table, present) == {boot}
+    broken = parse_scala(USE, clean + b"\ndef broken( = \n")
+    assert broken.tree.root_node.has_error
+    assert _bound(broken, table, present) == set()
+    # a type the file declares still binds in the file
+    declared = parse_scala(USE, clean + b"case class IO(n: Int)\n\ndef broken( = \n")
+    assert declared.tree.root_node.has_error
+    assert _bound(declared, table, present) == {("calls", _qn("Boot", USE), _qn("IO", USE), 1.0)}
+
+
+def test_import_records() -> None:
+    pf = parse_scala(
+        USE,
+        b"""package com.acme
+package billing
+
+import com.acme.model.Item, cats.effect._
+import a.b.{C, D => E, F as G, H => _, given, *}
+import a.b.given
+import _root_.p.Q
+import $ivy.`cats`
+import model.Line
+import scala.concurrent._
+""",
+    )
+    packages, records = import_list(pf)
+    # the chained clauses put both packages in force
+    assert packages == ["com.acme.billing", "com.acme"]
+    assert [(r.name, r.dotted, bool(r.specs)) for r in records] == [
+        ("Item", "com.acme.model.Item", True),
+        ("", "cats.effect", True),
+        ("C", "a.b.C", True),
+        ("E", "a.b.D", True),
+        ("G", "a.b.F", True),
+        ("", "a.b", True),
+        ("Q", "p.Q", True),
+        ("Line", "model.Line", True),
+        ("", "scala.concurrent", False),
+    ]
+    root = "src/main/scala"
+    # the path's own specifiers, then the package-relative ones; `_root_` takes none of
+    # those
+    assert records[7].specs[:4] == (
+        f"{root}/model/Line",
+        "src/main/java/model/Line",
+        "src/main/kotlin/model/Line",
+        f"{root}/com/acme/billing/model/Line",
+    )
+    assert records[6].specs == tuple(jvm_imports.import_specs(USE, "com.acme.billing", "p.Q"))
+    assert records[1].specs[0] == f"{root}/cats/effect/*"
+    # a file with no package clause reads the empty package
+    assert import_list(parse_scala("Use.scala", b"object A\n")) == ([""], [])
 
 
 def test_scala3_comment_between_indented_definitions() -> None:
