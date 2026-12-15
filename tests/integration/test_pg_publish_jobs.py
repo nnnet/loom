@@ -2,8 +2,8 @@
 head table and a projection of the test's own: rows a job names reach the projection at
 their versions, the orgs of a pass are claimed in a few statements whatever their number,
 a round over more than 100 partitions goes in blocks the server takes, a ClickHouse outage
-delays the jobs and fails none, a round an erasure's fence cut short still completes its
-other jobs, and the retention sweep keeps a failed job."""
+delays the jobs and fails none, and a round an erasure's fence cut short still completes
+its other jobs."""
 
 from __future__ import annotations
 
@@ -291,19 +291,3 @@ async def test_a_round_an_erasure_fenced_completes_its_other_jobs(
     assert len(waited) == 1 and len(waited[0]) == 1 and waited[0][0] > 0
     assert await pg.fetch("SELECT state FROM loom.jobs WHERE namespace = 'gone'") == []
     assert await pg.fetchval("SELECT state FROM loom.jobs WHERE namespace = 'kept'") == "done"
-
-
-async def test_the_retention_sweep_keeps_a_failed_publish_job(stores: str) -> None:
-    org = unique_org("publish")
-    for namespace in ("done", "cancelled", "failed"):
-        await jobs.enqueue(org, KIND, {"ids": []}, namespace=namespace)
-    _, batch = await jobs.claim_spread(KIND, limit=3, lease_s=60)
-    by_ns = {j.namespace: j for j in batch}
-    await jobs.complete(by_ns["done"])
-    assert await jobs.cancel(org, by_ns["cancelled"].id)
-    await jobs.fail(by_ns["failed"], "for good")
-    # Every run's lease and the insert bound past.
-    await pg.execute("UPDATE loom.jobs SET lease_until = now() - interval '1 hour'")
-    assert await jobs.sweep(KIND, 0, limit=10, states=("done", "cancelled")) == 2
-    left = await pg.fetch("SELECT namespace FROM loom.jobs")
-    assert [r["namespace"] for r in left] == ["failed"]

@@ -66,12 +66,6 @@ async def read_partitions() -> dict[str, Partition | None]:
     return {t: partition_of(keys.get(t, "")) for t in SENT_TABLES}
 
 
-def blocks(rows: list[dict[str, Any]], partition: Partition | None) -> list[list[dict[str, Any]]]:
-    """`rows` in one insert, or for a partitioned table in blocks of at most 100
-    partitions (`partition_blocks`)."""
-    return [rows] if partition is None else partition_blocks(rows, partition)
-
-
 class WriterNotWired(RuntimeError):
     """A commit in a process that never ran `server.wiring.wire`: refused, rather than an
     audit row that names the wrong writer."""
@@ -221,16 +215,16 @@ async def publish_rows(
     the call; the audit rows' error is returned, for the delivery worker to count once its
     search documents are in (LOOM_PG_DELIVERY_MAX_ATTEMPTS). `retried`: an earlier attempt
     may have stored some of the audit rows, which are not inserted again. `partitions`: a
-    partitioned table's rows go in blocks (`blocks`)."""
+    partitioned table's rows go in blocks (`partition_blocks`)."""
     ch = ch or _default_client()
     split = partitions or {}
 
     async def memory_rows() -> None:
-        for block in blocks([dict(r) for r in rows], split.get("memory")):
+        for block in partition_blocks([dict(r) for r in rows], split.get("memory")):
             await insert_memory_versions(block, ch=ch, published=True)
 
     async def audit_rows() -> None:
-        for block in blocks([dict(a) for a in audits], split.get("audit_log")):
+        for block in partition_blocks([dict(a) for a in audits], split.get("audit_log")):
             await insert_audit_rows(block, ch=ch, retried=retried)
 
     with pg_lease.leased(deadline):

@@ -16,7 +16,7 @@ import pytest
 
 from server.core import ch_writes, leases, pg, pg_profile
 from server.memory.app import pg_delivery, pg_lanes
-from server.memory.store import pg_memory, pg_publish
+from server.memory.store import pg_memory
 from server.observability import pg_pipeline
 from server.settings import settings
 from tests.unit.clock_fake import ManualClock
@@ -348,14 +348,14 @@ def test_a_send_goes_in_blocks_of_at_most_100_partitions() -> None:
     rows = [
         {"created_at": datetime(2000 + i // 12, i % 12 + 1, 1), "org": f"o{i}"} for i in range(150)
     ]
-    sent = pg_publish.blocks(rows, month)
+    sent = ch_writes.partition_blocks(rows, month)
     assert [len(b) for b in sent] == [100, 50]
     assert all(len({month(r) for r in b}) <= 100 for b in sent)
     # Rows of one month go in one insert, whatever else differs.
     same = [{"created_at": f"2026-12-{d:02d}T00:00:00", "org": f"o{d}"} for d in range(1, 29)]
-    assert pg_publish.blocks(same, month) == [same]
+    assert ch_writes.partition_blocks(same, month) == [same]
     # A key over columns: each value its own partition; no key: one insert.
     by_org = ch_writes.partition_of("cityHash64(org, namespace) % 16")
-    assert by_org is not None and len(pg_publish.blocks(rows, by_org)) == 2
+    assert by_org is not None and len(ch_writes.partition_blocks(rows, by_org)) == 2
     assert ch_writes.partition_of("tuple()") is None
-    assert pg_publish.blocks(rows, None) == [rows]
+    assert ch_writes.partition_blocks(rows, None) == [rows]

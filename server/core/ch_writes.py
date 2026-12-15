@@ -28,16 +28,22 @@ _ASYNC_INSERT_MAX_QUERY_NUMBER = 10_000
 # not a setting: ClickHouse's limit, which a larger value would exceed
 MAX_PARTITIONS_PER_INSERT = 100
 
+# A row's partition in a table (`partition_of`).
+Partition = Callable[[Mapping[str, Any]], Hashable]
+
 
 def partition_blocks(
     rows: list[dict[str, Any]],
-    partition: Callable[[dict[str, Any]], Hashable],
+    partition: Partition | None,
     cap: int = MAX_PARTITIONS_PER_INSERT,
 ) -> list[list[dict[str, Any]]]:
     """`rows` as one block, or, when they span more than `cap` partitions
-    (`partition(row)`), blocks of at most `cap` partitions each; none for no rows."""
+    (`partition(row)`), blocks of at most `cap` partitions each; none for no rows.
+    `partition` is None for an unpartitioned table, whose rows stay one block."""
     if not rows:
         return []
+    if partition is None:
+        return [rows]
     by_part: dict[Hashable, list[dict[str, Any]]] = {}
     for r in rows:
         by_part.setdefault(partition(r), []).append(r)
@@ -47,8 +53,6 @@ def partition_blocks(
     return [[r for g in groups[i : i + cap] for r in g] for i in range(0, len(groups), cap)]
 
 
-# A row's partition in a table (`partition_of`).
-Partition = Callable[[Mapping[str, Any]], Hashable]
 _MONTH = re.compile(r"toYYYYMM\(\s*(\w+)\s*\)")
 _COLUMN = re.compile(r"\b([A-Za-z_]\w*)\b(?!\s*\()")
 

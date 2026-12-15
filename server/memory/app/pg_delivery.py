@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Any, NamedTuple
 
 from server.core import ch_errors, org_registry, pg, pg_lease, unconfirmed, write_stamps
-from server.core.ch_writes import Partition
+from server.core.ch_writes import Partition, partition_blocks
 from server.core.error_summary import error_summary
 from server.memory.store import pg_memory, pg_publish, refusals, visibility
 from server.memory.store.pg_memory import Claimed
@@ -281,7 +281,7 @@ async def _send_documents(
     admitted: list[dict[str, Any]] = []
     if docs:
         with pg_lease.leased(deadline):
-            for block in pg_publish.blocks(docs, _partitions.get("memory_embeddings")):
+            for block in partition_blocks(docs, _partitions.get("memory_embeddings")):
                 admitted += await memory_repo.insert_embedding_rows(block, ch=ch, delivered=True)
         after_write.index_late_rows(admitted, ch=ch)
     received = {pg_publish.document_key(row) for row in admitted}

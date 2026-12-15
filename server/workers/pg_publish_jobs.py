@@ -164,9 +164,8 @@ async def _insert(publisher: Publisher, rows: list[dict[str, Any]]) -> None:
     if not rows:
         return
     partition = await _partition(publisher.table)
-    blocks = [rows] if partition is None else ch_writes.partition_blocks(rows, partition)
     client = ch.get_client()
-    for block in blocks:
+    for block in ch_writes.partition_blocks(rows, partition):
         await client.insert(publisher.table, block, settings=ch_writes.committed_insert_settings())
 
 
