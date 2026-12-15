@@ -4,7 +4,8 @@ Under Postgres it is a job of kind `delete_version_check` that the tombstone's c
 inserts (`server/memory/store/pg_delete_checks.py`): no statement names
 loom.delete_version_checks, a finished check deletes its ready jobs by its dedup key, a
 retry finds an open job, and the worker claims each job and runs it under the job's lease,
-failing a run that outlasted it. ClickHouse-only keeps main's rows and reads. The
+failing a run that outlasted it. ClickHouse-only records each check in
+loom.delete_version_checks before its tombstone and reads the owed ones from there. The
 statements run against Postgres in tests/integration/test_delete_version_jobs_pg.py.
 """
 
@@ -13,7 +14,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -76,7 +77,13 @@ def _identity() -> rows.Identity:
     return rows.Identity(org="org", namespace="ns", agent="agent", user_id="u1")
 
 
-def _job(check: dict[str, Any] | None = None, *, left_s: float = 60, org: str = "org") -> jobs.Job:
+def _job(
+    check: dict[str, Any] | None = None,
+    *,
+    left_s: float = 60,
+    org: str = "org",
+    age: timedelta = timedelta(0),
+) -> jobs.Job:
     spec = pg_delete_checks.job(check or _check())
     return jobs.Job(
         org=org,
@@ -86,6 +93,7 @@ def _job(check: dict[str, Any] | None = None, *, left_s: float = 60, org: str = 
         payload=dict(spec.payload),
         attempts=1,
         token=1,
+        created_at=datetime.now(UTC) - age,
         deadline=time.monotonic() + left_s,
     )
 
@@ -160,13 +168,22 @@ async def test_the_tombstones_commit_carries_the_check_and_clickhouse_takes_no_r
 async def test_clickhouse_only_records_the_check_before_the_tombstone(
     monkeypatch: pytest.MonkeyPatch, ch: RecordingCH, tombstones: list[list[jobs.Spec]]
 ) -> None:
+    insert = memory_repo.insert_versions_over_heads
+    at_tombstone: list[list[int]] = []
+
+    async def after_the_record(rows: Any, read: Any, **kw: Any) -> int:
+        at_tombstone.append([r["done"] for r in ch.inserted(delete_checks.TABLE)])
+        return await insert(rows, read, **kw)
+
     async def finish(existing: Any, check: dict[str, Any], **_: Any) -> Any:
-        await memory_repo.close_delete_check(check)
+        await handlers._close_check(check)
         return STANDS
 
+    monkeypatch.setattr(memory_repo, "insert_versions_over_heads", after_the_record)
     monkeypatch.setattr(handlers, "finish_delete_check", finish)
     assert await handlers._delete_version_locked(_delete(), _identity()) == STANDS
-    assert tombstones == [[]]
+    # The tombstone, which carries no job, is sent once the done = 0 row is in.
+    assert at_tombstone == [[0]] and tombstones == [[]]
     assert [s.table for s in ch.calls] == [delete_checks.TABLE] * 2
     assert [r["done"] for r in ch.inserted(delete_checks.TABLE)] == [0, 1]
     record = ch.calls[0].rows[0]
@@ -338,14 +355,12 @@ def test_a_checks_name_is_its_key_version_and_identity() -> None:
 def test_a_jobs_payload_reads_back_as_its_check() -> None:
     spec = pg_delete_checks.job(_check())
     assert pg_delete_checks.check_of("org", "ns", spec.payload) == {**_check(), "done": 0}
-    # A user's erasure scrubs the user's part.
-    assert pg_delete_checks.check_of("org", "ns", {"users": {}}) is None
 
 
 async def test_clickhouse_only_closes_with_its_done_row_and_reads_with_final(
     ch: RecordingCH,
 ) -> None:
-    await memory_repo.close_delete_check(_check())
+    await handlers._close_check(_check())
     assert [r["done"] for r in ch.inserted(delete_checks.TABLE)] == [1]
     await memory_repo.find_delete_check("org", "ns", "agent", "u1", "-", "key", checked=10)
     await memory_repo.pending_delete_checks(older_than_seconds=60, limit=5)
@@ -421,7 +436,7 @@ async def test_a_pass_claims_one_job_at_a_time_and_runs_each_under_its_lease(
     runs: list[tuple[Any, ...]] = []
 
     async def rerun(check: dict[str, Any], **kw: Any) -> Any:
-        runs.append((check["memory_key"], kw["deadline"], kw["held"], rmt_carry._lease_end.get()))
+        runs.append((check["memory_key"], kw["deadline"], rmt_carry._lease_end.get()))
         return STANDS
 
     monkeypatch.setattr(handlers, "rerun_delete_check", rerun)
@@ -433,7 +448,7 @@ async def test_a_pass_claims_one_job_at_a_time_and_runs_each_under_its_lease(
     assert worker == ["key", "k2"]
     # The wait is the job's deadline when it comes first, and every insert is held to it.
     assert runs == [
-        (k, j.deadline, j, j.deadline) for k, j in zip(["key", "k2"], queued[:2], strict=True)
+        (k, j.deadline, j.deadline) for k, j in zip(["key", "k2"], queued[:2], strict=True)
     ]
     assert [(how, job) for how, job, _ in table.ended] == [("complete", j) for j in queued[:2]]
 
@@ -494,6 +509,28 @@ async def test_a_failed_run_is_retried_and_a_lost_job_is_skipped(
     assert (how, job, kw["retry_after_s"]) == ("fail", broken, 33)
 
 
+@pytest.mark.parametrize(
+    ("age", "retry"),
+    [(pg_delete_checks.KEPT - timedelta(hours=1), 33), (pg_delete_checks.KEPT, None)],
+)
+async def test_a_run_that_fails_once_its_job_is_kept_long_fails_it_for_good(
+    monkeypatch: pytest.MonkeyPatch, worker: list[str], age: timedelta, retry: int | None
+) -> None:
+    """Retried every interval, a check that fails at every run would never go quiet for the
+    retention sweep: once its job is `KEPT` old the failure is final, and the sweep deletes
+    it, as ClickHouse-only's TTL drops an owed row."""
+    table = _Jobs(monkeypatch, [_job(age=age)])
+    monkeypatch.setattr(settings, "delete_version_check_interval_seconds", 33)
+
+    async def rerun(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("the recovered tombstone no longer matches its check")
+
+    monkeypatch.setattr(handlers, "rerun_delete_check", rerun)
+    assert await delete_version_check.run_pass() == 0
+    ((how, _, kw),) = table.ended
+    assert (how, kw["retry_after_s"]) == ("fail", retry)
+
+
 async def test_clickhouse_only_reads_its_table_and_claims_no_job(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -520,32 +557,37 @@ async def test_clickhouse_only_reads_its_table_and_claims_no_job(
 # -------------------------------------------------------------------- the retention
 
 
-async def test_the_retention_sweep_deletes_finished_checks_then_expired_ones(
+async def test_the_retention_sweeps_walk_finished_and_expired_checks_from_their_cursors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[tuple[str, str, float, int]] = []
-    left = {"finished": 3, "expired": 10}
+    calls: list[tuple[Any, ...]] = []
+    after, last = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)
 
-    def sweeper(name: str) -> Any:
-        async def sweep(kind: str, keep_s: float, *, limit: int) -> int:
-            calls.append((name, kind, keep_s, limit))
-            n = min(limit, left[name])
-            left[name] -= n
-            return n
+    def sweeper(name: str, n: int) -> Any:
+        async def sweep(kind: str, keep_s: float, **kw: Any) -> tuple[int, datetime]:
+            calls.append((name, kind, keep_s, kw))
+            return n, last
 
         return sweep
 
-    monkeypatch.setattr(jobs, "sweep", sweeper("finished"))
-    monkeypatch.setattr(jobs, "sweep_enqueued", sweeper("expired"))
-    assert await pg_delete_checks.sweep(5) == (5, None)
-    assert await pg_delete_checks.sweep(5) == (5, None)
-    assert await pg_delete_checks.sweep(5) == (3, None)
-    kept = 30 * 86400.0
+    monkeypatch.setattr(jobs, "sweep", sweeper("finished", 2))
+    monkeypatch.setattr(jobs, "sweep_enqueued", sweeper("enqueued", 3))
+    assert await pg_delete_checks.sweep_finished(5, after) == (2, last)
+    assert await pg_delete_checks.sweep_expired(5, after) == (3, last)
     assert calls == [
-        ("finished", "delete_version_check", 0, 5),
-        ("expired", "delete_version_check", kept, 2),
-        ("finished", "delete_version_check", 0, 5),
-        ("expired", "delete_version_check", kept, 5),
-        ("finished", "delete_version_check", 0, 5),
-        ("expired", "delete_version_check", kept, 5),
+        ("finished", "delete_version_check", 0, {"limit": 5, "after": after}),
+        ("enqueued", "delete_version_check", 30 * 86400.0, {"limit": 5, "after": after}),
     ]
+
+
+async def test_each_sweeps_backlog_is_read_from_its_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[Any, ...]] = []
+
+    async def fetchval(sql: str, *args: Any) -> None:
+        sent.append(args)
+
+    monkeypatch.setattr(pg, "fetchval", fetchval)
+    after = datetime(2026, 1, 1, tzinfo=UTC)
+    assert await pg_delete_checks.finished_age(after) == 0
+    assert await pg_delete_checks.expired_age(after) == 0
+    assert sent == [(after,), (30 * 86400.0, after)]

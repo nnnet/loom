@@ -1749,6 +1749,7 @@ async def test_a_check_run_an_erasure_fenced_leaves_no_job_and_no_event(
     lease, its event lands under the lease and the erasure's outbox step removes it;
     resumed after the erasure, it is past its lease and sends nothing. Either way no job
     of the kind and no memory.tombstoned event of the erased key is left."""
+    from server.core import rmt_carry
     from server.memory.app import webhooks
     from server.memory.workers import delete_version_check
 
@@ -1759,7 +1760,7 @@ async def test_a_check_run_an_erasure_fenced_leaves_no_job_and_no_event(
     announce, at_announce, resume = webhooks.announce, asyncio.Event(), asyncio.Event()
 
     async def paused(changes: Any, **kw: Any) -> bool:
-        if kw.get("held") is not None:
+        if rmt_carry.sent_under_lease():  # the worker's run, under its job's lease
             at_announce.set()
             await resume.wait()
         return await announce(changes, **kw)

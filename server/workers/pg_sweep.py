@@ -172,14 +172,19 @@ async def run(worker: str, sweeps: Sequence[Sweep], batch: int, until: float) ->
     now = int(_now())
     states = decode(pass_context.resume_cursor(), [s.name for s in sweeps])
     walks = {}
+    # Each table's readings, one a sweep of it (None: none).
+    rescans: dict[str, list[int | None]] = {}
+    ages: dict[str, list[float | None]] = {}
     for s in sweeps:
         state = states[s.name]
-        if state.done is not None:
-            pg_pipeline.set_sweep_rescan(s.table, state.done)
+        rescans.setdefault(s.table, []).append(state.done)
         walk = _plan(state, now)
+        age = None
         if walk is not None:
             walks[s.name] = walk
-            await _read_due_age(worker, s, _time(state.cursor_us))
+            age = await _due_age(worker, s, _time(state.cursor_us))
+        ages.setdefault(s.table, []).append(age)
+    _export(rescans, ages)
     # The decoded state, so a cursor this build cannot read is not kept.
     pass_context.set_cursor(encode(states))
 
@@ -244,11 +249,27 @@ async def _batch(
     return not short
 
 
-async def _read_due_age(worker: str, s: Sweep, after: datetime | None) -> None:
+def _export(rescans: dict[str, list[int | None]], ages: dict[str, list[float | None]]) -> None:
+    """The gauges, one reading a table: a table two sweeps delete from reads the older
+    rescan and the larger backlog, and nothing while one of its sweeps has no reading, as a
+    table of one sweep does."""
+    for table, done in rescans.items():
+        known = [d for d in done if d is not None]
+        if len(known) == len(done):
+            pg_pipeline.set_sweep_rescan(table, min(known))
+    for table, read in ages.items():
+        known_ages = [a for a in read if a is not None]
+        if len(known_ages) == len(read):
+            pg_pipeline.set_sweep_backlog(table, max(known_ages))
+
+
+async def _due_age(worker: str, s: Sweep, after: datetime | None) -> float | None:
+    """The sweep's backlog for the gauge; None when it could not be read."""
     try:
-        pg_pipeline.set_sweep_backlog(s.table, await s.due_age(after))
+        return await s.due_age(after)
     except Exception as e:  # noqa: BLE001 — the pass's deletes must not wait on a gauge
         log.warning("%s: backlog of %s not read: %s", worker, s.table, error_summary(e))
+        return None
 
 
 def _xmin_held_s(held: list[str] | None) -> float:

@@ -374,9 +374,10 @@ as the module meets them:
   resolved, one that failed kept until resolved); each attempt is also an `events` row.
   `sweep` deletes a kind's jobs in the finished states it names by when they finished, and
   `sweep_enqueued` its jobs in every state by when they were enqueued, and `sweep_expired`
-  its jobs in every state by the `expires_at` their payload holds. Each leaves a job to a
-  later pass while a run of it may still send, as an erasure would wait it out: its row is
-  the only record of that run's lease, and a running job's row holds its serial key.
+  its jobs in every state by the `expires_at` their payload holds. The first two walk from
+  a retention sweep's cursor (`server/workers/pg_sweep.py`). Each leaves a job to a later
+  pass while a run of it may still send, as an erasure would wait it out: its row is the
+  only record of that run's lease, and a running job's row holds its serial key.
 - **Instance transfers.** A platform admin's export, upload or import is a job of kind
   `instance_transfer` under org `''`, since it spans orgs
   (`server/identity/store/pg_transfers.py`): its payload is the ledger's columns but the id

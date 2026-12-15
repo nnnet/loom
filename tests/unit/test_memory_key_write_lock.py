@@ -4,8 +4,10 @@ by a Keeper lease under the ClickHouse authority, within one process under Postg
 from __future__ import annotations
 
 import asyncio
+import itertools
 import time
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -37,6 +39,49 @@ def _locks(ch: FakeKeeper, monkeypatch: pytest.MonkeyPatch) -> kl.KeyWriteLocks:
     locks = kl.KeyWriteLocks(ch, wait_s=0.3)  # type: ignore[arg-type]
     monkeypatch.setattr(kl, "key_write_locks", locks)
     return locks
+
+
+def _owed(key: str) -> dict[str, Any]:
+    return {
+        "org": "org",
+        "namespace": "ns",
+        "agent": "agent",
+        "user_id": "-",
+        "session_id": "-",
+        "memory_key": key,
+    }
+
+
+def _claims(
+    monkeypatch: pytest.MonkeyPatch, keys: list[str]
+) -> tuple[list[jobs.Job], list[jobs.Job]]:
+    """Under Postgres a pass claims a job of each key's owed check, one at a time, each
+    leased for ten minutes: the jobs, and those the pass completed."""
+    queued = [
+        jobs.Job(
+            org="org",
+            id=uuid4(),
+            kind=pg_delete_checks.KIND,
+            namespace="ns",
+            payload=dict(pg_delete_checks.job({**_owed(k), "checked": 7, "tombstone": 8}).payload),
+            attempts=1,
+            token=1,
+            created_at=datetime.now(UTC),
+            deadline=time.monotonic() + 600,
+        )
+        for k in keys
+    ]
+    left, completed = list(queued), []
+
+    async def claim(kind: str, **kw: Any) -> tuple[str | None, list[jobs.Job]]:
+        return ("org", [left.pop(0)]) if left else (None, [])
+
+    async def complete(job: jobs.Job, **kw: Any) -> None:
+        completed.append(job)
+
+    monkeypatch.setattr(jobs, "claim", claim)
+    monkeypatch.setattr(jobs, "complete", complete)
+    return queued, completed
 
 
 def test_lock_name_is_per_identity_and_key() -> None:
@@ -399,42 +444,12 @@ async def test_delete_version_and_its_owed_check_take_the_lease_under_clickhouse
         seen.append(len(locks))
 
     async def owed(**kw: Any) -> list[dict[str, Any]]:
-        return [
-            {
-                "org": "org",
-                "namespace": "ns",
-                "agent": "agent",
-                "user_id": "-",
-                "session_id": "-",
-                "memory_key": _IDENT[5],
-            }
-        ]
+        return [_owed(_IDENT[5])]
 
     monkeypatch.setattr(handlers, "_delete_version_locked", checked)
     monkeypatch.setattr(handlers, "rerun_delete_check", rerun)
     monkeypatch.setattr(memory_repo, "pending_delete_checks", owed)
-    # Under Postgres the owed check is a job the pass claims.
-    (check,) = await owed()
-    job = jobs.Job(
-        org="org",
-        id=uuid4(),
-        kind="delete_version_check",
-        namespace="ns",
-        payload=pg_delete_checks.job({**check, "checked": 7, "tombstone": 8}).payload,
-        attempts=1,
-        token=1,
-        deadline=time.monotonic() + 60,
-    )
-    claims = [[job]]
-
-    async def claim(kind: str, **kw: Any) -> tuple[str | None, list[jobs.Job]]:
-        return ("org", claims.pop()) if claims else (None, [])
-
-    async def complete(done: jobs.Job, **kw: Any) -> None:
-        assert done is job
-
-    monkeypatch.setattr(jobs, "claim", claim)
-    monkeypatch.setattr(jobs, "complete", complete)
+    _claims(monkeypatch, [_IDENT[5]])
     delete = MemoryDeleteVersionInput(
         org="org", namespace="ns", agent="agent", memory_key=_IDENT[5], version=7
     )
@@ -447,34 +462,28 @@ async def test_delete_version_and_its_owed_check_take_the_lease_under_clickhouse
 async def test_the_owed_checks_of_one_pass_share_one_wait_for_clickhouse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """While ClickHouse lags, each check would wait out the whole budget under its key's
-    lock, one after another: the pass hands every check the same deadline instead."""
+    """Under Postgres, while ClickHouse lags, each check would wait out the whole budget
+    under its key's lock, one after another: the pass hands every check the same deadline
+    instead, here before either job's own."""
     from server.memory.app import handlers
     from server.memory.workers import delete_version_check
 
     _locks(FakeKeeper(), monkeypatch)
+    monkeypatch.setattr(handlers.pg, "enabled", lambda: True)
+    # A second passes at each reading, so a deadline read per check would differ.
+    start, ticks = time.monotonic(), itertools.count()
+    clock = SimpleNamespace(monotonic=lambda: start + next(ticks))
+    monkeypatch.setattr(delete_version_check, "time", clock)
     deadlines: list[float] = []
 
     async def rerun(check: Any, *, deadline: float) -> None:
         deadlines.append(deadline)
 
-    async def owed(**kw: Any) -> list[dict[str, Any]]:
-        return [
-            {
-                "org": "org",
-                "namespace": "ns",
-                "agent": "agent",
-                "user_id": "-",
-                "session_id": "-",
-                "memory_key": key,
-            }
-            for key in ("a", "b")
-        ]
-
     monkeypatch.setattr(handlers, "rerun_delete_check", rerun)
-    monkeypatch.setattr(memory_repo, "pending_delete_checks", owed)
+    claimed, completed = _claims(monkeypatch, ["a", "b"])
     assert await delete_version_check.run_pass() == 2
     assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
+    assert deadlines[0] < min(job.deadline for job in claimed) and completed == claimed
 
 
 @pytest.mark.parametrize(

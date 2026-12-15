@@ -12,8 +12,9 @@ time, org after org, and runs it under the job's lease, which bounds every Click
 of the run, so an erasure that fenced the job waits out exactly that lease. The lease is not
 renewed: a renewal cannot widen a bound the run's writes already entered. A run that ends at
 or past the lease's end may have had a write refused, so its job is failed and runs again
-instead of being completed. The retention worker (`pg_retention_sweep`) deletes the kind's
-finished and expired jobs.
+instead of being completed. A run that fails once its job is 30 days old (`KEPT`) fails it
+for good, as ClickHouse-only's TTL drops an owed row then. The retention worker
+(`pg_retention_sweep`) deletes the kind's finished and expired jobs.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Awaitable
+from datetime import UTC, datetime
 from typing import Any
 
 from server.core import jobs, pg, pg_lease
@@ -104,11 +106,11 @@ async def _run_job(job: jobs.Job, wait_until: float) -> int:
     from server.memory.app.handlers import rerun_delete_check
     from server.memory.store import key_write_lock, pg_delete_checks
 
-    retry_s = settings.delete_version_check_interval_seconds
+    # A check still failing once its job is `KEPT` old fails for good, and the retention sweep
+    # deletes it.
+    expired = datetime.now(UTC) - job.created_at >= pg_delete_checks.KEPT
+    retry_s = None if expired else settings.delete_version_check_interval_seconds
     check = pg_delete_checks.check_of(job.org, job.namespace, job.payload)
-    if check is None:  # an erasure scrubbed it: nothing left to check
-        await _end(jobs.complete(job))
-        return 0
     try:
         async with key_write_lock.key_write_locks.hold(
             check["org"],
@@ -119,7 +121,7 @@ async def _run_job(job: jobs.Job, wait_until: float) -> int:
             check["memory_key"],
         ):
             with pg_lease.leased(job.deadline):
-                await rerun_delete_check(check, deadline=min(wait_until, job.deadline), held=job)
+                await rerun_delete_check(check, deadline=min(wait_until, job.deadline))
     except Exception as e:  # noqa: BLE001 — one key's check must not stop the others
         pass_context.note_failure(e, "delete_version_check")
         await _end(jobs.fail(job, error_summary(e), retry_after_s=retry_s))

@@ -13,6 +13,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
@@ -76,7 +77,7 @@ WITH picked AS (
 UPDATE loom.jobs j SET state = 'running', token = j.token + 1, attempts = j.attempts + 1,
     lease_until = clock_timestamp() + make_interval(secs => $5), updated_at = clock_timestamp()
 FROM picked WHERE j.org = picked.org AND j.id = picked.id
-RETURNING j.id, j.namespace, j.payload, j.attempts, j.token
+RETURNING j.id, j.namespace, j.payload, j.attempts, j.token, j.created_at
 """
 _INSERT = """
 WITH job AS (
@@ -165,15 +166,16 @@ _LEFT_S = (
 )
 # The sweeps leave a job to a later pass while a run of it may still send, as an erasure
 # would wait it out (`_LEFT_S` plus the insert bound, $2): its row is the only record of
-# that run's lease, and a running job's row holds its serial key. A kind's own delete of
-# its jobs (`server/memory/store/pg_delete_checks.py`) binds $2 the same way.
+# that run's lease, and a running job's row holds its serial key. A kind's own delete of its
+# jobs (`server/memory/store/pg_delete_checks.py`) binds $2 the same way.
 QUIET = f"coalesce({_LEFT_S} + $2::float8, 0) <= 0"
 _SWEEP_FINISHED = f"""
 WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
     SELECT ctid FROM loom.jobs j WHERE j.kind = $1 AND j.state = ANY($3::text[])
       AND j.finished_at < now() - make_interval(secs => $4) AND {QUIET}
-    ORDER BY j.finished_at LIMIT $5 FOR UPDATE SKIP LOCKED) RETURNING 1)
-SELECT count(*) FROM gone
+      AND j.finished_at >= coalesce($6::timestamptz, '-infinity')
+    ORDER BY j.finished_at LIMIT $5 FOR UPDATE SKIP LOCKED) RETURNING finished_at)
+SELECT count(*), max(finished_at) FROM gone
 """
 # A kind whose payload says when the job expires (`expires_at`) keeps it $3 seconds past
 # that, whatever its state.
@@ -189,8 +191,9 @@ _SWEEP_ENQUEUED = f"""
 WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
     SELECT ctid FROM loom.jobs j WHERE j.kind = $1
       AND j.created_at < now() - make_interval(secs => $3) AND {QUIET}
-    ORDER BY j.created_at LIMIT $4 FOR UPDATE SKIP LOCKED) RETURNING 1)
-SELECT count(*) FROM gone
+      AND j.created_at >= coalesce($5::timestamptz, '-infinity')
+    ORDER BY j.created_at LIMIT $4 FOR UPDATE SKIP LOCKED) RETURNING created_at)
+SELECT count(*), max(created_at) FROM gone
 """
 # The jobs a namespace erasure reaches, locked in id order, with whether it deletes each
 # (`dropped`) and its lease left: the namespace's own jobs are dropped, and the jobs of
@@ -357,6 +360,8 @@ class Job:
     payload: dict[str, Any]
     attempts: int
     token: int
+    # When it was enqueued, on the database clock.
+    created_at: datetime
     # When the run's effects outside Postgres stop, on this process's monotonic clock
     # (`pg_lease.leased`): before the lease ends on the database clock.
     deadline: float
@@ -528,6 +533,7 @@ async def claim(
             payload=r["payload"],
             attempts=int(r["attempts"]),
             token=int(r["token"]),
+            created_at=r["created_at"],
             deadline=deadline,
         )
         for r in rows
@@ -657,22 +663,34 @@ async def cancel(org: str, job_id: UUID) -> bool:
         return await conn.fetchval(_CANCEL, org, job_id) is not None
 
 
-async def sweep(kind: str, keep_s: float, *, limit: int, states: Collection[str] = FINISHED) -> int:
+async def sweep(
+    kind: str,
+    keep_s: float,
+    *,
+    limit: int,
+    after: datetime | None = None,
+    states: Collection[str] = FINISHED,
+) -> tuple[int, datetime | None]:
     """Delete up to `limit` jobs of `kind` in `states`, finished states only, that finished
-    more than `keep_s` ago, oldest first, except one a run may still send under; returns how
-    many."""
+    more than `keep_s` ago, oldest first from `after` (a retention sweep's cursor), except
+    one a run may still send under; returns how many, and the latest finish deleted."""
     if not set(states) <= set(FINISHED):
         raise ValueError(f"only finished jobs are swept by when they finished: {sorted(states)}")
-    args = (kind, pg.insert_bound_s(), list(states), float(keep_s), int(limit))
-    return int(await pg.fetchval(_SWEEP_FINISHED, *args) or 0)
+    args = (kind, pg.insert_bound_s(), list(states), float(keep_s), int(limit), after)
+    row = await pg.fetchrow(_SWEEP_FINISHED, *args)
+    return int(row[0]), row[1]
 
 
-async def sweep_enqueued(kind: str, keep_s: float, *, limit: int) -> int:
+async def sweep_enqueued(
+    kind: str, keep_s: float, *, limit: int, after: datetime | None = None
+) -> tuple[int, datetime | None]:
     """Delete up to `limit` jobs of `kind` enqueued more than `keep_s` ago, whatever their
-    state, oldest first, for a kind kept for a time after its enqueue; returns how many. A
-    job a run may still send under is left to a later pass."""
-    args = (kind, pg.insert_bound_s(), float(keep_s), int(limit))
-    return int(await pg.fetchval(_SWEEP_ENQUEUED, *args) or 0)
+    state, oldest first from `after` (a retention sweep's cursor), for a kind kept for a
+    time after its enqueue; returns how many, and the latest enqueue deleted. A job a run
+    may still send under is left to a later pass."""
+    args = (kind, pg.insert_bound_s(), float(keep_s), int(limit), after)
+    row = await pg.fetchrow(_SWEEP_ENQUEUED, *args)
+    return int(row[0]), row[1]
 
 
 async def sweep_expired(kind: str, keep_s: float, *, limit: int) -> int:

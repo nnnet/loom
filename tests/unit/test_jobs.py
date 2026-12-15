@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -143,7 +144,7 @@ def test_the_step_fences_waits_out_the_runs_then_erases_and_marks_itself(
 
 
 def _job(deadline: float) -> jobs.Job:
-    return jobs.Job("o", MEMORY_ID, "k", "", {}, 1, 1, deadline)
+    return jobs.Job("o", MEMORY_ID, "k", "", {}, 1, 1, datetime(2026, 1, 1, tzinfo=UTC), deadline)
 
 
 async def test_a_run_whose_renewal_finds_its_job_lost_is_cancelled(

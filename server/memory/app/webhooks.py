@@ -27,13 +27,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
-from server.core import jobs
 from server.core import webhooks as signed
 from server.core.datetimes import naive_utc_now
 from server.core.errors import ValidationError
@@ -189,7 +187,6 @@ async def announce(
     *,
     actor: str | None = None,
     request_id: str | None = None,
-    held: jobs.Job | None = None,
 ) -> bool:
     """Leave one outbox row per (event, change) and webhook that takes the event,
     in one insert; True when a webhook took any change (outbox rows were built),
@@ -197,10 +194,7 @@ async def announce(
     namespace, agent, user_id, session_id, memory_key, memory_id and version (a memory
     version row is one). The event's actor and request id come from the call, never
     from the row: a version row's `actor` is its writer's, which a background pass or a
-    restore carries forward. `actor` and `request_id` override them. `held`: the job
-    a worker's run holds, past whose deadline nothing is sent, since an erasure that
-    fenced the job waits out only its lease; the run then fails and runs again. Never
-    raises."""
+    restore carries forward. `actor` and `request_id` override them. Never raises."""
     if not changes:
         return False
     rows: list[dict[str, Any]] = []
@@ -217,11 +211,6 @@ async def announce(
             for wid, events in hooks.get((str(c["org"]), str(c["namespace"])), ())
             if event in events
         ]
-        if rows and held is not None and time.monotonic() >= held.deadline:
-            log.warning(
-                "memory webhooks: %d changes not announced: the run's lease ended", len(rows)
-            )
-            return False
         await store.insert_outbox(rows)
     except Exception as e:  # noqa: BLE001 — the write is in; its announcement must not fail it
         degradations.partial("memory.webhook", "not_announced", e)

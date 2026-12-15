@@ -120,6 +120,8 @@ async def test_expired_rows_go_across_passes_and_live_ones_stay(
             "expired_evidence": 0,
             "swept_settled": 2_000,
             "swept_staged": 0,
+            "swept_delete_checks": 0,
+            "expired_delete_checks": 0,
         }
         assert await admin.fetchval("SELECT count(*) FROM loom.idempotency") == 10
         assert await admin.fetchval("SELECT count(*) FROM loom.memory_deliveries") == 0

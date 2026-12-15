@@ -51,7 +51,6 @@ def store(monkeypatch):
     import server.memory.store as store
 
     monkeypatch.setattr(store, "record_delete_check", AsyncMock())
-    monkeypatch.setattr(store, "close_delete_check", AsyncMock())
     monkeypatch.setattr(store, "fetch_version_rows", AsyncMock(return_value=[_head()]))
     monkeypatch.setattr(store, "get_by_key", AsyncMock(return_value=_head()))
     monkeypatch.setattr(handlers, "_after_checked", AsyncMock(return_value=([], [])))
@@ -85,7 +84,7 @@ async def test_a_known_pre_send_race_returns_changed_without_refusing_the_old_va
     )
     assert not out.tombstoned and out.reason == "version_changed"
     assert handlers._write_tombstone_row.await_count == 1
-    store.close_delete_check.assert_awaited_once()
+    assert store.record_delete_check.call_args.kwargs == {"done": True}
 
 
 @pytest.mark.asyncio
@@ -127,7 +126,7 @@ async def test_recovery_rechecks_a_second_known_pre_send_race(store, monkeypatch
     out = await handlers.rerun_delete_check(_check())
     assert out is not None and not out.tombstoned and out.reason == "version_changed"
     assert handlers._write_tombstone_row.await_count == 1
-    store.close_delete_check.assert_awaited_once()
+    assert store.record_delete_check.call_args.kwargs == {"done": True}
 
 
 @pytest.mark.asyncio
@@ -138,7 +137,7 @@ async def test_durable_recovery_cannot_substitute_a_same_version_historical_row(
     out = await handlers.rerun_delete_check(_check())
     assert out is not None and out.reason == "version_changed"
     write.assert_not_awaited()
-    store.close_delete_check.assert_awaited_once()
+    assert store.record_delete_check.call_args.kwargs == {"done": True}
 
 
 @pytest.mark.asyncio
@@ -221,7 +220,6 @@ async def test_recovery_leaves_a_check_owed_after_bounded_contention_or_an_uncer
         await handlers.rerun_delete_check(_check())
     assert write.await_count == (1 if uncertain else 4)
     store.record_delete_check.assert_not_awaited()
-    store.close_delete_check.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -234,7 +232,7 @@ async def test_recovery_without_a_checked_state_cannot_refuse_a_historical_value
     check.pop("checked_state_sha256")
     out = await handlers.rerun_delete_check(check)
     assert out is not None and out.reason == "version_changed"
-    store.close_delete_check.assert_awaited_once()
+    assert store.record_delete_check.call_args.kwargs == {"done": True}
     write.assert_not_awaited()
 
 

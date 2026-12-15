@@ -11,10 +11,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from server.core import pg
 from server.core.hashing import sha256_text
 from server.core.repo_base import _CHClient, _default_client
-from server.memory.store import pg_delete_checks
 from server.memory.store.rows import MemoryRow, memory_head_state
 from server.memory.store.sql import _SEQUENTIAL, read_your_writes_enabled
 
@@ -52,15 +50,6 @@ async def record_delete_check(
     await ch.insert(TABLE, [row], settings={"async_insert": 0, "wait_for_async_insert": 1})
 
 
-async def close_delete_check(check: dict[str, Any], *, ch: _CHClient | None = None) -> None:
-    """Mark `check` done once it has run to its end: its `done = 1` row, or under Postgres
-    its ready jobs deleted (`pg_delete_checks.close`)."""
-    if pg.enabled():
-        await pg_delete_checks.close(check)
-    else:
-        await record_delete_check(check, done=True, ch=ch)
-
-
 async def find_delete_check(
     org: str,
     namespace: str,
@@ -73,12 +62,7 @@ async def find_delete_check(
     ch: _CHClient | None = None,
 ) -> dict[str, Any] | None:
     """The newest check of a delete of this key at version `checked` under this identity,
-    done or not, or None when no delete recorded one. Under Postgres the check whose job is
-    still open, or None (`pg_delete_checks.find_open`)."""
-    if pg.enabled():
-        return await pg_delete_checks.find_open(
-            org, namespace, agent, user_id, session_id, memory_key, checked=checked
-        )
+    done or not, or None when no delete recorded one."""
     ch = ch or _default_client()
     rows = await ch.query_all(
         f"""

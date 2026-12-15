@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from server.core import idempotency, pg
 from server.knowledge.store import pg_documents, pg_jobs
-from server.memory.store import pg_memory
+from server.memory.store import pg_delete_checks, pg_memory
 from server.observability import pg_pipeline
 from server.settings import Settings, settings
 from server.workers import pass_context, pg_sweep, registry
@@ -481,6 +481,29 @@ async def test_the_rescan_age_is_read_from_the_stored_done_time(wall: ManualCloc
     assert pg_pipeline._sweep_rescans == {}
 
 
+async def test_a_table_two_sweeps_delete_from_reads_the_older_rescan_and_the_larger_backlog(
+    wall: ManualClock,
+) -> None:
+    finished, expired = _Table(1), _Table(0)
+    sweeps = [finished.sweep("finished", "jobs"), expired.sweep("expired", "jobs")]
+    cursor = {
+        "finished": [_us(T0), WALL - 50, WALL - 10],
+        "expired": [_us(T0), WALL - 500, WALL - 10],
+    }
+    _pass(json.dumps(cursor))
+    await _run(sweeps)
+    assert pg_pipeline._sweep_rescans["jobs"][0] == WALL - 500
+    assert pg_pipeline._sweep_backlogs["jobs"][0] == 7.0
+    pg_pipeline._sweep_rescans.clear()
+    pg_pipeline._sweep_backlogs.clear()
+    # One of them has no reading (its position unknown until its next rescan): the table
+    # reads nothing, as a table of that one sweep would.
+    cursor["expired"] = [None, None, WALL - 10]
+    _pass(json.dumps(cursor))
+    await _run(sweeps)
+    assert pg_pipeline._sweep_rescans == {} and pg_pipeline._sweep_backlogs == {}
+
+
 @pytest.mark.parametrize(
     "worker",
     ["server.memory.workers.pg_retention_sweep", "server.knowledge.workers.pg_retention_sweep"],
@@ -525,6 +548,8 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         (pg_documents, "sweep_erasure_evidence", "erasure_evidence_age"),
         (pg_documents, "sweep_settled", "settled_age"),
         (pg_jobs, "expire", "expired_age"),
+        (pg_delete_checks, "sweep_finished", "finished_age"),
+        (pg_delete_checks, "sweep_expired", "expired_age"),
     ):
         d, a = fake(f"{module.__name__}.{delete}", rows)
         monkeypatch.setattr(module, delete, d)
@@ -544,7 +569,14 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
     [
         (
             "server.memory.workers.pg_retention_sweep",
-            ["expired_keys", "expired_evidence", "swept_settled", "swept_staged"],
+            [
+                "expired_keys",
+                "expired_evidence",
+                "swept_settled",
+                "swept_staged",
+                "swept_delete_checks",
+                "expired_delete_checks",
+            ],
         ),
         (
             "server.knowledge.workers.pg_retention_sweep",

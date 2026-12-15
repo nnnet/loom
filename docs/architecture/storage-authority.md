@@ -1561,9 +1561,9 @@ timeout. That position is the pass's cursor in `loom.worker_status`, so a restar
 deploy or a lease handover resumes it. Two copies of a pass during a handover are
 harmless: each skips the rows the other holds.
 
-The check jobs' sweep walks no cursor: the finished jobs are the worker's completions,
-each deleted within a pass of going quiet, and the enqueued ones end 30 days back, so a
-walk from the head crosses no long run of deleted entries.
+The check jobs have two sweeps of `loom.jobs`, each with its own cursor: the finished ones
+by when they finished, and all of them by when they were enqueued. Their gauges read as
+one table's: the larger backlog and the older rescan of the two.
 
 Rows can arrive below a cursor (one a concurrent sweep skipped, a job imported with an
 older update time, a delivery settled after its lease), so once every

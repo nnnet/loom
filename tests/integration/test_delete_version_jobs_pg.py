@@ -3,8 +3,8 @@
 inserts its job and a refused one leaves none, a retry finds the check's job ready or
 running, a finished check deletes only its ready jobs no run may still send under, both
 statements use `jobs_delete_checks_open` under a generic plan, the retention worker
-deletes finished and expired checks whatever the delete_version_check switch says, and
-the erasure step reaches the kind's jobs with no residue."""
+deletes finished and expired checks whatever the delete_version_check switch says, each
+from its own cursor, and the erasure step reaches the kind's jobs with no residue."""
 
 from __future__ import annotations
 
@@ -235,7 +235,8 @@ async def test_retention_deletes_finished_and_expired_checks_with_the_worker_off
     assert await steps_pg.pg_holds_namespace("o", "ns-expired")
 
     run, ctx = await _retention_pass()
-    assert run.deleted["swept_delete_checks"] == 2 and not ctx.idle
+    assert run.deleted["swept_delete_checks"] == run.deleted["expired_delete_checks"] == 1
+    assert not ctx.idle
     left = {j["namespace"] for j in await _jobs()}
     assert left == {"ns-young", "ns-sending", "ns-held"}
     assert sorted(await _job_users()) == ["u-held", "u-sending", "u-young"]

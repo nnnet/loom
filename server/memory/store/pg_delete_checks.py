@@ -23,8 +23,8 @@ from server.core.hashing import sha256_text
 from server.settings import settings
 
 KIND = "delete_version_check"
-# A check never finished leaves `loom.jobs` this long after its enqueue, as
-# ClickHouse-only's TTL drops its row.
+# A check leaves `loom.jobs` this long after its enqueue, finished or not, as
+# ClickHouse-only's TTL drops its row; a run that fails past it fails for good.
 KEPT = timedelta(days=30)  # not a setting: loom.delete_version_checks' TTL
 
 # What the payload holds of a check, under its user.
@@ -37,9 +37,9 @@ _OPEN = (
     "AND dedup_key = $2 AND namespace = $3 AND state IN ('ready', 'running') "
     "ORDER BY created_at, id LIMIT 1"
 )
-# The check's ready jobs no run may still send under, with their job_users rows (the
-# foreign key's cascade). A running job is left to its run, which completes it, and a ready
-# one whose failed run may still send to a later run.
+# The check's ready jobs no run may still send under, with their job_users rows (the foreign
+# key's cascade). A running job is left to its run, which completes it, and a ready one
+# whose failed run may still send to a later run.
 _CLOSE = f"""
 WITH gone AS (
     DELETE FROM loom.jobs j WHERE j.org = $1 AND j.kind = 'delete_version_check'
@@ -47,15 +47,17 @@ WITH gone AS (
     RETURNING 1)
 SELECT count(*) FROM gone
 """
-# Seconds since the oldest job the sweep deletes became deletable.
-_DUE_AGE = """
-SELECT greatest(
-    (SELECT extract(epoch FROM now() - min(finished_at)) FROM loom.jobs
-     WHERE kind = 'delete_version_check' AND finished_at IS NOT NULL),
-    (SELECT extract(epoch FROM now() - min(created_at)) - $1::float8 FROM loom.jobs
-     WHERE kind = 'delete_version_check'),
-    0)
-"""
+# Seconds since the first job a retention sweep deletes from its cursor became deletable.
+_FINISHED_AGE = (
+    "SELECT extract(epoch FROM now() - finished_at) FROM loom.jobs "
+    "WHERE kind = 'delete_version_check' AND finished_at >= coalesce($1::timestamptz, "
+    "'-infinity') ORDER BY finished_at LIMIT 1"
+)
+_EXPIRED_AGE = (
+    "SELECT greatest(extract(epoch FROM now() - created_at) - $1::float8, 0) FROM loom.jobs "
+    "WHERE kind = 'delete_version_check' AND created_at >= coalesce($2::timestamptz, "
+    "'-infinity') ORDER BY created_at LIMIT 1"
+)
 
 
 def dedup_key(check: Mapping[str, Any]) -> str:
@@ -80,13 +82,10 @@ def job(check: Mapping[str, Any]) -> jobs.Spec:
     )
 
 
-def check_of(org: str, namespace: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The check a job's payload holds, as ClickHouse-only's row reads; None when an
-    erasure scrubbed it."""
-    users = payload.get("users") or {}
-    if len(users) != 1:
-        return None
-    ((user_id, owed),) = users.items()
+def check_of(org: str, namespace: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The check a job's payload holds, as ClickHouse-only's row reads. An erasure never
+    scrubs its one user out of it: a user's erasure cancels a job that names no other user."""
+    ((user_id, owed),) = payload["users"].items()
     return {"org": org, "namespace": namespace, "user_id": user_id, **owed, "done": 0}
 
 
@@ -125,18 +124,27 @@ async def close(check: Mapping[str, Any]) -> int:
     return int(await pg.fetchval(_CLOSE, check["org"], pg.insert_bound_s(), dedup_key(check)))
 
 
-async def sweep(limit: int, after: datetime | None = None) -> tuple[int, None]:
-    """The retention worker's sweep (`server.memory.workers.pg_retention_sweep`): up to
-    `limit` checks deleted, the finished ones, which nothing reads, then those enqueued
-    more than `KEPT` ago in any state, each once no run may still send under it; how many.
-    It walks no cursor: the finished jobs are the worker's completions, each deleted within
-    a pass of going quiet, and the enqueued ones end `KEPT` back."""
-    n = await jobs.sweep(KIND, 0, limit=limit)
-    if n < limit:
-        n += await jobs.sweep_enqueued(KIND, KEPT.total_seconds(), limit=limit - n)
-    return n, None
+async def sweep_finished(limit: int, after: datetime | None = None) -> tuple[int, datetime | None]:
+    """The retention worker's sweep of finished checks, which nothing reads: up to `limit`
+    deleted, oldest first from `after`, each once no run may still send under it; how many,
+    and the latest finish deleted."""
+    return await jobs.sweep(KIND, 0, limit=limit, after=after)
 
 
-async def due_age(after: datetime | None = None) -> float:
-    """Seconds since the first check `sweep` deletes became deletable; 0 for none."""
-    return float(await pg.fetchval(_DUE_AGE, KEPT.total_seconds()) or 0)
+async def sweep_expired(limit: int, after: datetime | None = None) -> tuple[int, datetime | None]:
+    """The retention worker's sweep of checks enqueued more than `KEPT` ago, in any state:
+    up to `limit` deleted, oldest first from `after`, each once no run may still send under
+    it; how many, and the latest enqueue deleted."""
+    return await jobs.sweep_enqueued(KIND, KEPT.total_seconds(), limit=limit, after=after)
+
+
+async def finished_age(after: datetime | None = None) -> float:
+    """Seconds since the first check `sweep_finished` deletes from `after` finished; 0 for
+    none."""
+    return float(await pg.fetchval(_FINISHED_AGE, after) or 0)
+
+
+async def expired_age(after: datetime | None = None) -> float:
+    """Seconds since the first check `sweep_expired` deletes from `after` passed `KEPT`; 0
+    for none."""
+    return float(await pg.fetchval(_EXPIRED_AGE, KEPT.total_seconds(), after) or 0)

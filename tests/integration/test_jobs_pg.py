@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -488,14 +488,20 @@ async def test_the_sweep_deletes_a_kinds_jobs_finished_before_their_retention(ds
     await pg.execute(
         "UPDATE loom.jobs SET finished_at = now() - interval '2 days' WHERE id = $1", cancelled
     )
-    assert await jobs.sweep(KIND, 86400, limit=10, states=("done",)) == 0  # failed kept
-    assert await jobs.sweep(KIND, 86400, limit=10) == 1
+    finished = await pg.fetchval("SELECT finished_at FROM loom.jobs WHERE id = $1", old)
+    assert await jobs.sweep(KIND, 86400, limit=10, states=("done",)) == (0, None)  # failed kept
+    # A retention sweep's cursor past the job leaves it to a rescan.
+    assert await jobs.sweep(KIND, 86400, limit=10, after=finished + timedelta(seconds=1)) == (
+        0,
+        None,
+    )
+    assert await jobs.sweep(KIND, 86400, limit=10, after=finished) == (1, finished)
     assert await _row("o", old) is None and await _row("o", waiting) is not None
     assert await _row("o", cancelled) is not None
     await pg.execute(
         "UPDATE loom.jobs SET lease_until = now() - interval '1 day' WHERE id = $1", cancelled
     )
-    assert await jobs.sweep(KIND, 86400, limit=10) == 1
+    assert (await jobs.sweep(KIND, 86400, limit=10))[0] == 1
 
 
 async def test_the_enqueue_sweep_deletes_a_kinds_old_jobs_once_no_run_can_send(dsn: str) -> None:
@@ -512,7 +518,8 @@ async def test_the_enqueue_sweep_deletes_a_kinds_old_jobs_once_no_run_can_send(d
         "UPDATE loom.jobs SET created_at = now() - interval '2 days' WHERE id = ANY($1)",
         [retrying, held, never_run],
     )
-    assert await jobs.sweep_enqueued(KIND, 86400, limit=10) == 1
+    enqueued = await pg.fetchval("SELECT created_at FROM loom.jobs WHERE id = $1", never_run)
+    assert await jobs.sweep_enqueued(KIND, 86400, limit=10) == (1, enqueued)
     assert await _row("o", never_run) is None and await _users("o", never_run) == []
     # The job behind the running one of its key still waits.
     assert await jobs.claim(KIND, limit=1, lease_s=60) == (None, [])
@@ -524,7 +531,7 @@ async def test_the_enqueue_sweep_deletes_a_kinds_old_jobs_once_no_run_can_send(d
     await pg.execute(
         "UPDATE loom.jobs SET lease_until = now() - interval '1 day' WHERE id = $1", held
     )
-    assert await jobs.sweep_enqueued(KIND, 86400, limit=10) == 2
+    assert (await jobs.sweep_enqueued(KIND, 86400, limit=10, after=enqueued))[0] == 2
     assert await _row("o", retrying) is None and await _row("o", held) is None
     assert await _row("o", behind) is not None
     # The run of a swept job writes nothing more.

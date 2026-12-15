@@ -45,7 +45,6 @@ from server.memory.store.dedup import (
     superseded_successors,
 )
 from server.memory.store.delete_checks import (
-    close_delete_check,
     find_delete_check,
     pending_delete_checks,
     record_delete_check,
@@ -281,7 +280,6 @@ __all__ = [
     "canonical_rows_by_ids",
     "check_memory_rows",
     "clear_duplicate_tag",
-    "close_delete_check",
     "consolidated_dependents_of",
     "CONTAINS_PREDICATE",
     "copy_hashes",

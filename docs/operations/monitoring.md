@@ -622,6 +622,9 @@ and read the swept tables' vacuum statistics first in each pass. A pass's row in
 | `loom.pg.sweep_reading_age_s{table}`             | seconds since the table's backlog was last read                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `loom.pg.stats_reading_age_s{worker}`            | seconds since the worker last read the vacuum statistics                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
+A table two sweeps delete from (`jobs`) reads the larger backlog and the older rescan of
+the two, and no point while either has none.
+
 The gauges above the last two are dropped two export periods after their reading, so a
 process that lost the workers lease stops exporting them. The two reading ages are
 exported however old: a process whose readings stopped exports a growing age. Several
