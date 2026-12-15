@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
@@ -200,7 +201,88 @@ async def _record_sources(
 
 async def _capture(org: str, kind: str, value: str) -> int:
     await _drain(org, kind, value)
-    return await _record_sources(org, kind, value, _sources(), "erasure.memory_refusals")
+    count = await _record_sources(org, kind, value, _sources(), "erasure.memory_refusals")
+    if pg.enabled():
+        count += await _record_jobs(org, kind, value)
+    return count
+
+
+# Under the Postgres authority a deferred extraction request is a job of `loom.jobs`: its
+# request until the run that ends it clears it, and its last error, read as the queue
+# table's rows are read above, a page at a time in (created_at, id) order. A namespace's
+# by `jobs_by_namespace_kind`, a user's through `job_users`.
+_JOBS_BY = {
+    "namespace": ("", "j.namespace = $2"),
+    "user_id": (
+        " JOIN loom.job_users u ON u.org = j.org AND u.job_id = j.id",
+        "u.user_id = $2",
+    ),
+}
+_JOB_PAGE = """
+SELECT j.org, j.namespace, j.agent, j.user_id, j.session_id, j.id, j.created_at,
+    j.payload #> ARRAY['users', j.user_id] AS request, j.last_error
+FROM loom.jobs j{join}
+WHERE j.org = $1 AND {scope} AND j.kind = 'extraction'
+  AND ($3::timestamptz IS NULL OR (j.created_at, j.id) > ($3, $4::uuid))
+ORDER BY j.created_at, j.id LIMIT $5
+"""
+
+
+def _job_rows(found: Sequence[Any]) -> list[dict[str, Any]]:
+    """Each job's request and last error as the queue table's capture reads a row's
+    payload and error."""
+    rows = []
+    for job in found:
+        base = {
+            **{c: job[c] for c in ("org", "namespace", "agent", "user_id", "session_id")},
+            "actor": "process:erasure",
+            "version": 0,
+            "value_json": "{}",
+        }
+        if job["request"]:
+            rows.append(
+                {
+                    **base,
+                    "memory_key": f"queue:{job['id'].hex}",
+                    "value": json.dumps(job["request"], ensure_ascii=False),
+                    "capture_kind": "payload",
+                }
+            )
+        if job["last_error"]:
+            rows.append(
+                {
+                    **base,
+                    "memory_key": f"queue-error:{job['id'].hex}",
+                    "value": json.dumps(job["last_error"], ensure_ascii=False),
+                }
+            )
+    return rows
+
+
+async def _record_jobs(org: str, kind: str, value: str) -> int:
+    """Record refusals from the scope's extraction jobs, a page a transaction, each page's
+    twin inserted after its commit as `_capture_source` inserts it."""
+    if pg.unstorable((org, value)):
+        return 0  # no job holds what Postgres cannot store
+    refusals = current_policy()
+    join, scope = _JOBS_BY[kind]
+    sql = _JOB_PAGE.format(join=join, scope=scope)
+    ch = _default_client()
+    count = 0
+    after: tuple[Any, Any] = (None, None)
+    while True:
+        found = await pg.fetch(sql, org, value, *after, _PAGE)
+        rows = _job_rows(found)
+        if rows:
+            async with pg.transaction() as conn:
+                recorded = await refusals.record_postgres(
+                    conn, rows, scope_kind=kind, scope_value=value
+                )
+            await refusals.insert_clickhouse(ch, recorded)
+            count += len(rows)
+        if len(found) < _PAGE:
+            return count
+        after = (found[-1]["created_at"], found[-1]["id"])
 
 
 async def _capture_delivered(org: str, kind: str, value: str) -> int:

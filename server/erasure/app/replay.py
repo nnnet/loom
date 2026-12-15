@@ -139,8 +139,8 @@ def _saga_steps(scope_type: str) -> tuple[tuple[str, Any], ...]:
 
 def _replayed(scope_type: str, restored: Restored) -> list[tuple[str, Any]]:
     """The Loom steps a replay runs on the restored store, in saga order (the external
-    backends and the census are never among them). A session saga's steps all reach
-    ClickHouse only, so a Postgres restore replays none of them."""
+    backends and the census are never among them). A session saga's one Postgres step is
+    its extraction jobs' (`pg_cell_jobs.delete`)."""
     steps = _saga_steps(scope_type)
     if restored == "clickhouse":
         left_out = PG_AUTHORITY_STEPS | CH_AUTHORITY_STEPS

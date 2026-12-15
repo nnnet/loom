@@ -2451,7 +2451,8 @@ bundle and older versions.
   authority (`server/core/mode_steps.py`): once the step's copy of the rows still owed
   has committed, its clear submits `ALTER TABLE … DELETE WHERE 1` with
   `mutations_sync = 0` and does not wait for it, since no path of that authority reads
-  the table again (`loom.knowledge_uploads`, step `queue_carried:knowledge_uploads`).
+  the table again (`loom.knowledge_uploads`, step `queue_carried:knowledge_uploads`;
+  `loom.memory_extraction_queue`, step `queue_carried:memory_extraction_queue`).
 - **Provider lock recovery** takes over one `loom._migration_lock` Keeper key with a
   conditional `UPDATE` under strict mode, once the key expired and the previous
   owner's participant counts as stopped (retired, or no heartbeat for its

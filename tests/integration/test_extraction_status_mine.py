@@ -4,16 +4,25 @@ tests leave pending or requeue."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 import uuid
 from typing import Any
 
 import httpx
 import pytest
 
+from server.core import pg
+from server.settings import settings
 from tests.integration._eventually import wait_until
 from tests.integration._resources import unique_org
 
 OP = "memory.extraction_status_mine"
+# The cases that write the queue table: under the Postgres authority a batch is a job, and
+# the cases after them write that.
+clickhouse_authority = pytest.mark.skipif(
+    pg.enabled(), reason="the ClickHouse authority's queue table; a job's cases follow"
+)
 
 
 def _mint(org: str, namespaces: list[str], subject: str) -> str:
@@ -194,6 +203,7 @@ def _stored_batch(ch: Any, org: str, ns: str, queue_id: str) -> dict[str, Any]:
     return dict(rows[0])
 
 
+@clickhouse_authority
 def test_only_the_queuing_principal_requeues_its_failed_batch(
     control_plane_url: str, queued: dict[str, str], ch_client: Any
 ) -> None:
@@ -233,6 +243,7 @@ def test_only_the_queuing_principal_requeues_its_failed_batch(
     assert requeued["attempts"] == settings.extraction_queue_max_attempts - 1
 
 
+@clickhouse_authority
 def test_a_held_batch_is_reported_over_http_and_mcp(
     control_plane_url: str, queued: dict[str, str], ch_client: Any
 ) -> None:
@@ -256,3 +267,118 @@ def test_a_held_batch_is_reported_over_http_and_mcp(
     retry = _ok(control_plane_url, owner, "memory.extraction_retry_mine", arguments)
     assert retry["not_failed"] == [qid] and retry["requeued"] == [], retry
     assert _stored_batch(ch_client, org, ns, qid)["status"] == "running"
+
+
+def _job_sql(sql: str, *args: Any) -> list[dict[str, Any]]:
+    """One statement on the server's Postgres, its rows."""
+    import asyncpg
+
+    async def _run() -> list[dict[str, Any]]:
+        conn = await asyncpg.connect(os.environ["LOOM_PG_DSN"])
+        try:
+            await pg.init_connection(conn)
+            return [dict(r) for r in await conn.fetch(sql, *args)]
+        finally:
+            await conn.close()
+
+    return asyncio.run(_run())
+
+
+def _stored_job(org: str, ns: str, queue_id: str) -> dict[str, Any]:
+    rows = _job_sql(
+        "SELECT * FROM loom.jobs WHERE org = $1 AND namespace = $2 AND id = $3::uuid "
+        "AND kind = 'extraction'",
+        org,
+        ns,
+        queue_id,
+    )
+    assert len(rows) == 1
+    return rows[0]
+
+
+def test_only_the_queuing_principal_requeues_its_failed_job(
+    control_plane_url: str, queued: dict[str, str]
+) -> None:
+    pg.enabled() or pytest.skip("a batch is a job under the Postgres authority alone")
+    org, ns, qid = queued["org"], queued["ns_a"], queued["queue_id"]
+    body = {"org": org, "namespace": ns, "queue_ids": [qid]}
+    owner = _mint(org, [ns], queued["s1"])
+    _assert_pending(control_plane_url, owner, body)
+    # As the worker leaves a job whose replays all failed.
+    _job_sql(
+        "UPDATE loom.jobs SET state = 'failed', last_error = $4, finished_at = now(), "
+        "summary = jsonb_set(summary, '{spent}', '3') "
+        "WHERE org = $1 AND namespace = $2 AND id = $3::uuid",
+        org,
+        ns,
+        qid,
+        "ExtractionError: the model answered nothing",
+    )
+    failed = _stored_job(org, ns, qid)
+    out = _ok(control_plane_url, owner, OP, body)
+    assert out["failed"] == 1 and out["batches"][0]["status"] == "failed", out
+    assert out["batches"][0]["attempts"] == 3, out
+
+    other = _mint(org, [ns], f"sa:ext-other-{uuid.uuid4().hex[:6]}")
+    out = _ok(control_plane_url, other, "memory.extraction_retry_mine", body)
+    assert (out["requeued"], out["not_failed"], out["unknown"]) == ([], [], [qid]), out
+    assert _stored_job(org, ns, qid) == failed
+
+    res = _loom_op(
+        control_plane_url,
+        owner,
+        "memory.extraction_retry_mine",
+        {"namespace": ns, "queue_ids": [qid]},
+    )
+    assert not res.get("isError") and res["structuredContent"]["requeued"] == [qid], res
+    # Ready again when the retry returns.
+    assert _ok(control_plane_url, owner, OP, body)["batches"][0]["status"] == "pending"
+    out = _ok(control_plane_url, owner, "memory.extraction_retry_mine", body)
+    assert (out["requeued"], out["not_failed"], out["unknown"]) == ([], [qid], []), out
+
+    requeued = _stored_job(org, ns, qid)
+    changed = {
+        "state",
+        "summary",
+        "token",
+        "lease_until",
+        "fenced_until",
+        "finished_at",
+        "updated_at",
+    }
+    assert {k: v for k, v in requeued.items() if k not in changed} == {
+        k: v for k, v in failed.items() if k not in changed
+    }
+    assert requeued["state"] == "ready" and requeued["finished_at"] is None
+    assert requeued["summary"] == {
+        **failed["summary"],
+        "spent": settings.extraction_queue_max_attempts - 1,
+    }
+
+
+def test_a_held_job_is_reported_over_http_and_mcp(
+    control_plane_url: str, queued: dict[str, str]
+) -> None:
+    pg.enabled() or pytest.skip("a batch is a job under the Postgres authority alone")
+    org, ns, qid = queued["org"], queued["ns_a"], queued["queue_id"]
+    # As a run held by its org's budget leaves it: ready at the hold's end.
+    _job_sql(
+        "UPDATE loom.jobs SET last_error = 'held: budget', "
+        "lease_until = now() + interval '1 minute' "
+        "WHERE org = $1 AND namespace = $2 AND id = $3::uuid",
+        org,
+        ns,
+        qid,
+    )
+    held = _stored_job(org, ns, qid)
+    owner = _mint(org, [ns], queued["s1"])
+    arguments = {"org": org, "namespace": ns, "queue_ids": [qid]}
+    http = _ok(control_plane_url, owner, OP, arguments)
+    mcp = _loom_op(control_plane_url, owner, OP, arguments)
+    assert not mcp.get("isError"), mcp
+    for out in (http, mcp["structuredContent"]):
+        assert out["batches"][0]["status"] == "held", out
+        assert out["pending"] == 1 and out["failed"] == 0, out
+    retry = _ok(control_plane_url, owner, "memory.extraction_retry_mine", arguments)
+    assert retry["not_failed"] == [qid] and retry["requeued"] == [], retry
+    assert _stored_job(org, ns, qid) == held

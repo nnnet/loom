@@ -447,6 +447,7 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
 # (`server.cli._ch.check_mode_steps`).
 MODE_STEPS: dict[str, str] = {
     "queue_carried:knowledge_uploads": "server.knowledge.app.uploads_boot",
+    "queue_carried:memory_extraction_queue": "server.memory.app.extraction_boot",
 }
 
 

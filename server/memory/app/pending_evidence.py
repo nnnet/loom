@@ -1,7 +1,8 @@
 """Pending evidence for `memory.ask`.
 
 A deferred `memory.set_from_messages` stores the raw request
-in `loom.memory_extraction_queue` and writes nothing else until the worker
+in `loom.memory_extraction_queue` (under the Postgres authority, an extraction job in
+`loom.jobs`) and writes nothing else until the worker
 replays it: no facts, no chunks, no summary. Until then a reader sees
 `pending_extraction > 0` and an answer that does not know what was just
 said: the delayed-flush loss, evidence left unresolved at query time.
@@ -21,6 +22,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from server.core import pg
+from server.core.datetimes import to_naive_utc
 from server.memory.api.models_search import _MemorySearchHit
 from server.observability import degradations
 
@@ -139,10 +142,13 @@ async def pending_batches(
 ) -> list[dict[str, Any]]:
     """The newest batches not yet extracted in the asked scope. Scope rules
     are `extraction_queue.pending_count`'s: `agent="*"`/None and `user_id`
-    None widen the way memory.search does."""
+    None widen the way memory.search does. Under the Postgres authority they are the
+    identity's open extraction jobs."""
     from server.core.ch import get_client
     from server.memory.app.extraction_queue import WAITING
 
+    if pg.enabled():
+        return await _pending_jobs(org, namespace, agent, user_id, max(1, int(limit)))
     ch = ch or get_client()
     scope = ""
     params: dict[str, Any] = {
@@ -169,6 +175,31 @@ async def pending_batches(
         params,
     )
     return [dict(r) for r in rows]
+
+
+async def _pending_jobs(
+    org: str, namespace: str, agent: str | None, user_id: str | None, limit: int
+) -> list[dict[str, Any]]:
+    """`pending_batches` under the Postgres authority, each job as the queue row it was:
+    its id, its session, its request as the payload and its enqueue time."""
+    from server.memory.store import pg_extraction_jobs as pg_jobs
+
+    rows = await pg_jobs.pending_requests(
+        org,
+        namespace,
+        agent=agent if agent and agent != "*" else None,
+        user_id=user_id if user_id and user_id != "-" else None,
+        limit=limit,
+    )
+    return [
+        {
+            "queue_id": r["id"].hex,
+            "session_id": r["session_id"],
+            "payload": json.dumps(r["request"] or {}, ensure_ascii=False),
+            "enqueued_at": str(to_naive_utc(r["created_at"])),
+        }
+        for r in rows
+    ]
 
 
 async def pending_evidence_for(

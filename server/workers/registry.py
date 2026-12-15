@@ -1273,6 +1273,7 @@ NOT_PICKS: dict[str, str] = {
     "server.knowledge.store.pg_documents.sweep_settled": "deletes settled deliveries",
     "server.knowledge.store.pg_jobs._EXPIRE": "deletes expired jobs",
     "server.knowledge.store.pg_jobs._TAKE": "takes by key a job `pg_jobs.due` read",
+    "server.memory.store.pg_extraction_jobs._DROPPABLE": "fails requests waiting too long",
     "server.memory.store.pg_memory.clear_payloads": "drops payloads ClickHouse holds",
     "server.memory.store.pg_memory.sweep_erasure_evidence": "deletes old evidence",
     "server.memory.store.pg_memory.sweep_settled": "deletes settled deliveries",

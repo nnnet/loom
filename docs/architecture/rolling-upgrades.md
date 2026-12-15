@@ -5677,6 +5677,26 @@ full stop covers it.
      `tests/integration/test_jobs_kinds_pg.py` checks the statements and the plans; the
      mixed-version gate does not check this rule.
 
+293. **Deferred extraction requests are jobs under the Postgres authority** (no
+     migration): N's `memory.set_from_messages` with `defer` inserts a job of kind
+     `extraction` in `loom.jobs`, its id the queue id it answers, in the transaction
+     that checks the request against the refusal policy; the extraction worker claims,
+     renews and ends jobs, `memory.extraction_status`, `memory.extraction_status_mine`,
+     `memory.extraction_retry_mine`, the pending count and `memory.ask`'s pending
+     evidence read and write them, and a session's erasure deletes its jobs (the step
+     `pg_cell_jobs.delete`, which a session saga now runs first). A held request is a
+     ready job due at the hold's end, and its hold defers its identity's other ready
+     jobs to then. N's first boot runs the step `queue_carried:memory_extraction_queue`,
+     which copies the requests not done from `loom.memory_extraction_queue` at their
+     ids, states, due times and enqueue times, and then deletes every row of the
+     ClickHouse table. N-1 enqueues and replays in ClickHouse alone, where N neither
+     reads nor claims: N is the first release after 1.4, whose upgrade is a full stop,
+     so no N-1 process runs beside N. Under the ClickHouse authority N queues in
+     ClickHouse with the statements N-1 runs. A rollback is the full stop's restore;
+     N-1 ignores the jobs, so a request queued on N is not replayed by N-1.
+     `tests/unit/test_extraction_jobs.py` and `tests/integration/test_extraction_jobs_pg.py`
+     check the paths; the mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

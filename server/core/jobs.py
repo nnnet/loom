@@ -89,7 +89,7 @@ _TRY_KEYS = (
 # What a claim returns of each job it took.
 _TAKEN = (
     "j.org, j.id, j.namespace, j.agent, j.user_id, j.session_id, j.payload, j.summary, "
-    "j.attempts, j.token"
+    "j.attempts, j.token, j.created_at"
 )
 _TAKE_SET = (
     "state = 'running', token = j.token + 1, attempts = j.attempts + 1, "
@@ -491,6 +491,7 @@ class Job:
     user_id: str = "-"
     session_id: str = "-"
     summary: dict[str, Any] = dataclasses.field(default_factory=dict)
+    created_at: datetime | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -806,6 +807,7 @@ def _taken(rows: Sequence[Any], kind: str, deadline: float) -> list[Job]:
             user_id=r["user_id"],
             session_id=r["session_id"],
             summary=r["summary"],
+            created_at=r["created_at"],
         )
         for r in rows
     ]
@@ -1161,7 +1163,9 @@ async def fence_ids(org: str, kind: str, ids: Sequence[UUID]) -> list[float]:
     return [float(r["left_s"]) for r in rows if r["left_s"] is not None]
 
 
-async def delete_ids(org: str, kind: str, ids: Sequence[UUID]) -> int:
+async def delete_ids(org: str, kind: str, ids: Sequence[UUID], *, conn: Any = None) -> int:
     """Delete the jobs of `kind` by id, once `fence_ids` fenced them and their leases
-    passed; returns how many."""
+    passed, in `conn`'s transaction when given; returns how many."""
+    if conn is not None:
+        return int(await conn.fetchval(_DELETE_IDS, org, kind, list(ids)) or 0)
     return int(await pg.fetchval(_DELETE_IDS, org, kind, list(ids)) or 0)

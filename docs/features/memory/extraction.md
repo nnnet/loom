@@ -856,7 +856,7 @@ last `--days` are left alone. It never deletes.
 | Mode                 | Call                                         | Returns                                      | Use when                                                                                                                                      |
 | -------------------- | -------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | Inline               | `defer` unset (the default) or `defer=false` | `written[]` with each row's key and verdict  | You need the keys back: typed-record extraction, tests, polling backfills.                                                                    |
-| Deferred             | `defer=true`                                 | `deferred=true`, `queue_id`, empty `written` | The agent's hot path. Stored in `loom.memory_extraction_queue`.                                                                               |
+| Deferred             | `defer=true`                                 | `deferred=true`, `queue_id`, empty `written` | The agent's hot path. Stored in `loom.memory_extraction_queue` (`loom.jobs` under Postgres).                                                  |
 | Deferred by operator | `LOOM_EXTRACTION_DEFER_AGENTS`               | as deferred, `deferred_by="allowlist"`       | Force named agents (or `*` = every service account) that do not send `defer` onto the queue; an explicit `defer=false` still extracts inline. |
 
 The `extraction_queue` worker replays a deferred request through the same handler. A failed
@@ -869,8 +869,9 @@ slowly for that request; on a `local` provider a replay cut short, at the pass d
 model call is held (the org's model calls switched off, or the enqueuer's identity refused
 or asked to wait by the gateway), or whose org is found with no room for a memory before the
 model call, becomes `held` with the reason until the hold ends, also with no attempt spent;
-meanwhile the worker claims other work, none of that enqueuer's requests in the namespace. A
-replay that extracts a fact its writer deleted skips that fact, writes the others and ends
+meanwhile the worker claims other work, none of that enqueuer's requests in the namespace
+(under the Postgres authority, one queued during the hold is claimed once and held with it).
+A replay that extracts a fact its writer deleted skips that fact, writes the others and ends
 `done`. A request still waiting a day before the queue's 30-day TTL is dropped with a
 `loom.memory_drops` record. `memory.extraction_status` reports batches by `queue_id` or
 `status` (`pending`, `running`, `held`, `done`, `failed`); a token bounded to one user sees
@@ -924,7 +925,9 @@ its deferred calls returned, at most 20 a call:
   batch dropped while model calls were off can be retried once they are back on; its
   `loom.memory_drops` record stays as the history of that drop. Asking again while an
   accepted retry is still unfinished in `system.mutations` submits no second update; two
-  calls at the same moment can each submit one, and the later changes nothing.
+  calls at the same moment can each submit one, and the later changes nothing. Under the
+  Postgres authority the retry is one statement, and the batch is `pending` when the call
+  returns.
 
 Both answer only a batch the calling principal queued in that namespace, inside the
 token's read scope; every other id comes back in `unknown`, so an agent cannot learn
