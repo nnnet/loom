@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -37,6 +38,7 @@ from tests.unit import clickhouse_local
 from tests.unit.lifespan_calls import lifespan_calls
 from tests.unit.pg_state_fake import FakePg, Session
 
+ROOT = Path(__file__).resolve().parents[2]
 Key = tuple[str, str, str]
 START: Key = ("", "", "")
 BASE_MS = 1_765_000_000_123
@@ -406,6 +408,16 @@ async def test_the_copy_runs_before_the_process_registers_or_starts_its_workers(
     ch = object()
     await boot.carry_clickhouse_only_rows(ch)
     assert copied == [ch]
+
+
+def test_the_storage_layout_cites_the_rule_s_number() -> None:
+    """Fails when a rebase renumbers the rolling-upgrade rule and the storage layout's row
+    still cites the old number, which is then another rule's."""
+    page = (ROOT / "docs/architecture/rolling-upgrades.md").read_text()
+    rule = re.search(r"^(\d+)\. \*\*The document vector index state in Postgres\*\*", page, re.M)
+    assert rule is not None
+    layout = (ROOT / "docs/architecture/storage-layout.md").read_text()
+    assert f"[rolling upgrades](rolling-upgrades.md), rule {rule.group(1)})" in layout
 
 
 def _ms(at: str) -> int:

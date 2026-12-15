@@ -5897,7 +5897,7 @@ full stop covers it.
      `tests/unit/test_task_question_columns.py` check N's side; the mixed-version gate
      does not check this rule.
 
-313. **The document vector index state in Postgres** (`loom.chunk_vector_state` and
+306. **The document vector index state in Postgres** (`loom.chunk_vector_state` and
      `loom.chunk_vector_state_copy` in Postgres): under the Postgres authority, N reads and
      writes the document index's state and its postings' state in Postgres alone, each write
      one compare-and-set under the row's lock, and never reads the ClickHouse table as a
