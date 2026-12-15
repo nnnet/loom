@@ -1110,15 +1110,14 @@ revoke each subject they reach with `loom revoke-token --subject`. A
 deactivated email that reaches no account has no subject to revoke: the
 provider's block is all that keeps it out of the previous build.
 
-A token made by another token is found, when a deactivation frees the
-person's token names, through the subjects above it. This build records them
-on each token, and hands them to a token's children before a new token
-reuses its name. A token made before this build loses the person at the top
-of its chain when a name above it was reused before this build (later names
-reused hand down only what was left): it is still refused (the revocation
-reaches it through its delegation chain), but it stays listed live and keeps
-its name. List the tokens whose every subject above is a token, none of them
-live, so that none leads to a person, with
+A token made by another token is found, when a deactivation frees the person's token names,
+through the subjects above it. This build records them on each token, and hands them to a
+token's children before a new token reuses its name. A token made before this build loses
+the person at the top of its chain when a name above it was reused before this build (later
+names reused hand down only what was left): it is still refused (the revocation reaches it
+through its delegation chain), but it stays listed live and keeps its name. List the tokens
+whose every subject above is a token, none of them live, so that none leads to a person,
+with this statement against ClickHouse under ClickHouse-only
 
 ```sql
 SELECT org, name, sa_subject, created_by FROM loom.service_accounts FINAL
@@ -1130,6 +1129,19 @@ WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
     WHERE above IN (
       SELECT sa_subject FROM loom.service_accounts FINAL
       WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())))
+```
+
+and with this one against Postgres under the Postgres authority, where the tokens live:
+
+```sql
+SELECT org, name, sa_subject, created_by FROM loom.service_accounts AS t
+WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
+  AND NOT EXISTS (
+    SELECT 1 FROM unnest(ARRAY[t.created_by] || t.lineage) AS above
+    WHERE above !~ '^sa:[^:]+$'
+       OR above IN (
+         SELECT sa_subject FROM loom.service_accounts
+         WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())))
 ```
 
 A machine trust's agents (`sa:<trust>:<agent>`) count as people here. A token

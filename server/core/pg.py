@@ -339,6 +339,11 @@ def unstorable(val: Any) -> bool:
     return False
 
 
+def storable(values: Sequence[str]) -> list[str]:
+    """`values` less those no row can hold, for a statement that matches them."""
+    return [v for v in values if not unstorable(v)]
+
+
 async def init_connection(conn: Any) -> None:
     for typ in ("json", "jsonb"):
         await conn.set_type_codec(typ, encoder=json.dumps, decoder=json.loads, schema="pg_catalog")

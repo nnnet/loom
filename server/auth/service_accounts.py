@@ -6,13 +6,14 @@ A service-account token (`sa:` subject) carries no grants of its own. Its
 that creator's live grants (`inherit_creator_grants`: true for a token
 minted from the dashboard's Settings, false for an agent-signup token). The gate
 and every namespace listing read this one row through `inheriting_creator`, so
-they agree on what the token may read. A revoked row is written through
-`revoked_row`, here so the SCIM deactivation can write one too.
+they agree on what the token may read. Under ClickHouse-only a revoke writes
+a new version of the row (`revoked_row`), for a token's own revoke and for the
+passes of `revoke_created_by`.
 
 Under the Postgres authority the rows are the Postgres table's
-(`server.auth.pg_service_accounts`, schemas/pg_migrations/053_service_accounts.sql),
-updated in place and copied from ClickHouse at the upgrade's boot (`COPY`);
-ClickHouse-only keeps the ClickHouse table.
+(`server.auth.pg_service_accounts`, schemas/pg_migrations/054_service_accounts.sql),
+updated in place, a revoke too, and copied from ClickHouse at the upgrade's boot
+(`COPY`); ClickHouse-only keeps the ClickHouse table.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from typing import Any
 from server.auth import pg_service_accounts
 from server.auth.fail_closed import note_unreadable
 from server.core import pg, pg_copy
+from server.core.ch import sequential_reads
 from server.core.datetimes import as_aware_utc
 from server.core.logging_config import log_value
 from server.core.repo_base import _CHClient
@@ -259,52 +261,46 @@ def revoked_row(row: dict[str, Any], *, revoked_at: datetime, revoked_by: str) -
 async def hand_down_lineage(org: str, name: str) -> None:
     """Before a new token takes `name`, add to the lineage of the tokens its
     former holder made, directly or below a token gone already, every subject
-    above them. Once the new row replaces the former one under FINAL, no row
-    names the subject they were made by, and a token listed before `lineage`
-    would be found by neither column. Called under the name's claim; each token
+    above them. Once the new token's row replaces the former one, no row names
+    the subject they were made by, and a token listed before `lineage` would be
+    found by neither column. Called under the name's claim; each token
     rewritten under its own (parent before child, so claims never wait in a
     cycle)."""
     from server.auth.grant_claims import NotClaimed
     from server.core.ch import get_client, own_write_reads
     from server.core.errors import GrantBusyError
 
-    ch = get_client()
-    key = {"org": org, "name": name}
     if pg.enabled():
         former = await pg_service_accounts.get(org, name)
     else:
         with own_write_reads():
-            former = await ch.query_one(
+            former = await get_client().query_one(
                 "SELECT sa_subject, created_by, lineage FROM loom.service_accounts FINAL "
                 "WHERE org = {org:String} AND name = {name:String}",
-                params=key,
+                params={"org": org, "name": name},
             )
     if former is None:
         return
-    made_by = str(former["sa_subject"])
-    above = sorted({made_by, str(former["created_by"]), *former["lineage"]} - {""})
-    # As the revoke pass walks them; an expired token it never reaches.
-    find = (
-        "FROM loom.service_accounts FINAL WHERE org = {org:String} "
-        "AND (created_by = {by:String} OR has(lineage, {by:String})) "
-        f"AND NOT hasAll(lineage, {{above:Array(String)}}) AND {_UNEXPIRED}"
-    )
-    params = {"org": org, "by": made_by, "above": above}
+    by = str(former["sa_subject"])
+    above = sorted({by, str(former["created_by"]), *former["lineage"]} - {""})
     if pg.enabled():
-        made = [{"name": n} for n in await pg_service_accounts.made_below(org, made_by, above)]
+        made = await pg_service_accounts.made_below(org, by, above)
     else:
         with own_write_reads():
-            made = await ch.query_all(f"SELECT name {find}", params=params)
+            rows = await get_client().query_all(
+                f"SELECT name {_BELOW}", params={"org": org, "by": by, "above": above}
+            )
+        made = [str(r["name"]) for r in rows]
     gate = asyncio.Semaphore(_CLAIMS_AT_ONCE)  # as `_revoke_all`: each its own claim
 
     async def add(child: str) -> None:
         async with gate:
-            await _add_lineage(org, child, find, params, above)
+            await _add_lineage(org, child, by, above)
 
     try:
         async with asyncio.TaskGroup() as tasks:
-            for r in made:
-                tasks.create_task(add(str(r["name"])))
+            for child in made:
+                tasks.create_task(add(child))
     except ExceptionGroup as e:  # the failure itself, as `_revoke_all` raises it
         first = e.exceptions[0]
         # A claim's errors name its token, and it may be another person's.
@@ -320,25 +316,26 @@ async def hand_down_lineage(org: str, name: str) -> None:
         raise first from e
 
 
-async def _add_lineage(
-    org: str, name: str, find: str, params: dict[str, Any], above: list[str]
-) -> None:
+async def _add_lineage(org: str, name: str, by: str, above: list[str]) -> None:
+    """Add `above` to the lineage of the token `name`, read again under its claim, while it
+    is still made by `by` and lacks a subject of `above`."""
     from server.auth.authz import identity_write
     from server.auth.grant_claims import service_account_change
     from server.core.ch import get_client, own_write_reads
 
-    ch = get_client()
     async with service_account_change(org, name):
-        if pg.enabled():  # again, under its claim
-            row = await pg_service_accounts.made_below_row(org, name, params["by"], above)
+        if pg.enabled():
+            row = await pg_service_accounts.made_below_row(org, name, by, above)
             if row is not None:
                 with identity_write(org):
                     lineage = sorted({*row["lineage"], *above})
                     await pg_service_accounts.set_lineage(org, name, lineage)
             return
-        with own_write_reads():  # again, under its claim
+        ch = get_client()
+        with own_write_reads():
             row = await ch.query_one(
-                f"SELECT * {find} AND name = {{name:String}}", params={**params, "name": name}
+                f"SELECT * {_BELOW} AND name = {{name:String}}",
+                params={"org": org, "by": by, "above": above, "name": name},
             )
         if row is None:
             return
@@ -362,6 +359,13 @@ _UNEXPIRED = "(expires_at IS NULL OR expires_at > now())"
 # Made by one of the subjects, or below one: a token whose parent's name was
 # reused is found by its lineage, as the row its parent held is gone.
 _MADE_BY = "(created_by IN {subs:Array(String)} OR hasAny(lineage, {subs:Array(String)}))"
+# Made by `by`, directly or below it, and not yet listing every subject of `above`, as the
+# revoke pass walks them (`hand_down_lineage`); an expired token it never reaches.
+_BELOW = (
+    "FROM loom.service_accounts FINAL WHERE org = {org:String} "
+    "AND (created_by = {by:String} OR has(lineage, {by:String})) "
+    "AND NOT hasAll(lineage, {above:Array(String)}) AND " + _UNEXPIRED
+)
 
 
 async def revoke_created_by(subjects: list[str], *, revoked_by: str) -> set[str]:
@@ -503,14 +507,10 @@ async def _revoke_all(
 
 # -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
 
-COPY_NAME = "service_accounts"
-
 
 async def _copy_page(ch: _CHClient, after: list[str] | None, limit: int) -> list[dict[str, Any]]:
     """The next `limit` rows after the key `after`, in (org, name) order: every row, a
     revoked or expired one too, since a revocation pass still reaches what it made."""
-    from server.core.ch import sequential_reads
-
     org, name = after or ("", "")
     with sequential_reads():
         return await ch.query_all(
@@ -522,7 +522,7 @@ async def _copy_page(ch: _CHClient, after: list[str] | None, limit: int) -> list
 
 
 COPY = pg_copy.Copy(
-    name=COPY_NAME,
+    name=pg_service_accounts.COPY_NAME,
     page=_copy_page,
     insert=pg_service_accounts.copy_rows,
     key=lambda r: [r["org"], r["name"]],

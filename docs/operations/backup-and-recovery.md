@@ -283,20 +283,21 @@ the same pattern, a `grants.revoke`. With the workers off, none acts on a restor
 before that removal is issued. Stop the process and start the deployment as usual once
 they are issued.
 
-Token revocations and bots live in ClickHouse under either authority, and signing keys under
+Token revocations live in ClickHouse under either authority, and bots and signing keys under
 ClickHouse-only (in Postgres under the Postgres authority), so a restore of the store that
 holds one loses those written after the backup: a revoked token, a disabled or replaced bot
 and a retired key work again, and so do the tokens a subject cutoff (an SSO adopt, an admin
 revoke, an org admin removal) or a SCIM deactivation ended. With sign-in on, once every
 process has stopped and before the restore, record them with the deployment's configuration
-as [step 2 of restoring Lite](#restoring-lite) does: `loom revoke-token --list --json` and
-`loom bot list` before a ClickHouse restore, and `loom signing-key list` before a restore of
-the store that holds the signing keys (under the Postgres authority a Postgres restore, a
-point-in-time restore included). After the restore, before the deployment serves, issue each
-again by its `kind`, as steps 3 and 4 there do: `loom revoke-token`, `loom bot disable` or
-the bot's last `loom bot create`, and `loom signing-key retire` from the command line, then
-each other cutoff, SCIM deactivation and org admin removal through the server started with
-its workers off on an address no client is configured for, as above.
+as [step 2 of restoring Lite](#restoring-lite) does: `loom revoke-token --list --json`
+before a ClickHouse restore, and `loom bot list` and `loom signing-key list` before a
+restore of the store that holds the bots and signing keys (under the Postgres authority a
+Postgres restore, a point-in-time restore included). After the restore, before the
+deployment serves, issue each again by its `kind`, as steps 3 and 4 there do:
+`loom revoke-token`, `loom bot disable` or the bot's last `loom bot create`, and
+`loom signing-key retire` from the command line, then each other cutoff, SCIM deactivation
+and org admin removal through the server started with its workers off on an address no
+client is configured for, as above.
 
 ## Verifying the audit log after a restore
 
@@ -387,7 +388,8 @@ says. Once a clearing pass has run, run step 4's `loom reconcile` with a build t
 1. Stop every server and worker of the deployment. With sign-in on, record the revocations,
    bots and signing keys the restored store loses
    ([after a restore](#connected-account-authority-after-a-restore)): under the Postgres
-   authority a Postgres restore loses the signing keys' retirements.
+   authority a ClickHouse restore loses the revocations, and a Postgres restore the bots'
+   changes and the signing keys' retirements.
 2. Restore the store from its backup, and note the backup's time from the backup's own
    metadata (for ClickHouse, the start of `BACKUP`; for Postgres, the recovery target).
 3. For a cell, run `loom migrate` with the cell's configuration and `loom router migrate`

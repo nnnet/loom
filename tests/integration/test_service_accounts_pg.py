@@ -1,11 +1,13 @@
 """Service-account tokens and bots under the Postgres authority, on a real Postgres
 (LOOM_PG_DSN) and ClickHouse (LOOM_CH_HOST), each test in a Postgres database of its own:
-the upgrade's copy moves every token and bot, revoked and disabled ones too; tokens are
-read, made and revoked in Postgres and ClickHouse is sent no statement on either table; a
-revocation's passes with no org read two indexes on a million rows; a bot replaced into
-another org leaves one row; the reads split across the stores answer as on main; and the
-agent-trust totals equal main's statement on the same rows (`server/auth/service_accounts.py`,
-`server/auth/pg_service_accounts.py`, `server/auth/machines.py`, `server/auth/pg_machines.py`)."""
+the upgrade's copy moves every token and bot, revoked and disabled ones too, and both tables
+refuse every read before it; tokens are read, made and revoked in Postgres by their own
+routes, the agent sign-up and a revocation's passes, and ClickHouse is sent no statement on
+either table; a revocation's passes with no org read two indexes on a million rows; a bot
+replaced into another org leaves one row and is found by its issuer; the reads split across
+the stores answer as on main; and the agent-trust totals equal main's statement on the same
+rows (`server/auth/service_accounts.py`, `server/auth/pg_service_accounts.py`,
+`server/auth/machines.py`, `server/auth/pg_machines.py`)."""
 
 from __future__ import annotations
 
@@ -13,26 +15,29 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
+import jwt
 import pytest
 
 from server.auth import (
     machines,
     pg_machines,
     pg_service_accounts,
+    revocation,
     scim_people,
     self_signup,
     service_accounts,
 )
-from server.cli import bots as bot_cli
+from server.auth.delegation import Delegated
 from server.cli import cell_scim
-from server.core import pg, pg_copy
+from server.core import grant_cache, pg, pg_copy
 from server.core.ch import query_tag
-from server.identity.app import me_service_accounts
+from server.identity.app import me_service_accounts, token_grants
 from server.insights.store.mentor import ProfileReads
 from server.observability import otel_probes
 from server.settings import settings
+from server.tasks.store import pg_service_accounts as tasks_accounts
 from tests.integration._pg_database import own_database
 from tests.integration._resources import ch_client_from_env, unique_org
 
@@ -59,6 +64,7 @@ async def admin(monkeypatch: pytest.MonkeyPatch, ch: Any) -> AsyncIterator[Any]:
         monkeypatch.setattr(settings, "storage_authority", "postgres")
         monkeypatch.setattr(settings, "pg_dsn", dsn)
         monkeypatch.setattr(pg, "_expected", None)
+        monkeypatch.setattr(pg_copy, "_done", set())
         service_accounts._creators.clear()
         service_accounts._inheriting_tokens.clear()
         conn = await asyncpg.connect(dsn)
@@ -67,6 +73,18 @@ async def admin(monkeypatch: pytest.MonkeyPatch, ch: Any) -> AsyncIterator[Any]:
         finally:
             await conn.close()
             await pg.close_pool()
+
+
+@pytest.fixture
+async def copied(admin: Any) -> Any:
+    """`admin`, with both copies done, as the boot of this build leaves them."""
+    await admin.execute(
+        "INSERT INTO loom.pg_copies (name, walked, done_at) VALUES ($1, true, now()), "
+        "($2, true, now())",
+        pg_service_accounts.COPY_NAME,
+        pg_machines.COPY_NAME,
+    )
+    return admin
 
 
 def _now(days: float = 0) -> datetime:
@@ -167,7 +185,11 @@ async def test_the_copy_moves_every_token_and_bot_revoked_and_disabled_too(
         [{**b, "version": time.time_ns()} for b in bots],
         settings={"async_insert": 0},
     )
-    assert await bot_cli._copy_pending() is not None
+    # Nothing reads either table before its copy is done: it would miss these rows.
+    with pytest.raises(pg_copy.CopyPending, match="loom.service_accounts"):
+        await pg_service_accounts.get(orgs[0], "live")
+    with pytest.raises(pg_copy.CopyPending, match="loom.machine_identities"):
+        await machines.listed()
     assert await pg_copy.copy_at_boot(ch, [service_accounts.COPY, machines.COPY]) >= 7
 
     for t in tokens:
@@ -179,17 +201,20 @@ async def test_the_copy_moves_every_token_and_bot_revoked_and_disabled_too(
             "active": bool(b["active"]),
             "platform_admin": False,
         }
-    assert await bot_cli._copy_pending() is None
+    assert {b["name"] for b in bots} <= {b["name"] for b in await machines.listed()}
     assert await pg_copy.copy_at_boot(ch, [service_accounts.COPY, machines.COPY]) == 0
 
 
 # -- tokens in Postgres --------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("copied")
 async def test_tokens_are_read_made_and_revoked_in_postgres(admin: Any, ch: Any) -> None:
     org = unique_org("sa-pg")
     person = f"p-{uuid.uuid4().hex[:6]}@x.io"
     parent = _account(org, "ci", created_by=person, lineage=[person])
+    # The person revoked outright: the pass below revokes both tokens.
+    await revocation.revoke(person, reason="test", revoked_by="test")
     tag = f"test.sa_pg.{uuid.uuid4().hex[:8]}"
     with query_tag(tag):
         assert await ch.query_one("SELECT 1 AS one")  # the tag reaches the log
@@ -207,30 +232,123 @@ async def test_tokens_are_read_made_and_revoked_in_postgres(admin: Any, ch: Any)
             {parent["sa_subject"], person}
         )
         assert await me_service_accounts._name_holder(org, "ci") == person
+        # The task plane's reads and the grant cascade's, while both tokens are live.
+        assert [r["name"] for r in await tasks_accounts.live(org)] == ["ci", "deploy"]
+        assert await tasks_accounts.creator(org, parent["sa_subject"]) == person
+        made = await token_grants._unrevoked_tokens_of(org, [person.upper()], ch=ch)
+        assert made == [parent["sa_subject"]]
         dead = await service_accounts.revoke_created_by([person], revoked_by="test")
-    # No revocation is stored for the person: neither token is found dead.
-    assert dead == set()
+    assert dead == {parent["sa_subject"], child["sa_subject"]}
+    for name in ("ci", "deploy"):
+        row = await pg_service_accounts.get(org, name)
+        assert row is not None and row["revoked_at"] is not None and row["revoked_by"] == "test"
+    assert await tasks_accounts.live(org) == []
+    assert await tasks_accounts.creator(org, parent["sa_subject"]) == ""
+    assert await token_grants._unrevoked_tokens_of(org, [person], ch=ch) == []
     assert await _logged(tag)
     assert not [q for q in await _logged(tag) if "service_accounts" in q]
 
 
-async def test_an_agent_token_row_lands_in_postgres_and_reads_as_an_agents(admin: Any) -> None:
+@pytest.mark.usefixtures("copied")
+async def test_a_token_is_minted_and_revoked_by_its_own_routes(
+    admin: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = unique_org("sa-mint")
+    person = f"p-{uuid.uuid4().hex[:6]}@x.io"
+    delegated = Delegated(
+        org=org,
+        namespaces=["docs"],
+        roles=["writer"],
+        ns_roles={"docs": "writer"},
+        write_namespaces=None,
+        read_scope="",
+        read_user_id="",
+        ttl_seconds=86400,
+        parents=[],
+        parent_subjects=[],
+        parent_iats=[],
+        creator=person,
+        is_service_account=False,
+    )
+    now = _now()
+    subject = f"sa:ci-{uuid.uuid4().hex[:6]}"
+    await me_service_accounts.save_token("ci", subject, delegated, created_by=person, now=now)
+    minted = _account(
+        org,
+        "ci",
+        sa_subject=subject,
+        created_by=person,
+        created_at=now,
+        expires_at=now + timedelta(days=1),
+        ttl_days=1,
+        ns_roles='{"docs": "writer"}',
+        lineage=[person],
+    )
+    assert await pg_service_accounts.get(org, "ci") == minted
+    # Auth off: the caller is the body's subject and org.
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
+    request = cast(Any, type("_Request", (), {"headers": {}})())
+    payload: dict[str, object] = {"name": "ci", "subject": person, "org": org}
+    answer = await me_service_accounts.me_service_accounts_revoke(request, payload)
+    assert answer["revoked"]
+    revoked = await pg_service_accounts.get(org, "ci")
+    assert revoked is not None
+    assert revoked == {**minted, "revoked_at": revoked["revoked_at"], "revoked_by": person}
+    assert revoked["revoked_at"] is not None
+    assert await me_service_accounts._name_holder(org, "ci") is None
+
+
+@pytest.mark.usefixtures("copied")
+async def test_the_agent_sign_up_writes_its_token_row_in_postgres(
+    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     org = unique_org("sa-agent")
-    row = _account(
+    namespace = f"agent-scout-{uuid.uuid4().hex[:6]}"
+
+    async def nothing(*_a: Any, **_k: Any) -> None:
+        return None
+
+    async def hashed(code: str) -> str:
+        return "hash"
+
+    class _Directory:
+        async def in_use(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+    # What the sign-up does beside its token row: the account, the token and its claim.
+    monkeypatch.setattr(self_signup, "provision_account", nothing)
+    monkeypatch.setattr(self_signup, "mint_token", lambda **_: "token")
+    monkeypatch.setattr(self_signup, "hash_claim_code_off_loop", hashed)
+    monkeypatch.setattr(self_signup, "directory", _Directory)
+    monkeypatch.setattr(self_signup, "_base_url", lambda request: "https://loom.test")
+    monkeypatch.setattr(grant_cache, "changed", nothing)
+    answer = await self_signup._provision_agent(
+        self_signup.AgentSignupInput(name="scout", ttl_days=None),
+        cast(Any, None),
+        org,
+        namespace,
+    )
+    row = await pg_service_accounts.get(org, f"{self_signup.AGENT_NAME_PREFIX}scout")
+    assert row is not None and _now() - row["created_at"] < timedelta(minutes=1)
+    assert row == _account(
         org,
         f"{self_signup.AGENT_NAME_PREFIX}scout",
-        created_by="scout-ns",
+        sa_subject=answer.subject,
+        namespaces=[namespace],
+        created_by=namespace,
+        created_at=row["created_at"],
         kind="agent",
         client=self_signup.AGENT_CLIENT,
         inherit_creator_grants=False,
+        ns_roles=f'{{"{namespace}": "writer"}}',
         lineage=[],
     )
-    await pg_service_accounts.upsert(row)
-    assert await service_accounts.agent_signup_tokens(org, "scout-ns") == {row["sa_subject"]}
-    creator = await service_accounts.read_sa_creator(org, row["sa_subject"])
+    assert await service_accounts.agent_signup_tokens(org, namespace) == {answer.subject}
+    creator = await service_accounts.read_sa_creator(org, answer.subject)
     assert creator is not None and creator.kind == "agent" and not creator.inherits
 
 
+@pytest.mark.usefixtures("copied")
 async def test_a_revocation_pass_reads_two_indexes_on_a_million_tokens(admin: Any) -> None:
     """1,000,000 tokens over 1,000 orgs, nearly all revoked or expired: a pass with no
     org, and the lineage hand-down's reads within one, read the matching rows through the
@@ -273,7 +391,10 @@ async def test_a_revocation_pass_reads_two_indexes_on_a_million_tokens(admin: An
 # -- bots in Postgres ----------------------------------------------------------------------
 
 
-async def test_a_bot_replaced_into_another_org_leaves_one_row(admin: Any) -> None:
+@pytest.mark.usefixtures("copied")
+async def test_a_bot_replaced_into_another_org_leaves_one_row_its_issuer_finds(
+    admin: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     first, second = unique_org("bot-a"), unique_org("bot-b")
     name = f"bot-{uuid.uuid4().hex[:8]}"
     bot = _machine(_bot(first, name))
@@ -285,6 +406,18 @@ async def test_a_bot_replaced_into_another_org_leaves_one_row(admin: Any) -> Non
     assert found is not None and found["org"] == second
     assert [m["name"] for m in await pg_machines.of_issuer(bot["issuer"])] == [name]
     assert await machines.naming(second, "triage") == [name]
+    # An exchange that names no client finds it by the token's issuer (the signature is
+    # not what this checks).
+    at = int(time.time())
+    claims = {"iss": bot["issuer"], "aud": "loom", "sub": "repo", "iat": at, "exp": at + 60}
+    token = jwt.encode({**claims, "repository": "acme/app"}, "k" * 32, algorithm="HS256")
+
+    async def signed(token: str, m: machines.Machine) -> dict[str, Any]:
+        return dict(jwt.decode(token, options={"verify_signature": False}))
+
+    monkeypatch.setattr(machines, "_signed", signed)
+    trust, _ = await machines.verify_any_workload(token)
+    assert (trust["name"], trust["org"]) == (name, second)
     await machines.save({**bot, "org": second}, by="cli:test", active=False)
     assert await machines.get(name) is None
     decision = scim_people._Decision(second, "p", "", scim_people._now() + 10)
@@ -292,6 +425,7 @@ async def test_a_bot_replaced_into_another_org_leaves_one_row(admin: Any) -> Non
         await decision.ancestors(f"sa:{name}")
 
 
+@pytest.mark.usefixtures("copied")
 async def test_scim_ancestry_refuses_a_revoked_or_expired_token(admin: Any) -> None:
     org = unique_org("sa-scim")
     live = _account(org, "live")
@@ -308,6 +442,7 @@ async def test_scim_ancestry_refuses_a_revoked_or_expired_token(admin: Any) -> N
 # -- the reads split across the stores ---------------------------------------------------------
 
 
+@pytest.mark.usefixtures("copied")
 async def test_the_split_reads_answer_as_on_main(admin: Any, ch: Any) -> None:
     org = unique_org("sa-split")
     person = f"p-{uuid.uuid4().hex[:6]}@x.io"
@@ -362,6 +497,7 @@ async def test_the_split_reads_answer_as_on_main(admin: Any, ch: Any) -> None:
     assert await reads.granted_namespaces([token["sa_subject"]]) == {"ops", "wiki"}
 
 
+@pytest.mark.usefixtures("copied")
 async def test_cell_scim_and_the_export_read_postgres(admin: Any) -> None:
     org = unique_org("sa-export")
     live = _account(org, "live")

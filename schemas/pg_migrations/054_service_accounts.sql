@@ -24,13 +24,12 @@ CREATE TABLE IF NOT EXISTS loom.service_accounts (
     PRIMARY KEY (org, name)
 );
 
--- The reads within an org: a token by its subject (the gate's creator read), a person's
--- tokens in any case (their list, the grant cascade) and the tokens naming a namespace.
+-- The reads within an org: a token by its subject (the gate's creator read) and a person's
+-- tokens in any case (their list, the grant cascade). The list's tokens naming a namespace
+-- the caller administers are filtered from the org's rows, which the key leads with.
 CREATE INDEX IF NOT EXISTS service_accounts_subject ON loom.service_accounts (org, sa_subject);
 CREATE INDEX IF NOT EXISTS service_accounts_creator
     ON loom.service_accounts (org, lower(created_by));
-CREATE INDEX IF NOT EXISTS service_accounts_namespaces
-    ON loom.service_accounts USING GIN (namespaces);
 -- The revocation passes, which name no org: the tokens a subject made, directly or below
 -- a token of theirs (a BitmapOr of the two).
 CREATE INDEX IF NOT EXISTS service_accounts_made_by ON loom.service_accounts (created_by);

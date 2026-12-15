@@ -120,22 +120,6 @@ def _fail(message: str, code: int = 2) -> int:
     return code
 
 
-async def _copy_pending() -> str | None:
-    """Under the Postgres authority, why a bot command refuses while the upgrade's copy of
-    the bots is pending: it would miss, or leave a second row beside, a bot not yet copied.
-    None once it is done, and under ClickHouse-only."""
-    from server.auth import machines
-    from server.core import pg, pg_copy
-
-    if not pg.enabled():
-        return None
-    try:
-        await pg_copy.require_copied(machines.COPY_NAME)
-    except pg_copy.CopyPending as e:
-        return str(e)
-    return None
-
-
 def _cmd_create(args: argparse.Namespace) -> int:
     from server.auth import machines
     from server.auth.grant_claims import NotClaimed
@@ -165,8 +149,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return _fail(str(e))
 
     async def _run(ch: Any) -> int:
-        if refusal := await _copy_pending():
-            return _fail(refusal)
         if args.generate_key:
             # Never over an existing file, and gone again if the bot is refused.
             try:
@@ -232,8 +214,6 @@ def _cmd_disable(args: argparse.Namespace) -> int:
     from server.identity.app import account_admin
 
     async def _run(ch: Any) -> int:
-        if refusal := await _copy_pending():
-            return _fail(refusal)
         if not await account_admin.disable_bot(args.name, by=f"cli:{getpass.getuser()}"):
             return _fail(f"no bot {args.name!r}")
         print(f"bot {args.name} disabled; its tokens are revoked")

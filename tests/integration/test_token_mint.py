@@ -370,15 +370,38 @@ async def test_a_restricted_namespace_beside_star_reads_at_the_persons_grant(
     await _assert_unaddressed_write_lands_in(control_plane_url, token, home)
 
 
-def _personal_token_row(ch_client: Any, org: str, name: str) -> dict[str, Any] | None:
-    rows = list(
-        ch_client.query(
-            "SELECT * FROM loom.service_accounts FINAL "
-            "WHERE org = {org:String} AND name = {name:String}",
-            parameters={"org": org, "name": name},
-        ).named_results()
-    )
-    return dict(rows[0]) if rows else None
+async def _personal_token_row(
+    control_plane_url: str, ch_client: Any, org: str, name: str
+) -> dict[str, Any] | None:
+    """The token's row in the store the server keeps it in: Postgres under the Postgres
+    authority, with naive UTC times and no `version`, and ClickHouse otherwise."""
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=10.0) as c:
+        authority = (await c.get("/v1/health")).json()["storage_authority"]
+    if authority != "postgres":
+        rows = list(
+            ch_client.query(
+                "SELECT * FROM loom.service_accounts FINAL "
+                "WHERE org = {org:String} AND name = {name:String}",
+                parameters={"org": org, "name": name},
+            ).named_results()
+        )
+        return dict(rows[0]) if rows else None
+    import asyncpg
+
+    conn = await asyncpg.connect(os.environ["LOOM_PG_DSN"])
+    try:
+        found = await conn.fetchrow(
+            "SELECT * FROM loom.service_accounts WHERE org = $1 AND name = $2", org, name
+        )
+    finally:
+        await conn.close()
+    if found is None:
+        return None
+    times = ("created_at", "expires_at", "revoked_at")
+    return {
+        k: v.astimezone(UTC).replace(tzinfo=None) if k in times and v is not None else v
+        for k, v in found.items()
+    }
 
 
 async def test_personal_agent_mint_preserves_its_real_row_and_revocation(
@@ -413,14 +436,17 @@ async def test_personal_agent_mint_preserves_its_real_row_and_revocation(
         )
         if not await _auth_on(control_plane_url):
             assert response.status_code == 403
-            assert _personal_token_row(ch_client, org, name) is None
+            assert await _personal_token_row(control_plane_url, ch_client, org, name) is None
             return
         assert response.status_code == 200, response.text
         body = response.json()
         claims = pyjwt.decode(body["token"], options={"verify_signature": False})
         assert claims["reads_as_creator"] is True and claims["creator"] == person
-        row = _personal_token_row(ch_client, org, name)
-        assert row is not None and row["version"] > 0
+        row = await _personal_token_row(control_plane_url, ch_client, org, name)
+        assert row is not None
+        # ClickHouse's rows carry a version; Postgres updates its one row in place.
+        versioned = {"version": row["version"]} if "version" in row else {}
+        assert all(v > 0 for v in versioned.values())
         assert row == {
             "org": org,
             "name": name,
@@ -434,7 +460,7 @@ async def test_personal_agent_mint_preserves_its_real_row_and_revocation(
             "expires_at": datetime.fromisoformat(body["expires_at"]),
             "revoked_at": None,
             "revoked_by": "",
-            "version": row["version"],
+            **versioned,
             "kind": "personal_agent",
             "client": "",
             "inherit_creator_grants": True,
@@ -450,14 +476,16 @@ async def test_personal_agent_mint_preserves_its_real_row_and_revocation(
             "/v1/me/service_accounts.revoke", headers=headers, json={"name": name}
         )
         assert removed.status_code == 200, removed.text
-        after = _personal_token_row(ch_client, org, name)
+        after = await _personal_token_row(control_plane_url, ch_client, org, name)
         assert after is not None and after["revoked_at"] is not None
-        assert after["version"] > row["version"]
+        if versioned:
+            assert after["version"] > row["version"]
+            versioned = {"version": after["version"]}
         assert after == {
             **row,
             "revoked_at": after["revoked_at"],
             "revoked_by": person,
-            "version": after["version"],
+            **versioned,
         }
 
         async def refused() -> bool:
@@ -492,4 +520,4 @@ async def test_personal_agent_mint_refuses_general_credentials_before_persistenc
                 json={"name": name, "namespaces": [namespace], "reads_as_creator": True},
             )
             assert response.status_code == 403, response.text
-            assert _personal_token_row(ch_client, org, name) is None
+            assert await _personal_token_row(control_plane_url, ch_client, org, name) is None

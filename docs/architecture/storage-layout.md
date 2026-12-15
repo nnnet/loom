@@ -771,23 +771,23 @@ fails the job, so the rebuild starts again from its snapshot.
   maps to.
 
 - **Keys lead with `org`** in every tenant table. Coordination and job tables carry the
-  identity they act on (`org`, `namespace`, a job's users in `job_users`, and in its
-  payload the rest), not the full tuple. The exceptions are the maintenance indexes of
-  the sweeps and claim scans, the cross-org principal index of `namespace_grants`
-  (`(lower(subject), org)`, read across orgs by SCIM deprovisioning; the sign-up check
-  uses it within its org), the indexes of `service_accounts` on `created_by` and on
-  `lineage` (a subject's revocation reads the tokens it made in every org) and the
-  `name` index of `machine_identities` (a bot's name is held in one org at a time and
-  read by name alone on every proof), which are local to one database, and the tables of
-  the cell rather than a tenant, each keyed by what identifies its row there:
-  `signing_keys` by `kid`, `sso_links` by `(email, org, namespace)`, `instances` by
-  process, `revoked_tokens` by `(kind, key)`, `oauth_state` by `(record_type, id)`,
-  `oauth_signin_state` by its claim key, `move_acks` by `(move, process)`, the singleton
-  rows, `auth_attempts` by kind, hashed key and bucket, `auth_attempt_slots` by kind,
-  `pg_copies` by the table copied, `scim_users` by its id, `carry_acks` by process,
-  `table_moves` by move, the configuration tables by their
-  ClickHouse key (`deployment_config` by name, `runtime_overrides` by `(kind, key)`,
-  `provider_configuration` by `config_id`, `embedder_calibration` by model),
+  identity they act on (`org`, `namespace`, a job's users in `job_users`, and in its payload
+  the rest), not the full tuple. The exceptions are the maintenance indexes of the sweeps
+  and claim scans, the cross-org principal index of `namespace_grants`
+  (`(lower(subject), org)`, read across orgs by SCIM deprovisioning; the sign-up check uses
+  it within its org), the indexes of `service_accounts` on `created_by` and on `lineage` (a
+  subject's revocation reads the tokens it made in every org), the `name` index of
+  `machine_identities` (a bot's name is held in one org at a time and read by name alone on
+  every proof) and its `issuer` index (an exchange that names no client reads the active
+  trusts of the token's issuer), which are local to one database, and the tables of the cell
+  rather than a tenant, each keyed by what identifies its row there: `signing_keys` by
+  `kid`, `sso_links` by `(email, org, namespace)`, `instances` by process, `revoked_tokens`
+  by `(kind, key)`, `oauth_state` by `(record_type, id)`, `oauth_signin_state` by its claim
+  key, `move_acks` by `(move, process)`, the singleton rows, `auth_attempts` by kind, hashed
+  key and bucket, `auth_attempt_slots` by kind, `pg_copies` by the table copied,
+  `scim_users` by its id, `carry_acks` by process, `table_moves` by move, the configuration
+  tables by their ClickHouse key (`deployment_config` by name, `runtime_overrides` by
+  `(kind, key)`, `provider_configuration` by `config_id`, `embedder_calibration` by model),
   `analysis_secrets` and `assistant_service` by id, `backfill_steps` by what it sets,
   `pg_migrations` by file, and `cell_probe` by name.
 - **Identifiers.** `uuid` for ids made by writers (UUIDv7 where order helps an index),

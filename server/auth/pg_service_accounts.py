@@ -3,7 +3,8 @@
 claim, read by subject on the gate's creator read, by creator on a person's lists and
 cascades, and by creator or lineage with no org on a revocation's passes; copied from
 ClickHouse at the upgrade's boot. Times are handed out as naive UTC, as ClickHouse hands
-out its DateTime, and expiry is compared on the Postgres clock."""
+out its DateTime, and expiry is compared on the Postgres clock. Every function but the
+copy's refuses while the copy is pending (`pg_copy.ready`)."""
 
 from __future__ import annotations
 
@@ -12,11 +13,13 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from server.core import pg
+from server.core import pg, pg_copy
 from server.core.errors import ValidationError
 
 log = logging.getLogger(__name__)
 
+# The copy that fills the table at the upgrade's boot (`service_accounts.COPY`).
+COPY_NAME = "service_accounts"
 COLUMNS = (
     "org",
     "name",
@@ -54,13 +57,9 @@ def _aware(at: datetime | None) -> datetime | None:
     return at.replace(tzinfo=UTC) if at is not None and at.tzinfo is None else at
 
 
-def _storable(values: Sequence[str]) -> list[str]:
-    """`values` less those no row can hold."""
-    return [v for v in values if not pg.unstorable(v)]
-
-
 async def get(org: str, name: str) -> dict[str, Any] | None:
     """The row of `name` in `org`, revoked or expired too."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, name]):
         return None
     row = await pg.fetchrow(f"{_SELECT} WHERE org = $1 AND name = $2", org, name)
@@ -70,14 +69,8 @@ async def get(org: str, name: str) -> dict[str, Any] | None:
 async def upsert(row: dict[str, Any]) -> None:
     """Write `row` under its (org, name), every column, in place of the row the name held.
     Called under the name's claim."""
-    values = [row.get(c) for c in COLUMNS]
-    if pg.unstorable(values):
-        raise ValidationError("the token holds a NUL character or a lone surrogate")
-    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLUMNS[2:])
-    await pg.execute(
-        f"INSERT INTO loom.service_accounts ({', '.join(COLUMNS)}) "
-        f"VALUES ({', '.join(f'${i}' for i in range(1, len(COLUMNS) + 1))}) "
-        f"ON CONFLICT (org, name) DO UPDATE SET {updates}",
+    await pg_copy.ready(COPY_NAME)
+    values = [
         row["org"],
         row["name"],
         row["sa_subject"],
@@ -95,11 +88,21 @@ async def upsert(row: dict[str, Any]) -> None:
         row.get("ns_roles") or "{}",
         list(row.get("lineage") or []),
         row.get("saves_to") or "",
+    ]
+    if pg.unstorable(values):
+        raise ValidationError("the token holds a NUL character or a lone surrogate")
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLUMNS[2:])
+    await pg.execute(
+        f"INSERT INTO loom.service_accounts ({', '.join(COLUMNS)}) "
+        f"VALUES ({', '.join(f'${i}' for i in range(1, len(COLUMNS) + 1))}) "
+        f"ON CONFLICT (org, name) DO UPDATE SET {updates}",
+        *values,
     )
 
 
 async def revoke(org: str, name: str, *, revoked_at: datetime, revoked_by: str) -> None:
     """Mark the row of `name` revoked, in place; one revoked already keeps its revocation."""
+    await pg_copy.ready(COPY_NAME)
     await pg.execute(
         "UPDATE loom.service_accounts SET revoked_at = $3, revoked_by = $4 "
         "WHERE org = $1 AND name = $2 AND revoked_at IS NULL",
@@ -111,6 +114,7 @@ async def revoke(org: str, name: str, *, revoked_at: datetime, revoked_by: str) 
 
 
 async def set_lineage(org: str, name: str, lineage: list[str]) -> None:
+    await pg_copy.ready(COPY_NAME)
     await pg.execute(
         "UPDATE loom.service_accounts SET lineage = $3 WHERE org = $1 AND name = $2",
         org,
@@ -124,6 +128,7 @@ async def creator_row(
 ) -> dict[str, Any] | None:
     """The creator read of `service_accounts._creator_row`: the row of `sa_subject`, its
     creator and lineage handed back only within the caller's budget."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, sa_subject]):
         return None
     row = await pg.fetchrow(
@@ -148,6 +153,7 @@ async def creator_row(
 async def inheriting_tokens(org: str, person: str, limit: int) -> list[str]:
     """The subjects of the unrevoked tokens `person` made in `org`, in any case, that read
     through the person's grants, newest first."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, person]):
         return []
     rows = await pg.fetch(
@@ -163,6 +169,8 @@ async def inheriting_tokens(org: str, person: str, limit: int) -> list[str]:
 
 
 async def agent_signup_tokens(org: str, namespace: str, client: str, prefix: str) -> set[str]:
+    """The subjects of the tokens agent sign-up made for `namespace`."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, namespace]):
         return set()
     rows = await pg.fetch(
@@ -184,7 +192,8 @@ _MADE_BY = "(created_by = ANY($1::text[]) OR lineage && $1::text[])"
 async def made_by(subjects: list[str]) -> list[dict[str, Any]]:
     """A revocation pass with no org: the unexpired tokens any of `subjects` made, directly
     or below a token of theirs, revoked ones too."""
-    held = _storable(subjects)
+    await pg_copy.ready(COPY_NAME)
+    held = pg.storable(subjects)
     if not held:
         return []
     rows = await pg.fetch(
@@ -199,7 +208,8 @@ async def made_by(subjects: list[str]) -> list[dict[str, Any]]:
 async def live_made_by(org: str, name: str, subjects: list[str]) -> dict[str, Any] | None:
     """The row of `name`, read again under its claim, while it is still one the pass
     revokes: made by `subjects`, unrevoked and unexpired."""
-    held = _storable(subjects)
+    await pg_copy.ready(COPY_NAME)
+    held = pg.storable(subjects)
     if not held or pg.unstorable([org, name]):
         return None
     row = await pg.fetchrow(
@@ -222,26 +232,25 @@ _BELOW = (
 async def made_below(org: str, by: str, above: list[str]) -> list[str]:
     """`hand_down_lineage`'s read: the names of the unexpired tokens of `org` made by `by`,
     directly or below it, whose lineage lacks a subject of `above`."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, by]):
         return []
-    rows = await pg.fetch(
-        f"SELECT name FROM loom.service_accounts WHERE {_BELOW}", org, by, _storable(above)
-    )
+    rows = await pg.fetch(f"SELECT name FROM loom.service_accounts WHERE {_BELOW}", org, by, above)
     return [str(r["name"]) for r in rows]
 
 
 async def made_below_row(org: str, name: str, by: str, above: list[str]) -> dict[str, Any] | None:
     """The row of `name`, read again under its claim, while `made_below` still lists it."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, by, name]):
         return None
-    row = await pg.fetchrow(
-        f"{_SELECT} WHERE {_BELOW} AND name = $4", org, by, _storable(above), name
-    )
+    row = await pg.fetchrow(f"{_SELECT} WHERE {_BELOW} AND name = $4", org, by, above, name)
     return None if row is None else _naive(row)
 
 
 async def name_holder(org: str, name: str) -> str | None:
     """Who made the unrevoked, unexpired token holding `name` in `org`."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, name]):
         return None
     holder = await pg.fetchval(
@@ -255,6 +264,7 @@ async def name_holder(org: str, name: str) -> str | None:
 
 async def made_by_person(org: str, person: str) -> bool:
     """Whether `person` (lower-cased) made an unrevoked token in `org`."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, person]):
         return False
     return bool(
@@ -270,7 +280,8 @@ async def made_by_person(org: str, person: str) -> bool:
 async def unrevoked_of(org: str, subjects: list[str]) -> list[str]:
     """The subjects of the unrevoked tokens of `org` that any of `subjects` (lower-cased)
     made."""
-    held = _storable(subjects)
+    await pg_copy.ready(COPY_NAME)
+    held = pg.storable(subjects)
     if not held or pg.unstorable(org):
         return []
     rows = await pg.fetch(
@@ -282,13 +293,12 @@ async def unrevoked_of(org: str, subjects: list[str]) -> list[str]:
     return [str(r["sa_subject"]) for r in rows]
 
 
-# not a setting: what the token list shows, as under ClickHouse-only
-LIST_MAX = 200
-
-
-async def listed_for(org: str, subs: list[str], admin: list[str]) -> list[dict[str, Any]]:
-    """The tokens of `org` made by any of `subs` (lower-cased) or naming a namespace of
-    `admin`, newest first."""
+async def listed_for(
+    org: str, subs: list[str], admin: list[str], limit: int
+) -> list[dict[str, Any]]:
+    """The newest `limit` tokens of `org` made by any of `subs` (lower-cased) or naming a
+    namespace of `admin`."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable(org):
         return []
     rows = await pg.fetch(
@@ -298,9 +308,9 @@ async def listed_for(org: str, subs: list[str], admin: list[str]) -> list[dict[s
         "AND (lower(created_by) = ANY($2::text[]) OR namespaces && $3::text[]) "
         "ORDER BY created_at DESC LIMIT $4",
         org,
-        _storable(subs),
-        _storable(admin),
-        LIST_MAX,
+        pg.storable(subs),
+        pg.storable(admin),
+        limit,
     )
     return [_naive(r) for r in rows]
 
@@ -308,6 +318,7 @@ async def listed_for(org: str, subs: list[str], admin: list[str]) -> list[dict[s
 async def live_page(after: tuple[str, str] | None, limit: int) -> list[dict[str, Any]]:
     """`loom cell scim`'s services: the next `limit` unrevoked, unexpired tokens after the
     key `after`, in (org, name) order."""
+    await pg_copy.ready(COPY_NAME)
     cursor = "" if after is None else "AND (org, name) > ($2, $3) "
     rows = await pg.fetch(
         "SELECT org, name, sa_subject, created_at FROM loom.service_accounts "
@@ -320,12 +331,13 @@ async def live_page(after: tuple[str, str] | None, limit: int) -> list[dict[str,
 
 async def export_rows(orgs: list[str]) -> AsyncIterator[dict[str, Any]]:
     """The unrevoked, unexpired tokens of `orgs`, as `loom instance export` lists them."""
+    await pg_copy.ready(COPY_NAME)
     async with pg.transaction() as conn:
         async for r in conn.cursor(
             "SELECT org, name, sa_subject, kind, created_by, namespaces, roles "
             f"FROM loom.service_accounts WHERE org = ANY($1::text[]) AND revoked_at IS NULL "
             f"AND {_UNEXPIRED} ORDER BY org, name",
-            _storable(orgs),
+            pg.storable(orgs),
         ):
             yield dict(r)
 
@@ -337,10 +349,11 @@ def _json_time(at: datetime | None) -> str | None:
     return None if at is None else (at if at.tzinfo else at.replace(tzinfo=UTC)).isoformat()
 
 
-async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
+async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> int:
     """Insert a page of ClickHouse's rows; a name Postgres holds already was written by the
     new build, so it is newer. A row holding text Postgres cannot store is left out and
-    logged: a missing token is refused at the gate, and no such row keeps anyone out."""
+    logged: a missing token is refused at the gate, and no such row keeps anyone out. The
+    rows inserted."""
     kept = []
     for r in page:
         row = {c: r[c] for c in COLUMNS}
@@ -352,10 +365,12 @@ async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
             )
             continue
         kept.append({**row, **{t: _json_time(row[t]) for t in _TIMES}})
-    if kept:
-        await conn.execute(
-            f"INSERT INTO loom.service_accounts ({', '.join(COLUMNS)}) "
-            f"SELECT {', '.join(COLUMNS)} FROM jsonb_populate_recordset("
-            "NULL::loom.service_accounts, $1::jsonb) ON CONFLICT DO NOTHING",
-            kept,
-        )
+    if not kept:
+        return 0
+    status = await conn.execute(
+        f"INSERT INTO loom.service_accounts ({', '.join(COLUMNS)}) "
+        f"SELECT {', '.join(COLUMNS)} FROM jsonb_populate_recordset("
+        "NULL::loom.service_accounts, $1::jsonb) ON CONFLICT DO NOTHING",
+        kept,
+    )
+    return int(status.split()[-1])

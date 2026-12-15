@@ -89,6 +89,8 @@ MOVED: dict[str, dict[str, str]] = {
         # The name-in-use read's token leg (`_HELD_TOKENS`).
         "server/auth/self_signup.py:<module>": "pg:server.auth.pg_service_accounts.made_by_person",
         "server/auth/self_signup.py:_provision_agent": "pg:server.auth.pg_service_accounts.upsert",
+        # The lineage hand-down's ClickHouse reads (`_BELOW`).
+        "server/auth/service_accounts.py:<module>": "pg:server.auth.pg_service_accounts.made_below",
         "server/auth/service_accounts.py:agent_signup_tokens": (
             "pg:server.auth.pg_service_accounts.agent_signup_tokens"
         ),

@@ -29,7 +29,8 @@ page has committed (`after_page`), so a resumed walk reads only rows not yet mov
 ClickHouse-only deployment that moves with `loom authority migrate` is copied by its first
 Postgres boot the same way.
 
-A command that reaches a moved table refuses while its copy is pending (`require_copied`).
+A command that reaches a moved table refuses while its copy is pending (`require_copied`,
+or `ready` before each statement of a table's Postgres module).
 """
 
 from __future__ import annotations
@@ -107,6 +108,21 @@ async def require_copied(name: str) -> None:
         done = False
     if not done:
         raise CopyPending(name)
+
+
+# The copies this process found done. A done copy stays done, so `ready` reads each marker
+# once a process.
+_done: set[str] = set()
+
+
+async def ready(name: str) -> None:
+    """`require_copied` before a statement on the table the copy `name` fills, so nothing
+    reads it or writes it while the copy is pending: a command run beside a booting server
+    or after a failed `loom migrate` would miss the rows not yet copied. Once the copy is
+    found done, nothing is read again."""
+    if name not in _done:
+        await require_copied(name)
+        _done.add(name)
 
 
 async def copy_at_boot(ch: Any, copies: Sequence[Copy]) -> int:

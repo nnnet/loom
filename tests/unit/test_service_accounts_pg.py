@@ -3,23 +3,27 @@ over `server/auth/pg_service_accounts.py`, `server/auth/machines.py` over
 `server/auth/pg_machines.py`): every read and write of the two tables goes to Postgres and
 sends ClickHouse no statement on them, the statements that read them beside ClickHouse
 tables are split, the agent-trust gauges export the auth retention worker's reading, and
-the bot commands refuse while the upgrade's copy is pending. Under ClickHouse-only the
-statements are main's and no Postgres statement is sent. The Postgres statements run on a
-real Postgres in tests/integration/test_service_accounts_pg.py; here the Postgres modules
-are faked."""
+every function of the Postgres modules refuses while the upgrade's copy is pending, which a
+command says in one line. Under ClickHouse-only the statements are main's and no Postgres
+statement is sent. The Postgres statements run on a real Postgres in
+tests/integration/test_service_accounts_pg.py; here the Postgres modules are faked."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
+import inspect
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
-from typing import Any
+from types import ModuleType
+from typing import Any, cast
 
+import jwt
 import pytest
+from fastapi import HTTPException
 
-from server import boot
 from server.auth import (
     machines,
     pg_machines,
@@ -28,11 +32,14 @@ from server.auth import (
     self_signup,
     service_accounts,
 )
-from server.cli import bots
-from server.core import pg, pg_copy
-from server.identity.app import me_service_accounts, token_grants
+from server.auth.delegation import Delegated
+from server.cli import bots, cell_scim, dispatch
+from server.core import grant_cache, pg, pg_copy
+from server.identity.app import me_callers, me_service_accounts, token_grants
+from server.insights.store import pg_service_accounts as insights_accounts
 from server.observability import otel_probes
 from server.settings import settings
+from server.tasks.store import pg_service_accounts as tasks_accounts
 from tests.unit.schema_ddl import column_names
 
 MOVED = ("loom.service_accounts", "loom.machine_identities")
@@ -137,18 +144,13 @@ def _bot(**row: Any) -> machines.Machine:
     "table,columns",
     [
         ("service_accounts", pg_service_accounts.COLUMNS),
-        ("machine_identities", pg_machines._COLUMNS),
+        ("machine_identities", pg_machines.COLUMNS),
     ],
 )
 def test_a_postgres_table_keeps_the_clickhouse_columns_but_the_version(
     table: str, columns: tuple[str, ...]
 ) -> None:
     assert set(columns) == set(column_names(table)) - {"version"}
-
-
-def test_the_boot_copies_both_tables() -> None:
-    copies = {c.name for c in boot.table_copies()}
-    assert {service_accounts.COPY_NAME, machines.COPY_NAME} <= copies
 
 
 async def test_the_copy_pages_by_key_and_skips_a_row_postgres_cannot_store() -> None:
@@ -161,27 +163,31 @@ async def test_the_copy_pages_by_key_and_skips_a_row_postgres_cannot_store() -> 
     assert "WHERE name > {after:String} ORDER BY name LIMIT {limit:UInt32}" in pages
 
     class _Conn:
-        rows: list[Any] = []
+        def __init__(self) -> None:
+            self.rows: list[dict[str, Any]] = []
 
-        async def execute(self, sql: str, rows: list[dict[str, Any]]) -> None:
+        async def execute(self, sql: str, rows: list[dict[str, Any]]) -> str:
             self.rows.extend(rows)
+            return f"INSERT 0 {len(rows)}"
 
     conn = _Conn()
-    await pg_service_accounts.copy_rows(
+    inserted = await pg_service_accounts.copy_rows(
         conn, [_account(), _account(name="bad\x00name"), _account(name="ok", lineage=["\ud800"])]
     )
+    assert inserted == 1
     assert [r["name"] for r in conn.rows] == ["ci"]
     assert conn.rows[0]["created_at"] == "2026-01-01T00:00:00+00:00"
-    conn.rows = []
-    await pg_machines.copy_rows(
+    conn = _Conn()
+    inserted = await pg_machines.copy_rows(
         conn,
         [
             {**_bot(), "active": 1, "updated_by": "cli", "updated_at": datetime(2026, 1, 1)},
             {**_bot(name="x\x00"), "active": 1, "updated_by": "", "updated_at": datetime.now()},
         ],
     )
-    assert [(r["name"], r["ns_roles"], r["active"]) for r in conn.rows] == [
-        ("triage", [["triage", "writer"]], True)
+    assert inserted == 1
+    assert [(r["name"], r["ns_roles"], r["active"], r["updated_at"]) for r in conn.rows] == [
+        ("triage", [["triage", "writer"]], True, "2026-01-01T00:00:00+00:00")
     ]
 
 
@@ -247,6 +253,7 @@ class _Accounts:
 
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str], dict[str, Any]] = {}
+        self.written: list[dict[str, Any]] = []  # each row `upsert` was given
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         for name in (
@@ -273,6 +280,7 @@ class _Accounts:
         return self.rows.get((org, name))
 
     async def upsert(self, row: dict[str, Any]) -> None:
+        self.written.append(dict(row))
         self.rows[(row["org"], row["name"])] = _account(**row)
 
     async def revoke(self, org: str, name: str, *, revoked_at: Any, revoked_by: str) -> None:
@@ -362,7 +370,7 @@ def accounts(monkeypatch: pytest.MonkeyPatch, postgres: _Recorder) -> _Accounts:
     return store
 
 
-async def test_the_gates_reads_and_a_tokens_mint_and_revoke_are_postgres(
+async def test_the_gates_reads_the_lineage_hand_down_and_a_revocation_pass_are_postgres(
     accounts: _Accounts, postgres: _Recorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await accounts.upsert(_account())
@@ -387,6 +395,131 @@ async def test_the_gates_reads_and_a_tokens_mint_and_revoke_are_postgres(
     assert postgres.statements == []
 
 
+async def test_a_token_is_minted_and_revoked_by_its_own_routes_in_postgres(
+    accounts: _Accounts, postgres: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delegated = Delegated(
+        org="acme",
+        namespaces=["docs"],
+        roles=["writer"],
+        ns_roles={"docs": "writer"},
+        write_namespaces=None,
+        read_scope="",
+        read_user_id="",
+        ttl_seconds=None,
+        parents=[],
+        parent_subjects=[],
+        parent_iats=[],
+        creator="alice@x.io",
+        is_service_account=False,
+    )
+    now = datetime(2026, 1, 1)
+    await me_service_accounts.save_token(
+        "ci", "sa:ci-1", delegated, created_by="alice@x.io", now=now
+    )
+    assert accounts.written == [
+        {
+            **_account(created_at=now, ns_roles='{"docs": "writer"}'),
+            "kind": "service_account",
+        }
+    ]
+
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
+
+    async def caller(request: Any) -> tuple[str, str]:
+        return "alice@x.io", "acme"
+
+    async def made_by_caller(org: str, subject: str, created_by: str) -> bool:
+        return created_by == subject
+
+    revoked: list[str] = []
+
+    async def revoke(token_id: str, **_: Any) -> dict[str, Any]:
+        revoked.append(token_id)
+        return {}
+
+    async def no_grants(org: str, sa_subject: str, **_: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(me_callers, "require_authed_caller", caller)
+    monkeypatch.setattr(me_callers, "made_by_caller", made_by_caller)
+    monkeypatch.setattr("server.auth.revocation.revoke", revoke)
+    monkeypatch.setattr(token_grants, "revoke_token_grants", no_grants)
+    answer = await me_service_accounts.me_service_accounts_revoke(cast(Any, None), {"name": "ci"})
+    assert answer["revoked"] and revoked == ["sa:ci-1"]
+    row = accounts.rows[("acme", "ci")]
+    assert row["revoked_at"] is not None and row["revoked_by"] == "alice@x.io"
+    assert postgres.statements == []
+
+
+async def test_the_agent_sign_up_writes_its_token_row_in_postgres(
+    accounts: _Accounts, postgres: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def nothing(*_a: Any, **_k: Any) -> None:
+        return None
+
+    async def hashed(code: str) -> str:
+        return "hash"
+
+    class _Directory:
+        async def in_use(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(self_signup, "get_client", lambda: postgres)
+    monkeypatch.setattr(self_signup, "provision_account", nothing)
+    monkeypatch.setattr(self_signup, "mint_token", lambda **_: "token")
+    monkeypatch.setattr(self_signup, "hash_claim_code_off_loop", hashed)
+    monkeypatch.setattr(self_signup, "directory", _Directory)
+    monkeypatch.setattr(self_signup, "_base_url", lambda request: "https://loom.test")
+    monkeypatch.setattr(grant_cache, "changed", nothing)
+    answer = await self_signup._provision_agent(
+        self_signup.AgentSignupInput(name="scout", ttl_days=None), cast(Any, None), "acme", "scout"
+    )
+    assert accounts.written == [
+        {
+            "org": "acme",
+            "name": f"{self_signup.AGENT_NAME_PREFIX}scout",
+            "sa_subject": answer.subject,
+            "namespaces": ["scout"],
+            "roles": ["writer"],
+            "ttl_days": 0,
+            "created_by": "scout",
+            "created_at": accounts.written[0]["created_at"],
+            "expires_at": None,
+            "revoked_at": None,
+            "revoked_by": "",
+            "kind": "agent",
+            "client": self_signup.AGENT_CLIENT,
+            "inherit_creator_grants": False,
+            "ns_roles": '{"scout": "writer"}',
+        }
+    ]
+    # ClickHouse is sent the namespace's grant, and nothing on the moved tables.
+    assert "INSERT INTO loom.namespace_grants" in postgres.statements
+
+
+async def test_an_agent_name_holding_a_nul_is_refused_before_any_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+
+    class _Allowed:
+        async def allow(self, key: str) -> bool:
+            return True
+
+    def written(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("a write for a name refused")
+
+    monkeypatch.setattr(self_signup, "_signup_gate", lambda: None)
+    monkeypatch.setattr(self_signup, "_agent_signups", _Allowed())
+    monkeypatch.setattr(self_signup.tenancy, "ensure_held", written)
+    monkeypatch.setattr(self_signup, "_provision_agent", written)
+    request = cast(Any, type("_Request", (), {"client": None})())
+    with pytest.raises(HTTPException) as refused:
+        await self_signup.agent_signup(self_signup.AgentSignupInput(name="scout\x00"), request)
+    assert refused.value.status_code == 422
+
+
 async def test_the_name_in_use_read_asks_the_token_leg_in_postgres(
     accounts: _Accounts, postgres: _Recorder
 ) -> None:
@@ -404,8 +537,10 @@ async def test_the_token_list_reads_its_accounts_from_postgres_and_the_rest_from
 ) -> None:
     seen: list[Any] = []
 
-    async def listed_for(org: str, subs: list[str], admin: list[str]) -> list[dict[str, Any]]:
-        seen.append((org, subs, admin))
+    async def listed_for(
+        org: str, subs: list[str], admin: list[str], limit: int
+    ) -> list[dict[str, Any]]:
+        seen.append((org, subs, admin, limit))
         return [_account()]
 
     monkeypatch.setattr(pg_service_accounts, "listed_for", listed_for)
@@ -414,7 +549,7 @@ async def test_the_token_list_reads_its_accounts_from_postgres_and_the_rest_from
         "FROM loom.subject_last_seen": [{"subject": "sa:ci-1", "last_used": datetime(2026, 2, 1)}],
     }
     rows = await me_service_accounts._listed_postgres("acme", ["alice@x.io"])
-    assert seen == [("acme", ["alice@x.io"], ["docs"])]
+    assert seen == [("acme", ["alice@x.io"], ["docs"], me_service_accounts.LIST_MAX)]
     assert rows[0]["last_used_at"] == datetime(2026, 2, 1)
     last_used = next(q for q in postgres.statements if "subject_last_seen" in q)
     assert "subject IN {subjects:Array(String)}" in last_used
@@ -444,6 +579,19 @@ async def test_a_bot_is_read_saved_and_found_by_issuer_in_postgres(
     await machines.save(_bot(org="other"), by="cli:root")
     found = await machines.get("triage")
     assert found is not None and found["org"] == "other"
+
+    # An exchange that names no client finds the trust by the token's issuer.
+    now = int(time.time())
+    claims = {"iss": "https://ci.example", "aud": "loom", "sub": "repo", "iat": now}
+    claims |= {"exp": now + 60, "repository": "acme/app"}
+    token = jwt.encode(claims, "k" * 32, algorithm="HS256")
+
+    async def signed(token: str, m: machines.Machine) -> dict[str, Any]:
+        return dict(jwt.decode(token, options={"verify_signature": False}))
+
+    monkeypatch.setattr(machines, "_signed", signed)
+    trust, taken = await machines.verify_any_workload(token)
+    assert (trust["name"], trust["org"], taken["sub"]) == ("triage", "other", "repo")
     await machines.save(_bot(org="other"), by="cli:root", active=False)
     assert await machines.get("triage") is None
     assert await machines.get("triage", active_only=False) is not None
@@ -522,27 +670,127 @@ async def test_the_worker_reads_the_trusts_once_a_period_and_only_its_process_ex
     assert probe() is None
 
 
+# -- the copy pending -------------------------------------------------------------------------
+
+
+def _guarded(module: ModuleType) -> dict[str, bool]:
+    """Each public function of `module` but the copy's, and whether it first awaits
+    `pg_copy.ready` (after its docstring)."""
+    tree = ast.parse(inspect.getsource(module))
+    found = {}
+    for node in tree.body:
+        if not isinstance(node, ast.AsyncFunctionDef) or node.name.startswith("_"):
+            continue
+        if node.name == "copy_rows":
+            continue
+        body = node.body[1:] if ast.get_docstring(node) else node.body
+        first = ast.unparse(body[0]) if body else ""
+        found[node.name] = first.startswith("await pg_copy.ready(")
+    return found
+
+
+@pytest.mark.parametrize(
+    "module", [pg_service_accounts, pg_machines, tasks_accounts, insights_accounts]
+)
+def test_every_function_on_a_moved_table_first_checks_its_copy(module: ModuleType) -> None:
+    guarded = _guarded(module)
+    assert guarded and all(guarded.values()), guarded
+
+
+@pytest.fixture
+def pending(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The Postgres authority with every copy pending: the copies asked after, and any
+    other Postgres statement fails the test."""
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(pg_copy, "_done", set())
+    asked: list[str] = []
+
+    async def require_copied(name: str) -> None:
+        asked.append(name)
+        raise pg_copy.CopyPending(name)
+
+    def refuse(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("a Postgres statement while the copy is pending")
+
+    monkeypatch.setattr(pg_copy, "require_copied", require_copied)
+    for name in ("fetch", "fetchrow", "fetchval", "execute", "transaction"):
+        monkeypatch.setattr(pg, name, refuse)
+    return asked
+
+
+async def test_what_the_commands_read_and_write_refuses_while_the_copy_is_pending(
+    pending: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ch = _Recorder(strict=True)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    # `loom revoke-token --subject`'s marking, `loom cell scim`'s services and registered
+    # bots, `loom instance export`'s two sections and `loom bot list`.
+    with pytest.raises(pg_copy.CopyPending):
+        await service_accounts.revoke_created_by(["alice@x.io"], revoked_by="cli")
+    with pytest.raises(pg_copy.CopyPending):
+        await cell_scim._services_page(None, time.monotonic() + 30)
+    with pytest.raises(pg_copy.CopyPending):
+        await pg_machines.active("triage")
+    for rows in (pg_service_accounts.export_rows(["acme"]), pg_machines.export_rows(["acme"])):
+        with pytest.raises(pg_copy.CopyPending):
+            await anext(rows)
+    with pytest.raises(pg_copy.CopyPending):
+        await machines.listed()
+    assert set(pending) == {pg_service_accounts.COPY_NAME, pg_machines.COPY_NAME}
+    assert ch.statements == []
+
+
+async def test_a_copy_found_done_is_not_asked_after_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pg_copy, "_done", set())
+    asked: list[str] = []
+
+    async def require_copied(name: str) -> None:
+        asked.append(name)
+
+    monkeypatch.setattr(pg_copy, "require_copied", require_copied)
+    for _ in range(3):
+        await pg_copy.ready("service_accounts")
+    assert asked == ["service_accounts"]
+
+
 # -- the commands ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("command", ["create", "disable"])
-def test_a_bot_command_refuses_while_the_copy_is_pending(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str
+@pytest.mark.parametrize("command", ["create", "disable", "list"])
+def test_a_bot_command_refuses_in_one_line_while_the_copy_is_pending(
+    pending: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
 ) -> None:
-    monkeypatch.setattr(settings, "storage_authority", "postgres")
-
-    async def pending(name: str) -> None:
-        raise pg_copy.CopyPending(name)
-
-    monkeypatch.setattr(pg_copy, "require_copied", pending)
-
     def connected(run: Any, **_: Any) -> int:
         import asyncio
 
         return asyncio.run(run(None))
 
+    async def not_revoked(subject: str) -> bool:
+        return False
+
+    @contextlib.asynccontextmanager
+    async def held(*_: Any) -> AsyncIterator[None]:
+        yield
+
     monkeypatch.setattr(bots, "run_connected", connected)
+    monkeypatch.setattr("server.auth.revocation.revoked_outright", not_revoked)
+    monkeypatch.setattr("server.identity.app.account_admin.bot_change", held)
+    monkeypatch.setattr("server.identity.app.account_admin.account_change", held)
+    monkeypatch.setattr("server.identity.app.account_admin.trusts_change", held)
+
+    async def active(org: str, namespace: str) -> bool:
+        return True
+
+    monkeypatch.setattr("server.identity.store.namespaces.is_active", active)
+    funcs = {"create": bots._cmd_create, "disable": bots._cmd_disable, "list": bots._cmd_list}
     args = argparse.Namespace(
+        cmd="bot",
+        func=funcs[command],
         name="triage",
         org="acme",
         namespace_role=["triage=writer"],
@@ -559,6 +807,6 @@ def test_a_bot_command_refuses_while_the_copy_is_pending(
         platform_admin=False,
         replace=False,
     )
-    run = bots._cmd_create if command == "create" else bots._cmd_disable
-    assert run(args) == 2
-    assert "loom.machine_identities" in capsys.readouterr().err
+    assert dispatch._dispatch(args) == 2
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and "loom.machine_identities" in err[0] and "loom migrate" in err[0]

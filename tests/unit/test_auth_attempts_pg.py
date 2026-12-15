@@ -326,5 +326,15 @@ def test_the_boot_copies_the_suites_then_the_moved_tables(
     asyncio.run(boot.copy_to_postgres(ch))
     assert ran == [
         ("suites", ch),
-        ("tables", ch, ["auth_attempts", "oauth_signin_state", "signing_keys"]),
+        (
+            "tables",
+            ch,
+            [
+                "auth_attempts",
+                "oauth_signin_state",
+                "signing_keys",
+                "machine_identities",
+                "service_accounts",
+            ],
+        ),
     ]

@@ -579,6 +579,8 @@ async def me_service_accounts_list(request: Request) -> dict[str, object]:
     }
 
 
+# not a setting: the newest tokens the list shows, in either store
+LIST_MAX = 200
 _ADMIN_NAMESPACES = """
 SELECT namespace
 FROM loom.namespace_grants FINAL
@@ -600,7 +602,8 @@ async def _listed_postgres(org: str, subs: list[str]) -> list[dict[str, Any]]:
 
     ch = get_client()
     admin = await ch.query_all(_ADMIN_NAMESPACES, params={"org": org, "subs": subs})
-    rows = await pg_service_accounts.listed_for(org, subs, [str(r["namespace"]) for r in admin])
+    namespaces = [str(r["namespace"]) for r in admin]
+    rows = await pg_service_accounts.listed_for(org, subs, namespaces, LIST_MAX)
     used = {}
     if rows:
         found = await ch.query_all(
@@ -654,12 +657,12 @@ async def _listed_clickhouse(org: str, subs: list[str]) -> list[dict[str, Any]]:
                   OR arrayExists(n -> n IN (SELECT namespace FROM admin_ns), namespaces)
               )
             ORDER BY created_at DESC
-            LIMIT 200
+            LIMIT {list_max}
         ) AS s
         LEFT JOIN sa_last_used AS lu ON s.sa_subject = lu.sa_subject
         ORDER BY s.created_at DESC
-        LIMIT 200
-        """.replace("{live}", LIVE_GRANT),
+        LIMIT {list_max}
+        """.replace("{live}", LIVE_GRANT).replace("{list_max}", str(LIST_MAX)),
         params={"org": org, "subs": subs},
     )
 

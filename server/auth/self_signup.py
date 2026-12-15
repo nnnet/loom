@@ -649,6 +649,13 @@ async def agent_signup(input: AgentSignupInput, request: Request) -> AgentSignup
                 "message": "name must contain a letter or digit; it becomes agent-<slug>",
             },
         )
+    if pg.enabled() and pg.unstorable(input.name):
+        # Its token row names it as given, and Postgres cannot store a NUL: refused
+        # before anything is written.
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "VALIDATION_FAILED", "message": "name cannot hold a NUL character"},
+        )
     org = signup_org(input.org)
     await _org_signup_gate(org)
     # A cell signs up only into an org it holds (no principal yet: nothing places one).

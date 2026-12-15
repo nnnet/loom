@@ -18,7 +18,7 @@ tokens it already has. One registered `--platform-admin` names no namespace:
 each of its tokens holds the platform_admin role, which spans every org.
 
 Under the Postgres authority the bots are rows of the Postgres table
-(`server.auth.pg_machines`, schemas/pg_migrations/053_service_accounts.sql), copied
+(`server.auth.pg_machines`, schemas/pg_migrations/054_service_accounts.sql), copied
 from ClickHouse at the upgrade's boot (`COPY`); ClickHouse-only keeps the
 ClickHouse table.
 """
@@ -492,8 +492,6 @@ async def _jwks_uri(issuer: str) -> str:
 
 # -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
 
-COPY_NAME = "machine_identities"
-
 
 async def _copy_page(ch: _CHClient, after: str | None, limit: int) -> list[dict[str, Any]]:
     """The next `limit` bots after the name `after`, in name order: every row, a disabled
@@ -507,7 +505,10 @@ async def _copy_page(ch: _CHClient, after: str | None, limit: int) -> list[dict[
 
 
 COPY = pg_copy.Copy(
-    name=COPY_NAME, page=_copy_page, insert=pg_machines.copy_rows, key=lambda r: r["name"]
+    name=pg_machines.COPY_NAME,
+    page=_copy_page,
+    insert=pg_machines.copy_rows,
+    key=lambda r: r["name"],
 )
 
 

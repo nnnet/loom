@@ -365,9 +365,9 @@ The signals the docs ask you to watch that no chart rule reads, each with the re
 ### Agent trusts surging
 
 `LoomAgentTrustSurging` fires on `loom.auth.trusts_surging`, and `loom.auth.trusts_at_cap`
-is a [Watch](#watch) row. The trust gauges are deployment totals. A platform admin names
-the trusts behind them by running the statement they come from, grouped by trust, against
-the deployment's ClickHouse:
+is a [Watch](#watch) row. The trust gauges are deployment totals. Under ClickHouse-only a
+platform admin names the trusts behind them by running the statement they come from, grouped
+by trust, against the deployment's ClickHouse:
 
 ```sql
 SELECT t.org, t.name, t.max_agents,
@@ -385,6 +385,27 @@ LEFT JOIN (
     WHERE startsWith(mark, 'machine:') AND active = 1
 ) AS n ON n.org = t.org AND n.mark = t.mark
 GROUP BY t.org, t.name, t.max_agents
+ORDER BY recent DESC, made DESC
+LIMIT 20;
+```
+
+Under the Postgres authority the trusts are rows of Postgres and their agents' namespaces
+are in ClickHouse. List the active agent trusts in Postgres:
+
+```sql
+SELECT org, name, max_agents FROM loom.machine_identities
+WHERE active AND agent_claim <> '' ORDER BY org, name;
+```
+
+and count the agents each one tagged, as `machine:<name>` in its org, in ClickHouse:
+
+```sql
+SELECT org, mark, count() AS made,
+       countIf(created_at >= now() - INTERVAL 600 SECOND) AS recent
+FROM loom.namespaces FINAL
+ARRAY JOIN tags AS mark
+WHERE startsWith(mark, 'machine:') AND active = 1
+GROUP BY org, mark
 ORDER BY recent DESC, made DESC
 LIMIT 20;
 ```

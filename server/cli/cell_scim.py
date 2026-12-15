@@ -23,7 +23,7 @@ from server.auth import (
 )
 from server.auth.scim_routes import scim_settings_problem
 from server.cli import cell_control
-from server.core import cell, ch, pg, principals
+from server.core import cell, ch, pg, pg_copy, principals
 from server.core.cell_ch import WHOLE_SQL, Refusal, Refused
 from server.core.datetimes import as_aware_utc
 from server.settings import settings
@@ -342,6 +342,8 @@ async def check(
                 status["complete"] = True
     except Refused:
         raise
+    except pg_copy.CopyPending as error:  # says what to run first
+        raise _refuse(f"{error}; {status['revoked']} accepted cutoffs remain") from error
     except Exception as error:  # Incomplete identity reads never establish provisioning.
         raise _refuse(
             f"the provisioning census is unavailable ({type(error).__name__}); "
