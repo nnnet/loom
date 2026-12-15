@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import zlib
 from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,11 +21,15 @@ from typing import Any
 
 import pytest
 
+from server import boot
 from server.core import instances, pg
 from server.core.ch import sequential_reads_active
+from server.identity.app import transfers_boot
+from server.knowledge.app import suites_boot
 from server.memory.app import learnings_boot
 from server.memory.store import learnings as learnings_repo
 from server.memory.store import learnings_copies, pg_learnings
+from tests.unit.lifespan_calls import lifespan_calls
 
 T0 = datetime(2026, 1, 5, 9, 0, 0)
 CID = "00000000-0000-0000-0000-0000000000c1"
@@ -130,7 +135,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
         w.note(conn, f"claim {org}/{ns}")
         return True
 
-    async def release_scope(conn: _Session, org: str, ns: str) -> None:
+    async def finish_scope(conn: _Session, org: str, ns: str) -> None:
         w.scopes[(org, ns)] = True
         w.unlock(conn, (org, ns))
         w.note(conn, f"copied {org}/{ns}")
@@ -157,7 +162,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
 
     async def namespaces(after: Any, *, ch: Any = None) -> list[tuple[str, str]]:
         await asyncio.sleep(0)
-        names = sorted({*w.supporters, *w.candidates})
+        names = sorted((_hex(o), _hex(n)) for o, n in {*w.supporters, *w.candidates})
         return [n for n in names if after is None or n > after][: learnings_copies.NAMESPACES_PAGE]
 
     async def supporters(org: str, ns: str, after: Any, *, ch: Any = None) -> list[Any]:
@@ -182,7 +187,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
         "end_listing": end_listing,
         "scopes_left": scopes_left,
         "claim_scope": claim_scope,
-        "release_scope": release_scope,
+        "finish_scope": finish_scope,
         "end_copy": end_copy,
         "copy_page": copy_page,
         "copy_supporters": copier("supporters"),
@@ -197,8 +202,15 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     return w
 
 
+def _hex(text: str) -> str:
+    """`text` as ClickHouse's `hex()` reads it."""
+    return text.encode().hex().upper()
+
+
 def _supporters(n: int) -> list[dict[str, Any]]:
-    return [{"candidate_id": CID, "user_id": f"u{i}", "session_id": "s"} for i in range(n)]
+    return [
+        {"candidate_id": CID, "user_hex": _hex(f"u{i}"), "session_hex": _hex("s")} for i in range(n)
+    ]
 
 
 def _candidates(n: int) -> list[dict[str, Any]]:
@@ -237,35 +249,46 @@ def test_one_boot_lists_then_copies_each_namespace_a_page_at_a_time_and_sets_the
     world.candidates = {("o", "a"): _candidates(2), ("o", "b"): _candidates(1)}
     assert asyncio.run(_boot()) == 6
     page = ["a: begin, lock o shared", "a: commit"]
+    copies = {
+        "o/a": [
+            "a: claim o/a",
+            # The supporters first, a full page and then the rest.
+            page[0],
+            "a: copy 2 supporters of o/a",
+            page[1],
+            page[0],
+            "a: copy 1 supporters of o/a",
+            page[1],
+            page[0],
+            "a: copy 2 candidates of o/a",
+            page[1],
+            page[0],  # a full page: one more, empty
+            "a: copy 0 candidates of o/a",
+            page[1],
+            "a: copied o/a",
+        ],
+        "o/b": [
+            "a: claim o/b",
+            page[0],
+            "a: copy 0 supporters of o/b",
+            page[1],
+            page[0],
+            "a: copy 1 candidates of o/b",
+            page[1],
+            "a: copied o/b",
+        ],
+    }
+    # From the namespace the instance id picks, then on.
+    first = zlib.crc32(_PROCESS.get().encode()) % 2
+    order = ["o/a", "o/b"][first:] + ["o/a", "o/b"][:first]
     assert world.log == [
         "a: marker?",
         "a: listing lock",
         "a: listed [('o', 'a'), ('o', 'b')]",
         "a: listed all",
         "a: listing unlock",
-        "a: claim o/a",
-        # The supporters first, a full page and then the rest.
-        page[0],
-        "a: copy 2 supporters of o/a",
-        page[1],
-        page[0],
-        "a: copy 1 supporters of o/a",
-        page[1],
-        page[0],
-        "a: copy 2 candidates of o/a",
-        page[1],
-        page[0],  # a full page: one more, empty
-        "a: copy 0 candidates of o/a",
-        page[1],
-        "a: copied o/a",
-        "a: claim o/b",
-        page[0],
-        "a: copy 0 supporters of o/b",
-        page[1],
-        page[0],
-        "a: copy 1 candidates of o/b",
-        page[1],
-        "a: copied o/b",
+        *copies[order[0]],
+        *copies[order[1]],
         "a: marker set",
     ]
     # A second boot copies nothing.
@@ -289,7 +312,7 @@ def test_a_name_postgres_cannot_store_is_not_listed_and_is_counted(
     with caplog.at_level(logging.WARNING, logger="loom.memory.learnings_boot"):
         assert asyncio.run(_boot()) == 1
     assert "a: listed [('o', 'c')]" in world.log
-    assert "learnings_backfill_scopes.namespace skipped 1" in caplog.text
+    assert "learnings_backfill_scopes.org/namespace skipped 1" in caplog.text
     assert "bad" not in caplog.text
 
 
@@ -322,7 +345,7 @@ def test_a_namespace_whose_process_stopped_mid_copy_is_copied_by_another(world: 
     names = [("o", f"n{i}") for i in range(3)]
     world.candidates = {name: _candidates(1) for name in names}
     # Process b stops copying the namespace its id starts it at.
-    world.fail_in = ("b", names[int("b" * 32, 16) % 3])
+    world.fail_in = ("b", names[zlib.crc32(b"b" * 32) % 3])
 
     async def both() -> list[Any]:
         return list(await asyncio.gather(_boot_as("a"), _boot_as("b"), return_exceptions=True))
@@ -339,14 +362,15 @@ def test_a_namespace_whose_process_stopped_mid_copy_is_copied_by_another(world: 
 
 class _Reads:
     """A ClickHouse client that records each read and whether it was sequentially
-    consistent."""
+    consistent, and answers `rows`."""
 
-    def __init__(self) -> None:
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
         self.sent: list[tuple[str, dict[str, Any], bool]] = []
+        self.rows = rows or []
 
     async def query_all(self, sql: str, params: Any = None, **_: Any) -> list[Any]:
         self.sent.append((sql, dict(params or {}), sequential_reads_active()))
-        return []
+        return [dict(r) for r in self.rows]
 
 
 def test_the_listing_and_every_page_read_are_sequentially_consistent() -> None:
@@ -367,13 +391,37 @@ def test_the_listing_and_every_page_read_are_sequentially_consistent() -> None:
     assert [seq for _, _, seq in reads.sent] == [True] * 6
     listing, past, first, later, candidates, more = reads.sent
     assert "loom.learnings_queue" in listing[0] and "loom.learnings_supporters" in listing[0]
-    assert "{a0:String}" in past[0] and past[1]["a0"] == "o"
+    # Each page starts past the last key as ClickHouse stores it, not as the driver decoded
+    # it: a name that is not UTF-8 arrives as the hex of its bytes.
+    assert "hex(org) AS org_hex" in listing[0]
+    assert "org > unhex({a0:String})" in past[0] and past[1]["a0"] == "o"
     # One supporter row per key, the earliest by time; the page after a key starts past it.
     assert "GROUP BY candidate_id, user_id, session_id" in first[0]
     assert "argMin((asked, said), created_at)" in first[0]
-    assert "{a0:UUID}" in later[0] and later[1]["a2"] == "s1"
+    assert "hex(user_id) AS user_hex" in first[0] and "toValidUTF8(q.1) AS asked" in first[0]
+    assert "{a0:UUID}" in later[0] and "user_id > unhex({a1:String})" in later[0]
+    assert later[1]["a2"] == "s1"
     assert "loom.learnings_queue FINAL" in candidates[0] and "a0" not in candidates[1]
+    assert "toValidUTF8(proposed_value) AS proposed_value" in candidates[0]
     assert more[1]["a0"] == CID
+
+
+def test_a_key_is_read_as_its_bytes_and_one_postgres_cannot_store_reads_none() -> None:
+    """Fails when a supporter's key is decoded by the driver, which hands bytes that are not
+    UTF-8 over as their hex: the next page would start at the wrong key, and Postgres would
+    store the hex."""
+    page = [
+        {"candidate_id": CID, "user_hex": "7532FF", "session_hex": _hex("s1")},
+        {"candidate_id": CID, "user_hex": _hex("u3"), "session_hex": _hex("s\x00")},
+        {"candidate_id": CID, "user_hex": _hex("ü"), "session_hex": ""},
+    ]
+    rows = asyncio.run(learnings_copies.supporters("o", "a", None, ch=_Reads(page)))
+    assert [(r["user_id"], r["session_id"]) for r in rows] == [
+        (None, "s1"),
+        ("u3", None),
+        ("ü", ""),
+    ]
+    assert learnings_copies.supporter_key(rows[0]) == (CID, "7532FF", _hex("s1"))
 
 
 # --- the copy's Postgres statements ---------------------------------------------------------
@@ -411,7 +459,7 @@ class _Conn:
         return self._answer(sql)
 
 
-def _supporter(user: str, **cols: Any) -> dict[str, Any]:
+def _supporter(user: str | None, **cols: Any) -> dict[str, Any]:
     return {
         "candidate_id": CID,
         "user_id": user,
@@ -476,7 +524,7 @@ def test_a_supporter_postgres_cannot_store_is_skipped_or_blanked_and_counted() -
     conn, dropped = _Conn(), Counter[str]()
     rows = [
         _supporter("u1", asked="a NUL \x00 in it"),
-        _supporter("bad\x00user"),
+        _supporter(None),  # a user id Postgres cannot store
         _supporter("u2", session_id="s2"),
     ]
     assert asyncio.run(pg_learnings.copy_supporters(conn, "o", "n", rows, dropped)) == 2
@@ -618,3 +666,38 @@ def test_the_copied_read_is_one_primary_key_read_of_a_private_kind(
     ((sql, args),) = seen
     assert "copied_at IS NOT NULL" in sql and args == ("o", "n", CID)
     assert "candidate_id = $3" in sql and pg_learnings.PRIVATE_KINDS_SQL in sql
+
+
+# --- the boot ---------------------------------------------------------------------------
+
+
+def test_the_lifespan_copies_after_the_storage_authority_and_before_the_workers_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the boot drops the copy, or runs it before the storage authority is
+    checked or once a worker may serve the learnings queue."""
+    wanted = [
+        "boot.require_storage_authority",
+        "boot.carry_clickhouse_only_rows",
+        "supervisor.start_all",
+    ]
+    assert [c for c in lifespan_calls() if c in wanted] == wanted
+    ran: list[str] = []
+
+    async def suites(ch: Any) -> int:
+        ran.append("suites")
+        return 0
+
+    async def transfers(ch: Any) -> int:
+        ran.append("transfers")
+        return 0
+
+    async def learnings(ch: Any) -> int:
+        ran.append("learnings")
+        return 0
+
+    monkeypatch.setattr(suites_boot, "copy_at_boot", suites)
+    monkeypatch.setattr(transfers_boot, "carry_at_boot", transfers)
+    monkeypatch.setattr(learnings_boot, "copy_at_boot", learnings)
+    asyncio.run(boot.carry_clickhouse_only_rows(object()))
+    assert ran == ["suites", "transfers", "learnings"]

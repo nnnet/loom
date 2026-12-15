@@ -11,7 +11,9 @@ erasure leaves no row in either. The copy's rate per process is measured and pri
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
+import logging
 import os
 import time
 import uuid
@@ -21,14 +23,14 @@ from typing import Any
 
 import pytest
 
-from server.core import pg
+from server.core import instances, pg
 from server.core.ch import get_client
 from server.erasure.store import steps_ledgers, steps_pg
 from server.memory.api.models_learnings import LearningsListInput, LearningsReviewInput
 from server.memory.app import learnings as learnings_app
 from server.memory.app import learnings_boot
 from server.memory.store import learnings as learnings_repo
-from server.memory.store import pg_learnings
+from server.memory.store import learnings_copies, pg_learnings
 from server.settings import settings
 from tests.integration._in_process import stores
 from tests.integration._pg_database import own_database
@@ -90,7 +92,7 @@ def _candidate(org: str, ns: str, cid: uuid.UUID, **cols: Any) -> dict[str, Any]
 
 
 def _supporter(
-    org: str, ns: str, cid: uuid.UUID, user: str, session: str, **cols: Any
+    org: str, ns: str | bytes, cid: uuid.UUID, user: str | bytes, session: str, **cols: Any
 ) -> dict[str, Any]:
     return {
         "org": org,
@@ -124,6 +126,12 @@ async def _seed(
 
 async def _boot() -> int:
     return await learnings_boot.copy_at_boot(get_client())
+
+
+async def _restore_to_before_the_copy(admin: Any) -> None:
+    """What a Postgres restore to before the copy holds of it: nothing."""
+    await admin.execute("DELETE FROM loom.learnings_backfill")
+    await admin.execute("DELETE FROM loom.learnings_backfill_scopes")
 
 
 async def _rows(conn: Any, table: str, org: str) -> list[Any]:
@@ -181,7 +189,36 @@ async def test_two_boots_copy_what_clickhouse_holds_once_and_postgres_serves_it(
         ],
     )
 
-    assert sum(await asyncio.gather(_boot(), _boot())) >= 8
+    # Two processes booting together, each on a long session of its own: each waits, once it
+    # holds the first of the org's namespaces it claims, until the other holds one too.
+    monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 2)
+    this_process = instances.instance_id()
+    process = contextvars.ContextVar("process", default=this_process)
+    monkeypatch.setattr(instances, "instance_id", process.get)
+    claimed: dict[str, set[str]] = {"a" * 32: set(), "b" * 32: set()}
+    both_hold_one = asyncio.Barrier(2)
+    claim = pg_learnings.claim_scope
+
+    async def claim_together(conn: Any, o: str, ns: str, *, wait: bool) -> bool:
+        if not await claim(conn, o, ns, wait=wait):
+            return False
+        if o == org:
+            mine = claimed[process.get()]
+            mine.add(ns)
+            if len(mine) == 1:
+                await both_hold_one.wait()
+        return True
+
+    async def boot_as(name: str) -> int:
+        process.set(name)
+        return await _boot()
+
+    monkeypatch.setattr(pg_learnings, "claim_scope", claim_together)
+    sent = await asyncio.wait_for(asyncio.gather(*(boot_as(p) for p in claimed)), 60)
+    assert all(sent) and sum(sent) >= 8
+    # Each held one of the org's two namespaces at once, so neither copied the other's.
+    assert sorted(map(len, claimed.values())) == [1, 1]
+    assert set.union(*claimed.values()) == {"a", "b"}
     assert await admin.fetchval("SELECT copied_through IS NOT NULL FROM loom.learnings_backfill")
     scopes = await admin.fetch(
         "SELECT namespace, copied_at FROM loom.learnings_backfill_scopes WHERE org = $1 "
@@ -222,6 +259,43 @@ async def test_two_boots_copy_what_clickhouse_holds_once_and_postgres_serves_it(
 
     # The copy ended: a boot copies nothing.
     assert await _boot() == 0
+
+
+async def test_a_key_that_is_not_utf8_is_left_out_and_the_next_page_starts_past_it(
+    admin: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A user id and a namespace another client wrote as bytes that are not UTF-8, each the
+    last key of a page: the next page starts past it as ClickHouse stores it, so the copy
+    ends and copies the rows after it, and Postgres holds neither key."""
+    # What ClickHouse holds already is copied first, at the usual pages, so the small pages
+    # below read this test's rows only: the boot lists again and copies what it adds.
+    await _boot()
+    await admin.execute("DELETE FROM loom.learnings_backfill")
+    monkeypatch.setattr(learnings_copies, "NAMESPACES_PAGE", 1)
+    monkeypatch.setattr(learnings_copies, "SUPPORTERS_PAGE", 2)
+    org, rule = unique_org("lrn-boot"), uuid.uuid4()
+    await _seed(
+        monkeypatch,
+        [_candidate(org, "a", rule), _candidate(org, "c", uuid.uuid4())],
+        [_supporter(org, "a", rule, "u1", "s1"), _supporter(org, "a", rule, "u3", "s3")],
+    )
+    # Each inserted alone: the driver sends a column as bytes when its first value is.
+    for row in (
+        _supporter(org, "a", rule, b"u2\xff", "s2"),
+        _supporter(org, b"b\xff", rule, "u1", "s1"),
+    ):
+        await _seed(monkeypatch, [], [row])
+    with caplog.at_level(logging.WARNING, logger="loom.memory.learnings_boot"):
+        await asyncio.wait_for(_boot(), 60)
+    users = {r["user_id"] for r in await _rows(admin, "learning_supporters", org)}
+    assert users == {"u1", "u3"}
+    assert await _counters(admin, org, rule) == (2, 2, 1, 1.0)
+    scopes = await admin.fetch(
+        "SELECT namespace FROM loom.learnings_backfill_scopes WHERE org = $1 ORDER BY 1", org
+    )
+    assert [r["namespace"] for r in scopes] == ["a", "c"]
+    assert "learning_supporters.user_id skipped" in caplog.text
+    assert "learnings_backfill_scopes.org/namespace skipped" in caplog.text
 
 
 async def test_a_copy_run_again_after_a_stop_mid_namespace_sets_the_same_counters(
@@ -267,24 +341,37 @@ async def test_a_supporter_without_its_candidate_is_counted_once_the_rule_is_fil
     filing the rule again in s1 counts one user and one session, and learnings.list shows
     that support; u2 filing it instead counts two, and u1's erasure then leaves one and
     keeps the rule."""
-    for user, session, expected in (("u1", "s1", (1, 1, 1, 0.5)), ("u2", "s2", (2, 2, 1, 1.0))):
+
+    async def copy_then_file(user: str, session: str) -> tuple[str, uuid.UUID]:
+        """A copied (u1, s1) behind a rule ClickHouse has no candidate of, then `user`
+        filing the rule in `session`."""
         org, cid = unique_org("lrn-boot"), uuid.uuid4()
         await _seed(monkeypatch, [], [_supporter(org, "a", cid, "u1", "s1")])
-        await admin.execute("DELETE FROM loom.learnings_backfill")
+        await _restore_to_before_the_copy(admin)
         await _boot()
         assert await _rows(admin, "learning_candidates", org) == []
         assert len(await _rows(admin, "learning_supporters", org)) == 1
-        async with pg_learnings.writing(org) as conn:
+        async with pg_learnings.locked(org) as conn:
             found = await pg_learnings.find_candidate(org, "a", str(cid), conn=conn)
-            candidate = {**_candidate(org, "a", cid), "found": found is not None}
             filing = _supporter(org, "a", cid, user, session, created_at=T0 + timedelta(seconds=1))
-            await pg_learnings.file_rule(conn, candidate, filing)
-        assert await _counters(admin, org, cid) == expected
-        (served,) = (
+            await pg_learnings.file_rule(
+                conn, _candidate(org, "a", cid), filing, found=found is not None
+            )
+        return org, cid
+
+    async def served(org: str) -> int:
+        (row,) = (
             await learnings_app.handle_learnings_list(LearningsListInput(org=org, namespace="a"))
         ).rows
-        assert served.supporter_count == expected[0]
+        return row.supporter_count
 
+    org, cid = await copy_then_file("u1", "s1")
+    assert await _counters(admin, org, cid) == (1, 1, 1, 0.5)
+    assert await served(org) == 1
+
+    org, cid = await copy_then_file("u2", "s2")
+    assert await _counters(admin, org, cid) == (2, 2, 1, 1.0)
+    assert await served(org) == 2
     assert await steps_pg.delete_pg_learnings_by_user(org, "u1") == 1
     assert await _counters(admin, org, cid) == (1, 1, 1, 0.5)
     row = await learnings_repo.find_candidate(org, "a", str(cid))
@@ -368,9 +455,10 @@ async def test_a_copied_drafts_redaction_and_an_erasure_leave_nothing_in_either_
     for table in ("learning_candidates", "learning_supporters"):
         assert await _rows(admin, table, org) == []
     # A Postgres restore to before the copy copies again, and finds nothing.
-    await admin.execute("DELETE FROM loom.learnings_backfill")
+    await _restore_to_before_the_copy(admin)
     await _boot()
-    assert await _rows(admin, "learning_candidates", org) == []
+    for table in ("learning_candidates", "learning_supporters"):
+        assert await _rows(admin, table, org) == []
 
 
 async def test_the_copys_rate_per_process(admin: Any, monkeypatch: pytest.MonkeyPatch) -> None:

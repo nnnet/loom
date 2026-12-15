@@ -749,7 +749,7 @@ async def claim_scope(conn: Any, org: str, namespace: str, *, wait: bool) -> boo
     return True
 
 
-async def release_scope(conn: Any, org: str, namespace: str) -> None:
+async def finish_scope(conn: Any, org: str, namespace: str) -> None:
     """Record the namespace copied, then let its lock go."""
     await conn.execute(
         "UPDATE loom.learnings_backfill_scopes SET copied_at = clock_timestamp() "
@@ -779,15 +779,9 @@ async def copy_page(conn: Any, org: str) -> AsyncIterator[None]:
         yield
 
 
-def _storable_copy(
-    table: str, row: Mapping[str, Any], keys: Sequence[str], dropped: Counter[str]
-) -> dict[str, Any] | None:
-    """`row` as the copy stores it: None when a key column holds text Postgres cannot
-    store, else with each other such column blank. Each is counted by table and column."""
-    for column in keys:
-        if pg.unstorable(row[column]):
-            dropped[f"{table}.{column} skipped"] += 1
-            return None
+def _blanked(table: str, row: Mapping[str, Any], dropped: Counter[str]) -> dict[str, Any]:
+    """`row` with each column that holds text Postgres cannot store blank, counted by table
+    and column."""
     out = dict(row)
     for column, value in row.items():
         if pg.unstorable(value):
@@ -799,13 +793,17 @@ def _storable_copy(
 async def copy_supporters(
     conn: Any, org: str, namespace: str, rows: Sequence[Mapping[str, Any]], dropped: Counter[str]
 ) -> int:
-    """A page of the namespace's ClickHouse supporter rows, each kept when Postgres holds
-    none of its key: the rows written."""
+    """A page of the namespace's ClickHouse supporter rows, each inserted unless Postgres
+    holds its key: the rows sent, one Postgres held already counted too. A row whose
+    `user_id` or `session_id` is None, a key Postgres cannot store
+    (`learnings_copies.key_text`), is left out."""
     values = []
     for row in rows:
-        kept = _storable_copy("learning_supporters", row, ("user_id", "session_id"), dropped)
-        if kept is None:
+        unstorable_key = next((c for c in ("user_id", "session_id") if row[c] is None), None)
+        if unstorable_key:
+            dropped[f"learning_supporters.{unstorable_key} skipped"] += 1
             continue
+        kept = _blanked("learning_supporters", row, dropped)
         kept |= {
             "org": org,
             "namespace": namespace,
@@ -838,15 +836,11 @@ async def copy_candidates(
     conn: Any, org: str, namespace: str, rows: Sequence[Mapping[str, Any]], dropped: Counter[str]
 ) -> int:
     """A page of the namespace's ClickHouse candidates, each upserted under the version
-    guard and marked copied whatever the versions: the rows written. An assistant rule
-    that holds its text and no supporter row in Postgres backs is what a user erasure
-    leaves of it: not copied while pending, and copied blank at the next version once
-    decided."""
-    kept = [
-        r
-        for r in (_storable_copy("learning_candidates", row, (), dropped) for row in rows)
-        if r is not None
-    ]
+    guard and marked copied whatever the versions: the rows sent, one whose Postgres row
+    holds the same or a later version counted too. An assistant rule that holds its text but
+    has no supporter row in Postgres is what a user erasure leaves of it: not copied while
+    pending, and copied blank at the next version once decided."""
+    kept = [_blanked("learning_candidates", row, dropped) for row in rows]
     rules = {
         str(r["candidate_id"])
         for r in kept

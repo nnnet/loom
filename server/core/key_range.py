@@ -18,11 +18,17 @@ def _compare_by_column(
 ) -> str:
     """`(columns) op (names)` in lexicographic order, column by column: `op` is `>`, `<`
     or `<=`, and only the last column takes its equality."""
-    column, name, kind = columns[0], names[0], types[0]
+    column, bound = columns[0], _bound(names[0], types[0])
     if len(columns) == 1:
-        return f"{column} {op} {{{name}:{kind}}}"
+        return f"{column} {op} {bound}"
     rest = _compare_by_column(columns[1:], names[1:], op, types[1:])
-    return f"({column} {op[0]} {{{name}:{kind}}} OR ({column} = {{{name}:{kind}}} AND {rest}))"
+    return f"({column} {op[0]} {bound} OR ({column} = {bound} AND {rest}))"
+
+
+def _bound(name: str, kind: str) -> str:
+    """The parameter `name` as a value of type `kind`. The type `hex` is a String column
+    whose value is bound as the hex of its bytes, so a value that is not UTF-8 matches."""
+    return f"unhex({{{name}:String}})" if kind == "hex" else f"{{{name}:{kind}}}"
 
 
 def key_range_where(
@@ -55,7 +61,8 @@ def key_range_where(
 
 def after_key_sql(columns: Sequence[str], types: Sequence[str]) -> str:
     """SQL: `columns` sort after the cursor bound as {a0}, {a1}, …, column by column so
-    the primary index reads it as a range; its values come from `after_key_params`."""
+    the primary index reads it as a range; its values come from `after_key_params`. A
+    `hex` type binds a String column's value as `hex(column)` reads it."""
     return _compare_by_column(columns, [f"a{i}" for i in range(len(columns))], ">", types)
 
 

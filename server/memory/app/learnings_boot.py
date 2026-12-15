@@ -8,7 +8,7 @@ upgrade from 1.4, or a move from the ClickHouse authority) holds its rows in
 `loom.learnings_backfill` copies them. One process lists the namespaces that hold such
 rows into `loom.learnings_backfill_scopes`. Every booting process then copies listed
 namespaces, one at a time under a session lock on the namespace, starting at one its
-process id picks, so processes booting together copy different namespaces. A process
+instance id picks, so processes booting together copy different namespaces. A process
 that stops lets its namespace go with its session, and another copies it again. The
 marker is set once every listed namespace is copied, and no process returns before that.
 
@@ -21,6 +21,7 @@ rows stay: a Postgres restore to before the copy finds no marker and copies them
 from __future__ import annotations
 
 import logging
+import zlib
 from collections import Counter
 from typing import Any
 
@@ -33,7 +34,8 @@ log = logging.getLogger("loom.memory.learnings_boot")
 
 async def copy_at_boot(ch: Any) -> int:
     """Under the Postgres authority, copy the learnings rows a ClickHouse-only build left
-    unless an earlier boot did; the rows this process copied."""
+    unless an earlier boot did; the rows this process sent, one Postgres held already
+    counted too."""
     if not pg.enabled():
         return 0
     dropped: Counter[str] = Counter()
@@ -44,16 +46,16 @@ async def copy_at_boot(ch: Any) -> int:
             if await pg_learnings.copy_ended(conn):
                 return 0
             await _list(conn, ch, dropped)
-            copied = await _copy_scopes(conn, ch, dropped)
+            sent = await _copy_scopes(conn, ch, dropped)
             await pg_learnings.end_copy(conn)
     if dropped:
         log.warning(
             "the learnings copy left out text Postgres cannot store: %s",
             ", ".join(f"{what} {n}" for what, n in sorted(dropped.items())),
         )
-    if copied:
-        log.info("copied %d learnings queue rows a ClickHouse-only build left", copied)
-    return copied
+    if sent:
+        log.info("sent %d learnings queue rows a ClickHouse-only build left to Postgres", sent)
+    return sent
 
 
 async def _list(conn: Any, ch: Any, dropped: Counter[str]) -> None:
@@ -62,20 +64,21 @@ async def _list(conn: Any, ch: Any, dropped: Counter[str]) -> None:
         if listed:
             return
         after: tuple[str, str] | None = None
-        while names := await learnings_copies.namespaces(after, ch=ch):
-            storable = [name for name in names if not pg.unstorable(name)]
-            if skipped := len(names) - len(storable):
+        while page := await learnings_copies.namespaces(after, ch=ch):
+            names = [tuple(map(learnings_copies.key_text, key)) for key in page]
+            storable = [(o, n) for o, n in names if o is not None and n is not None]
+            if skipped := len(page) - len(storable):
                 # Postgres stores neither the name nor a row of it.
-                dropped["learnings_backfill_scopes.namespace skipped"] += skipped
+                dropped["learnings_backfill_scopes.org/namespace skipped"] += skipped
             await pg_learnings.add_scopes(conn, storable)
-            after = names[-1]
+            after = page[-1]
         await pg_learnings.end_listing(conn)
 
 
 async def _copy_scopes(conn: Any, ch: Any, dropped: Counter[str]) -> int:
     """Copy the listed namespaces no process has copied, until none is left."""
-    copied = 0
-    start = int(instances.instance_id(), 16)
+    sent = 0
+    start = zlib.crc32(instances.instance_id().encode())
     while left := await pg_learnings.scopes_left(conn):
         first = start % len(left)
         order = left[first:] + left[:first]
@@ -83,19 +86,19 @@ async def _copy_scopes(conn: Any, ch: Any, dropped: Counter[str]) -> int:
         for org, namespace in order:
             if await pg_learnings.claim_scope(conn, org, namespace, wait=False):
                 claimed = True
-                copied += await _copy_scope(conn, ch, org, namespace, dropped)
+                sent += await _copy_scope(conn, ch, org, namespace, dropped)
         if not claimed:
             # Every namespace left is another process's: wait for its holder, and copy it
             # if that process stopped before it was done.
             org, namespace = order[0]
             if await pg_learnings.claim_scope(conn, org, namespace, wait=True):
-                copied += await _copy_scope(conn, ch, org, namespace, dropped)
-    return copied
+                sent += await _copy_scope(conn, ch, org, namespace, dropped)
+    return sent
 
 
 async def _copy_scope(conn: Any, ch: Any, org: str, namespace: str, dropped: Counter[str]) -> int:
     """The namespace's supporters, then its candidates, a page at a time, then the
-    namespace recorded copied; the rows written."""
+    namespace recorded copied; the rows sent."""
     supporters = candidates = 0
     after: tuple[str, str, str] | None = None
     while True:
@@ -113,9 +116,9 @@ async def _copy_scope(conn: Any, ch: Any, org: str, namespace: str, dropped: Cou
         if len(rows) < learnings_copies.CANDIDATES_PAGE:
             break
         cursor = str(rows[-1]["candidate_id"])
-    await pg_learnings.release_scope(conn, org, namespace)
+    await pg_learnings.finish_scope(conn, org, namespace)
     log.info(
-        "copied the learnings rows of a namespace: %d supporters, %d candidates",
+        "copied the learnings rows of a namespace: sent %d supporters, %d candidates",
         supporters,
         candidates,
     )
