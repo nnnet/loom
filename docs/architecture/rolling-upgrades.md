@@ -6020,6 +6020,19 @@ full stop covers it.
      N-1's. A rollback leaves the jobs, which N-1 does not read: batches uploaded to N are
      uploaded again.
 
+313. **The one-time steps of the first Postgres-mode boot** (`loom.mode_step_passes`,
+     Postgres migration `053_mode_step_passes.sql`): under the Postgres authority, before
+     a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
+     passed, and N's CLI refuses a command that runs an erasure saga until every one has
+     ([how a table moves](storage-layout.md#how-a-table-moves)). N names no step yet. A
+     step may be added only by a release whose upgrade is a full stop: a process of the
+     build before it would run sagas while the step copies. N is the first release after
+     1.4, whose upgrade is a full stop, so no N-1 process runs beside N's first boot.
+     Under the ClickHouse authority N runs no step and reads no record. A rollback is the
+     full stop's restore; N-1 ignores the table. `tests/unit/test_mode_steps.py` and
+     `tests/integration/test_mode_steps_pg.py` check the steps and the gate; the
+     mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

@@ -39,7 +39,8 @@ detail, an `isError` tool result); the decisions in between are made here, once:
   first-contact provisioning, the role + namespace gate (`authorize_op`, raising
   PermissionError / IdentityIncompleteError; a scoped token in its own org gets a
   refused default's own refusal instead, and where the deployment sets no default, its
-  code call that names no namespace is told which code namespaces it reads).
+  code call that names no namespace is told which code namespaces it reads; a refusal
+  of a caller that reads the namespace ends with the op's `refused_instead`).
 - `admitted`: after the namespace rate tier, the restricted-access audit row and the
   first-write registration, so a call the limiter refuses leaves neither.
 - `policy`: the history policy gate on the authorized identity (raises
@@ -453,7 +454,27 @@ async def authorize(
                 f"token of org {auth.org!r} cannot act in org {target.org!r}"
             ) from None
         raise refused from None
+    except PermissionError as e:
+        await _end_with_instead(op, e, auth, target)
+        raise
     _note_admitted(target)
+
+
+async def _end_with_instead(
+    op: Operation, refusal: PermissionError, auth: AuthInfo, target: Target
+) -> None:
+    """End the role gate's `refusal` of `op` with who makes the call and where
+    (`Operation.refused_instead`) when the caller reads the namespace. A caller the gate
+    keeps out of the namespace gets the refusal as it was, which tells it nothing about
+    the namespace. Changed in place, so the refusal keeps its class and `unverified`."""
+    from server.auth.authz import reads_for_wording
+
+    if not (op.refused_instead and target.org and target.namespace):
+        return
+    if not await reads_for_wording(auth, target.org, target.namespace):
+        return
+    said = str(refusal)
+    refusal.args = (f"{said}{'' if said.endswith('.') else '.'} {op.refused_instead}",)
 
 
 async def _readable_code_namespaces(auth: AuthInfo | None, org: str) -> list[str] | None:

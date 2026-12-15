@@ -888,18 +888,18 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "cite the route, not just the endpoint."
     ),
     "entity.history": (
-        "Which stored names read as the same entity: aliases, merges and splits, names marked "
-        "not an entity, and wrong joins a person undid. Identity is per namespace: a decision "
-        "applies only in the namespace it names. The `identity` block on a read names the "
-        "stored names it widened an asked name to, or that a person hid.\n"
+        "Which names are the same entity: aliases, merges, splits, wrong joins, not an entity; "
+        "a namespace admin changes identity in the dashboard. Identity is per namespace: a "
+        "decision applies only in the namespace it names. The `identity` block on a read names "
+        "the stored names it widened an asked name to, or that a person hid.\n"
         "WHEN: The user asks why two names read as one, why a name is missing from the graph, "
         "or who decided it. Send `entity` for one name's cluster (`members` lists at most 50 "
         "names, with `members_total`), `prefix` to find names, or neither for the namespace's "
         'lists. Send `decided_by: "person"` to answer who decided something: the default '
         "`all` with `entity` adds the automatic joins and the joins the upgrade separated.\n"
-        "WHEN NOT: Changing identity: a namespace admin decides it in the dashboard (Graph "
-        "view, select the name, then Identity; or Settings → Structure → Entity identity). "
-        "Tell the user which names and what is wrong.\n"
+        "WHEN NOT: Changing identity: the admin does it in Graph view (select the name, then "
+        "Identity) or in Settings → Structure → Entity identity. Tell the user which names and "
+        "what is wrong.\n"
         "ARGS: entity or prefix; decided_by; only (one list); limit; cursor (the previous "
         "`next_cursor`, sent with the same filters)."
     ),

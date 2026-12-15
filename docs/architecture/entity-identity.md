@@ -84,6 +84,13 @@ a UUIDv5 of the org, namespace, kind, names, `keep` and generation (how many dec
 those names have had), so a retry or two admins at once write one decision and a decision revoked
 and made again gets a new id.
 
+The op's declaration names where a namespace admin decides identity (`Operation.refused_instead`).
+The shared role gate (`gates.authorize`) ends its refusal with that text when the caller reads the
+namespace (`authz.reads_for_wording`), so the HTTP 403 and an MCP role refusal carry it alike. A
+caller the gate keeps out of the namespace gets the refusal unchanged, so it learns nothing about
+the namespace. MCP keeps the op off (`OP_NOT_ON_MCP`), and its refusal builds its text from the
+same field.
+
 ## `entity.history`
 
 By `entity`, it answers the name's cluster (at most 50 members, the asked name first, then by

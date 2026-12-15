@@ -3,7 +3,9 @@
 On the live MCP endpoint, an agent on a person's token, admin on the person's namespace,
 gets `OP_NOT_ON_MCP` with "this needs the user" from `entity.decide` through `loom_op`,
 and the refused call writes nothing; `entity.history` answers through `loom_op` with the
-decision the person made over HTTP. Skips without LOOM_BASE_URL."""
+decision the person made over HTTP. A writer is told where a namespace admin decides, over
+HTTP and over MCP; a token with no role on the namespace gets the refusal any op answers
+it. Skips without LOOM_BASE_URL."""
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from tests.integration._resources import unique_org
 
 NS = "people"
 NAMES = ("billing-svc", "payments-ledger")
+POINTER = "A namespace admin decides identity in the dashboard (Graph view, select the name"
 
 
 class _Person:
@@ -27,12 +30,15 @@ class _Person:
     def __init__(self, http: httpx.AsyncClient, org: str, token: str) -> None:
         self.http, self.org, self.token = http, org, token
 
-    async def op(self, name: str, **body: Any) -> dict[str, Any]:
-        r = await self.http.post(
+    async def post(self, name: str, **body: Any) -> httpx.Response:
+        return await self.http.post(
             f"/v1/{name}",
             json={"org": self.org, "namespace": NS, **body},
             headers={"Authorization": f"Bearer {self.token}"},
         )
+
+    async def op(self, name: str, **body: Any) -> dict[str, Any]:
+        r = await self.post(name, **body)
         assert r.status_code == 200, r.text[:400]
         return dict(r.json())
 
@@ -135,3 +141,46 @@ async def test_an_agent_cannot_decide_and_reads_the_history_through_loom_op(
         (decided, "human:ana@loom.test", None)
     ]
     assert history["entity"]["display_name"] == NAMES[1]
+
+
+async def test_a_writer_is_told_where_a_namespace_admin_decides_on_both_transports(
+    control_plane_url: str, mint_test_token: Any
+) -> None:
+    """Fails when the 403 a writer gets from `entity.decide` over HTTP, or its refusal over
+    MCP, does not name where a namespace admin decides identity, or when a token with no
+    role on the namespace is told more than any op tells it."""
+    org = unique_org("entity-refusal")
+
+    def token(subject: str, namespace: str) -> str:
+        return str(
+            mint_test_token(
+                org=org,
+                namespaces=[namespace],
+                roles=["writer"],
+                subject=subject,
+                is_service_account=False,
+            )
+        )
+
+    decide = {"decision": "not_entity", "entity": NAMES[0]}
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=60.0) as http:
+        writer = _Person(http, org, token("wren@loom.test", NS))
+        refused = await writer.post("entity.decide", **decide)
+        assert refused.status_code == 403, refused.text[:400]
+        detail = refused.json()["detail"]
+        assert detail["code"] == "AUTH_INSUFFICIENT" and POINTER in detail["message"], detail
+
+        over_mcp = await writer.loom_op("entity.decide", **decide)
+        assert over_mcp.get("isError") is True, over_mcp
+        body = over_mcp["structuredContent"]
+        assert body["code"] == "OP_NOT_ON_MCP" and POINTER in body["instead"], body
+
+        stranger = _Person(http, org, token("sam@loom.test", "elsewhere"))
+        kept_out = await stranger.post("entity.decide", **decide)
+        assert kept_out.status_code == 403, kept_out.text[:400]
+        said = kept_out.json()["detail"]
+        assert said["code"] == "AUTH_INSUFFICIENT" and "Entity identity" not in said["message"]
+        # The words any op's refusal gives a caller kept out of the namespace.
+        write = await stranger.post("memory.set", agent="a", memory_key="k", value="v")
+        assert write.status_code == 403, write.text[:400]
+        assert said["message"] == write.json()["detail"]["message"]

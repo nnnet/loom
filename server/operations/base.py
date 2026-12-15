@@ -155,6 +155,11 @@ class Operation:
     # for which this answers any, with OP_NOT_ON_MCP naming them, and HTTP serves it.
     # None: the op has no such field.
     person_fields: Callable[[Any], tuple[str, ...]] | None = None
+    # Who makes this call, and where, as whole sentences: the role gate's refusal of a
+    # caller that reads the namespace ends with it (`gates.authorize`, which both transports
+    # run), and MCP's refusal of an op it keeps off names it too. "": the refusal says only
+    # what the gate says.
+    refused_instead: str = ""
     # The op's arguments and answer stay out of every diagnostic, even when the caller
     # opts into capture; its ledger row keeps only a closed outcome status
     # (`server.core.operation_privacy.PRIVATE_STATUSES`). Its answer is fenced per

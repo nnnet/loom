@@ -25,6 +25,10 @@ entity_decide = Operation(
     # The handler writes the op's one audit row, strictly and before the decision. The
     # transport's row is written after the handler and is fail-open.
     audit=False,
+    refused_instead=(
+        "A namespace admin decides identity in the dashboard (Graph view, select the name, "
+        "then Identity; or Settings → Structure → Entity identity)."
+    ),
 )
 
 entity_history = Operation(

@@ -579,6 +579,9 @@ decision; a retry, or two admins deciding at once, write one decision.
   large to read whole answers 409 `cluster_too_large` for `same` and `different`.
 - When the identity cannot be read in time, the call answers 503 with reason `identity_unavailable` and writes
   nothing.
+- A caller below admin that reads the namespace gets 403 `AUTH_INSUFFICIENT` whose message ends with where a namespace
+  admin decides identity in the dashboard, so an HTTP or SDK client can tell its user. A caller that cannot read the
+  namespace gets the refusal any op answers it. Over MCP the op is refused with `OP_NOT_ON_MCP` and the same places.
 
 **Reading decisions.** `entity.history` with `entity` answers the name's cluster (each member with how it joined: the
 map's strategy and confidence, or the person decision that joined it, and its hidden state), the decisions that name

@@ -195,11 +195,18 @@ async def wielding_admits_read(
     known = (
         required_role.value >= Role.WRITER.value
         and _holds_unwielded(auth)
-        and await _for_wording(_reads(auth, org, namespace))
+        and await reads_for_wording(auth, org, namespace)
     )
     if known and refusal is not None:
         return isinstance(refusal, UnwieldedRefusal)
     return wielding_admits(auth, required_role, org, namespace, known=known)
+
+
+async def reads_for_wording(auth: AuthInfo | None, org: str, namespace: str) -> bool:
+    """Whether the gate lets `auth` read (org, namespace), asked only for a refusal's
+    wording (`_for_wording`): a read that fails answers no and leaves the refusal as
+    verified as the decision made it."""
+    return await _for_wording(_reads(auth, org, namespace))
 
 
 async def _reads(auth: AuthInfo | None, org: str, namespace: str) -> bool:

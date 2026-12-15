@@ -352,12 +352,11 @@ _INSTEAD: dict[str, str] = {
     "knowledge.suites.list": "a maintainer keeps the suite from a file; nothing to call",
     "knowledge.suites.submit_results": "a runner records results; nothing to call",
     "knowledge.suites.dismiss_drafts": "a maintainer dismisses drafts in the dashboard",
-    # The refusal names the dashboard places where a namespace admin decides identity.
+    # The dashboard places, as the op's HTTP role refusal names them.
     "entity.decide": (
-        "this needs the user: a namespace admin decides identity in the dashboard (Graph "
-        "view, select the name, then Identity; or Settings → Structure → Entity identity). "
-        "Tell the user which names and what you believe is wrong, such as 'not the same as "
-        "…'. Don't look for another route, token or credential to do it yourself"
+        f"this needs the user. {OPERATIONS_BY_NAME['entity.decide'].refused_instead} Tell "
+        "the user which names and what you believe is wrong, such as 'not the same as …'. "
+        f"{_NO_WORKAROUND}"
     ),
 }
 

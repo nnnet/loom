@@ -22,6 +22,8 @@ from server.settings import settings
 if TYPE_CHECKING:
     from server.core.cell_probe import Listener
     from server.core.leases import Lease
+    from server.core.mode_steps import Step
+    from server.erasure.domain.scopes import Unfinished
 
 # What a process that skipped the boot step is serving without — the pending migration files
 # named at boot, carried by /v1/health.
@@ -434,14 +436,47 @@ async def require_storage_authority(ch: Any) -> None:
 
 
 async def carry_clickhouse_only_rows(ch: Any) -> None:
-    """The regression suites and instance transfers a ClickHouse-only deployment left,
-    moved into Postgres before this process or a worker it leads serves them from Postgres
-    alone. Under ClickHouse-only each returns before any statement."""
+    """The rows ClickHouse still holds of what Postgres now holds alone, copied before
+    this process or a worker it leads serves them from Postgres: the regression suites and
+    instance transfers a ClickHouse-only deployment left, then each one-time step's copy.
+    Under the ClickHouse authority each returns before any statement."""
     from server.identity.app import transfers_boot
     from server.knowledge.app import suites_boot
 
     await suites_boot.copy_at_boot(ch)
     await transfers_boot.carry_at_boot(ch)
+    await carry_moved_queues(ch)
+
+
+# The one-time steps of the first boot under the Postgres authority, in the order they run:
+# each step's name and the function that makes its `mode_steps.Step` from the ClickHouse
+# client and the scopes it leaves out, importing its plane's module itself. The CLI refuses
+# to run a saga until each has passed (`server.cli._ch.check_mode_steps`).
+MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {}
+
+
+async def carry_moved_queues(ch: Any) -> None:
+    """Under the Postgres authority, each step of `MODE_STEPS` that has not passed, before
+    this process or a workers child it starts serves: a step copies the rows still owed
+    of a table this build moved to Postgres, then empties that table. The erasure
+    ledger's sagas not completed are read once, and the steps leave their scopes' rows
+    out. Under the ClickHouse authority, nothing."""
+    from server.core import mode_steps, pg
+    from server.core.ch import query_tag
+
+    if not pg.enabled() or not MODE_STEPS:
+        return
+    with query_tag("boot.mode_steps"):
+        pending = await mode_steps.open_steps(list(MODE_STEPS))
+        if not pending:
+            return
+        from server.erasure.domain.scopes import unfinished
+        from server.erasure.store import pg_ledger
+
+        left_out = unfinished(await pg_ledger.uncompleted_scopes())
+    for name in pending:
+        with query_tag(f"boot.{name}"):
+            await mode_steps.run_once(name, MODE_STEPS[name](ch, left_out))
 
 
 async def open_storage_authority() -> None:
