@@ -59,12 +59,12 @@ checked against both. The `assistant` readiness check reports it as
 (from the chat route; the `assistant.ask` op is not idempotent, so it answers
 `retryable: false`): `revocation_list_unready` clears once the process next reads
 `loom.revoked_tokens` from ClickHouse, and `signing_keyring_unready` once it reads
-`loom.signing_keys`. The required checks stay ready. A price reference
-records an estimate from the configured rate, not a provider invoice.
-`LOOM_ASSISTANT_ANSWER_CEILING_USD` at zero refuses every answer, and the readiness check
-reports `budget_required`. Model calls never send temperature by default and do not retry
-a paid 400 to learn which fields an endpoint supports. A provider must support the streaming tool
-contract; an incompatible endpoint fails closed.
+`loom.signing_keys` (from Postgres under the Postgres authority). The required checks stay
+ready. A price reference records an estimate from the configured rate, not a provider
+invoice. `LOOM_ASSISTANT_ANSWER_CEILING_USD` at zero refuses every answer, and the readiness
+check reports `budget_required`. Model calls never send temperature by default and do not
+retry a paid 400 to learn which fields an endpoint supports. A provider must support the
+streaming tool contract; an incompatible endpoint fails closed.
 
 Configure the total deadline, model steps, tool count, context, output, token and
 cost bounds in the [configuration reference](../reference/configuration.md).

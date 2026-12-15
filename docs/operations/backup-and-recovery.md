@@ -3,8 +3,9 @@
 A Loom backup is a ClickHouse backup, plus the document bucket while any catalog row
 names an object in it, and under the Postgres authority a backup of Postgres too.
 ClickHouse holds the originals' catalog (`loom.document_blobs`, and on the default store
-their bytes), the token signing keys (`loom.signing_keys`) and the admin runtime
-overrides (`loom.runtime_overrides`). These sit outside ClickHouse:
+their bytes), the token signing keys (`loom.signing_keys`, in Postgres under the Postgres
+authority) and the admin runtime overrides (`loom.runtime_overrides`). These sit outside
+ClickHouse:
 
 - `LOOM_JWT_SECRET`, the root secret. It seals the stored credentials and the signing
   keys, so a backup restored without it opens neither. Keep it with the env config.
@@ -282,18 +283,20 @@ the same pattern, a `grants.revoke`. With the workers off, none acts on a restor
 before that removal is issued. Stop the process and start the deployment as usual once
 they are issued.
 
-Token revocations, signing keys and bots live in ClickHouse under either authority, so a
-restore of ClickHouse loses those written after the backup: a revoked token, a disabled or
-replaced bot and a retired key work again, and so do the tokens a subject cutoff (an SSO
-adopt, an admin revoke, an org admin removal) or a SCIM deactivation ended. With sign-in on,
-once every process has stopped and before the restore, record them with the deployment's
-configuration as [step 2 of restoring Lite](#restoring-lite) does:
-`loom revoke-token --list --json`, `loom signing-key list` and `loom bot list`. After the
-restore, before the deployment serves, issue each again by its `kind`, as steps 3 and 4
-there do: `loom revoke-token`, `loom bot disable` or the bot's last `loom bot create`, and
-`loom signing-key retire` from the command line, then each other cutoff, SCIM deactivation
-and org admin removal through the server started with its workers off on an address no
-client is configured for, as above.
+Token revocations and bots live in ClickHouse under either authority, and signing keys under
+ClickHouse-only (in Postgres under the Postgres authority), so a restore of the store that
+holds one loses those written after the backup: a revoked token, a disabled or replaced bot
+and a retired key work again, and so do the tokens a subject cutoff (an SSO adopt, an admin
+revoke, an org admin removal) or a SCIM deactivation ended. With sign-in on, once every
+process has stopped and before the restore, record them with the deployment's configuration
+as [step 2 of restoring Lite](#restoring-lite) does: `loom revoke-token --list --json` and
+`loom bot list` before a ClickHouse restore, and `loom signing-key list` before a restore of
+the store that holds the signing keys (under the Postgres authority a Postgres restore, a
+point-in-time restore included). After the restore, before the deployment serves, issue each
+again by its `kind`, as steps 3 and 4 there do: `loom revoke-token`, `loom bot disable` or
+the bot's last `loom bot create`, and `loom signing-key retire` from the command line, then
+each other cutoff, SCIM deactivation and org admin removal through the server started with
+its workers off on an address no client is configured for, as above.
 
 ## Verifying the audit log after a restore
 
@@ -381,7 +384,10 @@ says. Once a clearing pass has run, run step 4's `loom reconcile` with a build t
 `010_revision_delivered_at.sql`, and start the deployment on that build in step 5
 (rolling-upgrade [rule 43](../architecture/rolling-upgrades.md#the-rules)); then:
 
-1. Stop every server and worker of the deployment.
+1. Stop every server and worker of the deployment. With sign-in on, record the revocations,
+   bots and signing keys the restored store loses
+   ([after a restore](#connected-account-authority-after-a-restore)): under the Postgres
+   authority a Postgres restore loses the signing keys' retirements.
 2. Restore the store from its backup, and note the backup's time from the backup's own
    metadata (for ClickHouse, the start of `BACKUP`; for Postgres, the recovery target).
 3. For a cell, run `loom migrate` with the cell's configuration and `loom router migrate`
@@ -401,7 +407,9 @@ says. Once a clearing pass has run, run step 4's `loom reconcile` with a build t
    restore, `--apply` first empties `loom.leases`, since no process holds a lease across the
    restore, and moves its token sequence above every token drawn before it
    ([leases](../architecture/storage-layout.md#leases)).
-5. Start the deployment. For a cell step 3 closed, reopen it with
+5. With sign-in on, issue again what step 1 recorded, as
+   [after a restore](#connected-account-authority-after-a-restore) says. Start the
+   deployment. For a cell step 3 closed, reopen it with
    `loom cell limit --cell <cell> --open` with the router operator credential, after attach
    for a cell that is still attaching
    ([when to reopen](../architecture/cells.md#restoring-a-cell)).
@@ -785,10 +793,10 @@ another time is a [one-store restore](#restoring-one-store). Carry these:
   name leaves every download and erasure pointed at the old one.
 
 Everything else comes back from the stores: from ClickHouse, document originals stored in
-it, signing keys, runtime overrides, the supervisor lease, revocations and graph-walk
-invalidation marks; sign-in attempt counts from ClickHouse, or from Postgres under the
-Postgres authority. Git mirrors re-clone from their recorded remotes on the next ingest
-pass, or on the first history read on the new host.
+it, runtime overrides, the supervisor lease, revocations and graph-walk invalidation marks;
+signing keys and sign-in attempt counts from ClickHouse, or from Postgres under the Postgres
+authority. Git mirrors re-clone from their recorded remotes on the next ingest pass, or on
+the first history read on the new host.
 
 Bounded exceptions:
 

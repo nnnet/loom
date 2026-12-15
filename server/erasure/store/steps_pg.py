@@ -953,6 +953,10 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "including optional verified sign-in email metadata; swept past its expiry, no "
         "memory content."
     ),
+    "loom.signing_keys": (
+        "token signing keys sealed with the root secret, and the root secret's own record; "
+        "no tenant data."
+    ),
     "loom.tenancy": (
         "the orgs this cell holds, by name and since when; no memory content, and kept "
         "after an erasure so an org's name never comes free for another cell."

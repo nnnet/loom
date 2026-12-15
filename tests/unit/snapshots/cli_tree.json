@@ -28466,12 +28466,12 @@
     },
     {
      "dest": "secrets",
-     "help": "Credentials and signing keys stored sealed in ClickHouse.",
+     "help": "Credentials and signing keys stored sealed in the deployment's stores.",
      "metavar": "secrets"
     },
     {
      "dest": "signing-key",
-     "help": "The token signing keys beside LOOM_JWT_SECRET, kept in ClickHouse.",
+     "help": "The token signing keys beside LOOM_JWT_SECRET, kept in ClickHouse (in Postgres under the Postgres authority).",
      "metavar": "signing-key"
     },
     {

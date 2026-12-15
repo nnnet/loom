@@ -48,7 +48,9 @@ together share it; `loom migrate` runs it too. A KeeperMap (`oauth_signin_state`
 instead by one streamed statement cut into pages, since every read of it lists the whole
 table in Keeper: one booting process walks it from start to end under a session lock while
 the others copy the other tables, and each page's keys are dropped from Keeper once Postgres
-holds them, so a resumed copy reads only the keys not yet moved. ClickHouse-only reads and
+holds them, so a resumed copy reads only the keys not yet moved. Once the signing keys are
+copied, their ClickHouse rows are deleted, so no key sealed under a root a later reseal
+retires stays where the reseal no longer reaches. ClickHouse-only reads and
 writes those tables in ClickHouse as before.
 
 ## The rules

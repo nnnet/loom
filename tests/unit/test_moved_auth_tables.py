@@ -68,6 +68,23 @@ MOVED: dict[str, dict[str, str]] = {
         "server/erasure/store/census.py:<module>": "classification",
         "server/erasure/store/org_scope.py:<module>": "classification",
     },
+    "signing_keys": {
+        # READ_SQL, the refresh's read and doctor's.
+        "server/auth/keyring.py:<module>": "pg:server.auth.pg_keyring.rows",
+        "server/auth/keyring.py:record_root": "pg:server.auth.pg_keyring.record_root",
+        "server/auth/keyring.py:rotate": "pg:server.auth.pg_keyring.insert",
+        "server/auth/keyring.py:_retire": "pg:server.auth.pg_keyring.retire",
+        "server/auth/keyring.py:listing": "pg:server.auth.pg_keyring.listing",
+        "server/auth/keyring.py:_copy_page": "copy",
+        "server/auth/keyring.py:_delete_rows": "copy",
+        # SEALED's entry, which reseal_all skips under Postgres.
+        "server/cli/secrets.py:<module>": "ch_only",
+        "server/cli/secrets.py:_check_previous": "pg:server.auth.pg_keyring.root_record",
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+        # keyring_not_loaded's ClickHouse wording.
+        "server/observability/problems.py:_keyring_read_fix": "ch_only",
+    },
 }
 
 

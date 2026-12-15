@@ -24,6 +24,11 @@ def _cmd_signing_key(args: argparse.Namespace) -> int:
 
     async def _go(ch: Any) -> int:
         try:
+            if refusal := await keyring.copy_pending():
+                # record-root runs in the publish hook of the upgrade that copies.
+                later = f"; {keyring.PUBLISH_LATER}" if args.signing_cmd == "record-root" else ""
+                print(f"✗ {refusal}{later}", file=sys.stderr)
+                return 1
             return await _signing_key_cmd(args, keyring, ch)
         except (ValueError, BackendUnavailableError) as e:
             print(f"✗ {e}", file=sys.stderr)
@@ -73,7 +78,8 @@ async def _signing_key_cmd(args: argparse.Namespace, keyring: Any, ch: Any) -> i
 def register_signing_key_cli(sub: Any) -> None:
     p_sk = sub.add_parser(
         "signing-key",
-        help="The token signing keys beside LOOM_JWT_SECRET, kept in ClickHouse.",
+        help="The token signing keys beside LOOM_JWT_SECRET, kept in ClickHouse (in "
+        "Postgres under the Postgres authority).",
     )
     sk = p_sk.add_subparsers(dest="signing_cmd", required=True)
     p_rot = sk.add_parser("rotate", help="Add a key; it signs once every process has loaded it.")

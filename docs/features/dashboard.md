@@ -2212,12 +2212,11 @@ starters without a question field. If an invalid provider or budget configuratio
 draft editable while **Ask** and **Edit** remain blocked; correcting the
 configuration lets the caller continue with that draft.
 
-With auth off, a server that has not read its token revocation list or signing keys from
-ClickHouse recently (`revocation_list_unready` or `signing_keyring_unready`) says "Chat
-can't answer yet", and the state clears once the server reads them. The panel, the
-launcher's tooltip ("token state out of date") and the Assistant row in Health say so in
-place of the configuration wording; otherwise the state behaves as an invalid
-configuration does.
+With auth off, a server that has not read its token revocation list or signing keys recently
+(`revocation_list_unready` or `signing_keyring_unready`) says "Chat can't answer yet", and
+the state clears once the server reads them. The panel, the launcher's tooltip ("token state
+out of date") and the Assistant row in Health say so in place of the configuration wording;
+otherwise the state behaves as an invalid configuration does.
 
 **Why it cannot answer** is said for the person reading it, with a link only for someone who
 can open the page it names: the assistant disabled, unconfigured or failing its configuration
