@@ -643,8 +643,10 @@ async def test_the_keyset_sweep_walks_from_its_cursor_and_skips_a_job_made_busy(
     assert [c.id for c in first] == [ids[0], *sorted(ids[1:3])[:1]]
     assert [c.received for c in first] == [0, ids.index(first[1].id)]
     deleted = await jobs.delete_quiet(KIND, 86400, first)
-    assert len(deleted) == 2
-    second = await jobs.enqueued_candidates(KIND, 86400, after=max(deleted), limit=2)
+    assert sorted(d.id for d in deleted) == sorted(c.id for c in first)
+    second = await jobs.enqueued_candidates(
+        KIND, 86400, after=max(d.created_at for d in deleted), limit=2
+    )
     assert [c.id for c in second] == sorted(ids[1:3])[1:]
     await pg.execute(
         "UPDATE loom.jobs SET fenced_until = now() + interval '60 seconds' WHERE id = $1",

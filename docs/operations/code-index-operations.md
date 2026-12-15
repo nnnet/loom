@@ -865,10 +865,12 @@ memory the workers process has. The full index of such a tree takes about an hou
   there.
 - **A failed apply** leaves its batch `failed` with the error;
   `loom code scip-retry <batch_id>` resets it to pending, under either authority. Under
-  the Postgres authority a batch whose apply stopped three times before it ended (a
-  lost lease, a pass too short for it, a stopped process) fails with that reason, and
-  the retry starts the count again; a batch past `LOOM_CODE_SCIP_MAX_BATCH_BYTES` is
-  refused at its upload, so split such a delta into smaller batches.
+  the Postgres authority an apply that Postgres or ClickHouse did not answer runs again
+  a minute later, a batch whose apply stopped three times before it ended (a lost lease,
+  a store that did not answer, a pass too short for it, a stopped process) fails with
+  that reason, and the retry starts the count again. A batch past
+  `LOOM_CODE_SCIP_MAX_BATCH_BYTES` is refused at its upload: to take a larger delta,
+  raise the setting and give the workers process about 20 times it in memory.
 - **Manual and CI producers** live in `scripts/scip_harness/` (`run_delta.sh`,
   `run_typescript_delta.sh`, `run_python_delta.sh`, `run_go_monorepo_delta.sh`,
   `scip_to_delta.py`; see its README).

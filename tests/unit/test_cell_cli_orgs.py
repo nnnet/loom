@@ -1270,6 +1270,40 @@ def test_scip_retry_declares_its_org_only_once_it_has_the_batch(
     assert steps == (["read", "check ('acmee',)", "write"] if found else ["read"])
 
 
+@pytest.mark.parametrize("found", [False, True])
+def test_scip_retry_under_postgres_checks_its_org_between_the_read_and_the_reset(
+    monkeypatch: pytest.MonkeyPatch, found: bool
+) -> None:
+    import argparse
+    import uuid
+
+    from server.cli import code_scip
+    from server.code.store.index import pg_scip_jobs
+
+    steps: list[str] = []
+
+    async def _check(orgs: Any) -> None:
+        steps.append(f"check {tuple(orgs)}")
+
+    async def _status(*_a: Any) -> object | None:
+        steps.append("read")
+        return object() if found else None
+
+    async def _retry(*_a: Any) -> bool:
+        steps.append("write")
+        return True
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _UnusedClient())
+    monkeypatch.setattr(pg_scip_jobs, "status", _status)
+    monkeypatch.setattr(pg_scip_jobs, "retry", _retry)
+    monkeypatch.setattr(_ch, "check_orgs", _check)
+    monkeypatch.setattr(pg_profile, "check_configured", AsyncMock(return_value=None))
+    args = argparse.Namespace(org="acmee", namespace="code-x", batch_id=str(uuid.uuid4()))
+    assert asyncio.run(code_scip._scip_retry(args)) == (0 if found else 2)
+    assert steps == (["read", "check ('acmee',)", "write"] if found else ["read"])
+
+
 def test_a_declared_connect_verifies_the_deployment_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

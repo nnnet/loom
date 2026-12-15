@@ -11,8 +11,9 @@ claims the due jobs one at a time, one per namespace at a time (the job's serial
 each under a lease it renews before every write phase, whose end bounds that phase's
 inserts, so an erasure that fences the job waits for its last insert. A run that would
 still be writing when the pass's deadline cancels it is handed back instead and taken
-first by the next pass; a batch whose runs stopped `_ATTEMPTS` times before they ended
-is failed.
+first by the next pass, which reads the org from the cursor this pass left. A run that
+Postgres or ClickHouse did not answer is retried; a batch whose runs stopped `_ATTEMPTS`
+times before they ended is failed.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -31,7 +33,13 @@ import pydantic
 from server.code.domain.index.scip_jobs import KIND
 from server.core import jobs, org_registry, pg, rmt_carry
 from server.core.datetimes import naive_utc_now
-from server.core.errors import ValidationError, caller_text
+from server.core.errors import (
+    BackendUnavailableError,
+    OverloadedError,
+    ValidationError,
+    caller_text,
+)
+from server.core.pg import PostgresUnavailableError
 from server.workers import pass_context
 from server.workers.status import record_pass
 
@@ -44,32 +52,25 @@ logger = logging.getLogger("loom.workers.code_scip_apply")
 
 WORKER = "code_scip_apply"
 _LEASE_S = 120.0  # not a setting: what an erasure waits for a run's last insert
-# A batch whose runs stopped this often before they ended (a lost lease, a pass too short
-# for it, a process that stopped) is failed; a run handed back mid-pass is not counted.
+# A batch whose runs stopped this often before they ended (a lost lease, a store that did
+# not answer, a pass too short for it, a process that stopped) is failed; a run handed back
+# mid-pass is not counted.
 _ATTEMPTS = 3  # not a setting: a bound on the runs of one upload
+# A run that Postgres or ClickHouse did not answer is due again this long after it stopped.
+_RETRY_S = 60.0  # not a setting: a short outage then costs one of the batch's runs
+# What a store answers when it is down or busy: the batch is not at fault.
+_PASSING = (BackendUnavailableError, OverloadedError, PostgresUnavailableError)
 # A run hands its job back rather than start a write phase this close to the pass's
 # deadline: longer than one phase of `APPLY_ROUND_FILES` files and the hand-back take.
 _PASS_END_S = 30.0  # not a setting: a bound on one write phase
 # The batches a pass applies at most, as the ClickHouse pick's 3 for each of 50 namespaces.
 _PER_PASS = 150
 _STOPPED = (
-    f"the apply stopped {_ATTEMPTS} times before it ended (its lease lost, a whole pass "
-    "too short for it or its process stopped)"
+    f"the apply stopped {_ATTEMPTS} times before it ended (its lease lost, a store that "
+    "did not answer, a whole pass too short for it or its process stopped)"
 )
 _HANDED_BACK = "handed back at the pass end"
 _clock = time.monotonic  # a seam for the tests
-
-
-@dataclass
-class _Cursor:
-    """Where the next claim starts, across passes: past the org served last (`after`), or
-    in the org of a run handed back at its pass's end (`resume`)."""
-
-    after: str | None = None
-    resume: str | None = None
-
-
-_cursor = _Cursor()
 
 
 class _PassEnds(BaseException):
@@ -129,15 +130,15 @@ async def _run(result: CodeScipApplyResult) -> None:
     from server.code.store.index import CodeRepo
 
     repo = CodeRepo()
-    # Every namespace with a complete pending batch, not only the registry's:
-    # the upload was already gated by a writer token on that namespace, and a
-    # namespace indexed by the CLI alone has no other way to receive its
-    # compiler tier. One statement for all of them.
     refused = await org_registry.work_refused()
     if pg.enabled():
         if refused is not None:  # None: a shut cell gate, nothing may be claimed
             await _run_jobs(repo, result, refused)
         return
+    # Every namespace with a complete pending batch, not only the registry's:
+    # the upload was already gated by a writer token on that namespace, and a
+    # namespace indexed by the CLI alone has no other way to receive its
+    # compiler tier. One statement for all of them.
     batches = []
     if refused is not None:  # None: a shut cell gate, nothing may be taken
         batches = await repo.pending_scip_batches(per_namespace=3, refused=refused)
@@ -231,33 +232,47 @@ async def _run_jobs(repo: CodeRepo, result: CodeScipApplyResult, refused: list[s
     deadline = pass_deadline_seconds(WORKER)
     started = _clock()
     pass_ends = started + deadline
+    after, resume = _cursor_left()
     for taken in range(_PER_PASS):
         if _clock() >= started + deadline / 2:
             break
         pass_context.check_stop()
-        job = await _claim(refused)
+        after, job = await _claim(refused, after, resume)
+        resume = False
         if job is None:
             return
+        pass_context.set_cursor(json.dumps([after, False]))
         if not await _apply_job(repo, job, result, first=taken == 0, pass_ends=pass_ends):
-            _cursor.resume = job.org  # the next pass serves this org first
+            pass_context.set_cursor(json.dumps([job.org, True]))  # the next pass starts here
             break
     pass_context.mark_behind()
 
 
-async def _claim(refused: list[str]) -> jobs.Job | None:
-    resume, _cursor.resume = _cursor.resume, None
-    if resume is not None:
+def _cursor_left() -> tuple[str | None, bool]:
+    """The org the last pass served last, and whether it handed a run back there, from
+    the cursor it left, `[org, handed_back]`; no org for none or one of another shape."""
+    try:
+        left = json.loads(pass_context.resume_cursor() or "[]")
+    except ValueError:
+        left = []
+    if not (isinstance(left, list) and len(left) == 2 and isinstance(left[0], str)):
+        return None, False
+    return left[0], left[1] is True
+
+
+async def _claim(
+    refused: list[str], after: str | None, resume: bool
+) -> tuple[str | None, jobs.Job | None]:
+    """A due job: in the org `after` names when a run was handed back there, else in the
+    first org past it holding one. Returns the org served, the next claim's `after`."""
+    if resume:
         _, taken = await jobs.claim(
-            KIND, limit=1, lease_s=_LEASE_S, refused=refused, org_only=resume
+            KIND, limit=1, lease_s=_LEASE_S, refused=refused, org_only=after
         )
         if taken:
-            return taken[0]
-    org, taken = await jobs.claim(
-        KIND, limit=1, lease_s=_LEASE_S, after=_cursor.after, refused=refused
-    )
-    if org is not None:
-        _cursor.after = org
-    return taken[0] if taken else None
+            return after, taken[0]
+    org, taken = await jobs.claim(KIND, limit=1, lease_s=_LEASE_S, after=after, refused=refused)
+    return org or after, (taken[0] if taken else None)
 
 
 async def _apply_job(
@@ -271,9 +286,11 @@ async def _apply_job(
     batch_id = str(job.payload["batch_id"])
     try:
         if job.attempts - int(job.payload.get("handed_back") or 0) > _ATTEMPTS:
-            await jobs.fail(job, caller_text(ValidationError(_STOPPED)))
+            stopped = ValidationError(_STOPPED)
+            await jobs.fail(job, caller_text(stopped))
             result.batches_failed += 1
             result.errors.append(f"{batch_id}: {_STOPPED}")
+            pass_context.note_failure(stopped, job.namespace)
             return True
         async with jobs.renewed(job, _LEASE_S) as held:
             try:
@@ -287,11 +304,16 @@ async def _apply_job(
                 raise
             except Exception as e:
                 held.stop()
-                logger.exception("code_scip_apply: batch %s failed", batch_id)
-                result.batches_failed += 1
                 text = caller_text(e)
                 result.errors.append(f"{batch_id}: {text}")
                 pass_context.note_failure(e, job.namespace)
+                if isinstance(e, _PASSING):
+                    # Not the batch's fault: it runs again, and `_ATTEMPTS` bounds its runs.
+                    logger.warning("code_scip_apply: batch %s retried: %s", batch_id, text)
+                    await jobs.fail(held.job, text[:500], retry_after_s=_RETRY_S)
+                    return True
+                logger.exception("code_scip_apply: batch %s failed", batch_id)
+                result.batches_failed += 1
                 await jobs.fail(held.job, text[:500])
                 return True
             held.stop()

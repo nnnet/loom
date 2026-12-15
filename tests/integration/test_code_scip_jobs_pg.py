@@ -2,8 +2,9 @@
 (LOOM_PG_DSN), with the ClickHouse side (the parts, the watermark, the apply's writes) in
 memory: an upload is a `code_scip` job that falls due with its last part, a hash row per
 part, the upload's lease reported to an erasure in every state, the byte cap, the status,
-the apply's claim, its lease per write phase, its hand-back at the pass's end and its
-attempts cap, the retry, the retention sweep and the org deletion
+the apply's claim, its lease per write phase, its retry when a store does not answer, its
+hand-back at the pass's end and its attempts cap, the retry, the retention sweep and the
+org deletion
 (server/code/store/index/pg_scip_jobs.py, server/code/app/ingest.py,
 server/code/workers/scip_apply.py, server/code/workers/pg_retention_sweep.py)."""
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import threading
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -36,7 +38,7 @@ from server.core.errors import (
 )
 from server.erasure.store import org_scope, steps_pg
 from server.settings import settings
-from server.workers import registry
+from server.workers import pass_context, registry
 from tests.integration._pg_database import own_database
 
 pytestmark = pytest.mark.asyncio
@@ -122,7 +124,6 @@ async def ch(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_ClickHouse]:
         monkeypatch.setattr(h, "CodeRepo", lambda: fake)
         monkeypatch.setattr(store_index, "CodeRepo", lambda: fake)
         monkeypatch.setattr(scip_delta, "apply_delta", fake.apply_delta)
-        monkeypatch.setattr(scip_apply, "_cursor", scip_apply._Cursor())
         decode = scip_apply._decode
 
         def _decode(parts: Any) -> Any:
@@ -150,13 +151,13 @@ def _batch() -> str:
 
 
 async def _upload(
-    batch: str, seq: int, total: int = 2, payload: str | None = None, ns: str = NS
+    batch: str, seq: int, total: int = 2, payload: str | None = None, ns: str = NS, org: str = ORG
 ) -> Any:
     if payload is None:
         payload = _parts(total)[seq]
     return await h.handle_code_scip_ingest(
         CodeScipIngestInput(
-            org=ORG,
+            org=org,
             namespace=ns,
             batch_id=batch,
             seq=seq,
@@ -173,24 +174,24 @@ def _parts(total: int) -> list[str]:
     return [DELTA[i * size : (i + 1) * size] for i in range(total)]
 
 
-async def _status(batch: str, ns: str = NS) -> Any:
+async def _status(batch: str, ns: str = NS, org: str = ORG) -> Any:
     return await h.handle_code_scip_status(
-        CodeScipStatusInput(org=ORG, namespace=ns, batch_id=batch)
+        CodeScipStatusInput(org=org, namespace=ns, batch_id=batch)
     )
 
 
-async def _job(batch: str, ns: str = NS) -> Any:
+async def _job(batch: str, ns: str = NS, org: str = ORG) -> Any:
     return await pg.fetchrow(
-        "SELECT * FROM loom.jobs WHERE org = $1 AND id = $2", ORG, job_id(KIND, batch, ns)
+        "SELECT * FROM loom.jobs WHERE org = $1 AND id = $2", org, job_id(KIND, batch, ns)
     )
 
 
-async def _due(batch: str, ns: str = NS) -> str:
+async def _due(batch: str, ns: str = NS, org: str = ORG) -> str:
     """The job's `lease_until` as Postgres writes it ('infinity': never due)."""
     return str(
         await pg.fetchval(
             "SELECT lease_until::text FROM loom.jobs WHERE org = $1 AND id = $2",
-            ORG,
+            org,
             job_id(KIND, batch, ns),
         )
     )
@@ -213,6 +214,17 @@ async def _apply_pass() -> scip_apply.CodeScipApplyResult:
     result = scip_apply.CodeScipApplyResult()
     await scip_apply._run(result)
     return result
+
+
+async def _supervised_pass(
+    cursor: str = "",
+) -> tuple[scip_apply.CodeScipApplyResult, pass_context.PassContext]:
+    """A pass as the supervisor runs it, given the cursor the last one left."""
+    ctx = pass_context.begin(scip_apply.WORKER, resume_cursor=cursor)
+    try:
+        return await _apply_pass(), ctx
+    finally:
+        pass_context.clear()
 
 
 def _lease_left(fenced: jobs.Fenced) -> list[float]:
@@ -386,18 +398,27 @@ async def test_a_reupload_during_a_run_keeps_the_runs_lease_and_batch(ch: _Click
     assert (await _job(batch))["lease_until"] == ended["lease_until"]
 
 
-async def test_the_byte_cap_holds_at_the_lease_and_at_the_record(
+async def test_the_byte_cap_holds_before_the_job_and_at_the_record(
     ch: _ClickHouse, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "code_scip_max_batch_bytes", 10)
-    with pytest.raises(ValidationError, match="10 bytes"):
-        await _upload(_batch(), 0, total=1, payload="x" * 11)
-    assert ch.parts == []
+    alone = _batch()
+    with pytest.raises(ValidationError, match="10 bytes.*LOOM_CODE_SCIP_MAX_BATCH_BYTES"):
+        await _upload(alone, 0, total=1, payload="x" * 11)
+    assert ch.parts == [] and await _job(alone) is None  # no empty job left behind
+
+    # A re-upload that shrinks the batch is checked against the parts left in it.
+    shrunk = _batch()
+    for seq in (0, 1):
+        await _upload(shrunk, seq, total=2, payload="s" * 5)
+    reply = await _upload(shrunk, 0, total=1, payload="t" * 6)
+    assert (reply.parts_received, reply.complete) == (1, True)
+    assert (await _job(shrunk))["payload"]["bytes"] == 6
 
     batch = _batch()
     ch.hold = asyncio.Event()
     racing = [asyncio.create_task(_upload(batch, seq, total=2, payload="y" * 6)) for seq in (0, 1)]
-    for _ in racing:  # both passed the first check
+    for _ in racing:  # both are storing their part
         await ch.arrived.get()
     ch.hold.set()
     replies = await asyncio.gather(*racing, return_exceptions=True)
@@ -491,6 +512,36 @@ async def test_a_missing_part_fails_the_batch_naming_it(ch: _ClickHouse) -> None
     assert status.status == "failed" and "part 0" in status.error
 
 
+async def test_a_store_that_does_not_answer_runs_the_batch_again(
+    ch: _ClickHouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A renewal that finds the pool busy before the second write phase is not the batch's
+    fault: the job is ready again a while on, still pending, and the next run applies it."""
+    batch = _batch()
+    await _upload(batch, 0, total=1, payload=DELTA)
+    ch.phases = 2
+    renew, calls = jobs.renew, []
+
+    async def busy_once(job: jobs.Job, lease_s: float, **kw: Any) -> jobs.Job:
+        calls.append(1)
+        if len(calls) == 2:
+            raise pg.PgPoolBusyError("every pooled Postgres connection is in use")
+        return await renew(job, lease_s, **kw)
+
+    monkeypatch.setattr(jobs, "renew", busy_once)
+    result = await _apply_pass()
+    assert (result.batches_applied, result.batches_failed) == (0, 0)
+    job = await _job(batch)
+    assert job["state"] == "ready" and job["last_error"].startswith("OVERLOADED")
+    assert job["fenced_until"] is not None
+    status = await _status(batch)
+    assert (status.status, status.error) == ("pending", "")
+    assert await _claim() == []  # not due yet
+    await pg.execute("UPDATE loom.jobs SET lease_until = now() WHERE id = $1", job["id"])
+    assert (await _apply_pass()).batches_applied == 1
+    assert (await _status(batch)).status == "applied"
+
+
 async def test_the_lease_is_renewed_for_each_write_phase_and_a_fence_stops_the_run(
     ch: _ClickHouse,
 ) -> None:
@@ -518,14 +569,15 @@ async def test_a_pass_hands_a_run_back_at_its_end_and_the_next_takes_it_first(
     ch: _ClickHouse, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A run claimed late in its pass reaches a write phase too close to the deadline: it is
-    handed back, due at once and first in its org, with `handed_back` raised, and the next
-    pass applies it before its org's other batches. A backlog fails no healthy batch."""
+    handed back, due at once and first in its org, with `handed_back` raised. The pass's
+    cursor names that org, so the next pass applies it first, before the org its claims
+    would reach next. A backlog fails no healthy batch."""
     now = [0.0]
     monkeypatch.setattr(scip_apply, "_clock", lambda: now[0])
     monkeypatch.setattr(registry, "pass_deadline_seconds", lambda name: 240.0)
     early, late, other = _batch(), _batch(), _batch()
-    for batch, ns in ((early, "code-a"), (late, "code-b"), (other, "code-c")):
-        await _upload(batch, 0, total=1, payload=DELTA, ns=ns)
+    for batch, ns, org in ((early, "code-a", "a"), (late, "code-b", "b"), (other, "code-c", "a")):
+        await _upload(batch, 0, total=1, payload=DELTA, ns=ns, org=org)
 
     async def between(n: int) -> None:
         # Each run's round takes 115 s: the second run starts at 115, inside the half of
@@ -533,20 +585,22 @@ async def test_a_pass_hands_a_run_back_at_its_end_and_the_next_takes_it_first(
         now[0] += 115
 
     ch.between = between
-    first = await _apply_pass()
+    first, ctx = await _supervised_pass()
     assert first.batches_applied == 1
-    handed = await _job(late, ns="code-b")
-    assert handed["state"] == "ready" and await _due(late, ns="code-b") == "-infinity"
+    handed = await _job(late, ns="code-b", org="b")
+    assert handed["state"] == "ready" and await _due(late, ns="code-b", org="b") == "-infinity"
     assert handed["payload"]["handed_back"] == 1 and handed["attempts"] == 1
     assert handed["last_error"] == "handed back at the pass end"
     assert handed["fenced_until"] is not None
-    assert scip_apply._cursor.resume == ORG
+    assert json.loads(ctx.cursor) == ["b", True]
 
+    # Past org b the claims would wrap to org a's other batch: the cursor serves b first.
     now[0], ch.between = 1000.0, None
-    second = await _apply_pass()
-    assert second.batches_applied == 2  # the handed-back batch, then the next
-    assert (await _status(late, ns="code-b")).status == "applied"
-    assert (await _status(other, ns="code-c")).status == "applied"
+    second, ctx = await _supervised_pass(ctx.cursor)
+    assert second.batches_applied == 2
+    assert [ns for ns, _, _ in ch.states] == ["code-a", "code-b", "code-c"]
+    assert (await _status(late, ns="code-b", org="b")).status == "applied"
+    assert json.loads(ctx.cursor) == ["a", False]
 
 
 async def test_a_batch_no_whole_pass_applies_fails_after_three_runs(
@@ -571,7 +625,8 @@ async def test_a_batch_no_whole_pass_applies_fails_after_three_runs(
         assert job["state"] == "ready" and job["payload"]["handed_back"] == 0
     reads = ch.reads
     now[0] = 9000.0
-    assert (await _apply_pass()).batches_failed == 1
+    result, ctx = await _supervised_pass()
+    assert result.batches_failed == 1 and ctx.count == 1
     assert ch.reads == reads  # failed before it read a part
     status = await _status(batch)
     assert status.status == "failed"
@@ -605,10 +660,10 @@ async def test_a_run_cut_off_leaves_the_job_to_its_lease_and_the_next_claim_coun
 
 
 async def test_the_retention_sweep_deletes_old_jobs_bounded_by_rows(ch: _ClickHouse) -> None:
-    small, large, leased, young = _batch(), _batch(), _batch(), _batch()
-    await _upload(small, 0, total=1, payload=DELTA)
+    large, small, leased, young = _batch(), _batch(), _batch(), _batch()
     for batch, parts in ((large, 512), (leased, 1)):
         await _upload(batch, 0, total=parts, payload="p")
+    await _upload(small, 0, total=1, payload=DELTA)
     await _upload(young, 0, total=1, payload=DELTA)
     big = job_id(KIND, large, NS)
     await pg.execute(
@@ -621,25 +676,26 @@ async def test_the_retention_sweep_deletes_old_jobs_bounded_by_rows(ch: _ClickHo
         "UPDATE loom.jobs SET payload = jsonb_set(payload, '{received}', '512') WHERE id = $1",
         big,
     )
-    old = [job_id(KIND, b, NS) for b in (small, large, leased)]
+    old = [job_id(KIND, b, NS) for b in (large, small, leased)]
     await pg.execute(
         "UPDATE loom.jobs SET created_at = now() - interval '31 days', "
         "fenced_until = now() - interval '1 hour' WHERE id = ANY($1)",
         old,
     )
-    await pg.execute(  # the large one last
-        "UPDATE loom.jobs SET created_at = created_at + interval '1 minute' WHERE id = $1", big
+    await pg.execute(  # the large one first
+        "UPDATE loom.jobs SET created_at = created_at - interval '1 minute' WHERE id = $1", big
     )
     await pg.execute(  # an upload of this one holds its lease
         "UPDATE loom.jobs SET fenced_until = now() + interval '60 seconds' WHERE id = $1",
         job_id(KIND, leased, NS),
     )
+    # The large job's rows reach the bound: the statement takes no more, and its count,
+    # the job and its 512 hash rows, says the sweep is not caught up.
     n, last = await pg_scip_jobs.sweep(500, None)
-    assert n == 500  # the row bound left the large job: not caught up
-    assert await _job(small) is None and await _job(large) is not None
-    n, last = await pg_scip_jobs.sweep(500, last)
-    assert n == 1 and await _job(large) is None  # alone, past the bound
+    assert n == 513 and await _job(large) is None and await _job(small) is not None
     assert await _hashes(large) == {}
+    n, last = await pg_scip_jobs.sweep(500, last)
+    assert n == 2 and await _job(small) is None  # the job and its one hash row
     assert await _job(leased) is not None and await _job(young) is not None
     assert await pg_scip_jobs.due_age(None) > 0
 
