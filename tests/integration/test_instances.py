@@ -34,7 +34,7 @@ async def test_the_leader_keeps_the_newest_beat_of_each_schema_version(
                 params={"id": instance_id, "v": version, "h": hours},
             )
         monkeypatch.setattr(instances, "_pruned_at", -math.inf)
-        # The instance rows' sweep alone: under Postgres the cell rows' runs in a task.
+        # The instance rows' sweep alone: under Postgres the cell rows' sweep runs in a task.
         monkeypatch.setattr(pg, "enabled", lambda: False)
         await instances._prune(c, election_fence.UNFENCED)
         kept = await c.query_all(

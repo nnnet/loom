@@ -741,7 +741,9 @@ def test_a_clickhouse_only_tick_builds_no_cell_row(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(settings, "storage_authority", "clickhouse")
     monkeypatch.setattr(instances.deployment_config, "check", _nothing)
     monkeypatch.setattr(instances, "cell_row", _cell_row)
-    asyncio.run(instances.tick(_CH(), term=None))
+    # A cell upsert would reach `cell_row` and write its statements here.
+    monkeypatch.setattr(pg, "transaction", _transactions(written.append))
+    asyncio.run(_with_its_tasks(instances.tick(_CH(), term=None)))
     assert (written, called) == ([instances.TABLE], [])
 
 

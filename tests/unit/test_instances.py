@@ -111,12 +111,17 @@ class _Postgres:
         monkeypatch.setattr(pg, "execute", pooled)
 
 
+async def _its_tasks() -> None:
+    """Wait for the Postgres tasks a beat started (the cell upsert, the leader's sweep)."""
+    await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
+
 def _beat(ch: Any, term: election_fence.Term | None = None) -> None:
-    """One beat, then the Postgres tasks it started (the cell upsert, the leader's sweep)."""
+    """One beat, then the tasks it started."""
 
     async def run() -> None:
         await instances.tick(ch, term=term)
-        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+        await _its_tasks()
 
     asyncio.run(run())
 
@@ -230,7 +235,7 @@ def test_a_cell_upsert_waiting_for_the_pool_holds_no_instance_beat(
         await asyncio.wait_for(instances.tick(ch, term=None), timeout=1)
         assert list(ch.rows) == [instances.instance_id()] and postgres.transactions == []
         postgres.held.set()
-        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+        await _its_tasks()
 
     asyncio.run(run())
     assert postgres.transactions == [[org_registry.LOCAL_COMMIT, instances._UPSERT_CELL]]
@@ -244,15 +249,17 @@ def test_a_clickhouse_only_beat_sends_no_cell_statement(
     touched: list[str] = []
 
     def postgres(name: str) -> Any:
-        async def call(*_a: Any, **_k: Any) -> None:
+        # Records the call itself, so a transaction never entered counts too.
+        def call(*_a: Any, **_k: Any) -> Any:
             touched.append(name)
+            raise AssertionError(f"pg.{name} called under ClickHouse-only")
 
         return call
 
     for name in ("transaction", "execute", "fetch", "fetchrow", "fetchval"):
         monkeypatch.setattr(pg, name, postgres(name))
     ch = _Ch()
-    asyncio.run(instances.tick(ch, term=_LEADING))
+    _beat(ch, _LEADING)
     assert touched == [] and list(ch.rows) == [instances.instance_id()]
     assert not any("cell_heartbeats" in sql for sql in ch.executed)
 
