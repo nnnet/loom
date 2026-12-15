@@ -835,7 +835,7 @@ async def sweep_unlinkable(
     return ({"after": list(nxt)} if nxt else {"done_at": time.time()}), dropped
 
 
-def queue_lease(*, wait_s: float | None = None) -> AbstractAsyncContextManager[None]:
+def queue_lease(*, wait_s: float | None = None) -> AbstractAsyncContextManager[Lease]:
     """The lease on reading the memory queue; LeaseBusy while another host holds it past
     `wait_s`."""
     return link_pass.repository_locks.lease("code_links/queue", wait_s=wait_s)

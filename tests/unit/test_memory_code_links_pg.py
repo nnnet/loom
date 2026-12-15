@@ -382,8 +382,6 @@ def _pg_heads(memories: list[dict[str, Any]], **over: Any) -> list[dict[str, Any
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("postgres")
 async def _link_a_page(
     monkeypatch: pytest.MonkeyPatch, memories: list[dict[str, Any]]
 ) -> tuple[_CH, _Postgres, _Page, code_link_pass.PassResult]:

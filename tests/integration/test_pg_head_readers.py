@@ -148,6 +148,19 @@ async def test_a_reader_serves_the_same_row_from_a_slim_head(conn: Any, reader: 
     await _same_for_slim_heads(conn, lambda: _READERS[reader](conn))
 
 
+async def test_a_code_link_may_name_only_an_id_a_live_head_holds(conn: Any) -> None:
+    """`linkable_ids` keeps an id a live head holds, even when a deleted head in another
+    namespace holds it too, and leaves out one held only by a deleted head, by an `obs:`
+    head, or by no head."""
+    deleted, observed, moved, missing = (uuid.UUID(int=i) for i in range(10, 14))
+    await _head(conn, ("o", "n", "a", "u1", "s1", "gone"), deleted, seq=3, tombstoned_at=UPDATED)
+    await _head(conn, ("o", "n", "a", "u1", "s1", "obs:tool"), observed, seq=4)
+    await _head(conn, ("o", "n", "a", "u1", "s1", "here"), moved, seq=5)
+    await _head(conn, ("o", "n2", "a", "u1", "s1", "here"), moved, seq=6, tombstoned_at=UPDATED)
+    ids = [("o", str(i)) for i in (MEMORY_ID, deleted, observed, moved, missing)]
+    assert await pg_memory.linkable_ids(ids) == {("o", str(MEMORY_ID)), ("o", str(moved))}
+
+
 async def test_a_commit_judges_the_same_locked_head(conn: Any) -> None:
     async def locked() -> dict[Any, dict[str, Any]]:
         async with conn.transaction():

@@ -15,8 +15,7 @@ import asyncio
 import hashlib
 import time
 from collections.abc import AsyncIterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any
+from contextlib import asynccontextmanager
 
 from server.core import leases, pg
 from server.core.errors import PreconditionFailedError
@@ -90,51 +89,49 @@ class KeyWriteLocks:
             if pg.enabled():
                 yield
                 return
-            lease = await self._take(name, until)
+            lease = await self._key_lease(name, until)
             try:
                 yield
             finally:
                 await lease.release()
 
-    def lease(self, name: str, *, wait_s: float | None = None) -> AbstractAsyncContextManager[Any]:
-        """Hold `name` across hosts while the body runs (`leases.cluster_lease`), waiting
-        `wait_s` (the instance's wait by default). LeaseBusy when another holder keeps it,
-        LeaseLost from the body once it is lost."""
-        return leases.cluster_lease(name, **self._lease_options(wait_s))
+    @asynccontextmanager
+    async def lease(self, name: str, *, wait_s: float | None = None) -> AsyncIterator[leases.Lease]:
+        """Hold `name` across hosts while the body runs, renewed, waiting `wait_s` (the
+        instance's wait by default). LeaseBusy when another holder keeps it, LeaseLost from
+        the body once it is lost."""
+        lease = await self.take(name, wait_s=wait_s)
+        async with lease.renewed():
+            yield lease
 
-    async def take(self, name: str) -> leases.Lease:
-        """`name`'s lease, taken as `lease` takes it but not yet renewed: its holder enters
-        `Lease.renewed()` from the task that does the guarded work, so that a lost lease
-        cancels it. LeaseBusy when another holder keeps it past the wait."""
-        lease = await leases.take(name, raise_busy=True, **self._lease_options(None))
+    async def take(self, name: str, *, wait_s: float | None = None) -> leases.Lease:
+        """`name`'s lease, waiting `wait_s` (the instance's wait by default), not yet
+        renewed: its holder enters `Lease.renewed()` from the task that does the guarded
+        work, so that a lost lease cancels it. LeaseBusy when another holder keeps it past
+        the wait."""
+        lease = await leases.take(
+            name,
+            ttl_s=self._ttl_s,
+            wait_s=self._wait_s if wait_s is None else wait_s,
+            poll_s=self._poll_s,
+            poll_max_s=0.5,
+            ch=self._ch,
+            raise_busy=True,
+        )
         if lease is None:  # raise_busy raises LeaseBusy instead; this narrows the type
             raise LeaseBusy(name)
         return lease
 
-    def _lease_options(self, wait_s: float | None) -> dict[str, Any]:
-        return {
-            "ttl_s": self._ttl_s,
-            "wait_s": self._wait_s if wait_s is None else wait_s,
-            "poll_s": self._poll_s,
-            "poll_max_s": 0.5,
-            "ch": self._ch,
-        }
-
-    async def _take(self, name: str, until: float) -> leases.Lease:
-        """The key's lease once held. A Keeper that fails is a 503: a per-process lock
-        would let another replica's writer pass the same hash check."""
+    async def _key_lease(self, name: str, until: float) -> leases.Lease:
+        """The key's lease once held, KeyBusy past `until`. A Keeper that fails is a 503:
+        a per-process lock would let another replica's writer pass the same hash check."""
         try:
             wait_s = until - time.monotonic()
             if wait_s <= 0:
                 raise KeyBusy()
-            lease = await leases.take(
-                name,
-                ttl_s=self._ttl_s,
-                wait_s=wait_s,
-                poll_s=self._poll_s,
-                poll_max_s=0.5,
-                ch=self.ch,
-            )
+            lease = await self.take(name, wait_s=wait_s)
+        except LeaseBusy:
+            raise KeyBusy() from None
         except PreconditionFailedError:
             raise
         except Exception as e:
@@ -143,8 +140,6 @@ class KeyWriteLocks:
                 "the conditional write's key lock could not be taken; retry shortly",
                 operation="memory_key_lock",
             ) from e
-        if lease is None:
-            raise KeyBusy()
         provider_health.record_success("memory_key_lock")
         return lease
 
