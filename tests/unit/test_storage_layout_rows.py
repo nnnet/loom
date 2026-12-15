@@ -198,10 +198,6 @@ def test_clickhouse_rows_match_the_tables() -> None:
     assert not rows - tables, f"remove the row from {PAGE.name} for: {sorted(rows - tables)}"
 
 
-def _names_table(path: Path, table: str, in_postgres: bool) -> bool:
-    return names_table(path, table, in_postgres)
-
-
 def test_clickhouse_rows_cite_code_that_names_the_table() -> None:
     in_postgres = _postgres_tables()
     wrong = []
@@ -217,7 +213,7 @@ def test_clickhouse_rows_cite_code_that_names_the_table() -> None:
             wrong.append(f"{table}: cites {len(modules)} modules")
         for module in modules:
             path = ROOT / module
-            if not path.is_file() or not _names_table(path, table, table in in_postgres):
+            if not path.is_file() or not names_table(path, table, table in in_postgres):
                 wrong.append(f"{table}: {module}")
     assert not wrong, f"rows that do not cite code naming their table: {wrong}"
 
@@ -316,7 +312,7 @@ def scope(row):
     return row.get("scope") == "shared"
 '''
     )
-    assert not _names_table(module, "shared", False)
+    assert not names_table(module, "shared", False)
 
 
 def test_a_statement_or_a_table_constant_names_the_table(tmp_path: Path) -> None:
@@ -327,14 +323,14 @@ def test_a_statement_or_a_table_constant_names_the_table(tmp_path: Path) -> None
     literal = tmp_path / "literal.py"
     literal.write_text('def write(ch, rows):\n    ch.insert("loom.shared", rows)\n')
     for module in (statement, constant, literal):
-        assert _names_table(module, "shared", False), module.name
+        assert names_table(module, "shared", False), module.name
 
 
 def test_a_postgres_module_does_not_name_a_table_in_both_stores(tmp_path: Path) -> None:
     for name, expected in (("pg_module.py", False), ("module.py", True)):
         module = tmp_path / name
         module.write_text('SQL = "DELETE FROM loom.shared WHERE org = %s"\n')
-        assert _names_table(module, "shared", True) is expected, name
+        assert names_table(module, "shared", True) is expected, name
 
 
 def test_underscore_tables_keep_their_created_shape() -> None:

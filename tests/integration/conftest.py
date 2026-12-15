@@ -32,7 +32,9 @@ Without LOOM_CH_HOST there is no store to purge from, and the run warns.
 A source registry row written for a source worker is deleted when its test
 ends (`worker_source_org`): after a ClickHouse restore `loom reconcile` removes
 one whose account Postgres does not hold and refuses one no account can vouch
-for, and the restore drills run before the purge.
+for, and the restore drills run before the purge. Under the Postgres authority the
+session also fails when system.query_log holds a server statement on a ClickHouse
+table moved to Postgres after its copy (`_moved_tables`).
 
 Every async test and fixture runs on one event loop (pyproject.toml). A test that
 leaves this process's Postgres pool or ClickHouse client on another loop (one
@@ -55,6 +57,7 @@ import pytest
 import pytest_asyncio
 
 from tests import _loop_state
+from tests.integration import _moved_tables
 from tests.integration._redact import redact
 from tests.integration._resources import (
     NO_CH_TARGET,
@@ -440,3 +443,27 @@ def _purge_minted_orgs() -> Iterator[None]:
     finally:
         client.close()
     assert not left, f"rows of test orgs survived the purge: {left}"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _moved_tables_left_alone() -> Iterator[None]:
+    """Under the Postgres authority, no server statement of the run named a ClickHouse table
+    the release moved to Postgres once its copy was done (`_moved_tables`)."""
+    yield
+    from server.settings import settings
+
+    dsn = os.environ.get("LOOM_PG_DSN")
+    if settings.storage_authority != "postgres" or not dsn or not ch_target_configured():
+        return
+    done = asyncio.run(_moved_tables.copies_done(dsn))
+    if not done:
+        return
+    client = ch_client_from_env()
+    try:
+        database = os.environ.get("LOOM_CH_DATABASE", "loom")
+        found = _moved_tables.statements_after_copy(client, database, done)
+    finally:
+        client.close()
+    assert not found, "server statements on ClickHouse tables moved to Postgres:\n" + "\n".join(
+        found
+    )

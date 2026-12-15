@@ -19,7 +19,9 @@ Postgres, on its clock (`server.auth.pg_attempts`), copied from ClickHouse at th
 upgrade's boot. A key that holds no row in its window there is admitted only from
 a block of new-key admissions its process took for the kind (`admit_new`), so
 the rows the keys nobody has seen write are bounded per window, while a key that
-already holds a row is never refused by that bound.
+already holds a row is never refused by that bound. A key holds a row only while its
+last attempt is in the window, so a spent bound refuses a person who has not tried
+within it too (docs/architecture/security.md).
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ import math
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -52,6 +54,8 @@ _SLOT_WAIT_S = 1.0
 # counts over at most an hour (`tests/unit/test_attempt_windows.py`). The upgrade's copy
 # and the Postgres sweeps keep each row that long.
 DAY_KINDS = frozenset({"invite.mail.address", "signup.org.identity", "signup.org.domain"})
+# The kinds whose rows are kept a day: DAY_KINDS and their releases.
+DAY_KINDS_KEPT = sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
 # How long a refused take of new-key admissions stays a health problem.
 _FULL_FOR_S = 900.0
 
@@ -306,6 +310,9 @@ class _Block:
     slot_s: float = 0.0
     # The last take of that slot was refused.
     refused: bool = False
+    # Held by the one take of the kind in flight: the calls that find the block empty
+    # meanwhile wait for it and share what it was given.
+    taking: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _blocks: dict[str, _Block] = {}
@@ -342,22 +349,33 @@ async def admit_new(kind: str, window_s: int, limit: int) -> bool:
     first when it holds none: at most `limit` over the kind's last 16 slots, a slot being
     a fifteenth of `window_s`, whatever the number of processes. A block is a quarter of
     what the process used in its previous slot, at least 1 and at most 64 or a 256th of
-    the limit, so a block unused when its slot ends (it stays counted) refuses at most
-    that much early, never late. A refused take is not retried before the slot ends."""
+    the limit, and a process takes one at a time per kind, so a block unused when its slot
+    ends (it stays counted) refuses at most that much early, never late. A refused take
+    is not retried before the slot ends."""
     b = _block(kind, window_s)
     if not b.left:
-        if b.refused:
-            return False
-        want = max(1, min(b.used_before // 4, 64, limit // 256))
-        granted, left_s = await pg_attempts.take(kind, want, limit, window_s / 15)
-        b.ends = time.monotonic() + left_s
-        if not granted:
-            b.refused = True
-            _refused_at[kind] = time.monotonic()
-            return False
-        b.left = granted
+        async with b.taking:
+            # Another call's take may have filled the block, or been refused, meanwhile.
+            b = _block(kind, window_s)
+            if not b.left and not await _take(kind, b, window_s, limit):
+                return False
     b.left -= 1
     b.used += 1
+    return True
+
+
+async def _take(kind: str, b: _Block, window_s: int, limit: int) -> bool:
+    """Fill the kind's empty block from Postgres; False when the take is refused."""
+    if b.refused:
+        return False
+    want = max(1, min(b.used_before // 4, 64, limit // 256))
+    granted, left_s = await pg_attempts.take(kind, want, limit, window_s / 15)
+    b.ends = time.monotonic() + left_s
+    if not granted:
+        b.refused = True
+        _refused_at[kind] = time.monotonic()
+        return False
+    b.left += granted
     return True
 
 
@@ -372,8 +390,10 @@ def full_kinds() -> list[str]:
 
 async def _copy_page(ch: Any, after: list[Any] | None, limit: int) -> list[dict[str, Any]]:
     """The next `limit` buckets of the attempts each kind still counts (an hour, a day
-    for DAY_KINDS), after the key `after`, in key order."""
-    day = sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
+    for DAY_KINDS), after the key `after`, in key order. The cursor is spelled out per
+    column, as ClickHouse prunes granules by the primary key for that form and not for a
+    tuple comparison, and the aggregation runs in key order, so a page reads about its
+    own rows, not every row after the cursor."""
     kind, key, bucket = after or ("", "", 0)
     with sequential_reads():
         rows = await ch.query_all(
@@ -383,14 +403,15 @@ async def _copy_page(ch: Any, after: list[Any] | None, limit: int) -> list[dict[
             "WHERE (at > now64(3) - toIntervalSecond({hour:UInt32}) "
             "OR (kind IN {day:Array(String)} "
             "AND at > now64(3) - toIntervalSecond({whole_day:UInt32}))) "
-            "AND (kind, key_sha256) >= ({kind:String}, {key:String}) "
+            "AND (kind > {kind:String} OR (kind = {kind:String} AND key_sha256 >= {key:String})) "
             "GROUP BY kind, key_sha256, b "
             "HAVING (kind, key_sha256, b) > ({kind:String}, {key:String}, {after:UInt32}) "
-            "ORDER BY kind, key_sha256, b LIMIT {limit:UInt32}",
+            "ORDER BY kind, key_sha256, b LIMIT {limit:UInt32} "
+            "SETTINGS optimize_aggregation_in_order = 1",
             params={
                 "hour": pg_attempts.HOUR_S,
                 "whole_day": pg_attempts.DAY_S,
-                "day": day,
+                "day": DAY_KINDS_KEPT,
                 "kind": kind,
                 "key": key,
                 "after": int(bucket),

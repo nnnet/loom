@@ -268,8 +268,10 @@ bounds sign-in state today:
 - an attempt whose key holds no row of its kind in the window spends one of the kind's
   new-key admissions, counted over the window's last 16 slots in one `auth_attempt_slots`
   row a kind with a strict limit (`auth_attempts_new_keys_per_window`); each process takes
-  them a small block at a time, so reaching the bound never refuses a key that already
-  holds a row, and a failed attempt's record (`Attempts.record`) takes one too;
+  them a small block at a time, so reaching the bound never refuses a key that already holds
+  a row, and a failed attempt's record (`Attempts.record`) takes one too; a key holds a row
+  only while its last attempt is in the window, so a spent bound refuses a person who has
+  not tried within it as well ([security](security.md));
 - sign-in state in `oauth_signin_state` (sign-in and device starts), a value read back
   per key, refuses a new key with 429 once its bound is reached, existing keys
   unaffected;
@@ -1007,16 +1009,16 @@ Target is "stays" has none (`tests/unit/test_storage_layout_rows.py`), and its l
 column names each wave that changes it in place. The last column names why, and after
 "named in" up to two modules where a statement, a table-name literal or a module-level
 `…TABLE` constant names the table, docstrings and logger names aside; for a table in
-both stores, only a module with no `pg` part in its file name. `_names_table` in
-`tests/unit/test_storage_layout_rows.py` holds the exact forms and checks every
-citation. A citation names a module, not a symbol, so the test can check it, and
-`grep -rnw` finds the other code that names the table ([statements that cross the
-stores](#statements-that-cross-the-stores)). The migrator creates `loom._migration_lock`
-itself, before any migration file runs; [leases](#leases) places its keys. Tables an
-operator command creates for its own run (the provider rebuild's snapshot, target,
-publish and backup tables, `server/insights/store/provider_staging.py`) are scratch
-copies of tables listed here, owned and removed by that run, and erasure reaches them
-(`server/erasure/store/provider_copies.py`).
+both stores, only a module with no `pg` part in its file name. `names_table` in
+`tests/unit/_table_mentions.py` holds the exact forms, and
+`tests/unit/test_storage_layout_rows.py` checks every citation. A citation names a module,
+not a symbol, so the test can check it, and `grep -rnw` finds the other code that names the
+table ([statements that cross the stores](#statements-that-cross-the-stores)). The migrator
+creates `loom._migration_lock` itself, before any migration file runs; [leases](#leases)
+places its keys. Tables an operator command creates for its own run (the provider rebuild's
+snapshot, target, publish and backup tables, `server/insights/store/provider_staging.py`)
+are scratch copies of tables listed here, owned and removed by that run, and erasure reaches
+them (`server/erasure/store/provider_copies.py`).
 
 ### Identity, tokens and access
 

@@ -893,6 +893,10 @@ async def test_each_attempt_kind_is_swept_past_its_own_window(
     await hour.delete(50, None)
     await day.delete(50, None)
     (hour_sql, hour_args), (day_sql, day_args) = seen
-    assert "kind <> ALL($3::text[])" in hour_sql and "secs => 3610" in hour_sql
-    assert "kind = ANY($3::text[])" in day_sql and "secs => 86410" in day_sql
-    assert hour_args[2] == day_args[2] == sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
+    assert "kind <> ALL($1::text[])" in hour_sql and "secs => 3610" in hour_sql
+    assert "kind = ANY($1::text[])" in day_sql and "secs => 86410" in day_sql
+    assert hour_args[0] == day_args[0] == sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
+    # The backlog age reads the same rows, the day kinds at the same place.
+    ages = _fetchval(monkeypatch, None)
+    await hour.due_age(None)
+    assert "kind <> ALL($1::text[])" in ages[0][0] and ages[0][1][0] == hour_args[0]
