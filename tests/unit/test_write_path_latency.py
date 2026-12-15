@@ -194,13 +194,14 @@ async def test_a_plain_insert_projects_its_edges_as_an_embedded_write_does(
     assert seen["project_kw"]["answered_at_commit"] is False
 
 
-# A write that answers at its commit (first, no relations) never sees its flush pending.
+# A write that answers at its commit (no relations, a revision too) never sees its flush
+# pending.
 _GRAPH_CASES = [
     (revised, relations, flush)
     for revised in (True, False)
     for relations in (True, False)
     for flush in ("landed", "pending")
-    if revised or relations or flush == "landed"
+    if relations or flush == "landed"
 ]
 
 
@@ -209,9 +210,10 @@ _GRAPH_CASES = [
 async def test_under_postgres_a_write_projects_its_graph_after_its_flush(
     post_insert, monkeypatch, revised, relations, flush
 ) -> None:
-    # Every edge close judges a pair by the rows in `loom.memory`. A first write without
-    # relations answers at its commit and its projection waits for the flush; any other
-    # waits for its flush before answering. Past its lease each projects all the same.
+    # Every edge close judges a pair by the rows in `loom.memory`. A write without
+    # relations, a revision too, answers at its commit and its projection waits for the
+    # flush; one with relations waits for its flush before answering. Past its lease each
+    # projects all the same.
     from types import SimpleNamespace
 
     from server.core import pg_lease
@@ -263,7 +265,7 @@ async def test_under_postgres_a_write_projects_its_graph_after_its_flush(
     )
     await asyncio.wait_for(set_commit._set_plain_insert(w, object()), timeout=1.0)
     await after_write.drain(timeout_s=1.0)
-    waits = revised or relations
+    waits = relations
     assert waited == [waits]
     assert seen["project_kw"]["content_sha256"] == "sha"
     assert seen["project_kw"]["answered_at_commit"] is not waits
@@ -275,9 +277,10 @@ async def test_under_postgres_a_write_projects_its_graph_after_its_flush(
 async def test_under_postgres_an_embedded_write_projects_its_graph_after_its_flush(
     post_insert, monkeypatch, revised, relations, flush
 ) -> None:
-    # A searchable type takes the embedded path. A first write without relations answers
-    # at its commit and its projection waits for the flush; past its lease any other
-    # write projects its edges and its stated relations all the same.
+    # A searchable type takes the embedded path. A write without relations, a revision too,
+    # answers at its commit and its projection waits for the flush; past its lease any other
+    # write projects its edges and its stated relations all the same. A revision's
+    # projection lands before the close of what it dropped, and the follow comes after both.
     from server.core import pg_lease
     from server.memory.api.models_crud import MemorySetInput
     from server.memory.app import set_chunks
@@ -289,13 +292,16 @@ async def test_under_postgres_an_embedded_write_projects_its_graph_after_its_flu
 
     async def _relations(*_: Any, **__: Any) -> None:
         stated.append("relations")
+        seen["order"].append("relations")
 
     async def _no_chunks(*_: Any, **__: Any) -> int:
         return 0
 
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(set_commit, "project_stated_relations", _relations)
-    monkeypatch.setattr(set_commit, "follow_beside_response", lambda **_: None)
+    monkeypatch.setattr(
+        set_commit, "follow_beside_response", lambda **_: seen["order"].append("follow")
+    )
     monkeypatch.setattr(set_chunks, "write_set_chunks_fail_open", _no_chunks)
     w = set_commit._SetWrite(
         input=MemorySetInput(
@@ -315,7 +321,7 @@ async def test_under_postgres_an_embedded_write_projects_its_graph_after_its_flu
         memory_id="m1",
         had_existing_row=revised,
     )
-    waits = revised or relations
+    waits = relations
     if flush == "pending":
         w.pending = pg_lease.PublicationPending()
     cfg = type("Cfg", (), {"policy": "newest_wins"})()
@@ -325,6 +331,134 @@ async def test_under_postgres_an_embedded_write_projects_its_graph_after_its_flu
     assert seen["project_kw"]["content_sha256"] == "sha"
     assert seen["project_kw"]["answered_at_commit"] is not waits
     assert stated == ["relations"]
+    if revised:
+        graph = [step for step in seen["order"] if step in ("entities", "relations", "follow")]
+        assert graph == ["entities", "relations", "follow"]
+
+
+def _revision(*, relations: bool = False, restated: bool = False) -> Any:
+    """A memory.set over a live row of key `k`; `restated`: the same value and columns."""
+    from types import SimpleNamespace
+
+    from server.memory.api.models_crud import MemorySetInput
+
+    head = SimpleNamespace(
+        content_sha256="sha" if restated else "old",
+        status="active",
+        memory_type="note",
+        tags=[],
+        expires_at=None,
+        confidence=1.0,
+        valid_at=None,
+        valid_to=None,
+        sensitivity="",
+        files=[],
+        source_resource_id="",
+        source_class="",
+    )
+    row = {"org": "o", "namespace": "n", "version": 2, "status": "active"}
+    row.update(memory_type="note", confidence=1.0, sensitivity="", source_class="")
+    return set_commit._SetWrite(
+        input=MemorySetInput(
+            org="o",
+            namespace="n",
+            agent="a",
+            memory_key="k",
+            value="Alice works with Bob",
+            relations=[("alice", "works_with", "bob")] if relations else [],
+        ),
+        version=2,
+        retyped_from="",
+        existing=head,
+        expires_at=None,
+        new_sha="sha",
+        memory_row=row,
+        memory_id="m1",
+        had_existing_row=True,
+        restated=restated,
+    )
+
+
+def _graph_steps(seen: dict[str, Any]) -> list[str]:
+    """The in-flight record, the projection and the close, in the order they ran."""
+    return [step for step in seen["order"] if step in ("begin", "entities", "close")]
+
+
+@pytest.fixture
+def owed_delivery(post_insert, monkeypatch: pytest.MonkeyPatch):
+    """Under Postgres, a commit whose delivery the lanes have not cleared until `cleared`
+    is set; the close of what a revision dropped appends "close" to the order."""
+    import time
+
+    from server.memory.store import pg_memory
+    from server.settings import settings
+
+    seen, gate = post_insert
+    gate.set()
+    cleared = asyncio.Event()
+
+    async def _commit(*_: Any, **__: Any) -> Any:
+        deadline = time.monotonic() + 5
+        return pg_memory.Committed([], [], [("o", "n", 7)], [0], deadline=deadline)
+
+    async def _owing(*_: Any) -> bool:
+        return not cleared.is_set()
+
+    async def _close(*_: Any, revised: bool, **__: Any) -> None:
+        assert revised
+        seen["order"].append("close")
+
+    async def _nothing(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(set_commit, "commit_set_rows", _commit)
+    monkeypatch.setattr(pg_memory, "owing", _owing)
+    monkeypatch.setattr(set_commit, "_announce_set", _nothing)
+    monkeypatch.setattr(set_commit, "project_stated_relations", _close)
+    return seen, cleared
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relations", [False, True])
+async def test_under_postgres_a_revision_answers_before_its_delivery_clears(
+    owed_delivery, relations
+) -> None:
+    # A revision of the default shape answers at its commit. Its projection and the close of
+    # what it dropped run beside the answer once its publication lands, recorded in flight
+    # first so a walk waits for them. One that states relations still waits.
+    seen, cleared = owed_delivery
+    write = asyncio.create_task(set_commit._set_plain_insert(_revision(relations=relations), None))
+    await asyncio.sleep(0.2)  # past the delivery's due time: a waiting write polls it
+    if relations:
+        assert not write.done()
+        cleared.set()
+        await asyncio.wait_for(write, timeout=1.0)
+        assert _graph_steps(seen) == ["entities", "close"]
+        return
+    assert write.done() and write.result().version == 2
+    assert _graph_steps(seen) == ["begin"] and seen["scope"] == ("o", "n")
+    cleared.set()
+    await after_write.drain(timeout_s=1.0)
+    assert _graph_steps(seen) == ["begin", "entities", "close"]
+    assert seen["project_kw"]["answered_at_commit"] is True
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_reinforcing_revision_is_not_recorded_in_flight(
+    owed_delivery,
+) -> None:
+    # The same value and columns again moves no graph: its projection and close still run
+    # beside the answer, each waiting for the publication where it reads `loom.memory`, and
+    # no walk waits for them.
+    seen, cleared = owed_delivery
+    out = await asyncio.wait_for(
+        set_commit._set_plain_insert(_revision(restated=True), None), timeout=1.0
+    )
+    assert out.version == 2
+    cleared.set()
+    await after_write.drain(timeout_s=1.0)
+    assert _graph_steps(seen) == ["entities", "close"]
 
 
 @pytest.mark.asyncio

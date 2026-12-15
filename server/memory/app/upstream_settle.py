@@ -111,8 +111,8 @@ class KeyRows:
 
 def key_rows(read: upstream.KeysRead, key: str, now: datetime) -> KeyRows:
     """`key`'s rows in `read`. Under the Postgres authority a row whose head the
-    ClickHouse history does not hold yet (a first write answers at its commit, before
-    its publication) counts as written and live (`upstream.live_identities`): such a key is
+    ClickHouse history does not hold yet (a write answers at its commit, before its
+    publication) counts as written and live (`upstream.live_identities`): such a key is
     never called unknown, and an edge to it is never removed."""
     versions = read.versions.get(key, [])
     heads: dict[str, Version] = {}

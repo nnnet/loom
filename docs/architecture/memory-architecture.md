@@ -2118,17 +2118,17 @@ stamped as this delete's own tombstone, unless this delete's tombstone already c
 every column of that row a copy would carry, the remover's own stamps aside (that remover
 took the very row it checked), so a restore brings back the row it removed and a write
 after it lifts over the copy as over this tombstone. Under the Postgres authority the delete
-reads the key's history once ClickHouse holds every row of the key committed (a write that
-creates the key answers at its commit, before ClickHouse has its row). The delete's own call
-does not wait for its own tombstone, which the check sets aside; a retry and the background
-worker do, since they look for it. Other keys' rows are neither waited for nor published by
-the wait, which publishes only the key's own rows whose delivery lease ran out. A wait that
-runs out answers 503 and leaves the check owed. The worker's checks of one pass share one
-wait budget: once it is spent, a check whose key is still unpublished fails at once rather
-than hold the key's lock through a wait of its own. A write below the head never becomes the
-head there, so a row is copied back only when the head is this delete's tombstone, and only
-over that very head: a write since refuses the copy. The delete's own call runs its check
-again and answers 503 only after a second refusal; a retry or the worker leaves it owed.
+reads the key's history once ClickHouse holds every row of the key committed (a write can
+answer at its commit, before ClickHouse has its row). The delete's own call does not wait
+for its own tombstone, which the check sets aside; a retry and the background worker do,
+since they look for it. Other keys' rows are neither waited for nor published by the wait,
+which publishes only the key's own rows whose delivery lease ran out. A wait that runs out
+answers 503 and leaves the check owed. The worker's checks of one pass share one wait
+budget: once it is spent, a check whose key is still unpublished fails at once rather than
+hold the key's lock through a wait of its own. A write below the head never becomes the head
+there, so a row is copied back only when the head is this delete's tombstone, and only over
+that very head: a write since refuses the copy. The delete's own call runs its check again
+and answers 503 only after a second refusal; a retry or the worker leaves it owed.
 
 Only when the key did not move on does the delete stand and retire the removed version's
 vectors and chunks: every chunk row its value's passages can hold (`passage_identities`:

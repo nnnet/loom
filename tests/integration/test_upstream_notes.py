@@ -39,15 +39,21 @@ async def ns() -> str:
     return f"upstream-{uuid.uuid4().hex[:8]}"
 
 
-async def _set(namespace: str, key: str, value: str, **more: Any) -> Any:
+async def _set(namespace: str, key: str, value: str, *, published: bool = True, **more: Any) -> Any:
+    """A `memory.set`, returned once its row is in ClickHouse when `published`: under
+    Postgres a write answers at its commit, and the notes read ClickHouse's history."""
     from server.memory.api.models_crud import MemorySetInput
     from server.memory.app.write import handle_memory_set
+    from tests.integration._lineage import projected
 
-    return await handle_memory_set(
+    out = await handle_memory_set(
         MemorySetInput(
             org=ORG, namespace=namespace, agent=AGENT, memory_key=key, value=value, **more
         )
     )
+    if published:
+        await projected(ORG, namespace)
+    return out
 
 
 async def _link(namespace: str, from_key: str, to_key: str, relation: str = "depends_on") -> None:
@@ -335,9 +341,10 @@ async def test_a_head_clickhouse_lacks_answers_unknown_under_postgres(
             await publish(committed, **kw)
 
     async def written(key: str, value: str, **more: Any) -> None:
-        # The lagging write's delivery is due in an hour, so no lane publishes it here.
+        # The lagging write's delivery is due in an hour, so no lane publishes it here,
+        # and the notes read partial whether or not the other write has landed.
         monkeypatch.setattr(pg_memory, "DUE_AFTER_S", 3600.0 if key == lagging else due_s)
-        await _set(ns, key, value, **more)
+        await _set(ns, key, value, published=False, **more)
         monkeypatch.setattr(pg_memory, "DUE_AFTER_S", due_s)
 
     monkeypatch.setattr(pg_publish, "publish", lost_flush)

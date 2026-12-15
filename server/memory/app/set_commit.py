@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -479,17 +479,51 @@ async def _announce_set(w: _SetWrite) -> None:
 
 def _answers_at_commit(w: _SetWrite) -> bool:
     """Under Postgres, whether the write answers once it commits, before its publication: a
-    write of a key with no live head (new, or deleted since) that states no relations and is
-    not 'high', whose only graph work is the background entity projection, which waits for
-    that publication (`pg_publish.own_write_published`). A revision, a write with relations
-    and a 'high' row wait for theirs, so what follows them reads their row in ClickHouse;
-    past their lease they answer PUBLICATION_PENDING."""
-    return (
-        pg.enabled()
-        and not w.had_existing_row
-        and not w.input.relations
-        and w.memory_row.get("sensitivity") != "high"
-    )
+    write that states no relations and is not 'high', a revision included, whose graph work
+    runs beside the answer and waits for that publication (`pg_publish.own_write_published`,
+    `_revision_graph_beside`). A write with relations and a 'high' row wait for theirs, so
+    what follows them reads their row in ClickHouse; past their lease they answer
+    PUBLICATION_PENDING."""
+    return pg.enabled() and not w.input.relations and w.memory_row.get("sensitivity") != "high"
+
+
+def _graph_beside_answer(w: _SetWrite) -> bool:
+    """A revision that answers at its commit: its graph work waits for its publication
+    beside the answer (`_revision_graph_beside`), not in the request."""
+    return w.had_existing_row and _answers_at_commit(w)
+
+
+async def _revision_graph_beside(w: _SetWrite, rest: Callable[[], Awaitable[None]]) -> None:
+    """A revision that answered at its commit: its entity projection, then `rest` (the close
+    of the facts its value dropped, then the follow), in a task beside the answer, since
+    every edge close judges a pair by the rows in `loom.memory`. One that moves the graph
+    starts once its publication lands or its lease ends and is recorded in flight for every
+    process before the write answers, so a walk waits for it as for a first write's
+    projection. One that only reinforces its row moves none: no walk waits, and each step
+    waits for the publication only where it reads `loom.memory`."""
+    from server.memory.app import graph_write_marks
+
+    input = w.input
+    moves = not _only_reinforces(w)
+
+    async def graph() -> None:
+        if moves:
+            await pg_publish.own_write_published()
+        await asyncio.gather(
+            *_entity_projection_tail(
+                input,
+                memory_id=w.memory_id,
+                content_sha256=w.new_sha,
+                revised=True,
+                answered_at_commit=True,
+            )
+        )
+        await rest()
+
+    org, namespace = input.org, input.namespace
+    task = after_write.schedule(graph(), name="loom-set-revision-graph", scope=(org, namespace))
+    if moves:
+        await graph_write_marks.track(org, namespace, task)
 
 
 async def _audit_set_receipt(
@@ -682,9 +716,24 @@ async def _plain_graph_followups(w: _SetWrite, ch: Any) -> None:
     high = memory_row.get("sensitivity") == "high"
     # A high row's value is never mined into the graph; the entities its writer declared
     # still project. Fenced on its value as `_set_post_insert` projects it: a revision
-    # awaits it, a first write leaves it running beside the response.
+    # awaits it, unless it answered at its commit, and a first write leaves it running
+    # beside the response.
     declared = declared_entities(input.entities) if high else None
     _note_revised_value(w)
+
+    async def stated_relations() -> None:
+        await project_stated_relations(
+            memory_row,
+            input.value,
+            input.relations,
+            revised=had_existing_row,
+            op="memory.set",
+            ch=ch,
+        )
+
+    if _graph_beside_answer(w):
+        await _revision_graph_beside(w, stated_relations)
+        return
     if not high or declared:
         await asyncio.gather(
             *_entity_projection_tail(
@@ -702,14 +751,7 @@ async def _plain_graph_followups(w: _SetWrite, ch: Any) -> None:
         await drop_undeclared_edges_beside(
             input, {memory_id: int(memory_row["version"])}, op="memory.set"
         )
-    await project_stated_relations(
-        memory_row,
-        input.value,
-        input.relations,
-        revised=had_existing_row,
-        op="memory.set",
-        ch=ch,
-    )
+    await stated_relations()
 
 
 async def _set_embed(w: _SetWrite, embedder: Any = None) -> None:
@@ -1211,13 +1253,7 @@ async def _set_after_write(
     new_sha = w.new_sha
     embedder, had_existing_row = w.embedder, w.had_existing_row
 
-    async def _projections() -> None:
-        await _set_post_insert(
-            w,
-            ch=ch,
-            cfg=_cfg,
-            verdict="duplicate" if duplicate_of_id else conflict_result.verdict,
-        )
+    async def _relations_and_follow() -> None:
         await project_stated_relations(
             w.memory_row,
             input.value,
@@ -1235,6 +1271,18 @@ async def _set_after_write(
             agent=input.agent,
             user_id=input.user_id,
         )
+
+    async def _projections() -> None:
+        await _set_post_insert(
+            w,
+            ch=ch,
+            cfg=_cfg,
+            verdict="duplicate" if duplicate_of_id else conflict_result.verdict,
+        )
+        if _graph_beside_answer(w):
+            await _revision_graph_beside(w, _relations_and_follow)
+        else:
+            await _relations_and_follow()
 
     async def _chunks() -> int:
         # Written after the row is in and never as a condition of it. A duplicate writes
@@ -1316,7 +1364,8 @@ async def _set_post_insert(
     is written beside the response instead of in it, because its canonical read + insert +
     edge inserts would be the serial tail of every set (5–6 s when inserts are slow). A
     revision (`revised`) awaits it with the tail: the close of what it dropped runs next,
-    and keeps an edge open only for a value whose edge links are in."""
+    and keeps an edge open only for a value whose edge links are in. A revision that
+    answered at its commit runs both beside the answer (`_revision_graph_beside`)."""
     from server.memory.app.key_supersession import supersede_same_key_rows
     from server.observability.otel import traced
 
@@ -1335,17 +1384,15 @@ async def _set_post_insert(
         )
 
     _note_revised_value(w)
-    tail = [
-        _supersession(),
-        _receipt_for_set(w, ch, verdict),
-        *_entity_projection_tail(
+    tail: list[Awaitable[Any]] = [_supersession(), _receipt_for_set(w, ch, verdict)]
+    if not _graph_beside_answer(w):
+        tail += _entity_projection_tail(
             input,
             memory_id=memory_id,
             content_sha256=w.new_sha,
             revised=w.had_existing_row,
             answered_at_commit=_answers_at_commit(w),
-        ),
-    ]
+        )
     with traced("memory.set.post_insert", concurrent=len(tail)):
         await finish_followups(after_write.await_followups(tail), name="memory.set.post_insert")
 
@@ -1391,8 +1438,9 @@ def _entity_projection_tail(
         answered_at_commit=answered_at_commit,
     )
     if revised:
-        # Its edges flushed before the close runs and before the write answers, so a walk
-        # on any replica reads them and a failed flush is reported, not dropped.
+        # Its edges flushed before the close runs and before the write answers, or before
+        # the task of `_revision_graph_beside` ends, so a walk on any replica reads them and
+        # a failed flush is reported, not dropped.
         return [projection]
     # A first write does not wait. Nothing waits on this task but a read of the same
     # namespace (`after_write.settle`), so its edges wait for their flush: once it is

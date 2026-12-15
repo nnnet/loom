@@ -40,14 +40,19 @@ async def ns() -> str:
 
 
 async def _set(namespace: str, key: str, value: str, agent: str = AGENT, **more: Any) -> Any:
+    """A `memory.set`, returned once its row is in ClickHouse: under Postgres a write
+    answers at its commit, and the notes read ClickHouse's history."""
     from server.memory.api.models_crud import MemorySetInput
     from server.memory.app.write import handle_memory_set
+    from tests.integration._lineage import projected
 
-    return await handle_memory_set(
+    out = await handle_memory_set(
         MemorySetInput(
             org=ORG, namespace=namespace, agent=agent, memory_key=key, value=value, **more
         )
     )
+    await projected(ORG, namespace)
+    return out
 
 
 async def _link(namespace: str, from_key: str, to_key: str, **more: Any) -> None:

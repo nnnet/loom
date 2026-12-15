@@ -210,10 +210,9 @@ async def _live_same_key_rows(
 ) -> list[dict[str, Any]]:
     """The live rows of `keys` in the write's scope that a same-key write may retire,
     each with its identity, type, value, `pinned` and `tags`. Under Postgres the
-    authority's heads: a first write of the key in another session answers at its commit,
-    before ClickHouse holds it. A write that names its user, under a namespace-wide
-    token, reads that user's rows only; a write that names no user keeps the request's
-    scope."""
+    authority's heads: a write of the key in another session answers at its commit, before
+    ClickHouse holds it. A write that names its user, under a namespace-wide token, reads
+    that user's rows only; a write that names no user keeps the request's scope."""
     scope = conflicts._writer_scope(user_id)
     if scope is None:
         return []
