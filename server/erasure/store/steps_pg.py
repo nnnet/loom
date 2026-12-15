@@ -882,12 +882,12 @@ async def delete_pg_run_claims_by_user(org: str, user_id: str) -> int:
     return await _erase_run_claims(org, None, user_id)
 
 
-# The task inbox's tasks under the Postgres authority (server/tasks/store/pg_tasks.py):
-# a namespace's in pages of task ids, by task_id keyset through tasks_namespace, each read
-# with no transaction open and deleted by key in a transaction of its own. A page read
-# from the start of the range would walk the index entries of every task deleted so far,
-# which a held xmin horizon keeps from being marked dead. A task created meanwhile below
-# the cursor is counted by the census, which fails the saga for a retry.
+# The task inbox's tasks under the Postgres authority (server/tasks/store/pg_tasks.py): a
+# namespace's go page by page, by task_id keyset through tasks_namespace, each page read
+# with no transaction open and deleted by key in a transaction of its own. A page read from
+# the start of the range would walk the index entries of every task deleted so far, which a
+# held xmin horizon keeps from being marked dead. A task created meanwhile below the cursor
+# is counted by the census, which fails the saga for a retry.
 _TASK_PAGE = (
     "SELECT task_id FROM loom.tasks WHERE org = $1 AND namespace = $2 ORDER BY task_id LIMIT $3"
 )
