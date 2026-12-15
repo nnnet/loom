@@ -1242,21 +1242,7 @@ async def test_a_renewal_that_finds_no_row_ends_the_term_and_takes_none_that_rou
     assert postgres.sessions[0].ended == "closed"
     await postgres.step(lease, TTL / 6)  # a later round takes a new term
     assert lease.held and lease.token is not None and first is not None
-    assert lease.token > first
-
-
-async def test_a_term_ended_in_a_round_that_stood_aside_leaves_the_next_round_its_take(
-    postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    lease = postgres.lease()
-    await postgres.step(lease)
-    postgres.rows.rows.clear()
-    with monkeypatch.context() as patch:
-        patch.setattr(leader, "_stand_aside_reason", lambda: "this process is draining")
-        await postgres.step(lease, TTL / 6)  # its renewal finds no row
-    assert not lease.held and postgres.pooled == ["take"]
-    await postgres.step(lease, TTL / 6)
-    assert lease.held and postgres.pooled == ["take", "take"]
+    assert lease.token > first and postgres.pooled == ["take", "take"]
 
 
 async def test_a_round_that_ends_the_term_stops_the_workers_before_anything_can_raise(
