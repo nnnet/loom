@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from server.code.app.index import compiler_tier, tier_caches
 from server.code.app.index.repo_registry import checkout_dir_for
 from server.code.app.index.tier_health import ToolOutputError
-from server.code.domain.index.repos import sibling_checkout
+from server.code.domain.index.repos import default_checkout_dir, sibling_checkout
 from server.settings import settings
 
 if TYPE_CHECKING:
@@ -76,14 +76,14 @@ def fresh_checkout(checkout: Path) -> bool:
 def derived_checkout(cfg: RepoConfig, checkout: Path, tier: str) -> bool:
     """Whether `checkout` equals, compared resolved, one of the exact paths Loom derives
     for this entry's checkouts: code_scip_checkout_dir; <its directory>/checkout-<ns>
-    (an operator entry's default); <code_repos_root>/checkout-<ns>
+    (an operator entry's default, default_checkout_dir); <code_repos_root>/checkout-<ns>
     (repo_registry.checkout_dir_for); sibling_checkout(<the entry's base checkout>,
     `tier`), the base being cfg.scip_checkout_dir or code_scip_checkout_dir. A directory
     that only sits beside them is not derived."""
     scalar = settings.code_scip_checkout_dir
     derived = (
         scalar,
-        os.path.join(os.path.dirname(scalar.rstrip("/")) or ".", f"checkout-{cfg.namespace}"),
+        default_checkout_dir(scalar, cfg.namespace),
         checkout_dir_for(cfg.namespace),
         sibling_checkout(cfg.scip_checkout_dir or scalar, tier),
     )

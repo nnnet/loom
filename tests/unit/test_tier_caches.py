@@ -1,9 +1,9 @@
 """tier_caches: a compiler tier's per-entry cache directory is made 0700 and marked with
 its tier, an existing one another tier or no tier marked is refused with its mode and
 contents as they were (an empty one, which a killed worker leaves, is taken), and no
-operation follows a link a job planted: a mode changes through an O_PATH descriptor, a
-removal unlinks a link and opens up a read-only tree before it removes it again, naming
-the full path of what it still cannot remove."""
+operation follows a link a job planted: a mode changes through an O_PATH descriptor
+(lchmod where os.O_PATH is missing), a removal unlinks a link and opens up a read-only
+tree before it removes it again, naming the full path of what it still cannot remove."""
 
 from __future__ import annotations
 
@@ -357,6 +357,28 @@ def test_chmod_dir_refuses_a_link(tmp_path: Path, outside: Path) -> None:
     link = tmp_path / "link"
     link.symlink_to(outside)
     with pytest.raises(OSError):
+        tier_caches._chmod_dir(link, 0o700)
+
+
+def test_modes_change_without_o_path(
+    tmp_path: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where os.O_PATH is missing (macOS), a mode changes through lchmod once lstat shows
+    a directory, and the marker's directory opens for reading after it is set to 0700."""
+    monkeypatch.delattr(os, "O_PATH")
+    entry = tier_caches.ensure_entry(str(tmp_path / "root"), CFG, "jvm")
+    assert _mode(entry.parent) == 0o700 and _mode(entry) == 0o700
+    assert tier_caches.marker_tier(entry) == "jvm"
+    (entry / MARKER).unlink()
+    (entry / MARKER).symlink_to(outside / "file")
+    entry.chmod(0o000)
+    tier_caches.restore_marker(entry, "jvm", CFG)
+    assert _mode(entry) == 0o700
+    assert stat.S_ISREG(os.lstat(entry / MARKER).st_mode)
+    assert tier_caches.marker_tier(entry) == "jvm"
+    link = tmp_path / "link"
+    link.symlink_to(outside)
+    with pytest.raises(NotADirectoryError):
         tier_caches._chmod_dir(link, 0o700)
 
 

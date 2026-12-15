@@ -3,12 +3,15 @@
 shared between repositories, each marked with its tier, so that a sweep or a full run
 touches only what that tier made. Every operation is link-safe: a job without the
 sandbox can write its entry directory, so what it plants there is unlinked, never
-followed. A mode changes only through an `O_PATH | O_NOFOLLOW` descriptor: Linux has
-no `lchmod`, and a directory of mode 0000 opens for reading to nobody but root."""
+followed. A mode changes through an `O_PATH | O_NOFOLLOW` descriptor where `os.O_PATH`
+exists (Linux, which has no `lchmod`; a directory of mode 0000 opens for reading to
+nobody but root), and through `lchmod` of a path `lstat` shows is a directory where it
+does not (macOS)."""
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import shutil
 import stat
@@ -224,15 +227,23 @@ def make_dirs_writable(root: Path) -> None:
 
 
 def _open_dir(path: Path) -> int:
-    """A descriptor naming the directory at `path` itself: a link there does not open as
-    a directory (ENOTDIR), and O_PATH needs no permission on the directory."""
-    return os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    """A descriptor naming the directory at `path` itself: a link there does not open.
+    O_PATH needs no permission on the directory; without O_PATH it opens for reading,
+    which write_marker's callers grant first (restore_marker sets the entry to 0700)."""
+    return os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
 def _chmod_dir(path: Path, mode: int) -> None:
-    """Set the mode of the directory at `path`, never of what a link there names. The
-    change goes through the descriptor's /proc/self/fd entry: os.fchmod refuses an O_PATH
-    descriptor, and the worker runs outside the sandbox, where /proc is mounted."""
+    """Set the mode of the directory at `path`, never of what a link there names. With
+    O_PATH the change goes through the descriptor's /proc/self/fd entry: os.fchmod
+    refuses an O_PATH descriptor, and the worker runs outside the sandbox, where /proc is
+    mounted. Without it, lchmod changes the path once lstat shows a directory there: a
+    link swapped in between gets the mode itself, and what it names keeps its own."""
+    if not hasattr(os, "O_PATH"):
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path))
+        os.chmod(path, mode, follow_symlinks=False)
+        return
     fd = _open_dir(path)
     try:
         os.chmod(f"/proc/self/fd/{fd}", mode)
