@@ -1898,12 +1898,12 @@ async def _knowledge_inspect_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     await store.document_retired_versions(ORG, NS, ["docs/a.md"], ch=ch)
     await store.longer_document_uris(ORG, NS, ["docs/a.md"], ch=ch)
     await store.extraction_health(ORG, NS, ch=ch)
-    await store.ingestion_health(ORG, NS, lease_s=120.0, ch=ch)
-    await store.source_jobs(ORG, NS, ["docs/a.md"], lease_s=120.0, ch=ch)
-    await store.sources_without_document(ORG, NS, limit=20, lease_s=120.0, ch=ch)
+    await store.ingestion_health(ORG, NS, lease_s=120.0, cancels=None, ch=ch)
+    await store.source_jobs(ORG, NS, ["docs/a.md"], lease_s=120.0, cancels=None, ch=ch)
+    await store.sources_without_document(ORG, NS, limit=20, lease_s=120.0, cancels=None, ch=ch)
     await decisions_by_document(ORG, NS, ["docs/a.md"], scope=scope, ch=ch)
     # The per-format reads namespace.tune's extractor drafts make.
-    await store.format_unavailable_sources(ORG, NS, lease_s=120.0, ch=ch)
+    await store.format_unavailable_sources(ORG, NS, lease_s=120.0, cancels=None, ch=ch)
     await store.extraction_by_format(ORG, NS, ch=ch)
 
 

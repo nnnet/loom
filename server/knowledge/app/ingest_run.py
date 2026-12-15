@@ -31,13 +31,12 @@ wrote it (`ingestion_id`), which is how a run tells its own publish. A job is
 taken under a lease, so two workers never run it at once (under the Postgres
 authority its row's own, `pg_jobs.JobLease`; otherwise a deployment-wide lease on
 its id), and re-read under it, so a cancel (recorded apart from the job's versions,
-`ingest_jobs.request_cancel`) or a finished run is seen. One case is the exception:
-once an erasure deletes a running job's Postgres row, nothing holds the job until
-its run's next renewal or save finds the row gone and stops it, and meanwhile a
-worker may run the copy ClickHouse still holds, under a lease row on its id. A
-transient failure (an extractor, store or provider outage) puts the job back with
-a growing delay until `knowledge_ingest_max_attempts`; anything else, a source the
-extractor refuses included, fails the job with a typed code.
+`ingest_jobs.request_cancel`) or a finished run is seen. Under Postgres a run takes only a
+job Postgres holds: once an erasure deletes a running job's row, the run's next renewal or
+save finds it gone and stops it, and no worker runs the copy ClickHouse still holds. A
+transient failure (an extractor, store or provider outage) puts the job back with a growing
+delay until `knowledge_ingest_max_attempts`; anything else, a source the extractor refuses
+included, fails the job with a typed code.
 """
 
 from __future__ import annotations
@@ -65,7 +64,6 @@ from server.core.errors import (
     HoldsUnreadableError,
     LegalHoldError,
     QuotaExceededError,
-    ValidationError,
 )
 from server.core.hashing import sha256_document_text
 from server.core.leases import LeaseLost
@@ -534,20 +532,6 @@ async def _publish_datasets(
         raise JobGone(job["ingestion_id"]) from e
 
 
-def _refuse_unstorable_keys(job: dict[str, Any]) -> None:
-    """JobFailed("unstorable_text") when the document row could not be committed: its
-    source URI or its writer's id holds a NUL character or a lone surrogate, which a
-    Postgres key column cannot store (`documents.check_storable`). `knowledge.ingest`
-    refuses such a job (422); this catches one an older build queued."""
-    try:
-        documents_repo.check_storable([{**job, **_author(job)}])
-    except ValidationError as e:
-        raise JobFailed(
-            "unstorable_text",
-            "the source URI or the writer's id holds a NUL character or a lone surrogate",
-        ) from e
-
-
 def _chunk_rows(
     job: dict[str, Any],
     parsed: Parsed,
@@ -606,7 +590,6 @@ async def _publish(
     revision = _revision_for(job, prior)
     now = datetime.now(UTC).replace(tzinfo=None)
     version = documents_repo.version_past(documents_repo.version_of(prior))
-    _refuse_unstorable_keys(job)  # refused before any chunk is written
     visible = prior.hidden_visible if prior is not None else []
     rows = _chunk_rows(
         job, parsed, vectors, version=version, revision=revision, now=now, visible=visible
@@ -1235,56 +1218,28 @@ async def _take(job: dict[str, Any]) -> tuple[leases.Lease, dict[str, Any] | Non
     source.
 
     Under ClickHouse alone the lease is the deployment-wide one on the job's id. Under the
-    Postgres authority a job Postgres holds is taken there (`pg_jobs.take`: its row's token
-    and `lease_until`, no Keeper statement), ClickHouse's version first adopted when an
-    older build wrote a newer one, and its saves carry the take's token; one only
-    ClickHouse holds (an older build queued it, or an erasure or the expiry deleted it from
-    Postgres) runs in ClickHouse alone, as under the ClickHouse authority (rolling upgrades,
-    rule 40), under a lease row on its id (`leases.RowLease`). A held job whose projection
-    did not land (an ended one has no next save to repair it) is projected again here, each
-    time the queue offers it."""
-    name = f"knowledge-ingest:{job['ingestion_id']}"
+    Postgres authority the job is taken there (`pg_jobs.take`: its row's token and
+    `lease_until`, no Keeper statement), and its saves carry the take's token; a job
+    Postgres does not hold is not run, whatever ClickHouse holds of it."""
     if not pg.enabled():
-        lease = await leases.take(name, ttl_s=JOB_LEASE_S)
+        lease = await leases.take(f"knowledge-ingest:{job['ingestion_id']}", ttl_s=JOB_LEASE_S)
         return None if lease is None else (lease, None)
     key = (job["org"], job["namespace"], job["ingestion_id"])
-    held, projected = await ingest_jobs.both(*key)
-    if (
-        held is not None
-        and held["updated_at"] < datetime.now(UTC).replace(tzinfo=None) - pg_jobs.TTL
-    ):
-        return None  # expired: `pg_jobs.expire` deletes it, and ClickHouse's queue skips it
-    if held is None:
-        if projected is None:
-            return None
-        lease = await leases.take(name, ttl_s=JOB_LEASE_S)
-        return None if lease is None else (lease, None)
-    if projected is not None and int(projected["version"]) > int(held["version"]):
-        await pg_jobs.adopt(projected)
-        held = projected
-    elif projected is None or int(projected["version"]) < int(held["version"]):
-        # Read again durably: a version only the primary holds (a save whose commit wait
-        # was cut off) projected to ClickHouse would come back through `adopt` after a
-        # failover lost it.
-        durable = await pg_jobs.get(*key, durable=True)
-        if durable is not None and int(durable["version"]) == int(held["version"]):
-            await pg_jobs.project(durable)
-    if held["state"] not in OPEN_STATES:
+    held = await pg_jobs.get(*key)
+    if held is None or held["state"] not in OPEN_STATES:
         return None
-    if await ingest_jobs.earlier_open(held):
+    if held["updated_at"] < datetime.now(UTC).replace(tzinfo=None) - pg_jobs.TTL:
+        return None  # expired: `pg_jobs.expire` deletes it
+    if await pg_jobs.earlier_open(held):
         return None
     taken = await pg_jobs.take(*key, ttl_s=JOB_LEASE_S)
     return None if taken is None else (taken, taken.row)
 
 
 async def _read(job: dict[str, Any]) -> dict[str, Any] | None:
-    """The job ClickHouse holds, read again under the lease on its id; None when it is
-    gone, or under the Postgres authority while an earlier job of its source Postgres holds
-    is open, whose projection may not have landed."""
+    """Under the ClickHouse authority, the job read again under the lease on its id; None
+    when it is gone."""
     # Sequentially consistent: the run that held the lease before may have just ended
     # the job on another replica, and the worker takes the next job at once.
     with sequential_reads():
-        current = await ingestions.get_ingestion(job["org"], job["namespace"], job["ingestion_id"])
-    if pg.enabled() and current is not None and await pg_jobs.earlier_open(current):
-        return None
-    return current
+        return await ingestions.get_ingestion(job["org"], job["namespace"], job["ingestion_id"])

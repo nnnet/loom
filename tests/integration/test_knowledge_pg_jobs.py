@@ -1,9 +1,9 @@
 """Knowledge ingestion jobs under the Postgres authority (`loom.knowledge_jobs`), on
 the stores a server run with LOOM_STORAGE_AUTHORITY=postgres uses: each save fenced by
 its run's token and projected into ClickHouse's loom.knowledge_ingestions, a cancel, the
-adoption of an older build's version, the erasure step and the expiry. Skipped against a
-server of the ClickHouse authority. The job leases and the queue are checked on a database
-of their own (`test_knowledge_job_leases_pg.py`).
+erasure step and the expiry. Skipped against a server of the ClickHouse authority. The
+job leases and the queue are checked on a database of their own
+(`test_knowledge_job_leases_pg.py`).
 
 The server under test may run the ingest worker on the same stores: a job a test does
 not mean to run is due hours ahead.
@@ -140,21 +140,6 @@ async def test_a_cancel_is_read_back(stores: None) -> None:
     await _end(row)
 
 
-async def test_an_older_build_s_version_is_adopted_only_when_newer(stores: None) -> None:
-    from server.knowledge.store import ingestions, pg_jobs
-
-    row = _job(unique_org("pgjobs-adopt"))
-    await pg_jobs.adopt(row)  # a job Postgres does not hold is never inserted
-    assert await pg_jobs.get(*_key(row)) is None
-    await pg_jobs.insert(row)
-    newer = ingestions.ingestion_row(row, state="failed", error_code="no_text")
-    await pg_jobs.adopt(newer)
-    assert await pg_jobs.get(*_key(row)) == newer
-    await pg_jobs.adopt(row)  # older: kept as it is
-    assert await pg_jobs.get(*_key(row)) == newer
-    await _end(row)  # ClickHouse still holds the pending version
-
-
 async def test_an_erasure_deletes_the_jobs_and_a_run_then_saves_nothing(stores: None) -> None:
     from server.erasure.store import steps_pg
     from server.knowledge.store import ingestions, pg_jobs
@@ -174,58 +159,24 @@ async def test_an_erasure_deletes_the_jobs_and_a_run_then_saves_nothing(stores: 
     await _end(row)  # the projection, which documents.tombstone would delete
 
 
-async def test_an_erased_job_is_never_held_again(stores: None) -> None:
+async def test_an_erased_job_is_never_run_or_held_again(stores: None) -> None:
     """Between the Postgres step and `documents.tombstone`, ClickHouse still holds the
-    erased job: a run takes it under a lease row on its id, reads it there, and Postgres
-    holds nothing of it again."""
-    from server.core import leases
+    erased job open: no run takes it, and Postgres holds nothing of it again."""
     from server.erasure.store import steps_pg
-    from server.knowledge.app import ingest_run
+    from server.knowledge.app import ingest_jobs, ingest_run
     from server.knowledge.store import pg_jobs
 
     org = unique_org("pgjobs-erased")
     row = _job(org)
     await pg_jobs.insert(row)
     await steps_pg.delete_pg_knowledge_by_namespace(org, "docs")
-    taken = await ingest_run._take(row)
-    assert taken is not None
-    lease, read = taken
-    assert isinstance(lease, leases.RowLease) and read is None  # it runs in ClickHouse alone
-    try:
-        current = await ingest_run._read(row)
-        assert current is not None and current["ingestion_id"] == row["ingestion_id"]
-    finally:
-        await lease.release()
+    _same(await _projected(row), row)  # still open in ClickHouse
+    assert await ingest_run._take(row) is None
+    assert not await ingest_jobs.open_for_source(org, "docs", row["source_uri"])
     assert await pg_jobs.get(*_key(row)) is None
     residue = await steps_pg.pg_residue(org, "namespace", "docs")
     assert residue["pg:loom.knowledge_jobs"] == 0
     await _end(row)
-
-
-async def test_an_expired_job_is_neither_offered_nor_waited_on(stores: None) -> None:
-    """Before the expiry pass deletes it, a job no run has saved for 30 days does not hold
-    back a later job of its source, and ClickHouse's copy, which its TTL drops only at a
-    later merge, is not offered or waited on either."""
-    from server.core.ch import sequential_reads
-    from server.knowledge.store import ingestions, pg_jobs
-
-    org = unique_org("pgjobs-stale")
-    now = datetime.now(UTC).replace(tzinfo=None)
-    expired = {
-        **_job(org, created_at=now - timedelta(days=40), next_attempt_at=now),
-        "updated_at": now - timedelta(days=31),
-    }
-    later = _job(org, created_at=now - timedelta(hours=1))
-    for row in (expired, later):
-        await pg_jobs.insert(row)
-    assert not await pg_jobs.earlier_open(later)
-    with sequential_reads():
-        offered = [
-            d["ingestion_id"] for d in await ingestions.due(1000, stale_after_s=120, refused=[])
-        ]
-        assert expired["ingestion_id"] not in offered
-        assert await ingestions.older_open(later, limit=100) == []
-    await _end(later, expired)
 
 
 async def test_the_expiry_deletes_a_job_no_run_saved_for_30_days(stores: None) -> None:
@@ -241,28 +192,6 @@ async def test_the_expiry_deletes_a_job_no_run_saved_for_30_days(stores: None) -
     assert await pg_jobs.get(*_key(old)) is None
     assert await pg_jobs.get(*_key(recent)) == recent
     await _end(old, recent)
-
-
-async def test_a_job_behind_an_earlier_open_one_of_its_source_is_told(stores: None) -> None:
-    """`ingestions.older_open`, which holds a job Postgres holds behind an earlier one
-    only ClickHouse holds."""
-    from server.core.ch import sequential_reads
-    from server.knowledge.store import ingestions
-
-    org = unique_org("pgjobs-older")
-    now = datetime.now(UTC).replace(tzinfo=None)
-    earlier = _job(org, created_at=now - timedelta(minutes=2))
-    later = _job(org, created_at=now - timedelta(minutes=1))
-    elsewhere = _job(org, source_uri="repo://b.sql", created_at=now - timedelta(minutes=3))
-    for row in (earlier, later, elsewhere):
-        await ingestions.insert_ingestion(row)
-    with sequential_reads():
-        assert await ingestions.older_open(later, limit=100)
-        assert not await ingestions.older_open(earlier, limit=100)
-        await ingestions.insert_ingestion(ingestions.ingestion_row(earlier, state="failed"))
-        assert not await ingestions.older_open(later, limit=100)
-    await ingestions.insert_ingestion(ingestions.ingestion_row(later, state="cancelled"))
-    await ingestions.insert_ingestion(ingestions.ingestion_row(elsewhere, state="cancelled"))
 
 
 async def test_an_open_job_keeps_its_original_from_the_sweep(stores: None) -> None:
@@ -281,9 +210,7 @@ async def test_an_open_job_keeps_its_original_from_the_sweep(stores: None) -> No
     assert "b" * 64 not in await pg_documents.owed_originals(org, "docs")
 
 
-async def test_postgres_tells_an_earlier_open_job_of_the_source_and_which_ids_it_holds(
-    stores: None,
-) -> None:
+async def test_postgres_tells_an_earlier_open_job_of_the_source(stores: None) -> None:
     from server.knowledge.store import ingestions, pg_jobs
 
     org = unique_org("pgjobs-earlier")
@@ -294,8 +221,6 @@ async def test_postgres_tells_an_earlier_open_job_of_the_source_and_which_ids_it
         await pg_jobs.insert(row)
     assert await pg_jobs.earlier_open(later)
     assert not await pg_jobs.earlier_open(earlier)
-    ids = [earlier["ingestion_id"], str(uuid.uuid4())]
-    assert await pg_jobs.held_ids(org, "docs", ids) == {earlier["ingestion_id"]}
     for row in (earlier, later):
         taken = await pg_jobs.take(*_key(row), ttl_s=60)
         assert taken is not None

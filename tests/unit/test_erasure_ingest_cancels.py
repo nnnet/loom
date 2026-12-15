@@ -108,3 +108,22 @@ def test_a_cancel_on_another_writers_open_job_outlives_its_canceller(tmp_path) -
         {"ingestion_id": OTHERS_DONE},
         {"ingestion_id": AGENTS_OPEN},
     ]
+
+
+def test_under_postgres_the_step_copies_no_cancel_and_deletes_the_user_s(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the Postgres authority a cancel is the job's `cancel_requested_at`, which names
+    no one, and nothing reads this table: the step copies none of the user's cancels and
+    deletes them all."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    ch = _LocalCH(tmp_path, *(ddl(t) for t in _TABLES))
+    asyncio.run(ch.insert("loom.knowledge_ingestions", [_job(OTHERS_OPEN, "bob", "pending")]))
+    asyncio.run(ch.insert("loom.knowledge_ingest_cancels", [_cancel(OTHERS_OPEN)]))
+
+    asyncio.run(steps_memory.delete_ingestions_by_user("o", "alice", ch=ch))
+
+    assert ch.copied_sequentially is None  # the copy was not sent
+    assert run([], "SELECT * FROM loom.knowledge_ingest_cancels", path=tmp_path) == []

@@ -563,10 +563,11 @@ Postgres, names them. `loom reconcile` names, in its dry run too, each source wi
 catalog row written after the point, to upload and ingest again; that includes a row
 an approval or a metadata edit wrote over rows that survived.
 
-Knowledge ingestion jobs need no step of their own: a job's reads take the newer of
-Postgres's row and ClickHouse's, and a job Postgres holds is projected again when a
-queue offers it. A job that ended after a ClickHouse restore point is not offered again,
-so `knowledge.inspect`, which reads ClickHouse, does not list it until its row expires.
+Knowledge ingestion jobs need no step of their own: a job's status, cancel and run read
+Postgres's row, and an open job's next save projects it into ClickHouse again. The
+projection of a job that ended after the restore point stays behind until the job
+expires: `knowledge.inspect`, which reads ClickHouse, shows it at its restored state or
+not at all, and its `ingestions.projection` line counts it.
 
 A replay that did not finish leaves its ClickHouse row `failed` with "replay after a
 restore pending"; run `loom reconcile` again until it exits 0 before starting the

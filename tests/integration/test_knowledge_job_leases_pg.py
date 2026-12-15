@@ -1,12 +1,14 @@
 """Knowledge ingestion jobs held by their row's lease, against Postgres, on a database of
-the test's own (LOOM_PG_DSN): a take claims a job only once its `lease_until` has passed,
-a renewal and a release name the take's token, a lapsed lease goes to the next taker with
-the next token, and the queue reads one org a statement, the orgs in turn, offering no
-leased job (`server/knowledge/store/pg_jobs.py`, `JobLease` and `due`)."""
+the test's own (LOOM_PG_DSN): a take claims a job only once its `lease_until` has passed, a
+renewal and a release name the take's token, a lapsed lease goes to the next taker with the
+next token, the queue reads one org a statement, the orgs in turn, offering no leased job,
+and the open jobs with a cancel are read a page at a time
+(`server/knowledge/store/pg_jobs.py`, `JobLease`, `due` and `cancelled_open`)."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -193,13 +195,55 @@ async def test_an_expired_job_is_neither_offered_nor_waited_on(dsn: str) -> None
     assert not await pg_jobs.earlier_open(later)
 
 
-async def test_postgres_tells_which_of_clickhouse_s_due_jobs_it_holds_open(dsn: str) -> None:
+async def test_the_open_jobs_with_a_cancel_are_read_up_to_a_page(dsn: str) -> None:
+    """`cancelled_open`, which `knowledge.inspect` binds in place of ClickHouse's cancels
+    table: the namespace's live open jobs with a cancel, a page at most, and whether more
+    carry one."""
     from server.knowledge.store import pg_jobs
 
-    pending = await _job("acme")
-    ended = await _job("acme", source_uri="repo://b.sql", state="ready")
-    other = await _job("beta", namespace="wiki")
-    only_clickhouse = {**pending, "ingestion_id": str(uuid.uuid4())}
-    jobs = [pending, ended, other, only_clickhouse]
-    assert await pg_jobs.open_among(jobs) == {_key(pending), _key(other)}
-    assert await pg_jobs.open_among([]) == set()
+    now = _now()
+    pending = await _job("acme", source_uri="repo://a.sql")
+    running = await _job("acme", source_uri="repo://b.sql", state="processing")
+    ended = await _job("acme", source_uri="repo://c.sql", state="cancelled")
+    expired = await _job("acme", source_uri="repo://d.sql", updated_at=now - timedelta(days=31))
+    uncancelled = await _job("acme", source_uri="repo://e.sql")
+    elsewhere = await _job("acme", namespace="wiki")
+    for row in (pending, running, ended, expired, elsewhere):
+        await pg_jobs.request_cancel(*_key(row))
+    ids = [pending["ingestion_id"], running["ingestion_id"]]
+    assert await pg_jobs.cancelled_open("acme", "docs", 2) == (ids, False)
+    assert await pg_jobs.cancelled_open("acme", "docs", 1) == (ids[:1], True)
+    assert uncancelled["ingestion_id"] not in (await pg_jobs.cancelled_open("acme", "docs", 9))[0]
+    assert await pg_jobs.cancelled_open("acme", "wiki", 9) == ([elsewhere["ingestion_id"]], False)
+    assert await pg_jobs.cancelled_open("acme", "do\x00cs", 9) == ([], False)
+
+
+async def test_the_open_jobs_with_a_cancel_are_read_on_their_own_index(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Few of the namespace's many open jobs carry a cancel: the read takes the index of
+    the open jobs with a cancel, so its page bounds it, and reads no other open job."""
+    from server.knowledge.store import pg_jobs
+
+    cancelled = await _job("acme", source_uri="repo://m.sql")
+    await pg_jobs.request_cancel(*_key(cancelled))
+    await pg.execute(
+        "INSERT INTO loom.knowledge_jobs (org, namespace, ingestion_id, source_uri, state,"
+        " next_attempt_at, created_at, updated_at, user_id, version, row)"
+        " SELECT 'acme', 'docs', 'open-' || n, 'repo://' || n, 'pending', now(), now(),"
+        " now(), '-', 1, '{}' FROM generate_series(1, 5000) AS n"
+    )
+    await pg.execute("ANALYZE loom.knowledge_jobs")
+    sent: list[tuple[str, tuple[Any, ...]]] = []
+    fetch = pg.fetch
+
+    async def recorded(sql: str, *args: Any) -> list[Any]:
+        sent.append((sql, args))
+        return await fetch(sql, *args)
+
+    monkeypatch.setattr(pg, "fetch", recorded)
+    assert await pg_jobs.cancelled_open("acme", "docs", 10) == ([cancelled["ingestion_id"]], False)
+    ((sql, args),) = sent
+    plan = json.dumps(await pg.fetchval(f"EXPLAIN (FORMAT JSON) {sql}", *args))
+    assert '"Index Name": "knowledge_jobs_cancelled_open"' in plan, plan
+    assert '"Index Name": "knowledge_jobs_open"' not in plan

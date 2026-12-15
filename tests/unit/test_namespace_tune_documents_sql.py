@@ -170,7 +170,11 @@ def test_the_writers_count_live_documents_per_agent() -> None:
 
 
 def test_the_sources_failed_for_their_format_carry_what_it_is_read_from() -> None:
-    rows = _go(inspect_store.format_unavailable_sources("o", "ns", lease_s=120.0, ch=_Local()))
+    rows = _go(
+        inspect_store.format_unavailable_sources(
+            "o", "ns", lease_s=120.0, cancels=None, ch=_Local()
+        )
+    )
     got = {
         r["source_uri"]: (r["ingestion_id"], r["filename"], r["content_type"], r["declared_format"])
         for r in rows

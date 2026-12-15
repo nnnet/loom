@@ -325,33 +325,15 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         w.held[row["ingestion_id"]] = {"row": row, "token": 0, "leased": False, "cancel": False}
         await pg_project(row)
 
-    async def pg_adopt(row: dict[str, Any]) -> None:
-        job = w.held.get(row["ingestion_id"])
-        if job is not None and job["row"]["version"] < row["version"]:
-            job["row"] = row
-
-    def earlier(job: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
-        return [
-            r["ingestion_id"]
-            for r in rows
-            if r["source_uri"] == job["source_uri"]
+    async def pg_earlier_open(job: dict[str, Any]) -> bool:
+        return any(
+            r["source_uri"] == job["source_uri"]
             and r["state"] in ("pending", "processing")
             and (r["created_at"], r["ingestion_id"]) < (job["created_at"], job["ingestion_id"])
-        ]
+            for r in (j["row"] for j in w.held.values())
+        )
 
-    async def older_open(job: dict[str, Any], *, limit: int, **_: Any) -> list[str]:
-        latest = [w.job(i) for i in {r["ingestion_id"] for r in w.jobs}]
-        return sorted(earlier(job, [r for r in latest if r is not None]))[:limit]
-
-    async def pg_earlier_open(job: dict[str, Any]) -> bool:
-        return bool(earlier(job, [j["row"] for j in w.held.values()]))
-
-    async def pg_held_ids(org: str, ns: str, ids: list[str]) -> set[str]:
-        return {i for i in ids if i in w.held}
-
-    async def pg_get(
-        org: str, ns: str, ingestion_id: str, *, durable: bool = False
-    ) -> dict[str, Any] | None:
+    async def pg_get(org: str, ns: str, ingestion_id: str) -> dict[str, Any] | None:
         job = w.held.get(ingestion_id)
         return None if job is None else job["row"]
 
@@ -384,16 +366,13 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
 
     monkeypatch.setattr(pg_jobs, "project", pg_project)
     monkeypatch.setattr(pg_jobs, "earlier_open", pg_earlier_open)
-    monkeypatch.setattr(pg_jobs, "held_ids", pg_held_ids)
     monkeypatch.setattr(pg_jobs, "insert", pg_insert)
-    monkeypatch.setattr(pg_jobs, "adopt", pg_adopt)
     monkeypatch.setattr(pg_jobs, "get", pg_get)
     monkeypatch.setattr(pg_jobs, "read", pg_read)
     monkeypatch.setattr(pg_jobs, "take", pg_take)
     monkeypatch.setattr(pg_jobs, "save", pg_save)
     monkeypatch.setattr(pg_jobs, "request_cancel", pg_request_cancel)
     monkeypatch.setattr(pg_jobs, "cancel_requested", pg_cancel_requested)
-    monkeypatch.setattr(ingestions, "older_open", older_open)
     monkeypatch.setattr(ingestions, "insert_cancel", insert_cancel)
     monkeypatch.setattr(ingestions, "cancel_requested", cancel_requested)
     monkeypatch.setattr(ingestions, "insert_ingestion", insert_ingestion)
@@ -1179,6 +1158,19 @@ def test_a_pass_runs_one_job_passing_over_one_another_process_holds(
         "ready",
         "pending",
     ]
+
+
+def test_the_clickhouse_queue_leaves_out_a_job_past_the_table_s_ttl() -> None:
+    """A job no run has saved for 30 days, which a merge has not dropped yet, is neither
+    offered nor waited on."""
+    from tests.unit.ch_fake import RecordingCH
+
+    ch = RecordingCH(strict=False)
+    asyncio.run(ingestions.due(8, stale_after_s=1, refused=[], ch=ch))
+    asyncio.run(ingestions.open_for_source("o", "ns", "repo://a.sql", limit=1, ch=ch))
+    assert len(ch.calls) == 2
+    for call in ch.calls:
+        assert ingestions.UNEXPIRED in call.sql
 
 
 def test_a_job_whose_runs_never_finished_fails_once_its_attempts_are_spent(
@@ -2468,26 +2460,45 @@ def test_a_full_postgres_outage_leaves_a_due_job_pending_with_no_attempt_counted
     assert job["attempts"] == before["attempts"]
 
 
-def test_a_text_postgres_cannot_store_fails_the_job_before_its_chunks(
+def test_under_postgres_a_key_postgres_cannot_store_is_refused_before_the_job(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Under the Postgres authority a source URI holding a NUL character could not be
-    committed (a key column is Postgres text). `knowledge.ingest` refuses it (422)
-    before any work; a job an older build queued fails `unstorable_text`, the request's
-    fault, having written no chunk, instead of a server defect after them."""
+    committed (a key column is Postgres text): `knowledge.ingest` refuses it (422) and
+    queues nothing, in either store."""
     from server.core import pg
     from server.core.errors import ValidationError
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     with pytest.raises(ValidationError):
         _ingest(world, _upload(world), source_uri="repo://retention\x00.sql")
-    monkeypatch.setattr(pg, "enabled", lambda: False)  # queued by a build without the check
-    job_id = _ingest(world, _upload(world), source_uri="repo://retention\x00.sql")
+    assert world.held == {} and world.jobs == []
+
+
+@pytest.mark.parametrize("column", ["org", "namespace", "source_uri", "user_id"])
+def test_under_postgres_a_job_whose_key_postgres_cannot_store_is_refused_at_submit(
+    world: World, monkeypatch: pytest.MonkeyPatch, column: str
+) -> None:
+    """The submit refuses it with 422 rather than the insert's encoding error, whichever
+    path built the job (a recheck reads the live document's keys)."""
+    from server.core import pg
+    from server.core.errors import ValidationError
+    from server.knowledge.app import ingest_jobs
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    assert _run(world, job_id) == "failed"
-    job = world.job(job_id)
-    assert job is not None and job["error_code"] == "unstorable_text"
-    assert world.chunks == [] and world.documents == []
+    row = ingestions.ingestion_row(
+        org="o",
+        namespace="ns",
+        ingestion_id=str(uuid.uuid4()),
+        source_uri="repo://a.sql",
+        upload_id="u",
+        sha256="s",
+        state="pending",
+    )
+    row[column] = "a\x00b"
+    with pytest.raises(ValidationError, match=column):
+        asyncio.run(ingest_jobs.submit(row))
+    assert world.held == {} and world.jobs == []
 
 
 # ---- under the Postgres authority (loom.knowledge_jobs) ------------------------
@@ -2580,11 +2591,12 @@ def test_under_postgres_a_run_that_lost_its_job_retires_nothing_of_the_run_that_
     assert world.held[job_id]["row"]["doc_version"] == 777
 
 
-def test_under_postgres_a_lost_last_projection_is_repaired_and_blocks_nothing(
+def test_under_postgres_a_lost_last_projection_stays_behind_and_blocks_nothing(
     world: World, on_pg: None
 ) -> None:
     """The last save of a job has no next one to repair a projection that did not land:
-    the next offer of the job projects it again, and the source's later job runs."""
+    ClickHouse keeps the job's earlier state until it expires, and nothing offers or runs it
+    from there. Postgres decides, so the source's later job runs."""
     first = _ingest(world, _upload(world))
     world.held[first]["row"]["created_at"] -= timedelta(seconds=1)
     world.lose_projection = True
@@ -2593,22 +2605,22 @@ def test_under_postgres_a_lost_last_projection_is_repaired_and_blocks_nothing(
     stale = world.job(first)
     assert stale is not None and stale["state"] == "pending"  # ClickHouse is behind
     later = _ingest(world, _upload(world, data=b"SELECT 2;\n"))
-    assert _run(world, later) == "ready"  # Postgres decides: the earlier job ended
-    assert _run(world, first) is None  # offered again from ClickHouse: projected, not run
-    repaired = world.job(first)
-    assert repaired is not None and repaired["state"] == "ready"
+    assert _run(world, later) == "ready"
+    assert _run(world, first) is None  # a take of ClickHouse's stale row: not run, not projected
+    assert world.job(first) == stale
+    assert _status(first).state == "ready"  # read from Postgres
 
 
-def test_under_postgres_an_open_job_clickhouse_is_behind_on_is_projected_and_run(
-    world: World, on_pg: None
-) -> None:
+def test_under_postgres_an_open_job_clickhouse_is_behind_on_runs(world: World, on_pg: None) -> None:
+    """A version committed whose projection did not land: the run takes the job from
+    Postgres, and its own saves bring ClickHouse up to date."""
     job_id = _ingest(world, _upload(world))
-    # A version committed whose projection did not land: ClickHouse is behind.
-    ahead = ingestions.ingestion_row(world.held[job_id]["row"], error_code="retrying")
-    world.held[job_id]["row"] = ahead
+    world.held[job_id]["row"] = ingestions.ingestion_row(
+        world.held[job_id]["row"], error_code="retrying"
+    )
     assert _run(world, job_id) == "ready"
-    assert ahead in world.jobs  # projected again before the run's own saves
     assert world.held[job_id]["row"]["state"] == "ready"
+    assert world.job(job_id) == world.held[job_id]["row"]
 
 
 def test_under_postgres_a_job_waits_for_an_earlier_one_whose_projection_did_not_land(
@@ -2622,53 +2634,49 @@ def test_under_postgres_a_job_waits_for_an_earlier_one_whose_projection_did_not_
     assert world.held[later]["row"]["state"] == "pending"
 
 
-def test_under_postgres_a_job_only_clickhouse_holds_waits_for_an_earlier_one_postgres_holds(
+def test_under_postgres_a_job_only_clickhouse_holds_open_is_not_run_or_held(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An earlier job N committed whose projection did not land, then a later one only
-    ClickHouse holds (an older build queued it): the later one waits."""
+    """An open job ClickHouse holds and Postgres does not (an erasure deleted it from
+    Postgres, and stopped before its ClickHouse step): no run takes it, it is never inserted
+    into Postgres, it holds no later job of its source back, and no lease is taken on its
+    id."""
     from server.core import pg
 
-    later = _ingest(world, _upload(world, data=b"SELECT 2;\n"))  # queued by the older build
+    gone = _ingest(world, _upload(world))  # a ClickHouse row alone, as the erasure left it
+    queued = world.job(gone)
+    assert queued is not None
+    queued["created_at"] -= timedelta(seconds=1)
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    world.lose_projection = True
-    first = _ingest(world, _upload(world))
-    world.held[first]["row"]["created_at"] -= timedelta(seconds=1)
-    world.lose_projection = False
-    assert later not in world.held
-    assert _run(world, later) is None
-    # Offered from Postgres's queue: ClickHouse does not hold it.
-    assert asyncio.run(ingest_run.take_and_run(world.held[first]["row"])) == "ready"
+    assert _run(world, gone) is None
+    assert gone not in world.held and world.name_leases == []
+    assert world.job(gone) == queued and world.documents == []
+    later = _ingest(world, _upload(world, data=b"SELECT 2;\n"))
     assert _run(world, later) == "ready"
+    assert gone not in world.held
 
 
-def test_under_postgres_an_open_version_the_older_build_saved_is_adopted_and_run(
-    world: World, on_pg: None
-) -> None:
-    job_id = _ingest(world, _upload(world))
-    # The older build ran it once and put it back to pending, in ClickHouse alone.
-    back = ingestions.ingestion_row(world.job(job_id), attempts=1, error_code="retrying")
-    world.jobs.append(back)
-    assert _run(world, job_id) == "ready"
-    held = world.held[job_id]
-    assert held["token"] == 1 and held["row"]["attempts"] == 2  # its attempt counted
-
-
-def test_under_postgres_a_job_only_clickhouse_holds_runs_there(
+def test_under_postgres_status_and_cancel_answer_a_job_only_clickhouse_holds_open_as_not_found(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A job an older build queued, or one an erasure or the expiry deleted from
-    Postgres, runs in ClickHouse alone: Postgres never holds it again."""
+    """An open job ClickHouse alone holds was deleted from Postgres (an erasure, or the
+    expiry): status and cancel answer as for an erased job, and the cancel records nothing.
+    A job that ended before the move to Postgres is answered from ClickHouse."""
     from server.core import pg
 
-    job_id = _ingest(world, _upload(world))  # queued by a build without the table
+    ended = _ingest(world, _upload(world))
+    assert _run(world, ended) == "ready"
+    gone = _ingest(world, _upload(world, data=b"SELECT 2;\n"))  # a ClickHouse row alone
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    assert _status(job_id).state == "pending"  # read from ClickHouse
-    assert _run(world, job_id) == "ready"
-    assert job_id not in world.held
-    assert _status(job_id).state == "ready"
-    # One lease on its id, taken in Postgres mode (`leases._store` picks a row there).
-    assert world.name_leases == [(f"knowledge-ingest:{job_id}", True)]
+    assert not _status(gone).found
+    cancel = asyncio.run(
+        ingest.handle_knowledge_ingest_cancel(
+            KnowledgeIngestCancelInput(org="o", namespace="ns", ingestion_id=gone)
+        )
+    )
+    assert not cancel.found
+    assert gone not in world.held and world.cancels == []
+    assert _status(ended).state == "ready"
 
 
 def test_under_postgres_a_job_neither_store_holds_takes_no_lease(world: World, on_pg: None) -> None:
@@ -2680,36 +2688,7 @@ def test_under_postgres_a_job_neither_store_holds_takes_no_lease(world: World, o
     assert world.name_leases == []
 
 
-def test_under_postgres_a_job_waits_for_an_earlier_one_only_clickhouse_holds(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from server.core import pg
-
-    earlier = _ingest(world, _upload(world))  # queued by a build without the table
-    queued = world.job(earlier)
-    assert queued is not None
-    queued["created_at"] -= timedelta(seconds=1)
-    monkeypatch.setattr(pg, "enabled", lambda: True)
-    later = _ingest(world, _upload(world, data=b"SELECT 2;\n"))
-    assert _run(world, later) is None  # the source's earlier ingest runs first
-    assert world.held[later]["row"]["state"] == "pending"
-    assert _run(world, earlier) == "ready"
-    assert _run(world, later) == "ready"
-
-
-def test_under_postgres_an_older_build_s_newer_version_is_read_and_not_run_again(
-    world: World, on_pg: None
-) -> None:
-    job_id = _ingest(world, _upload(world))
-    # The older build ran the job to its end in ClickHouse alone.
-    ended = ingestions.ingestion_row(world.job(job_id), state="failed", error_code="no_text")
-    world.jobs.append(ended)
-    assert _status(job_id).state == "failed"
-    assert _run(world, job_id) is None
-    assert world.held[job_id]["row"]["state"] == "failed" and world.documents == []
-
-
-def test_under_postgres_a_cancel_marks_the_job_and_the_older_build_s_table(
+def test_under_postgres_a_cancel_marks_the_job_alone_and_status_answers_cancelled(
     world: World, on_pg: None
 ) -> None:
     job_id = _ingest(world, _upload(world))
@@ -2718,93 +2697,65 @@ def test_under_postgres_a_cancel_marks_the_job_and_the_older_build_s_table(
             KnowledgeIngestCancelInput(org="o", namespace="ns", ingestion_id=job_id)
         )
     )
-    assert out.cancelled and world.held[job_id]["cancel"] and job_id in world.cancels
+    assert out.cancelled and world.held[job_id]["cancel"]
+    assert world.cancels == []  # no loom.knowledge_ingest_cancels row
+    status = _status(job_id)
+    assert status.state == "cancelled" and status.cancel_requested
     assert _run(world, job_id) == "cancelled"
 
 
-def test_under_postgres_a_cancel_the_older_build_wrote_stops_the_run(
-    world: World, on_pg: None
-) -> None:
-    job_id = _ingest(world, _upload(world))
-    world.cancels.append(job_id)  # in loom.knowledge_ingest_cancels alone
-    assert _run(world, job_id) == "cancelled"
-
-
-def test_under_postgres_the_two_queues_interleave_and_lead_in_turn(
+def test_under_postgres_the_queue_status_cancel_and_take_read_no_clickhouse_job_table(
     monkeypatch: pytest.MonkeyPatch, on_pg: None
 ) -> None:
-    import itertools
-
+    """The worker's queue, a run's take, the status read and a cancel send no ClickHouse
+    statement: Postgres holds the job. Only a status read of a job Postgres does not hold
+    reads its projection."""
     from server.knowledge.app import ingest_jobs
+    from tests.unit.ch_fake import RecordingCH
 
-    def job(i: str) -> dict[str, Any]:
-        return {"org": "o", "namespace": "ns", "ingestion_id": i}
+    job = ingestions.ingestion_row(
+        org="o",
+        namespace="ns",
+        ingestion_id=str(uuid.uuid4()),
+        source_uri="repo://a.sql",
+        upload_id="u",
+        sha256="s",
+        state="pending",
+        created_at=_now() - timedelta(minutes=1),
+    )
+    held = {job["ingestion_id"]: job}
 
-    async def held(limit: int, **_: Any) -> list[dict[str, Any]]:
-        return [job("a"), job("b")]
+    async def get(org: str, ns: str, ingestion_id: str) -> dict[str, Any] | None:
+        return held.get(ingestion_id)
 
-    async def projected(limit: int, **_: Any) -> list[dict[str, Any]]:
-        return [job("b"), job("c")]
+    async def due(limit: int, **_: Any) -> list[dict[str, Any]]:
+        return [job]
 
-    async def open_among(jobs: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
-        return {("o", "ns", "a"), ("o", "ns", "b")} & {
-            (j["org"], j["namespace"], j["ingestion_id"]) for j in jobs
-        }
+    async def no(*_: Any, **__: Any) -> bool:
+        return False
 
-    monkeypatch.setattr(pg_jobs, "due", held)
-    monkeypatch.setattr(pg_jobs, "open_among", open_among)
-    monkeypatch.setattr(ingestions, "due", projected)
-    monkeypatch.setattr(ingest_jobs, "_passes", itertools.count())
-    monkeypatch.setattr(ingest_jobs, "_last_org", "")
+    async def nothing(*_: Any, **__: Any) -> None:
+        return None
 
-    def ids() -> list[str]:
-        return [
-            j["ingestion_id"] for j in asyncio.run(ingest_jobs.due(8, stale_after_s=1, refused=[]))
-        ]
-
-    # ClickHouse's "b" is Postgres's too: offered once.
-    assert ids() == ["a", "c", "b"]
-    assert ids() == ["c", "a", "b"]  # the next pass leads with ClickHouse's
-
-
-def test_under_postgres_the_jobs_postgres_holds_open_follow_its_org_s_turn(
-    monkeypatch: pytest.MonkeyPatch, on_pg: None
-) -> None:
-    """ClickHouse's queue reads every org, so a job of another org Postgres holds open
-    comes after the org Postgres's queue offers, and after a job only ClickHouse holds
-    and a projection behind its ended job: a process that loses the take of org a's job
-    to another still has org b's and org c's to try."""
-    import itertools
-
-    from server.knowledge.app import ingest_jobs
-
-    def job(org: str, i: str) -> dict[str, Any]:
-        return {"org": org, "namespace": "ns", "ingestion_id": i}
-
-    async def held(limit: int, **_: Any) -> list[dict[str, Any]]:
-        return [job("a", "a1")]
-
-    async def projected(limit: int, **_: Any) -> list[dict[str, Any]]:
-        return [
-            job("a", "a1"),
-            job("b", "b1"),
-            job("b", "only-clickhouse"),
-            job("b", "ended"),
-            job("c", "c1"),
-        ]
-
-    async def open_among(jobs: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
-        return {("a", "ns", "a1"), ("b", "ns", "b1"), ("c", "ns", "c1")} & {
-            (j["org"], j["namespace"], j["ingestion_id"]) for j in jobs
-        }
-
-    monkeypatch.setattr(pg_jobs, "due", held)
-    monkeypatch.setattr(pg_jobs, "open_among", open_among)
-    monkeypatch.setattr(ingestions, "due", projected)
-    monkeypatch.setattr(ingest_jobs, "_passes", itertools.count(1))  # ClickHouse's lead
-    monkeypatch.setattr(ingest_jobs, "_last_org", "")
-    offered = asyncio.run(ingest_jobs.due(8, stale_after_s=1, refused=[]))
-    assert [j["ingestion_id"] for j in offered] == ["only-clickhouse", "a1", "ended", "b1", "c1"]
+    monkeypatch.setattr(pg_jobs, "get", get)
+    monkeypatch.setattr(pg_jobs, "due", due)
+    monkeypatch.setattr(pg_jobs, "earlier_open", no)
+    monkeypatch.setattr(pg_jobs, "open_for_source", no)
+    monkeypatch.setattr(pg_jobs, "cancel_requested", no)
+    monkeypatch.setattr(pg_jobs, "request_cancel", nothing)
+    monkeypatch.setattr(pg_jobs, "take", nothing)  # another run holds it
+    ch = RecordingCH().install(monkeypatch)
+    key = (job["org"], job["namespace"], job["ingestion_id"])
+    assert asyncio.run(ingest_jobs.due(8, stale_after_s=1, refused=[])) == [job]
+    assert asyncio.run(ingest_jobs.get(*key)) == job
+    assert asyncio.run(ingest_jobs.cancel_requested(*key)) is False
+    assert asyncio.run(ingest_jobs.open_for_source("o", "ns", "repo://a.sql")) is False
+    asyncio.run(ingest_jobs.request_cancel(*key, {}))
+    assert asyncio.run(ingest_run._take(job)) is None
+    assert ch.calls == []
+    ch.on("FROM loom.knowledge_ingestions FINAL", [])
+    assert asyncio.run(ingest_jobs.get("o", "ns", str(uuid.uuid4()))) is None
+    assert [c.kind for c in ch.calls] == ["query_one"]
 
 
 def test_under_postgres_each_pass_reads_the_queue_of_the_org_past_the_last_one(
@@ -2820,7 +2771,7 @@ def test_under_postgres_each_pass_reads_the_queue_of_the_org_past_the_last_one(
         return [] if org is None else [{"org": org, "namespace": "ns", "ingestion_id": org}]
 
     async def projected(limit: int, **_: Any) -> list[dict[str, Any]]:
-        return []
+        raise AssertionError("ClickHouse's queue is not read under Postgres")
 
     monkeypatch.setattr(pg_jobs, "due", held)
     monkeypatch.setattr(ingestions, "due", projected)
@@ -2857,8 +2808,8 @@ def test_a_job_row_round_trips_through_postgres_json() -> None:
 def test_postgres_holds_no_earlier_job_of_a_source_it_cannot_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A job an older build queued with a NUL in its source URI: Postgres holds no job
-    of that source, and the statement Postgres would refuse is not sent."""
+    """A source URI with a NUL: Postgres holds no job of that source, and the statement
+    Postgres would refuse is not sent."""
     from server.core import pg
 
     async def refused(*a: Any) -> Any:
@@ -2873,7 +2824,7 @@ def test_a_projection_that_fails_leaves_the_committed_job_and_warns(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The commit stands: `insert` returns and `save` answers `saved`; the next save
-    or take repairs the projection."""
+    repairs the projection."""
 
     async def committed(sql: str, *args: Any) -> Any:
         return {"saved": 1}
@@ -2898,43 +2849,9 @@ def test_a_projection_that_fails_leaves_the_committed_job_and_warns(
     assert sum("not projected" in r.getMessage() for r in caplog.records) == 2
 
 
-def test_under_postgres_a_full_page_of_earlier_clickhouse_jobs_is_waited_for(
-    world: World, on_pg: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """ClickHouse's earlier open jobs of a source are read a page at a time: a full
-    page, every one of them held in Postgres, is taken as one to wait for."""
-    from server.knowledge.app import ingest_jobs
-
-    monkeypatch.setattr(ingest_jobs, "_EARLIER_PAGE", 2)
-    old = _now() - timedelta(minutes=5)
-    for _ in range(2):  # projections behind jobs Postgres has ended
-        stale = ingestions.ingestion_row(
-            org="o",
-            namespace="ns",
-            ingestion_id=str(uuid.uuid4()),
-            source_uri="repo://retention.sql",
-            upload_id="u",
-            sha256="s",
-            state="pending",
-            created_at=old,
-        )
-        world.jobs.append(stale)
-        world.held[stale["ingestion_id"]] = {
-            "row": {**stale, "state": "ready"},
-            "token": 0,
-            "cancel": False,
-        }
-    later = _ingest(world, _upload(world))
-    assert _run(world, later) is None
-    monkeypatch.setattr(ingest_jobs, "_EARLIER_PAGE", 3)  # a page that is not full
-    assert _run(world, later) == "ready"
-
-
-def test_under_postgres_an_expired_job_is_not_projected_back_or_run(
-    world: World, on_pg: None
-) -> None:
+def test_under_postgres_an_expired_job_is_not_run(world: World, on_pg: None) -> None:
     """A job no run has saved for 30 days is expired, though the expiry pass has not yet
-    deleted it and ClickHouse's TTL already dropped its rows: a take leaves it alone."""
+    deleted it: a take leaves it alone."""
     job_id = _ingest(world, _upload(world))
     held = world.held[job_id]["row"]
     held["updated_at"] = _now() - timedelta(days=31)

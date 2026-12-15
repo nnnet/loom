@@ -11,14 +11,15 @@ retired by a `loom.chunk_supersessions` row. Documents are the namespace's under
 read scope, as every `knowledge.*` read serves them. No statement reads a document's
 text; the per-document chunk read measures the listed documents' chunk text only. A
 job's error message is not read either: its class is derived from it in the statement.
-`loom.knowledge_ingestions` is a ReplacingMergeTree read with FINAL, beside the cancels
-in `loom.knowledge_ingest_cancels`; its rows are the namespace's under any read scope, as
-knowledge.ingest_status serves any of them.
+`loom.knowledge_ingestions` is a ReplacingMergeTree read with FINAL, beside the cancels in
+`loom.knowledge_ingest_cancels`, or under the Postgres authority the ids of the open jobs
+with a cancel, bound (`pg_jobs.cancelled_open`); its rows are the namespace's under any read
+scope, as knowledge.ingest_status serves any of them.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from server.core.repo_base import _CHClient, _default_client
@@ -431,8 +432,7 @@ REFUSED_CREDENTIAL_RE = "^the extractor(.s capabilities)? answered (401|403|407)
 # extractor's, not the file's. Every code not named is the source's: the extractor's own
 # refusals (format_mismatch, encoding, corrupt, resource_limit when it passes its own memory
 # or output limit, ...) and the server's of what it made (incomplete_extraction, no_text,
-# too_large, unstorable_text, resource_limit for an artifact over
-# document_extractor_max_artifact_bytes).
+# too_large, resource_limit for an artifact over document_extractor_max_artifact_bytes).
 FAILURE_CLASS_SQL = (
     "multiIf(job_code = '', '', "
     f"job_code = 'original_gone' OR ({_OUTAGE} AND match(error_message, "
@@ -468,20 +468,27 @@ _JOB_FIELDS = {
 _STATES = ("pending", "processing", "ready", "partial", "failed", "cancelled")
 
 
-def _jobs(where: str) -> str:
+# The jobs with a cancel requested: the namespace's loom.knowledge_ingest_cancels rows, or
+# the ids a job read binds (`_job_params`).
+_CH_CANCELS = f"""(
+                   SELECT ingestion_id FROM {CANCELS}
+                   WHERE org = {{org:String}} AND namespace = {{ns:String}}
+               )"""
+_BOUND_CANCELS = "{cancelled:Array(UUID)}"
+
+
+def _jobs(where: str, cancels: Sequence[str] | None) -> str:
     """The namespace's job rows, with the state knowledge.ingest_status answers: a pending
-    job with a cancel requested (a loom.knowledge_ingest_cancels row, which no worker has
-    acted on yet) is cancelled; its other fields are its row's. The columns the report
-    derives are renamed (`job_state`, `job_code`, `job_updated_at`), so none shadows a
-    stored one. A row past the table's TTL, which a merge drops only later, is left out,
-    as the queue leaves it out (`ingestions.UNEXPIRED`)."""
+    job with a cancel requested (which no worker has acted on yet) is cancelled; its other
+    fields are its row's. The columns the report derives are renamed (`job_state`,
+    `job_code`, `job_updated_at`), so none shadows a stored one. A row past the table's
+    TTL, which a merge drops only later, is left out, as the queue leaves it out
+    (`ingestions.UNEXPIRED`)."""
+    cancels_sql = _CH_CANCELS if cancels is None else _BOUND_CANCELS
     return f"""
         SELECT source_uri, ingestion_id, created_at, next_attempt_at, attempts,
                toString(stage) AS stage, error_message, filename, content_type, options,
-               state = 'pending' AND ingestion_id IN (
-                   SELECT ingestion_id FROM {CANCELS}
-                   WHERE org = {{org:String}} AND namespace = {{ns:String}}
-               ) AS cancel_pending,
+               state = 'pending' AND ingestion_id IN {cancels_sql} AS cancel_pending,
                if(cancel_pending, 'cancelled', toString(state)) AS job_state,
                if(cancel_pending, 'cancelled', toString(error_code)) AS job_code,
                updated_at AS job_updated_at
@@ -490,7 +497,7 @@ def _jobs(where: str) -> str:
     """
 
 
-def _per_source(where: str) -> str:
+def _per_source(where: str, cancels: Sequence[str] | None) -> str:
     """One row per source_uri with jobs in the namespace: its job counts, its newest job and
     its oldest open one (the one a worker runs next; empty fields when none is open);
     whether it has a live document; and whether a write replaced its jobs (`replaced`: none
@@ -513,7 +520,7 @@ def _per_source(where: str) -> str:
             SELECT source_uri, count() AS jobs, countIf({_OPEN}) AS open_jobs,
                    {latest}, {oldest_open}, {states},
                    countIf({_JOB_FIELDS["stalled"]}) AS stalled
-            FROM ({_jobs(where)})
+            FROM ({_jobs(where, cancels)})
             GROUP BY source_uri
         ) AS j
         LEFT JOIN (
@@ -546,8 +553,30 @@ def _lease_ms(lease_s: float) -> int:
     return int(lease_s * 1000)
 
 
+def _job_params(
+    org: str, namespace: str, lease_s: float, cancels: Sequence[str] | None
+) -> dict[str, Any]:
+    """The parameters every job read binds. `cancels`: the ids of the open jobs with a
+    cancel, which the read binds (under the Postgres authority, `pg_jobs.cancelled_open`);
+    None reads loom.knowledge_ingest_cancels."""
+    params: dict[str, Any] = {
+        "org": org,
+        "ns": namespace,
+        "open": list(OPEN_STATES),
+        "lease_ms": _lease_ms(lease_s),
+    }
+    if cancels is not None:
+        params["cancelled"] = list(cancels)
+    return params
+
+
 async def ingestion_health(
-    org: str, namespace: str, *, lease_s: float, ch: _CHClient | None = None
+    org: str,
+    namespace: str,
+    *,
+    lease_s: float,
+    cancels: Sequence[str] | None,
+    ch: _CHClient | None = None,
 ) -> dict[str, Any] | None:
     """Over the namespace's sources with a job: how many, how many have no live document
     (and no write replaced their jobs), how many a write replaced, jobs by state (and
@@ -573,14 +602,9 @@ async def ingestion_health(
                sum(j.open_jobs) AS open_jobs,
                minIf(j.open_queued_at, j.open_jobs > 0) AS oldest_open_queued_at,
                {columns}
-        FROM ({_per_source("")}) AS j
+        FROM ({_per_source("", cancels)}) AS j
         """,
-        params={
-            "org": org,
-            "ns": namespace,
-            "open": list(OPEN_STATES),
-            "lease_ms": _lease_ms(lease_s),
-        },
+        params=_job_params(org, namespace, lease_s, cancels),
     )
 
 
@@ -590,42 +614,37 @@ async def source_jobs(
     source_uris: list[str],
     *,
     lease_s: float,
+    cancels: Sequence[str] | None,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """Per listed source_uri with a job: its job counts, newest job and oldest open one."""
     if not source_uris:
         return []
     return await (ch or _default_client()).query_all(
-        _per_source(" AND source_uri IN {uris:Array(String)}"),
-        params={
-            "org": org,
-            "ns": namespace,
-            "uris": source_uris,
-            "open": list(OPEN_STATES),
-            "lease_ms": _lease_ms(lease_s),
-        },
+        _per_source(" AND source_uri IN {uris:Array(String)}", cancels),
+        params={**_job_params(org, namespace, lease_s, cancels), "uris": source_uris},
     )
 
 
 async def sources_without_document(
-    org: str, namespace: str, *, limit: int, lease_s: float, ch: _CHClient | None = None
+    org: str,
+    namespace: str,
+    *,
+    limit: int,
+    lease_s: float,
+    cancels: Sequence[str] | None,
+    ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """The sources with a job and no live document that no write replaced (a first ingest,
     or one after a delete, queued, running or failed), newest job first, at most
     `limit`."""
     return await (ch or _default_client()).query_all(
         f"""
-        SELECT * FROM ({_per_source("")}) WHERE has_document = 0 AND NOT replaced
+        SELECT * FROM ({_per_source("", cancels)}) WHERE has_document = 0 AND NOT replaced
         ORDER BY latest_queued_at DESC, source_uri
         LIMIT {{lim:UInt32}}
         """,
-        params={
-            "org": org,
-            "ns": namespace,
-            "open": list(OPEN_STATES),
-            "lease_ms": _lease_ms(lease_s),
-            "lim": limit,
-        },
+        params={**_job_params(org, namespace, lease_s, cancels), "lim": limit},
     )
 
 
@@ -634,31 +653,33 @@ MAX_FORMAT_SOURCES = 1000  # not a setting: a bound on one report's rows, flagge
 
 
 async def format_unavailable_sources(
-    org: str, namespace: str, *, lease_s: float, ch: _CHClient | None = None
+    org: str,
+    namespace: str,
+    *,
+    lease_s: float,
+    cancels: Sequence[str] | None,
+    ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """The sources whose current job (the open one, else the newest) failed because no
     configured extractor takes its format (error_code format_unavailable), no
     write having replaced it: each with that job's id and what its format is read from
     (filename, content_type, declared_format), at most MAX_FORMAT_SOURCES + 1 (one more
-    means cut)."""
+    means cut). `cancels` as `_job_params` takes it; under the Postgres authority a caller
+    may bind none, which cannot change the answer: a pending job has not failed, and while
+    it is open no later job of its source has run (a source's jobs run oldest first), so
+    with or without its cancel the source's current job did not fail."""
     current = {n: _CURRENT.format(n) for n in ("ingestion_id", "filename", "content_type")}
     return await (ch or _default_client()).query_all(
         f"""
         SELECT j.source_uri AS source_uri, {current["ingestion_id"]} AS ingestion_id,
                {current["filename"]} AS filename, {current["content_type"]} AS content_type,
                {_CURRENT.format("declared_format")} AS declared_format
-        FROM ({_per_source("")}) AS j
+        FROM ({_per_source("", cancels)}) AS j
         WHERE NOT j.replaced AND {_CURRENT.format("error_code")} = 'format_unavailable'
         ORDER BY source_uri
         LIMIT {{cap:UInt32}}
         """,
-        params={
-            "org": org,
-            "ns": namespace,
-            "open": list(OPEN_STATES),
-            "lease_ms": _lease_ms(lease_s),
-            "cap": MAX_FORMAT_SOURCES + 1,
-        },
+        params={**_job_params(org, namespace, lease_s, cancels), "cap": MAX_FORMAT_SOURCES + 1},
     )
 
 

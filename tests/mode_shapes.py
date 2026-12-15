@@ -573,7 +573,6 @@ P_KEPT: tuple[Kept, ...] = (
             *_seq(
                 "erasure.store.steps_memory.erase_blobs_by_user",
                 "blob_uploads",
-                "knowledge_ingestions",
                 "knowledge_uploads",
             ),
         ],

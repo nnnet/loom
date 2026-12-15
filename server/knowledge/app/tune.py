@@ -43,6 +43,7 @@ from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass, field
 from typing import Any
 
+from server.core import pg
 from server.core.document_formats import format_of, format_of_media_type
 from server.embedding import count_tokens, get_embedder, input_token_limit
 from server.identity.api.models_namespace_tune import (
@@ -646,9 +647,13 @@ async def _routes(
     total: int | None,
 ) -> TuneProposal | None:
     org, ns = inp.org, inp.namespace
+    # Under Postgres no cancel is bound: none changes which jobs failed on their format.
+    cancels = () if pg.enabled() else None
     jobs = await guarded(
         "extractor.jobs",
-        lambda: inspect_store.format_unavailable_sources(org, ns, lease_s=JOB_LEASE_S),
+        lambda: inspect_store.format_unavailable_sources(
+            org, ns, lease_s=JOB_LEASE_S, cancels=cancels
+        ),
         None,
     )
     coverage = await guarded(

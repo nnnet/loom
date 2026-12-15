@@ -24,7 +24,7 @@ from server.workers.status import record_pass
 
 log = logging.getLogger(__name__)
 
-# Due jobs one pass reads to find one it can take, from each store under Postgres.
+# Due jobs one pass reads to find one it can take.
 _CANDIDATES = 8  # not a setting: only jobs another process holds are passed over
 
 

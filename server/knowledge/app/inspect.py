@@ -106,7 +106,7 @@ from server.knowledge.domain.document_review import NO_RULES, ReviewRules
 from server.knowledge.domain.ingest_states import OPEN_STATES
 from server.knowledge.domain.mark_notes import ReaderVerdict
 from server.knowledge.store import chunk_terms as chunk_terms_store
-from server.knowledge.store import document_drafts, document_parses, pg_documents
+from server.knowledge.store import document_drafts, document_parses, pg_documents, pg_jobs
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store import inspect as store
 from server.knowledge.store import past_time as past_store
@@ -124,6 +124,10 @@ LISTED_HEADS = "listed.heads"
 INGESTIONS_PROJECTION = "ingestions.projection"
 # The one `ingestions.projection` line the dashboard does not note: the comparison's bound.
 JOBS_BOUNDED = f"{INGESTIONS_PROJECTION}: at most "
+# Under Postgres, the open jobs with a cancel the job sections bind at most, and the
+# `skipped` line that says when more carry one (`_Inspect.unprojected_jobs`).
+CANCELS_PAGE = 1_000  # not a setting: a report's bound, said when reached
+CANCELS_SECTION = "ingestions.cancels"
 
 # The Postgres errors a report reads past, and what it says of each: a full pool of this
 # process says no more about the namespace than an outage does.
@@ -605,6 +609,10 @@ class _Inspect:
         # listing that could not be checked.
         self.documents_whole = True
         self.pg_not_answered = ""
+        # The open jobs with a cancel the job sections bind, read from Postgres with the job
+        # comparison (none when it failed); None under ClickHouse, whose sections read
+        # loom.knowledge_ingest_cancels.
+        self.cancels: list[str] | None = [] if pg.enabled() else None
         self._withheld: copy_freshness.Withheld | None = None
         # repository id -> its flag precision, once the document check judged it
         self.precision: dict[str, RepoPrecision] = {}
@@ -684,7 +692,9 @@ class _Inspect:
     async def unprojected_jobs(self) -> None:
         """Under Postgres, the namespace's jobs whose latest version ClickHouse does not
         hold: the ingestion sections and the listed jobs read ClickHouse, so they may show
-        an older state, and `skipped` says how many, or that nothing was compared."""
+        an older state, and `skipped` says how many, or that nothing was compared. Read with
+        them, the open jobs with a cancel (at most `CANCELS_PAGE`) that those sections bind
+        where the ClickHouse authority reads its cancels table."""
         if not pg.enabled():
             return
         if self.pg_not_answered:
@@ -694,6 +704,7 @@ class _Inspect:
         # Not `guarded`: an outage is `down()`, said once and not asked again.
         try:
             behind, more = await ingest_jobs.unprojected(i.org, i.namespace)
+            cancels, more_cancels = await pg_jobs.cancelled_open(i.org, i.namespace, CANCELS_PAGE)
         except _PG_NOT_NOW as e:
             self.down(e.code)
             self.jobs_not_compared(e.code)
@@ -705,17 +716,23 @@ class _Inspect:
             log.warning("knowledge.inspect %s skipped: %s", INGESTIONS_PROJECTION, exc)
             self.jobs_not_compared(type(exc).__name__)
             return
+        self.cancels = cancels
         if behind:
             self.skipped.append(
                 f"{INGESTIONS_PROJECTION}: {behind} ingestion job(s) whose latest state "
-                "ClickHouse does not hold yet; the ingestion sections and the listed jobs "
-                "may miss them or show an older state"
+                "ClickHouse does not hold (an ended one's until it expires); the ingestion "
+                "sections and the listed jobs may miss them or show an older state"
             )
         if more:
             self.skipped.append(
                 f"{JOBS_BOUNDED}{ingest_jobs.UNPROJECTED_PAGE} open jobs and at most "
                 f"{ingest_jobs.UNPROJECTED_PAGE} of the most recently saved non-pending ones "
                 "were compared with ClickHouse"
+            )
+        if more_cancels:
+            self.skipped.append(
+                f"{CANCELS_SECTION}: more than {CANCELS_PAGE} open jobs carry a cancel; the "
+                "ingestion sections and the listed jobs show the other cancelled jobs as pending"
             )
 
     def jobs_not_compared(self, reason: str) -> None:
@@ -974,7 +991,9 @@ class _Inspect:
         )
         health = await self.guarded(
             "ingestions",
-            lambda: store.ingestion_health(i.org, i.namespace, lease_s=JOB_LEASE_S),
+            lambda: store.ingestion_health(
+                i.org, i.namespace, lease_s=JOB_LEASE_S, cancels=self.cancels
+            ),
             None,
         )
         findings: list[IngestFinding] = []
@@ -1011,7 +1030,11 @@ class _Inspect:
             rows = await self.guarded(
                 "ingestions.without_document",
                 lambda: store.sources_without_document(
-                    i.org, i.namespace, limit=i.sample_limit, lease_s=JOB_LEASE_S
+                    i.org,
+                    i.namespace,
+                    limit=i.sample_limit,
+                    lease_s=JOB_LEASE_S,
+                    cancels=self.cancels,
                 ),
                 None,
             )
@@ -1114,7 +1137,9 @@ class _Inspect:
         )
         jobs = await self.guarded(
             "listed.jobs",
-            lambda: store.source_jobs(i.org, i.namespace, uris, lease_s=JOB_LEASE_S),
+            lambda: store.source_jobs(
+                i.org, i.namespace, uris, lease_s=JOB_LEASE_S, cancels=self.cancels
+            ),
             None,
         )
         jobs_by_uri = {str(j["source_uri"]): _source_jobs(j) for j in jobs or []}

@@ -1654,12 +1654,13 @@ class _Authority:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from server.core import pg
         from server.knowledge.app import ingest_jobs
-        from server.knowledge.store import documents, pg_documents
+        from server.knowledge.store import documents, pg_documents, pg_jobs
         from server.memory.app.search import pg_validation
 
         self.unpublished: Any = (0, 0)
         self.jobs: Any = (0, False)
         self.jobs_reads = 0
+        self.cancels: Any = ([], False)
         self.served: Any = {"docs/b.md": (9, False), "docs/b.md#v2": (4, False)}
 
         async def unpublished(org: str, ns: str) -> tuple[int, int]:
@@ -1678,6 +1679,10 @@ class _Authority:
             self.jobs_reads += 1
             return Stubs._answer(self.jobs)
 
+        async def cancelled_open(org: str, ns: str, limit: int) -> tuple[list[str], bool]:
+            assert limit == ki.CANCELS_PAGE
+            return Stubs._answer(self.cancels)
+
         async def nothing_behind(*_: object) -> bool:
             return False  # the memory rows are all in ClickHouse
 
@@ -1685,6 +1690,7 @@ class _Authority:
         monkeypatch.setattr(pg_documents, "unpublished", unpublished)
         monkeypatch.setattr(documents, "get_many_by_uris", get_many)
         monkeypatch.setattr(ingest_jobs, "unprojected", unprojected)
+        monkeypatch.setattr(pg_jobs, "cancelled_open", cancelled_open)
         monkeypatch.setattr(pg_validation, "admit", nothing_behind)
 
 
@@ -1850,7 +1856,8 @@ async def test_under_postgres_jobs_clickhouse_holds_at_an_older_version_are_coun
     lines = [s for s in out.skipped if s.startswith("ingestions.projection: ")]
     assert lines == [
         "ingestions.projection: 2 ingestion job(s) whose latest state ClickHouse does not "
-        "hold yet; the ingestion sections and the listed jobs may miss them or show an older state"
+        "hold (an ended one's until it expires); the ingestion sections and the listed jobs "
+        "may miss them or show an older state"
     ]
     assert out.ingestions.sources is not None and stubs.calls["source_jobs"]
     assert out.listed_complete
@@ -1873,6 +1880,52 @@ async def test_under_postgres_a_full_job_page_says_the_comparison_was_bounded(
     )
     # The dashboard's one exception (DocumentInspection.tsx `jobsMayBeOlder`).
     assert line.startswith(ki.JOBS_BOUNDED)
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_the_job_sections_bind_the_cancels_postgres_holds(
+    stubs: Stubs, authority: _Authority
+) -> None:
+    """The open jobs with a cancel are read once from Postgres and bound into every job
+    read of the report; a page that holds more is said."""
+    _whole(stubs)
+    authority.cancels = (["job-2"], True)
+    out = await ki.handle_knowledge_inspect(_inp())
+    for read in ("ingestion_health", "sources_without_document", "source_jobs"):
+        ((*_, kw),) = stubs.calls[read]
+        assert kw["cancels"] == ["job-2"], read
+    assert [s for s in out.skipped if s.startswith("ingestions.cancels")] == [
+        f"ingestions.cancels: more than {ki.CANCELS_PAGE} open jobs carry a cancel; the "
+        "ingestion sections and the listed jobs show the other cancelled jobs as pending"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["down", "error"])
+async def test_under_postgres_cancels_that_cannot_be_read_bind_none_and_are_said_once(
+    stubs: Stubs, authority: _Authority, failure: str
+) -> None:
+    """The cancels are read with the job comparison: one that fails is said as that
+    comparison's failure, an outage once, and the job sections bind no cancel."""
+    from server.core import pg
+
+    _whole(stubs)
+    authority.cancels = pg.PostgresUnavailableError() if failure == "down" else ValueError()
+    out = await ki.handle_knowledge_inspect(_inp())
+    for read in ("ingestion_health", "sources_without_document", "source_jobs"):
+        ((*_, kw),) = stubs.calls[read]
+        assert kw["cancels"] == [], read
+    reason = "POSTGRES_UNAVAILABLE" if failure == "down" else "ValueError"
+    assert [s for s in out.skipped if s.startswith("ingestions.")] == [_not_compared(reason)]
+
+
+@pytest.mark.asyncio
+async def test_under_clickhouse_the_job_sections_read_its_cancels_table(stubs: Stubs) -> None:
+    _whole(stubs)
+    await ki.handle_knowledge_inspect(_inp())
+    for read in ("ingestion_health", "sources_without_document", "source_jobs"):
+        ((*_, kw),) = stubs.calls[read]
+        assert kw["cancels"] is None, read
 
 
 @pytest.mark.asyncio

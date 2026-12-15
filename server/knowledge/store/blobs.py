@@ -45,7 +45,7 @@ from server.core.ch import sequential_reads
 from server.core.ch_params import chunks
 from server.core.repo_base import _CHClient, _default_client
 from server.knowledge.store.documents import LIVE_ORIGINAL_SQL
-from server.knowledge.store.ingestions import HELD_SQL
+from server.knowledge.store.ingestions import held_sql
 from server.settings import DOCUMENT_UPLOAD_BUDGET_S, settings
 
 log = logging.getLogger(__name__)
@@ -309,7 +309,8 @@ async def needed(
     its original or its extraction artifact), or held by an unexpired upload, an open
     ingestion or an unpublished commit (`owed_originals`). The rest are the sweep's
     (`unreferenced`). One ClickHouse read for a page of the walk, after the Postgres
-    read of the owed originals under that authority."""
+    read of the owed originals under that authority; the open jobs are read there then,
+    not from ClickHouse (`held_sql`)."""
     ch = ch or _default_client()
     if not shas:
         return set()
@@ -320,7 +321,7 @@ async def needed(
             " SELECT arrayJoin([blob_path, artifact_sha256]) AS sha FROM loom.documents FINAL"
             f" WHERE {_NS} AND {LIVE_ORIGINAL_SQL}"
             "  AND (blob_path IN {shas:Array(String)} OR artifact_sha256 IN {shas:Array(String)})"
-            f" UNION DISTINCT SELECT sha FROM ({HELD_SQL})"
+            f" UNION DISTINCT SELECT sha FROM ({held_sql()})"
             ") WHERE sha IN {shas:Array(String)}",
             params={"org": org, "ns": namespace, "shas": shas},
         )
@@ -501,8 +502,9 @@ async def unreferenced(
     live document names (as its original or as its extraction artifact), no unexpired
     upload or open ingestion needs, and nothing has written for `min_age_s`: those of
     deleted and re-uploaded documents, of documents retention removed, and of uploads
-    never ingested. Under the Postgres authority the sweep also spares what unpublished
-    commits name (`owed_originals`, read before this): read sequentially consistent then,
+    never ingested. Under the Postgres authority the jobs are Postgres's, so this reads
+    the uploads alone (`held_sql`), and the sweep also spares what unpublished commits and
+    open jobs name (`owed_originals`, read before this): read sequentially consistent then,
     so a row published since that read is seen here."""
     from server.core import pg
 
@@ -517,7 +519,7 @@ async def unreferenced(
                   SELECT arrayJoin([blob_path, artifact_sha256]) FROM loom.documents FINAL
                   WHERE org = {{org:String}} AND namespace = {{ns:String}} AND {LIVE_ORIGINAL_SQL}
               )
-              AND toString(sha256) NOT IN ({HELD_SQL})
+              AND toString(sha256) NOT IN ({held_sql()})
             GROUP BY sha256
             HAVING max(created_at) < now64(3) - INTERVAL {{age:UInt32}} SECOND
             ORDER BY sha256

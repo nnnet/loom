@@ -939,7 +939,7 @@ def test_under_postgres_a_publish_names_its_held_job_and_an_erased_one_stops_the
             run()
     finally:
         ingest_run._RUN_TOKEN.reset(reset)
-    run()  # no token: a job only ClickHouse holds, published with no fence
+    run()  # no token: a run under the ClickHouse authority, published with no fence
     assert passed == [("o", "ns", "j"), None]
 
 
