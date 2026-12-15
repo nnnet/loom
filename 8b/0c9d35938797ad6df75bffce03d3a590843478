@@ -1,0 +1,20 @@
+server/memory/app/answer_consistency.py
+  h_e36c3d654edcfe 38,152-154,280-282
+server/memory/app/ask/rendering.py
+  h_e36c3d654edcfe 18,123-124
+server/memory/domain/excerpt.py
+  h_e36c3d654edcfe 9-10,49-72
+tests/unit/test_answer_consistency.py
+  h_e36c3d654edcfe 51-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8b0c9d35938797ad6df75bffce03d3a590843478",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
