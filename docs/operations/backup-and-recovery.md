@@ -828,11 +828,11 @@ another time is a [one-store restore](#restoring-one-store). Carry these:
   Every row names its bucket, and Loom has no tool to rewrite it: a copy under another
   name leaves every download and erasure pointed at the old one.
 
-Everything else comes back from ClickHouse: document originals stored in it, signing keys,
-runtime overrides, the supervisor lease, revocations, sign-in attempt counts (from
-Postgres under the Postgres authority) and graph-walk invalidation marks. Git mirrors
-re-clone from their recorded remotes on the next ingest pass, or on the first history read
-on the new host.
+Everything else comes back from the stores: from ClickHouse, document originals stored in
+it, signing keys, runtime overrides, the supervisor lease, revocations and graph-walk
+invalidation marks; sign-in attempt counts from ClickHouse, or from Postgres under the
+Postgres authority. Git mirrors re-clone from their recorded remotes on the next ingest
+pass, or on the first history read on the new host.
 
 Bounded exceptions:
 

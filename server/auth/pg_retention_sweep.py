@@ -18,15 +18,14 @@ TABLES = ("auth_attempts",)
 
 def sweeps() -> list[pg_sweep.Sweep]:
     from server.auth import pg_attempts
-    from server.auth.attempts import DAY_KINDS
+    from server.auth.attempts import DAY_KINDS_KEPT
 
-    day_kinds = sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
     return [
         pg_sweep.Sweep(
             name,
             "auth_attempts",
-            functools.partial(pg_attempts.expire, day=day, day_kinds=day_kinds),
-            functools.partial(pg_attempts.expired_age, day=day, day_kinds=day_kinds),
+            functools.partial(pg_attempts.expire, day=day, day_kinds=DAY_KINDS_KEPT),
+            functools.partial(pg_attempts.expired_age, day=day, day_kinds=DAY_KINDS_KEPT),
         )
         for name, day in (("expired_attempts", False), ("expired_day_attempts", True))
     ]
