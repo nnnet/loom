@@ -5661,6 +5661,22 @@ full stop covers it.
      `tests/integration/test_knowledge_pg_jobs.py` check the paths; the mixed-version gate
      does not check this rule.
 
+292. **The jobs table's identity columns, summary and indexes by kind** (Postgres
+     migration `052_jobs_identity.sql`): `loom.jobs` gains `agent`, `user_id`,
+     `session_id` (each `'-'` by default) and `summary` (`'{}'`), and indexes each
+     holding the kinds that read it, and `jobs_by_namespace_kind` replaces
+     `jobs_by_namespace`. N's `claim` finds the next org by a skip scan, and N adds
+     `enqueue_many`, `copy`, `claim_keys`, `claim_ids`, `withdraw` and an erasure's
+     batched first phase over finished jobs (`erase_finished`), which no kind calls yet
+     but the erasure step. N-1 writes and claims instance transfers, the one kind it
+     has, with the statements it runs today, which the new columns' defaults serve: a
+     row N-1 writes reads as a job of no identity and an empty summary. N is the first
+     release after 1.4, whose upgrade is a full stop, so no N-1 process runs beside N
+     anyway. Under the ClickHouse authority there is no such table. A rollback is the
+     full stop's restore; N-1 ignores the new columns and indexes.
+     `tests/integration/test_jobs_kinds_pg.py` checks the statements and the plans; the
+     mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

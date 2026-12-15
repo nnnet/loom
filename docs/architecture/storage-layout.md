@@ -286,7 +286,11 @@ bound, today's bound with a poll replaced by a notification.
 (`memory_extraction_queue`, `memory_projection_failures`, `memory_webhook_outbox`,
 `code_scip_batches`, `delete_version_checks`), one row per job with a `kind`, a typed
 state machine (`ready`, `running`, `done`, `failed`, `cancelled`), a lease and a fencing
-token, and the kind's arguments in an opaque `jsonb` payload. Knowledge ingestion is not
+token, the kind's arguments in an opaque `jsonb` payload, the identity tuple of its
+request (`agent`, `user_id` and `session_id`, `'-'` for a job of none) and a `summary`
+`jsonb` of what a status read shows or filters on, never content. A status read, a count
+or a session's erasure reads the columns and the summary and never the payload, which may
+hold a whole transcript that any `payload->>` read would decompress. Knowledge ingestion is not
 a `jobs` kind: it keeps its own `knowledge_jobs`, a named exception: it already holds
 its jobs in Postgres with a fencing token and a cancel column, `knowledge_ingestions` is
 its ClickHouse projection for reports, and folding it into `jobs` would be a
@@ -301,8 +305,20 @@ them:
   webhooks today, `due_events` in `server/memory/store/webhooks.py`), a webhook's events
   still going out in order, its id their serial key; a claim raises the token and sets
   the lease from the database clock; an expired `running` row is reclaimed in place.
-  `claim` takes the org past the one its caller served last. `lease_until` is a ready job's
-  due time and a running job's lease end, so one index on it finds both.
+  `claim` takes the org past the one its caller served last, found by a skip scan over the
+  orgs holding open jobs of the kind: one descent of `jobs_due` and one refusal check an
+  org, so a suspended or switched-off org's backlog costs a claim that passes it one probe,
+  not a read of each of its jobs. `lease_until` is a ready job's due time and a running
+  job's lease end, so one index on it finds both.
+- **Claims by key and by id.** `claim_keys` takes the due jobs of the fairness keys its
+  caller names, for a kind whose worker knows which keys it can serve now (the webhook
+  pass, its sendable webhooks): a key it does not name is neither read nor claimed. It
+  takes one job a key, the key's first due by `(created_at, id)`, so a job retried after
+  later ones were enqueued goes first once due, and among the keys the oldest of those
+  first, one probe of `jobs_due_by_key` a key. A key whose serial key runs a job under a
+  live lease is left out; once that lease passes, the running job is taken again in place.
+  `claim_ids` takes the listed jobs still due, so an operator's op and a worker never run
+  one job at once. Both lock with `SKIP LOCKED`, as `claim` does.
 - **Serialization.** A kind that runs one at a time per key (extraction per namespace,
   user and enqueuer while a request is held, as `claim_batch` in
   `server/memory/app/extraction_queue.py` rules today; `knowledge_jobs` keeps its
@@ -325,6 +341,19 @@ them:
   raised token raises `JobLost`; a cancel raises the token too.
 - **Transactional outbox.** A job a commit causes (a webhook event, a delete's
   follow-up) is inserted in that commit: `enqueue` takes the commit's connection.
+- **Jobs of given ids.** A kind whose work has its own id (an event id, a queue id, a
+  failure id) enqueues with `job_id`: a repeat inserts nothing and answers the same id.
+  `enqueue_many` inserts many such jobs, with their index rows, in one statement for each
+  thousand. A moved queue's one-time step carries its open rows with `copy` at their ids,
+  states, due times and enqueue times, `ready`, `failed` or `done` and never `running`,
+  since no run survives the move and two running rows of one serial key would fail
+  `jobs_serial`; a row whose id Postgres holds is left as it is. `storable` writes `?` for
+  what `jsonb` cannot hold in a payload's or summary's content; a job whose identity, or a
+  user or namespace its payload names, Postgres cannot store is refused, as the memory
+  write refuses it, so its content never runs or stays under another user's name.
+- **Withdraw.** A job whose work landed elsewhere (an intent its writer settled) is
+  withdrawn: deleted while no run has started it, otherwise cancelled, a running one
+  keeping its lease until the sweep finds it quiet.
 - **Erasure and redaction.** A job's payload may hold memory content:
   - _Payload and index._ `job_users (org, user_id, job_id)` and
     `job_memories (org, namespace, memory_id, job_id)`, each `ON DELETE CASCADE`, index the
@@ -336,6 +365,12 @@ them:
     and memories from its payload.
   - _Namespace erasure._ Deletes the namespace's own jobs and scrubs its memories from the
     jobs of other namespaces.
+  - _Finished jobs first._ Before its fence, the step deletes the scope's finished jobs it
+    drops whole and no run can still send under, a thousand a transaction, skipping a row
+    another transaction holds (`erase_finished`). The fence then locks what is left: open
+    jobs, jobs finished too recently or since, skipped ones and the jobs it scrubs. A kind
+    that keeps 30 days of finished status rows costs an erasure batches, not one
+    transaction's row locks and id arrays.
   - _Waits and the two transactions._ A scrub raises the token, and the fenced runs' leases
     are waited out before the saga's ClickHouse steps: a running or cancelled job's
     `lease_until`, or, for a ready job whose last run failed with a retry, `fenced_until`,
@@ -364,6 +399,18 @@ them:
   its jobs in every state by the `expires_at` their payload holds. Each leaves a job to a
   later pass while a run of it may still send, as an erasure would wait it out: its row is
   the only record of that run's lease, and a running job's row holds its serial key.
+- **Indexes by kind.** A claim, renewal or end rewrites the indexed `lease_until`, so it is
+  never a HOT update and writes an entry into every index whose predicate the row meets.
+  Each index a kind reads alone holds that kind alone, and a statement that reads one
+  repeats its predicate as literal SQL, since a bound kind proves no partial index under a
+  generic plan (`schemas/pg_migrations/052_jobs_identity.sql`):
+  `jobs_by_namespace_kind (org, namespace, kind, created_at)`, every kind's, for a
+  namespace's erasure, its in-use check and a kind's status list in it;
+  `jobs_repair_by_org (org, created_at)` for `projection_repair`;
+  `jobs_open_identity (org, namespace, user_id, agent)` and
+  `jobs_by_session (org, namespace, session_id)` for `extraction`; and
+  `jobs_due_by_key (org, kind, fair_key, created_at, id, lease_until)` and
+  `jobs_open_by_age (kind, created_at)` for `webhook` and `extraction`, open jobs only.
 - **Instance transfers.** A platform admin's export, upload or import is a job of kind
   `instance_transfer` under org `''`, since it spans orgs
   (`server/identity/store/pg_transfers.py`): its payload is the ledger's columns but the id
