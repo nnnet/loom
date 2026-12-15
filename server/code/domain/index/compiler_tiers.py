@@ -71,8 +71,8 @@ TIERS: tuple[TierSpec, ...] = (
     ),
 )
 WATERMARK_KEYS: tuple[str, ...] = tuple(t.watermark_key for t in TIERS)
-# Every compiler tier, whether or not a build file infers it: what a loop over the
-# checkouts an entry may have walks (`checkout_for` each).
+# Every compiler tier's producer, jvm included, which no build file infers: the loops over
+# the checkouts an entry may have (checkout_for each) walk these.
 TIER_PRODUCERS: tuple[str, ...] = tuple(t.producer for t in TIERS)
 
 # The source files each producer emits documents for. An entry can run more than one

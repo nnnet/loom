@@ -20,12 +20,13 @@ from typing import Any, NamedTuple
 
 from server.code.app.index.sandbox import _spellings
 from server.code.app.index.tier_health import ToolOutputError
+from server.code.app.index.untrusted_files import open_regular
 from server.core.env_file import env_file_path
 from server.core.paths import REPO_ROOT
 from server.settings import settings
 
 MARKER = ".loom-tier-cache"
-# How much of a marker is read: its first line names the tier.
+# The largest marker file read; the tier writes one line naming it and one about the entry.
 _MARKER_BYTES = 4096
 
 
@@ -77,19 +78,17 @@ def unsafe_root(root: str, setting: str = "") -> str:
 
 def read_marker(path: Path) -> str | None:
     """The tier a marker file names: the `tier=<name>` first line of a regular file at
-    `path`. None when that path is missing, a link or anything but a regular file, cannot
-    be read (an entry without search permission), or its first line names no tier. At
-    most `_MARKER_BYTES` are read, and never through a link."""
+    `path`, opened with untrusted_files.open_regular. None when that path is missing, a
+    link or anything but a regular file, larger than `_MARKER_BYTES` (a marker the tier
+    wrote is about 80 bytes), cannot be read (an entry without search permission), or its
+    first line names no tier."""
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd, _ = open_regular(path, _MARKER_BYTES)
         try:
-            # a FIFO or device swapped in after the lstat opens without blocking here
-            head = os.read(fd, _MARKER_BYTES) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+            head = os.read(fd, _MARKER_BYTES)
         finally:
             os.close(fd)
-    except OSError:
+    except OSError:  # FileRefused included
         return None
     key, _, tier = head.split(b"\n", 1)[0].decode("utf-8", "replace").partition("=")
     if key != "tier":
@@ -228,8 +227,9 @@ def make_dirs_writable(root: Path) -> None:
 
 def _open_dir(path: Path) -> int:
     """A descriptor naming the directory at `path` itself: a link there does not open.
-    O_PATH needs no permission on the directory; without O_PATH it opens for reading,
-    which write_marker's callers grant first (restore_marker sets the entry to 0700)."""
+    O_PATH needs no permission on the directory; without O_PATH it opens for reading, so
+    the directory must be readable: restore_marker sets the entry to 0700 first, and a
+    checkout's .git is the worker's own."""
     return os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 

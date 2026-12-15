@@ -532,8 +532,8 @@ def fix_for(kind: str, text: str, *, name_where: bool = True) -> str:
             "lines above `>> cmake configure failed` say which. The tier retries the "
             "run: fix the build, or give the host what the configure needs."
         )
-    # A tier's own directories, by the refusal's words (tier_caches, tier_checkout): the
-    # shared-root text below names a group no change to which would let the tier in.
+    # A tier's own directories (tier_caches, tier_checkout), matched on each refusal's words:
+    # no group change lets the tier in, so the shared-root text below does not apply to them.
     if kind == "permission" and "keeps its cache" in text:
         return (
             "Loom keeps a tier's caches only in directories it made, and writes into no "
