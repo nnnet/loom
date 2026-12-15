@@ -96,6 +96,13 @@ def test_a_head_holds_its_namespace_in_use() -> None:
     assert "loom.conversation_threads" in steps_pg.PG_IN_USE_TABLES
 
 
+def _nested(levels: int, leaf: str = "1") -> str:
+    """Metadata holding the titler's mark and `leaf` in arrays at level `levels`, the outer
+    object being the first. ClickHouse refuses the whole document past level 1024."""
+    arrays = levels - 2
+    return '{"title_refused": true, "x": ' + "[" * arrays + leaf + "]" * arrays + "}"
+
+
 _TITLER_WORK = [
     ("", "{}", False),
     ("Refunds", "{}", True),
@@ -117,6 +124,8 @@ _TITLER_WORK = [
     ("", '{"title_refused": true, "x": "\\ud800"}', False),
     ("", '{"title_refused": true, "x": "\\ud83d\\ude00"}', True),
     ("", '{"title_refused": true, "x": 1e-400, "y": 100000000000000000000000}', True),
+    ("", _nested(1024), True),
+    ("", _nested(1025), False),
     ("", "not json", False),
     ("", "[1]", False),
 ]
@@ -156,6 +165,10 @@ _READABLE = [
     ('{"x": [1e400]}', False),
     ('{"x": "\\ud800"}', False),
     ('{"\\udc00": 1}', False),
+    (_nested(1024), True),
+    (_nested(1025), False),
+    (_nested(1024, "{}"), True),
+    (_nested(1025, "{}"), False),
     ("[1]", False),
     ("", False),
     ("not json", False),

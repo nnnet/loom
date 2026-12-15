@@ -15,6 +15,9 @@ EMBEDDED_EXCERPT_CHARS = 2048  # not a setting: stored rows are matched at this 
 LISTED_MARGIN_CHARS = 1024  # not a setting: security bound on the sensitivity check
 # Characters of the last turn the thread list shows.
 THREAD_EXCERPT_CHARS = 240  # not a setting: the thread list's wire excerpt length
+# Levels of JSON values ClickHouse's JSON functions read: the outer object is the first,
+# and a value inside an object or array is one level below it.
+CLICKHOUSE_JSON_DEPTH = 1024  # not a setting: ClickHouse's parser limit
 
 
 def metadata_object(raw: object) -> dict[str, Any]:
@@ -26,11 +29,26 @@ def metadata_object(raw: object) -> dict[str, Any]:
     return meta if isinstance(meta, dict) else {}
 
 
+def _depth(value: Any) -> int:
+    """The level of the deepest value in `value`, counted as `CLICKHOUSE_JSON_DEPTH` is."""
+    deepest = 0
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        deepest = max(deepest, depth)
+        if isinstance(item, dict | list):
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
 def clickhouse_refuses(value: Any) -> bool:
     """Whether ClickHouse's JSON functions refuse `value`: it holds NaN, an infinity (Python
     reads a number past a double's range as one) or a lone surrogate (half of a UTF-16
-    pair). Python's json writes all three, and ClickHouse rejects the whole document that
-    holds one."""
+    pair), or a value deeper than `CLICKHOUSE_JSON_DEPTH` levels. Python's json writes all
+    of these, and ClickHouse rejects the whole document that holds one."""
+    if _depth(value) > CLICKHOUSE_JSON_DEPTH:
+        return True
     try:
         json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
     except ValueError:  # UnicodeEncodeError is one

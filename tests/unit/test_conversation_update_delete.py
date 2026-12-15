@@ -178,6 +178,15 @@ _KEYS = {"org": "clickhouse", "namespace": "finance", "agent": "reviewer", "thre
 _EXISTING = {**_KEYS, "title": "", "metadata": "{}", "run_id": "-", "user_id": "-"}
 
 
+def _nested(levels: int) -> dict[str, Any]:
+    """Metadata whose deepest value, an empty array, is at level `levels`, the outer object
+    being the first."""
+    value: list[Any] = []
+    for _ in range(levels - 2):
+        value = [value]
+    return {"x": value}
+
+
 async def _write(monkeypatch: pytest.MonkeyPatch, op: str, metadata: dict[str, Any]) -> list:
     """The thread rows `op` writes with `metadata`; every read and write is stubbed."""
     from server.knowledge.api.models_conversations import (
@@ -217,8 +226,9 @@ async def _write(monkeypatch: pytest.MonkeyPatch, op: str, metadata: dict[str, A
         {"nested": [{"low": float("-inf")}]},
         {"preview": "abc\ud83d"},
         {"\ud800": 1},
+        _nested(1025),
     ],
-    ids=["nan", "infinity", "nested", "lone-surrogate", "surrogate-key"],
+    ids=["nan", "infinity", "nested", "lone-surrogate", "surrogate-key", "too-deep"],
 )
 @pytest.mark.asyncio
 async def test_thread_metadata_clickhouse_cannot_read_is_a_422_naming_it(
@@ -241,7 +251,9 @@ async def test_thread_metadata_clickhouse_cannot_read_is_a_422_naming_it(
 async def test_thread_metadata_clickhouse_reads_is_stored(
     monkeypatch: pytest.MonkeyPatch, op: str
 ) -> None:
-    metadata = {"emoji": "\U0001f600", "tiny": 1e-300, "big": 10**30, "none": None}
+    # The deepest metadata ClickHouse reads: a value at level 1024.
+    deep = _nested(1023)
+    metadata = {"emoji": "\U0001f600", "tiny": 1e-300, "big": 10**30, "none": None, "deep": deep}
     [row] = await _write(monkeypatch, op, metadata)
     assert json.loads(row["metadata"]) == metadata
 

@@ -75,7 +75,7 @@ Open a thread container.
 | `agent` | `str` | required | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
 | `thread_id` | `str` | required | The caller's id for the thread; re-creating the same id replaces its title, metadata and `run_id`. |
 | `title` | `str` | `''` | Display title shown in thread lists; empty = untitled. |
-| `metadata` | `dict[str, Any]` | *(computed)* | Free-form JSON stored on the thread row; `conversation.get` returns it. |
+| `metadata` | `dict[str, Any]` | *(computed)* | Free-form JSON stored on the thread row and returned by `conversation.get`; NaN, an infinity, a lone surrogate or a value deeper than 1024 levels is refused (422). |
 | `run_id` | `str` | `'-'` | The agent run (task scope) the call belongs to; `'-'` for none. |
 | `user_id` | `str` | `'-'` | The end user the row belongs to; `'-'` for none. |
 
@@ -417,7 +417,7 @@ Update one thread's title/metadata/run_id.
 | `agent` | `str` | required | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
 | `thread_id` | `str` | required | The thread to update; an unknown thread returns `updated=False`. |
 | `title` | `str \| None` | `None` | Handler raises 400 if all three are absent (no-op signals a caller bug). |
-| `metadata` | `dict[str, Any] \| None` | `None` | New metadata JSON, replacing the old object whole; None leaves it unchanged. |
+| `metadata` | `dict[str, Any] \| None` | `None` | New metadata JSON, replacing the old object whole and refused (422) as in `conversation.create`; None leaves it unchanged. |
 | `run_id` | `str \| None` | `None` | The thread's new run; None or "-" leaves it unchanged, "" detaches it from its run. |
 
 | Output field | Type | Meaning |

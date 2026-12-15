@@ -79,6 +79,7 @@ from server.knowledge.app import session_search
 from server.knowledge.app.session_reach import my_writer_list, session_reach, token_creators
 from server.knowledge.app.session_search import SessionQuery
 from server.knowledge.domain.conversations import (
+    CLICKHOUSE_JSON_DEPTH,
     EMBEDDED_EXCERPT_CHARS,
     LISTED_MARGIN_CHARS,
     THREAD_EXCERPT_CHARS,
@@ -217,13 +218,14 @@ async def removed_turns(
 
 
 def _refuse_unreadable_metadata(metadata: dict[str, Any] | None) -> None:
-    """A 422 naming `metadata` when ClickHouse's JSON functions cannot read it: they read
-    the titler's refusal mark, and the mark written over such metadata would replace it.
-    Raised before anything is read or written."""
+    """A 422 naming `metadata` when ClickHouse's JSON functions cannot parse it (NaN, an
+    infinity, a lone surrogate, a value deeper than 1024 levels): the titler could not add
+    its mark without dropping the caller's keys."""
     if clickhouse_refuses(metadata):
         raise ValidationError(
             "metadata holds NaN, an infinity or a lone surrogate (half of a UTF-16 pair), "
-            "which ClickHouse cannot read as JSON",
+            f"or a value deeper than {CLICKHOUSE_JSON_DEPTH} levels, which ClickHouse cannot "
+            "read as JSON",
             field="metadata",
         )
 
