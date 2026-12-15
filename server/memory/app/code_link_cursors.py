@@ -28,10 +28,10 @@ from typing import Any
 from server.code.app import memory_links as code
 from server.core import org_registry
 from server.core.ch import sequential_reads
+from server.core.ch_params import fitting
 from server.memory.app import code_link_pass as link_pass
 from server.memory.app import code_links
 from server.memory.domain.code_link_keys import (
-    IDENTITY,
     RESCAN_PREFIX,
     SEQ_PREFIX,
     rescan_key,
@@ -90,25 +90,35 @@ def rescan_value(after: Sequence[str] | None) -> str:
     return json.dumps({"after": list(after)} if after else {})
 
 
-def placed(old: SeqCursor, mark: LinkWatermark, target: int, clock: float, limit: int) -> SeqCursor:
-    """The cursor of `mark`'s namespace repositioned to `target`, its link watermark or
-    below: it lists the parked seqs at or below `target`, those `mark` read and those
-    `old` still lists, at most `limit` of them, and stops below the next one past that.
-    Its `at` is the commit time of the first revision above it when that is known (the
-    first owed one, or the first parked one it could not list), `old`'s when it did not
-    move, else `clock`; never later than a listed parked seq's."""
+def _listed(
+    old: SeqCursor, mark: LinkWatermark, target: int, limit: int
+) -> tuple[list[tuple[int, float]], int, float | None]:
+    """The parked seqs at or below `target` that `old` lists or `mark` read, at most `limit`
+    of them. With more, the target moves below the first one left out, whose commit time
+    comes back too."""
     both = {seq: at for seq, at in (*old.parked, *mark.parked) if seq <= target}
     parked = sorted(both.items())
-    if len(parked) > limit:
-        target, at = parked[limit][0] - 1, parked[limit][1]
-        parked = parked[:limit]
-    elif target == old.seq:
-        at = old.at
-    elif target == mark.watermark and mark.owed_at is not None:
-        at = mark.owed_at
+    if len(parked) <= limit:
+        return parked, target, None
+    return parked[:limit], parked[limit][0] - 1, parked[limit][1]
+
+
+def repositioned(
+    old: SeqCursor, mark: LinkWatermark, target: int, clock: float, limit: int
+) -> SeqCursor:
+    """The cursor of `mark`'s namespace moved to `target`, its link watermark or below, with
+    its parked seqs listed (`_listed`). Its `at` is the commit time of the first revision
+    above it, never later than a listed parked seq's."""
+    parked, seq, left_out = _listed(old, mark, target, limit)
+    if left_out is not None:
+        at = left_out  # the first parked seq it could not list
+    elif seq == old.seq:
+        at = old.at  # it did not move
+    elif seq == mark.watermark and mark.owed_at is not None:
+        at = mark.owed_at  # the first owed revision
     else:
-        at = clock  # nothing is owed: every revision above `target` commits after the read
-    return SeqCursor(target, min([at, *(a for _, a in parked)]), tuple(parked))
+        at = clock  # nothing is owed: every revision above it commits after the read
+    return SeqCursor(seq, min([at, *(a for _, a in parked)]), tuple(parked))
 
 
 @dataclass
@@ -160,10 +170,12 @@ async def link_revisions(
     refused: Collection[str],
     configured: Sequence[Sequence[str]],
     deadline: float,
-) -> None:
+) -> dict[str, Any]:
     """Link what was committed since the last pass, while `configured` (every repository
     as [org, code namespace]) names one: revision pages while a namespace is behind its
-    generation and the clock is before `deadline`, then rescan pages, at least one."""
+    generation and the clock is before `deadline`, then rescan pages, at least one. Returns
+    the cell-wide backfill's cursor as the pass's sequential read found it, or as the first
+    pass restarted it."""
     state = await _State.read()
     first = MARKER not in state.keys and await store.queue_view_listed()
     if first:
@@ -173,7 +185,7 @@ async def link_revisions(
             # The view is gone, so a first pass ran: it drops the view only after this.
             await code.set_link_cursor(MARKER, "1", namespace=NS)
         generations, clock = await pg_memory.link_generations()
-    links = _Pass(batch, result, refused, generations, clock, state)
+    links = _RevisionPass(batch, result, refused, generations, clock, state)
     await links.drop_deleted_orgs()
     # on the first pass too: a repository configured after the queue reader's last pass
     await links.new_repositories(configured, json.loads(state.keys.get("repos") or "[]"))
@@ -181,6 +193,7 @@ async def link_revisions(
     await links.pages(deadline)
     await links.rescans(deadline)
     links.report()
+    return dict(json.loads(state.keys.get("backfill") or "{}"))
 
 
 async def _first_pass(batch: int, state: _State) -> tuple[dict[Scope, int], float]:
@@ -189,7 +202,7 @@ async def _first_pass(batch: int, state: _State) -> tuple[dict[Scope, int], floa
     after the reader's cursor, then the marker. A fixed set of statements, whatever the
     number of namespaces; one cut short is run again whole, and skips nothing, since the
     view queues until the marker. Returns the generations and the clock of the read."""
-    # one parked seq past a batch: a namespace with more stops below it (`placed`)
+    # one parked seq past a batch: a namespace with more stops below it (`_listed`)
     marks, clock = await pg_memory.link_watermarks(None, batch + 1)
     raw = state.keys.get("queue")
     queue = json.loads(raw) if raw else None
@@ -202,10 +215,11 @@ async def _first_pass(batch: int, state: _State) -> tuple[dict[Scope, int], floa
         # A new cell, or a queue reader stopped longer than the queue keeps a write: the
         # cell-wide scan restarts (`workers.code_links.Backfill()`), as the reader would.
         await code.set_link_cursor("backfill", "{}", namespace=NS)
+        state.keys["backfill"] = "{}"
     await state.write_entries({rescan_key(*scope): rescan_value(None) for scope in named})
     cursors = {}
     for m in marks:
-        c = placed(SeqCursor(), m, m.watermark, clock, batch)
+        c = repositioned(SeqCursor(), m, m.watermark, clock, batch)
         if c != SeqCursor():
             cursors[(m.org, m.namespace)] = c
     await state.write_cursors(cursors)
@@ -219,15 +233,17 @@ async def rewind_after_restore() -> int:
     first. A later commit would reuse the seqs above the restored generation, which such
     a cursor would pass unread; the rescan relinks, or unlinks, the rows ClickHouse holds
     of revisions the restore lost. A cursor at or below its generation read only what the
-    restore kept, and stays, as does the marker. Returns how many cursors it deleted."""
+    restore kept, and stays, as does the marker; so does a deleted org's, which the next
+    pass deletes. Returns how many cursors it deleted."""
     with sequential_reads():
         keys = await code.worker_cursors(SEQ_PREFIX, namespace=NS)
     generations, _ = await pg_memory.link_generations()
-    over = [
-        k
-        for k, v in keys.items()
-        if SeqCursor.from_json(v).seq > generations.get(scope_of(k, SEQ_PREFIX), 0)
-    ]
+    live = {org for org, _ in generations}  # a deleted org's keys go at the next pass
+    over = []
+    for k, v in keys.items():
+        scope = scope_of(k, SEQ_PREFIX)
+        if scope[0] in live and SeqCursor.from_json(v).seq > generations.get(scope, 0):
+            over.append(k)
     if over:
         entries = {rescan_key(*scope_of(k, SEQ_PREFIX)): rescan_value(None) for k in over}
         await code.write_worker_cursors(entries, namespace=NS)
@@ -235,7 +251,7 @@ async def rewind_after_restore() -> int:
     return len(over)
 
 
-class _Pass:
+class _RevisionPass:
     """One pass's reads by seq: the generations read once, durably, at its start."""
 
     def __init__(
@@ -271,19 +287,22 @@ class _Pass:
     ) -> None:
         """For each org with a repository configured since the last pass: rescan the
         org, and move each of its cursors to the lesser of itself and its link watermark,
-        listing its parked seqs. A memory of no other org can name the repository."""
+        listing its parked seqs. A memory of no other org can name the repository. Then
+        `configured` is acknowledged as `repos`, once what it owes is written: a pass that
+        fails later neither rescans the org again from its start nor skips it."""
         known = {tuple(r) for r in seen}
-        orgs = {r[0] for r in configured if tuple(r) not in known}
-        if not orgs:
+        if {tuple(r) for r in configured} == known:
             return
-        await self.state.write_entries({rescan_key(org): rescan_value(None) for org in orgs})
-        scopes = [s for s in self.state.cursors if s[0] in orgs and s in self.generations]
-        cursors = {}
-        for m in await self._marks(scopes):
-            old = self.state.cursor((m.org, m.namespace))
-            target = min(old.seq, m.watermark)
-            cursors[(m.org, m.namespace)] = placed(old, m, target, self.clock, self.batch)
-        await self.state.write_cursors(cursors)
+        if orgs := {r[0] for r in configured if tuple(r) not in known}:
+            await self.state.write_entries({rescan_key(org): rescan_value(None) for org in orgs})
+            scopes = [s for s in self.state.cursors if s[0] in orgs and s in self.generations]
+            cursors = {}
+            for m in await self._marks(scopes):
+                old = self.state.cursor((m.org, m.namespace))
+                target = min(old.seq, m.watermark)
+                cursors[(m.org, m.namespace)] = repositioned(old, m, target, self.clock, self.batch)
+            await self.state.write_cursors(cursors)
+        await code.set_link_cursor("repos", json.dumps([list(r) for r in configured]), namespace=NS)
 
     async def rewinds(self) -> None:
         """Reposition each cursor above its namespace's generation (a Postgres restore the
@@ -310,18 +329,13 @@ class _Pass:
             return
         scopes = [(m.org, m.namespace) for m in marks]
         await self.state.write_entries({rescan_key(*s): rescan_value(None) for s in scopes})
-        await self.state.write_cursors(
-            {
-                (m.org, m.namespace): placed(
-                    self.state.cursor((m.org, m.namespace)),
-                    m,
-                    m.watermark,
-                    self.clock,
-                    self.batch,
-                )
-                for m in marks
-            }
-        )
+        cursors = {}
+        for m in marks:
+            old = self.state.cursor((m.org, m.namespace))
+            cursors[(m.org, m.namespace)] = repositioned(
+                old, m, m.watermark, self.clock, self.batch
+            )
+        await self.state.write_cursors(cursors)
 
     async def pages(self, deadline: float) -> None:
         """Revision pages over the namespaces still behind, in (org, namespace) order from
@@ -342,17 +356,11 @@ class _Pass:
         """Link one page, a share of `batch` revisions for each of `scopes`, and move their
         cursors; returns those still behind."""
         share = max(1, self.batch // len(scopes))
-        shares = [
-            LinkShare(
-                org,
-                ns,
-                (c := self.state.cursor((org, ns))).seq,
-                self.generations[(org, ns)],
-                share,
-                tuple(seq for seq, _ in c.parked),
-            )
-            for org, ns in scopes
-        ]
+        shares = []
+        for scope in scopes:
+            c = self.state.cursor(scope)
+            listed = tuple(seq for seq, _ in c.parked)
+            shares.append(LinkShare(*scope, c.seq, self.generations[scope], share, listed))
         page = await store.revision_page(shares)
         moved = await self._behind_rule(
             [s for s, at in page.first_at.items() if at < self.clock - BEHIND_S]
@@ -392,41 +400,53 @@ class _Pass:
         return {(m.org, m.namespace) for m in marks}
 
     async def rescans(self, deadline: float) -> None:
-        """Rescan pages over the entries in key order, at least one a pass; a refused
-        org's entries are passed over and kept."""
-        todo = sorted(k for k in self.state.entries if self.takes(scope_of(k, RESCAN_PREFIX)[0]))
+        """Rescan pages over the entries in (org, namespace) order, at least one a pass,
+        each one ClickHouse read that saves its progress; a refused org's entries are passed
+        over and kept."""
+        todo = sorted(
+            (k for k in self.state.entries if self.takes(scope_of(k, RESCAN_PREFIX)[0])),
+            key=lambda k: scope_of(k, RESCAN_PREFIX),
+        )
         once = True
         while todo and (once or time.monotonic() < deadline):
             once = False
             todo = await self._rescan_page(todo)
 
-    async def _rescan_page(self, keys: list[str]) -> list[str]:
-        """Read up to `batch` identities of the entries `keys` names, in their order, each
-        from where it was read to; link them, then delete each entry read to its end and
-        note how far the last one got. Returns the entries still to read."""
-        room = self.batch
-        idents: list[tuple[str, ...]] = []
-        # by identity: an org's range and one of its namespaces' may overlap
-        heads: dict[tuple[str, ...], dict[str, Any]] = {}
-        done: list[str] = []
-        reached: dict[str, str] = {}
-        for key in keys:
-            if room <= 0:
+    def _next_ranges(self, keys: list[str]) -> list[str]:
+        """The entries the next rescan page reads: the first alone when its read has
+        started, else it and the next entries not started, up to `batch` of them and as many
+        as one parameter carries, read as one range."""
+        if rescan_after(self.state.entries[keys[0]]) is not None:
+            return keys[:1]
+        group = []
+        for key in keys[: self.batch]:
+            if rescan_after(self.state.entries[key]) is not None:
                 break
-            org, ns = scope_of(key, RESCAN_PREFIX)
-            after = rescan_after(self.state.entries[key])
-            with sequential_reads():  # sees every row published before the watermarks
-                got, found = await store.rescan_page(org, ns, after, room, code.code_namespaces())
-            idents += got
-            heads |= {tuple(str(h[c]) for c in IDENTITY): h for h in found}
-            room -= len(got)
-            if room > 0:
-                done.append(key)
-            else:
-                reached[key] = rescan_value(got[-1])
-        await code_links.link_identities(
-            idents, list(heads.values()), self.result, refused=self.refused
-        )
+            group.append(key)
+        return group[: len(fitting([scope_of(k, RESCAN_PREFIX) for k in group]))]
+
+    async def _rescan_page(self, keys: list[str]) -> list[str]:
+        """Read up to `batch` identities, in identity order, of the next entries of `keys`
+        (`_next_ranges`), from where they were read to, in one statement; link them, then
+        delete each entry read to its end and note where the page stopped in the entries
+        that hold its last identity. Returns the entries still to read."""
+        group = self._next_ranges(keys)
+        scopes = [scope_of(k, RESCAN_PREFIX) for k in group]
+        after = rescan_after(self.state.entries[group[0]])
+        with sequential_reads():  # sees every row published before the watermarks
+            idents, heads = await store.rescan_page(
+                scopes, after, self.batch, code.code_namespaces()
+            )
+        if idents:
+            await code_links.link_identities(idents, heads, self.result, refused=self.refused)
+        # a full page stopped at its last identity: the ranges before it are read
+        last = idents[-1] if len(idents) == self.batch else None
+        done = {k for k, s in zip(group, scopes, strict=True) if last is None or _before(s, last)}
+        reached = {
+            k: rescan_value(last)
+            for k, s in zip(group, scopes, strict=True)
+            if last is not None and _holds(s, last)
+        }
         await self.state.write_entries(reached)
         if done:
             await self.state.delete(done)
@@ -435,8 +455,10 @@ class _Pass:
     def report(self) -> None:
         """The pass's outcome: how many revisions it read, the namespaces it left behind
         and how old their first unread revisions may be, and the ranges still to rescan.
-        A pass that left a namespace behind marks itself behind."""
-        oldest = min((self.state.cursor(s).at for s in self.behind), default=None)
+        A namespace no page has read yet has no time to report (`at` 0). A pass that left a
+        namespace behind marks itself behind."""
+        ats = [self.state.cursor(s).at for s in self.behind]
+        oldest = min((at for at in ats if at), default=None)
         self.result.revisions = {
             "read": self.read,
             "behind": len(self.behind),
@@ -447,3 +469,15 @@ class _Pass:
         }
         if self.behind:
             pass_context.mark_behind()
+
+
+def _before(scope: Scope, ident: Sequence[str]) -> bool:
+    """Whether the range of `scope` (namespace '' for its whole org) ends before `ident`."""
+    org, ns = scope
+    return org < ident[0] if not ns else (org, ns) < (ident[0], ident[1])
+
+
+def _holds(scope: Scope, ident: Sequence[str]) -> bool:
+    """Whether `ident` lies in the range of `scope`."""
+    org, ns = scope
+    return org == ident[0] and ns in ("", ident[1])

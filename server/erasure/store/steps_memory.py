@@ -12,6 +12,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import datetime
+from functools import partial
 from itertools import groupby
 from typing import Any, NamedTuple
 
@@ -1345,16 +1346,18 @@ _LINK_ORG, _LINK_NS = (LINK_KEY.index(c) for c in ("org", "namespace"))
 _REF_ORG, _REF_NS = (REF_KEY.index(c) for c in ("org", "namespace"))
 
 
+def _names_erased(who: Sequence[str], org: str, namespaces: set[str], user_id: str) -> bool:
+    """Whether the identity `who` (`IDENTITY`) is of an erased memory: of `org`, and of an
+    erased namespace or of the erased user."""
+    return who[_ORG] == org and (who[_NS] in namespaces or bool(user_id) and who[_UID] == user_id)
+
+
 def _scrubbed(key: str, value: str, org: str, namespaces: set[str], user_id: str) -> str | None:
     """The link worker's cursor `key` without the erased memories' identity, None when it
     names none. The cursor stays where it was: the identity it drops only re-reads a
     few rows."""
     data = json.loads(value) if value else None
-
-    def names(who: Sequence[str]) -> bool:
-        return who[_ORG] == org and (
-            who[_NS] in namespaces or bool(user_id) and who[_UID] == user_id
-        )
+    names = partial(_names_erased, org=org, namespaces=namespaces, user_id=user_id)
 
     if key == "queue" and isinstance(data, list) and data and names(data[_QUEUED:]):
         return json.dumps(_position_scrubbed(data))
@@ -1414,59 +1417,79 @@ async def _scrub_link_cursors(
         },
     )
     for r in rows:
+        version = int(r["version"])
         value = _scrubbed(str(r["state_key"]), str(r["state_value"]), org, namespaces, user_id)
-        await _rewrite_link_cursor(ch, str(r["state_key"]), value, int(r["version"]))
+        if value is not None:
+            version += 1
+            await ch.insert(
+                _CURSORS,
+                [
+                    {
+                        "org": "",
+                        "namespace": _LINK_CURSOR_NS,
+                        "state_key": r["state_key"],
+                        "state_value": value,
+                        "updated_at": naive_utc_now(),
+                        "version": version,
+                    }
+                ],
+            )
+        await ch.execute(
+            f"DELETE FROM {_CURSORS} WHERE org = '' AND namespace = {{ns:String}} "
+            "AND state_key = {key:String} AND version < {v:UInt64} "
+            "SETTINGS lightweight_deletes_sync = 2",
+            params={"ns": _LINK_CURSOR_NS, "key": r["state_key"], "v": version},
+        )
     if pg.enabled():
         await _scrub_rescan_entries(org, namespaces, user_id, ch)
-
-
-async def _rewrite_link_cursor(ch: _CHClient, key: str, value: str | None, version: int) -> None:
-    """Write `value` over the link worker's cursor `key` read at `version` (none when it
-    is None), and delete every older version of it."""
-    if value is not None:
-        version += 1
-        await ch.insert(
-            _CURSORS,
-            [
-                {
-                    "org": "",
-                    "namespace": _LINK_CURSOR_NS,
-                    "state_key": key,
-                    "state_value": value,
-                    "updated_at": naive_utc_now(),
-                    "version": version,
-                }
-            ],
-        )
-    await ch.execute(
-        f"DELETE FROM {_CURSORS} WHERE org = '' AND namespace = {{ns:String}} "
-        "AND state_key = {key:String} AND version < {v:UInt64} "
-        "SETTINGS lightweight_deletes_sync = 2",
-        params={"ns": _LINK_CURSOR_NS, "key": key, "v": version},
-    )
 
 
 async def _scrub_rescan_entries(
     org: str, namespaces: set[str], user_id: str, ch: _CHClient
 ) -> None:
     """Under Postgres, the org's rescan entries (`code_link_keys.rescan_key`) whose `after`
-    names an erased memory read their range again from its start; every older version of
-    them is deleted. An entry's key names a range, never a memory."""
+    names an erased memory read their range again from its start, and every older version of
+    the org's entries is deleted: one insert, and one delete for each group of entries a
+    parameter carries, however many entries the org has. An entry's key names a range, never
+    a memory."""
     rows = await ch.query_all(
         f"SELECT state_key, state_value, version FROM {_CURSORS} FINAL "
         "WHERE org = '' AND namespace = {ns:String} AND startsWith(state_key, {entries:String})",
         params={"ns": _LINK_CURSOR_NS, "entries": rescan_key(org)},
     )
+    current: list[tuple[str, int]] = []
+    rewritten: list[dict[str, Any]] = []
     for r in rows:
+        key, version = str(r["state_key"]), int(r["version"])
         after = json.loads(str(r["state_value"]) or "{}").get("after")
-        names = (
-            bool(after)
-            and after[_ORG] == org
-            and (after[_NS] in namespaces or bool(user_id) and after[_UID] == user_id)
+        if after and _names_erased(after, org, namespaces, user_id):
+            version += 1
+            rewritten.append(
+                {
+                    "org": "",
+                    "namespace": _LINK_CURSOR_NS,
+                    "state_key": key,
+                    "state_value": "{}",
+                    "updated_at": naive_utc_now(),
+                    "version": version,
+                }
+            )
+        current.append((key, version))
+    if rewritten:
+        await ch.insert(_CURSORS, rewritten)
+    for part in chunks_multi(sorted(current), widths=_entry_widths):
+        await ch.execute(
+            f"DELETE FROM {_CURSORS} WHERE org = '' AND namespace = {{ns:String}} "
+            "AND state_key IN {keys:Array(String)} "
+            "AND (state_key, version) NOT IN {current:Array(Tuple(String, UInt64))} "
+            "SETTINGS lightweight_deletes_sync = 2",
+            params={"ns": _LINK_CURSOR_NS, "keys": [k for k, _ in part], "current": part},
         )
-        await _rewrite_link_cursor(
-            ch, str(r["state_key"]), "{}" if names else None, int(r["version"])
-        )
+
+
+def _entry_widths(entry: tuple[str, int]) -> tuple[int, int]:
+    """What a rescan entry (key, version) adds to the `keys` and `current` parameters."""
+    return rendered_width(entry[0]), rendered_width(entry)
 
 
 async def _delete_namespace_cursors(org: str, namespaces: set[str], ch: _CHClient) -> None:

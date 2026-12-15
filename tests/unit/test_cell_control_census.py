@@ -305,7 +305,8 @@ GENERIC_SQL_EXCLUSIONS = {
     # is mapped as itself first (`_KEEP_MEMBERS`, a module constant).
     "server/erasure/store/steps_memory.py": {
         ("", "INSERT INTO", "{_MAP}"): 1,
-        ("_rewrite_link_cursor", "DELETE FROM", "{_CURSORS}"): 1,
+        ("_scrub_link_cursors", "DELETE FROM", "{_CURSORS}"): 1,
+        ("_scrub_rescan_entries", "DELETE FROM", "{_CURSORS}"): 1,
         ("_delete_namespace_cursors", "DELETE FROM", "{_CURSORS}"): 1,
     },
     "server/erasure/store/steps_living_documents.py": {

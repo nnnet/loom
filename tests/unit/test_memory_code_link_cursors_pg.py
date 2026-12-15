@@ -60,6 +60,7 @@ class World:
     rows_read: list[int] = field(default_factory=list)  # revisions each page read
     linked: list[dict[str, Any]] = field(default_factory=list)
     transactions: int = 0
+    backfill: dict[str, Any] = field(default_factory=dict)  # as the last pass returned it
 
     def commit(self, org: str, ns: str, *, at: float = NOW - 10, n: int = 1) -> list[int]:
         """`n` revisions of (org, ns), each of its own memory, committed at `at`."""
@@ -181,15 +182,16 @@ class World:
         return int((NOW - 7 * DAY) * 1e6)
 
     async def rescan_page(
-        self, org: str, ns: str, after: Any, limit: int, cns: Any
+        self, ranges: list[tuple[str, str]], after: Any, limit: int, cns: Any
     ) -> tuple[list[tuple[str, ...]], list[dict[str, Any]]]:
         assert ch_module.sequential_reads_active(), "a rescan reads sequentially"
-        self.log.append(f"ch:rescan {org}/{ns}")
-        start = after or (org, ns, "", "", "", "")
+        assert ranges == sorted(ranges)
+        self.log.append("ch:rescan " + " ".join(f"{o}/{n}" for o, n in ranges))
+        start = after or (*ranges[0], "", "", "", "")
         got = [
             i
             for i in sorted(self.stored)
-            if i[0] == org and (not ns or i[1] == ns) and i > tuple(start)
+            if any(i[0] == o and n in ("", i[1]) for o, n in ranges) and i > tuple(start)
         ][:limit]
         names = ("org", "namespace", "agent", "user_id", "session_id", "memory_key")
         return got, [dict(zip(names, i, strict=True)) | {"mid": i[5]} for i in got]
@@ -237,10 +239,9 @@ async def _pass(
     w.rows_read.clear()
     w.linked.clear()
     configured = configured if configured is not None else [["o0", "code-a"]]
-    await cursors.link_revisions(
+    w.backfill = await cursors.link_revisions(
         batch, result, refused=list(refused), configured=configured, deadline=deadline
     )
-    w.keys["repos"] = json.dumps(configured)  # as the worker acknowledges them after
     return result
 
 
@@ -322,8 +323,38 @@ async def test_with_no_queue_cursor_or_a_stale_one_the_cell_wide_scan_restarts(
         world.keys["queue"] = json.dumps([int((NOW - 8 * DAY) * 1e6), 1, "", "", "", "", "", ""])
     await _pass(world)
     assert world.keys["backfill"] == "{}"
+    assert world.backfill == {}  # what the worker pages, not a read that may be stale
     assert "ch:queue" not in world.log
     assert world.keys[cursors.MARKER] == "1"
+
+
+@pytest.mark.asyncio
+async def test_the_worker_pages_the_restarted_scan_whatever_a_plain_read_answers(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails before the fix: the worker read the backfill back with a plain read, which a
+    # replica behind the restart answers with the old scan's position.
+    world.commit("o0", "n0")
+    stale = json.dumps({"after": ["o0", "n0", "a", "-", "-", "k"]})
+    world.keys["backfill"] = stale
+    pages: list[Any] = []
+
+    async def plain_read(name: str, *, namespace: str) -> str:
+        return stale if name == "backfill" else world.keys.get(name, "")
+
+    async def backfill(after: Any, limit: int, result: Any, **_: Any) -> None:
+        pages.append(after)  # the scan's end: no next page
+
+    async def nothing(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(code, "link_cursor", plain_read)
+    monkeypatch.setattr(code, "configured_code_namespaces", lambda: [["o0", "code-a"]])
+    monkeypatch.setattr(code_links, "backfill", backfill)
+    monkeypatch.setattr(event_refs, "event_backfill", nothing)
+    await worker._link_revisions(500, code_link_pass.PassResult(), [])
+    assert pages == [None]  # the restarted scan's first page
+    assert world.keys["backfill"] == json.dumps({"done": True})
 
 
 @pytest.mark.asyncio
@@ -487,6 +518,19 @@ async def test_no_page_starts_past_the_deadline_and_the_pass_marks_itself_behind
 
 
 @pytest.mark.asyncio
+async def test_a_namespace_no_page_has_read_reports_no_unread_time(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails before the fix: its cursor's `at` of 0 was reported as 1970-01-01.
+    world.commit("o0", "n0")
+    _handed_over(world)
+    world.commit("o1", "n1", n=3)  # first written after the first pass: no cursor yet
+    monkeypatch.setattr(cursors.pass_context, "mark_behind", lambda: None)
+    result = await _pass(world, deadline=0)
+    assert result.revisions == {"read": 0, "behind": 1, "unread_since": None, "rescans": 0}
+
+
+@pytest.mark.asyncio
 async def test_the_cursor_at_follows_the_share(world: World) -> None:
     world.commit("o0", "n0", n=2)
     _handed_over(world)
@@ -496,7 +540,7 @@ async def test_the_cursor_at_follows_the_share(world: World) -> None:
     world.commit("o0", "n0", at=NOW - 200)
     world.commit("o0", "n0", at=NOW - 50)
     await _pass(world, batch=2, deadline=0)  # no page
-    page = cursors._Pass(
+    page = cursors._RevisionPass(
         2, code_link_pass.PassResult(), [], dict(world.generations), NOW, await _state()
     )
     still = await page._page([("o0", "n0")])
@@ -626,6 +670,38 @@ async def test_a_new_repository_rescans_its_org_and_moves_only_that_org_s_cursor
 
 
 @pytest.mark.asyncio
+async def test_a_failed_pass_keeps_a_new_repository_s_rescan_where_it_got(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails before the fix: `repos` was written once every page had run, so after a pass
+    # that failed the repository was new again and its org was read from the start.
+    world.commit("o0", "n")
+    world.commit("o1", "n")
+    _handed_over(world)
+    world.stored = _ids("o1", "n", 3)
+    real = world.rescan_page
+    calls = 0
+
+    async def second_fails(*args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise TimeoutError("the pass deadline")
+        return await real(*args)
+
+    monkeypatch.setattr(store, "rescan_page", second_fails)
+    configured = [["o0", "code-a"], ["o1", "code-b"]]
+    with pytest.raises(TimeoutError):
+        await _pass(world, batch=2, configured=configured)
+    assert json.loads(world.keys["repos"]) == configured
+    assert cursors.rescan_after(world.keys["rescan/o1/"]) == _ids("o1", "n", 3)[1]
+    monkeypatch.setattr(store, "rescan_page", real)
+    await _pass(world, batch=2, configured=configured)
+    assert _linked(world) == {"k02"}  # read on from where it got
+    assert "rescan/o1/" not in world.keys
+
+
+@pytest.mark.asyncio
 async def test_with_no_repository_configured_a_pass_reads_and_writes_nothing(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -661,10 +737,74 @@ async def test_a_rescan_reads_its_range_from_where_it_got_and_drops_the_entry_on
     assert {h["mid"] for h in world.linked} == {"k03", "k04"}  # only its own range
     # written again half way, the entry reads its range from the start
     world.keys["rescan/o0/n0"] = cursors.rescan_value(_ids("o0", "n0", 5)[3])
-    await cursors._Pass(3, code_link_pass.PassResult(), [], {}, NOW, await _state())._reposition(
-        [pg_memory.LinkWatermark("o0", "n0", 1, 1, None, ())]
-    )
+    await cursors._RevisionPass(
+        3, code_link_pass.PassResult(), [], {}, NOW, await _state()
+    )._reposition([pg_memory.LinkWatermark("o0", "n0", 1, 1, None, ())])
     assert world.keys["rescan/o0/n0"] == "{}"
+
+
+@pytest.mark.asyncio
+async def test_5000_rescan_entries_that_hold_nothing_cost_one_statement_a_page(
+    world: World,
+) -> None:
+    # Fails before the fix: one page sent a statement for every entry, past the deadline
+    # too, and wrote its progress only once it had visited them all.
+    world.commit("o0", "n0")
+    _handed_over(world)
+    for i in range(5000):
+        world.keys[cursors.rescan_key("o0", f"n{i:04}")] = "{}"
+    await _pass(world, batch=500, deadline=0)
+    assert sum(e.startswith("ch:rescan") for e in world.log) == 1  # past the deadline
+    assert sum(k.startswith("rescan/") for k in world.keys) == 4500
+    await _pass(world, batch=500)
+    assert sum(e.startswith("ch:rescan") for e in world.log) == 9
+    assert not any(k.startswith("rescan/") for k in world.keys)
+
+
+@pytest.mark.asyncio
+async def test_a_rescan_page_reads_entries_not_started_together_and_stops_inside_one(
+    world: World,
+) -> None:
+    world.commit("o0", "n0")
+    world.commit("o1", "n0")
+    _handed_over(world)
+    world.stored = _ids("o0", "n1", 2) + _ids("o0", "n2", 3) + _ids("o1", "n0", 1)
+    for org, ns in (("o0", "n0"), ("o0", "n1"), ("o0", "n2"), ("o1", "n0")):
+        world.keys[cursors.rescan_key(org, ns)] = "{}"
+    await _pass(world, batch=3, deadline=0)
+    # a batch of entries in one read: those before where it stopped are read to their end,
+    # the one it stopped in notes where, and the one past the batch is not started
+    assert [e for e in world.log if e.startswith("ch:rescan")] == ["ch:rescan o0/n0 o0/n1 o0/n2"]
+    assert "rescan/o0/n0" not in world.keys and "rescan/o0/n1" not in world.keys
+    assert cursors.rescan_after(world.keys["rescan/o0/n2"]) == _ids("o0", "n2", 3)[0]
+    assert world.keys["rescan/o1/n0"] == "{}"
+    assert {(h["namespace"], h["mid"]) for h in world.linked} == {
+        ("n1", "k00"), ("n1", "k01"), ("n2", "k00"),
+    }  # fmt: skip
+    await _pass(world, batch=3)
+    assert [e for e in world.log if e.startswith("ch:rescan")] == [
+        "ch:rescan o0/n2",  # alone, from where it got
+        "ch:rescan o1/n0",
+    ]
+    assert not any(k.startswith("rescan/") for k in world.keys)
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_stops_in_a_namespace_notes_it_in_the_org_s_entry_too(
+    world: World,
+) -> None:
+    world.commit("o0", "n0")
+    _handed_over(world)
+    world.stored = _ids("o0", "n0", 2) + _ids("o0", "n1", 2)
+    world.keys[cursors.rescan_key("o0")] = "{}"
+    world.keys[cursors.rescan_key("o0", "n1")] = "{}"
+    await _pass(world, batch=3, deadline=0)
+    stop = _ids("o0", "n1", 2)[0]
+    assert cursors.rescan_after(world.keys["rescan/o0/"]) == stop
+    assert cursors.rescan_after(world.keys["rescan/o0/n1"]) == stop
+    await _pass(world, batch=3)
+    assert {(h["namespace"], h["mid"]) for h in world.linked} == {("n1", "k01")}
+    assert not any(k.startswith("rescan/") for k in world.keys)
 
 
 @pytest.mark.asyncio
@@ -692,8 +832,13 @@ async def test_reconcile_deletes_only_cursors_above_their_restored_generation(
     world.commit("o0", "n1", n=3)
     _handed_over(world)
     world.keys[cursors.seq_key("o0", "n1")] = cursors.SeqCursor(7, NOW).to_json()
+    world.commit("gone", "n")
+    world.keys[cursors.seq_key("gone", "n")] = cursors.SeqCursor(7, NOW).to_json()
+    world.deleted.add("gone")  # left to the next pass, and not counted
     moved = await cursors.rewind_after_restore()
     assert moved == 1
+    assert cursors.seq_key("gone", "n") in world.keys
+    assert cursors.rescan_key("gone", "n") not in world.keys
     assert cursors.seq_key("o0", "n1") not in world.keys
     assert world.keys[cursors.rescan_key("o0", "n1")] == "{}"
     assert world.cursor("o0", "n0").seq == 3 and world.keys[cursors.MARKER] == "1"

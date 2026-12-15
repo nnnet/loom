@@ -7,6 +7,7 @@ import asyncio
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, cast, get_origin, get_type_hints
 
@@ -738,25 +739,32 @@ async def backfill_page(
 
 
 async def rescan_page(
-    org: str,
-    namespace: str,
+    ranges: Sequence[tuple[str, str]],
     after: tuple[str, ...] | None,
     limit: int,
     code_namespaces: Sequence[str],
     *,
     ch: _CHClient | None = None,
 ) -> tuple[list[tuple[str, ...]], list[dict[str, Any]]]:
-    """`backfill_page` within one org's range of loom.memory's sort key, or one namespace's
-    ('' for the whole org), after `after`; Postgres mode's rescan of a repositioned range.
-    Beside `backfill_page`'s legs it reads the identities that hold live PR and issue refs,
-    which lose them once they name no repository. Run under `ch.sequential_reads()`: it
-    must see every row published before the caller's watermark read."""
+    """`backfill_page` within `ranges` of loom.memory's sort key, each (org, namespace), or
+    (org, '') for a whole org, after `after`; Postgres mode's rescan of repositioned ranges,
+    one statement for any number of them. Beside `backfill_page`'s legs it reads the
+    identities that hold live PR and issue refs, which lose them once they name no
+    repository. Run under `ch.sequential_reads()`: it must see every row published before
+    the caller's watermark read."""
     ch = ch or _default_client()
-    start = after or (org, namespace, "", "", "", "")
-    params = {"org": org, "ns": namespace, "cns": list(code_namespaces), "lim": int(limit)}
+    start = after or (*min(ranges), "", "", "", "")
+    params: dict[str, Any] = {
+        "orgs": sorted({o for o, ns in ranges if not ns}),
+        "pairs": sorted((o, ns) for o, ns in ranges if ns),
+        "cns": list(code_namespaces),
+        "lim": int(limit),
+    }
     params |= after_key_params(start)
-    within = "org = {org:String}" + (" AND namespace = {ns:String}" if namespace else "")
-    within += f" AND {after_key_sql(IDENTITY, ('String',) * 6)}"
+    within = (
+        "(org IN {orgs:Array(String)} OR (org, namespace) IN {pairs:Array(Tuple(String, String))})"
+        f" AND {after_key_sql(IDENTITY, ('String',) * 6)}"
+    )
     order = "ORDER BY org, namespace, agent, user_id, session_id, memory_key"
     keys = await ch.query_all(
         f"""
@@ -895,8 +903,7 @@ async def revision_page(shares: Sequence[pg_memory.LinkShare]) -> pg_memory.Link
     """Under Postgres, a page of committed revisions and their heads
     (`pg_memory.link_page`), the heads in `_HEADS`' columns."""
     page = await pg_memory.link_page(shares)
-    page.heads = [_pg_head(h) for h in page.heads]
-    return page
+    return replace(page, heads=[_pg_head(h) for h in page.heads])
 
 
 # A memory as a link names it: its identity without the org, then its memory_id.

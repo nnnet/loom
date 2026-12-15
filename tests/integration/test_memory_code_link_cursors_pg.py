@@ -183,8 +183,7 @@ async def _commit(
 
 
 async def _pass(world: World, *, refused: list[str] | None = None) -> Any:
-    """One pass of the link phase, as the worker runs it, with its `repos` write."""
-    from server.code.app.anchor_reads import Cursor
+    """One pass of the link phase, as the worker runs it."""
     from server.memory.app import code_link_cursors, code_link_pass
 
     result = code_link_pass.PassResult()
@@ -195,7 +194,6 @@ async def _pass(world: World, *, refused: list[str] | None = None) -> Any:
         configured=world.configured,
         deadline=time.monotonic() + 60,
     )
-    await Cursor[list[list[str]]]("repos", [], namespace=world.ns).write(world.configured)
     assert not result.errors, result.errors
     return result
 

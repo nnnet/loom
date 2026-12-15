@@ -185,13 +185,14 @@ async def _link_revisions(batch: int, result: PassResult, refused: list[str]) ->
         configured = []
     if not configured:
         return  # nothing links, and every cursor stays where it is, as the queue's does
-    await code_link_cursors.link_revisions(
-        batch, result, refused=refused, configured=configured, deadline=deadline
+    # the backfill's cursor as the pass's sequential read found it: a plain read may see the
+    # value before the first pass restarted the scan
+    backfill = Backfill.from_json(
+        await code_link_cursors.link_revisions(
+            batch, result, refused=refused, configured=configured, deadline=deadline
+        )
     )
-    ns = code.MEMORY_CURSOR_NS
-    await Cursor[list[list[str]]]("repos", [], namespace=ns).write(configured)
-    backfill_cursor = Cursor[dict[str, Any]]("backfill", {}, namespace=ns)
-    backfill = Backfill.from_json(await backfill_cursor.read())
+    backfill_cursor = Cursor[dict[str, Any]]("backfill", {}, namespace=code.MEMORY_CURSOR_NS)
     if not backfill.done:
         page = await code_links.backfill(backfill.after, batch, result, refused=refused)
         await backfill_cursor.write(backfill.read_to(page).to_json())

@@ -1565,10 +1565,17 @@ moves, so the rows ClickHouse holds below it are read again. A cursor is moved s
   view gone, the pass writes the marker and every namespace starts from seq 0;
 - a repository configured since the last pass, the queue reader's last pass included, which
   writes its org's entry and moves each of the org's cursors to the lesser of itself and its
-  watermark;
+  watermark, then records the repositories as seen, so a pass that fails later does not
+  start the org's rescan again;
 - the Behind rule, for a namespace whose first unread revision is older than the queue's
   TTL;
 - a rewind, for a cursor above its generation.
+
+A rescan page is one ClickHouse read of up to a batch of identities: of the next entries not
+started, up to a batch of them, as one range, or of a started entry alone, from where it
+got. Before the next page it deletes each entry read to its end and notes where it stopped
+in the entries that hold its last identity, so however many entries are owed, a page costs
+one read and a pass past its deadline runs one page.
 
 A refused org's cursors and entries hold, and are read once the org is active again. The
 keys of an org the generation read returns no namespace of, a deleted org's, are deleted. A

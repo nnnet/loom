@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
+from itertools import takewhile
 from typing import Any
 
 import pytest
@@ -169,9 +170,9 @@ def _mark(w: World, v: str, ns: str, g: int, first: bool = False) -> Mark:
     return wm, owed_at, () if v == "unlisted_parked" else parked[: BATCH + 1]
 
 
-def _placed(old: Cursor, mark: Mark, target: int, clock: int) -> Cursor:
+def _repositioned(old: Cursor, mark: Mark, target: int, clock: int) -> Cursor:
     """`old` moved to `target`, listing at most a batch of parked seqs and stopping below
-    the next one; `code_link_cursors.placed`."""
+    the next one; `code_link_cursors.repositioned`."""
     wm, owed_at, parked_at = mark
     parked = sorted(dict(p for p in old[2] + parked_at if p[0] <= target).items())
     if len(parked) > BATCH:
@@ -189,7 +190,7 @@ def _placed(old: Cursor, mark: Mark, target: int, clock: int) -> Cursor:
 def _reposition(w: World, v: str, ns: str, mark: Mark, target: int, clock: int) -> None:
     if v != "reposition_unscanned":
         w.entries[ns] = None  # written first, after reset
-    w.cursors[ns] = _placed(w.cursors.get(ns, ZERO), mark, target, clock)
+    w.cursors[ns] = _repositioned(w.cursors.get(ns, ZERO), mark, target, clock)
 
 
 def _link(w: World, mem: str) -> None:
@@ -204,7 +205,8 @@ def _new_repositories(w: World, v: str, gens: dict[str, int], clock: int) -> Non
     for ns in sorted(w.cursors):
         if ns in gens:
             mark, old = _mark(w, v, ns, gens[ns]), w.cursors[ns]
-            w.cursors[ns] = _placed(old, mark, min(old[0], mark[0]), clock)
+            w.cursors[ns] = _repositioned(old, mark, min(old[0], mark[0]), clock)
+    w.seen_repos = w.repos  # acknowledged once the entry and the cursors are written
 
 
 def _rewinds(w: World, v: str, gens: dict[str, int], clock: int) -> None:
@@ -262,25 +264,30 @@ def _page(w: World, v: str, gens: dict[str, int], clock: int) -> None:
 
 
 def _rescan(w: World, lag: bool) -> None:
-    """One rescan page: BATCH identities of the entries in key order, each from its
-    `after`, out of `loom.memory`'s rows and the live links."""
-    if not w.active:
+    """One rescan page: BATCH identities, out of `loom.memory`'s rows and the live links, of
+    the first entry alone from its `after` when its read has started, else of it and the
+    next entries not started, up to BATCH of them, read as one range. Each entry read to its
+    end before where the page stopped goes; one that holds where it stopped notes it."""
+    if not w.active or not w.entries:
         return
     rows = w.rows[:-1] if lag else w.rows
     held = sorted({m for m, _ in rows} | {m for m, r in w.links.items() if r is not None})
-    room = BATCH
-    for key in sorted(w.entries):
-        if room <= 0:
-            break
-        after = w.entries[key]
-        got = [m for m in held if m.startswith(key) and (after is None or m > after)][:room]
-        for m in got:
-            _link(w, m)
-        room -= len(got)
-        if room > 0:
+    keys = sorted(w.entries)
+    after = w.entries[keys[0]]
+    if after is None:
+        group = list(takewhile(lambda k: w.entries[k] is None, keys[:BATCH]))
+    else:
+        group = keys[:1]
+    ranged = [m for m in held if any(m.startswith(k) for k in group)]
+    got = [m for m in ranged if after is None or m > after][:BATCH]
+    for m in got:
+        _link(w, m)
+    last = got[-1] if len(got) == BATCH else None
+    for key in group:
+        if last is None or (key and key < last and not last.startswith(key)):
             del w.entries[key]
-        else:
-            w.entries[key] = got[-1]
+        elif last.startswith(key):
+            w.entries[key] = last
 
 
 def _rest(w: World, v: str, lag: bool, gens: dict[str, int], first: bool) -> None:
@@ -289,12 +296,13 @@ def _rest(w: World, v: str, lag: bool, gens: dict[str, int], first: bool) -> Non
     if not gens:  # no namespace of the org: a deleted org's keys go
         w.cursors.clear()
         w.entries.clear()
-    if not (first and v == "first_pass_skips_repositories"):
+    if first and v == "first_pass_skips_repositories":
+        w.seen_repos = w.repos  # acknowledged with nothing written
+    else:
         _new_repositories(w, v, gens, clock)
     _rewinds(w, v, gens, clock)
     _page(w, v, gens, clock)
     _rescan(w, lag and v == "lagging_reads")
-    w.seen_repos = w.repos
 
 
 def _pass(w: World, v: str, lag: bool) -> None:
@@ -318,7 +326,7 @@ def _finish(w: World, v: str, lag: bool, stop: bool) -> list[World]:
     if v != "no_first_pass_rescan":
         w.entries.update((ns, None) for ns, _ in tail)
     for ns, mark in marks.items():
-        cursor = _placed(ZERO, mark, mark[0], clock)
+        cursor = _repositioned(ZERO, mark, mark[0], clock)
         if cursor != ZERO:
             w.cursors[ns] = cursor
     stopped = [w.clone()] if stop else []

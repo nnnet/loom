@@ -3163,7 +3163,7 @@ class LinkRevision:
     parked: bool  # one of the cursor's listed parked seqs
 
 
-@dataclass
+@dataclass(frozen=True)
 class LinkPage:
     """A link page: the revisions to link, the heads of their memories, the shares that
     left revisions unread (`full`), and the commit time of each share's first revision

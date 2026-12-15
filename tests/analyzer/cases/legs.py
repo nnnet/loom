@@ -1026,14 +1026,16 @@ async def _link_pages(ch: RecordingCH, c: dict[str, Any]) -> None:
 
 
 async def _revision_cursors(ch: RecordingCH, c: dict[str, Any]) -> None:
-    """Postgres mode's link worker: a rescan page of a namespace or of the whole org, the
-    first pass's queue-tail and view reads, a read of named cursors, and the erasure's
-    scrub and delete of the cursors and rescan entries of the erased namespaces."""
+    """Postgres mode's link worker: a rescan page of namespaces and whole orgs (one shape
+    from the ranges' start or after an identity), the first pass's queue-tail and view
+    reads, a read of named cursors, and the erasure's scrub and delete of the cursors and
+    rescan entries of the erased namespaces."""
     from server.code.store.index.base import CodeRepoBase
     from server.erasure.store import steps_memory
     from server.memory.store import code_links
 
-    await code_links.rescan_page(ORG, "" if c["whole_org"] else NS, None, 5, ["code-a"], ch=ch)
+    after = (ORG, NS, AGENT, "-", "-", "k")
+    await code_links.rescan_page([(ORG, ""), (ORG, NS)], after, 5, ["code-a"], ch=ch)
     await code_links.queue_namespaces(0, ch=ch)
     await code_links.queue_view_listed(ch=ch)
     await CodeRepoBase(ch).state_of_keys(ORG, "memory_code_links", [f"seq/{ORG}/{NS}"])  # type: ignore[arg-type]
@@ -1304,7 +1306,7 @@ def cases() -> list[Case]:
             "code_links.revision_cursors",
             "server.memory.store.code_links",
             _revision_cursors,
-            {"whole_org": (False, True)},
+            {},
             rows=_RESCAN_ROWS,
         ),
         Case(
