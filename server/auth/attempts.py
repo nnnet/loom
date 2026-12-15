@@ -27,6 +27,7 @@ within it too (docs/architecture/security.md).
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -43,6 +44,7 @@ from server.core import pg, pg_copy
 from server.core.ch import sequential_reads
 from server.core.ch_writes import async_insert_settings
 from server.core.repo_base import _default_client
+from server.core.single_flight import SingleFlight
 from server.core.ttl_cache import TtlCache
 
 TABLE = "loom.auth_attempts"
@@ -57,7 +59,7 @@ DAY_KINDS = frozenset({"invite.mail.address", "signup.org.identity", "signup.org
 # The kinds whose rows are kept a day: DAY_KINDS and their releases.
 DAY_KINDS_KEPT = sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
 # How long a refused take of new-key admissions stays a health problem.
-_FULL_FOR_S = 900.0  # not a setting: a health hint, as long as the sign-in state's
+_FULL_FOR_S = 900.0  # not a setting: a health hint, as long as claims._FULL_FOR_S
 
 
 class Busy(Exception):
@@ -310,12 +312,11 @@ class _Block:
     slot_s: float = 0.0
     # The last take of that slot was refused.
     refused: bool = False
-    # The kind's take in flight, resolved with its error or None: the calls that find the
-    # block empty meanwhile wait for it, then spend what it gave or raise its error.
-    taking: asyncio.Future[BaseException | None] | None = None
 
 
 _blocks: dict[str, _Block] = {}
+# Each kind's take in flight: the calls that find its block empty meanwhile wait for it.
+_takes: SingleFlight[str, None] = SingleFlight()
 # Kind -> the monotonic time its last take was refused, for `/v1/health`.
 _refused_at: dict[str, float] = {}
 
@@ -351,8 +352,8 @@ async def admit_new(kind: str, window_s: int, limit: int) -> bool:
     what the process used in its previous slot, at least 1 and at most 64 or a 256th of
     the limit, and a process takes one at a time per kind, so a block unused when its slot
     ends (it stays counted) refuses at most that much early, never late. A refused take
-    is not retried before the slot ends, and the calls that wait on a take that fails
-    fail with it rather than take again."""
+    is not retried before the slot ends, the calls that wait on a take that fails fail
+    with it rather than take again, and a cancelled call leaves its take to them."""
     while True:
         b = _block(kind, window_s)
         if b.left:
@@ -361,35 +362,19 @@ async def admit_new(kind: str, window_s: int, limit: int) -> bool:
             return True
         if b.refused:
             return False
-        if b.taking is None:
-            await _take(kind, b, window_s, limit)
-            continue
-        error = await asyncio.shield(b.taking)
-        if error is not None:
-            raise error
+        await _takes.run(kind, functools.partial(_take, kind, b, window_s, limit))
 
 
 async def _take(kind: str, b: _Block, window_s: int, limit: int) -> None:
-    """Fill the kind's empty block from Postgres, or mark it refused; `b.taking` tells the
-    calls that wait on it how the take ended."""
-    taking = b.taking = asyncio.get_running_loop().create_future()
-    error: BaseException | None = None
-    try:
-        want = max(1, min(b.used_before // 4, 64, limit // 256))
-        granted, left_s = await pg_attempts.take(kind, want, limit, window_s / 15)
-        b.ends = time.monotonic() + left_s
-        if granted:
-            b.left += granted
-        else:
-            b.refused = True
-            _refused_at[kind] = time.monotonic()
-    except Exception as e:
-        error = e
-        raise
-    finally:
-        # A cancelled take resolves with None: the block is still empty, and a waiter takes.
-        b.taking = None
-        taking.set_result(error)
+    """Fill the kind's empty block from Postgres, or mark it refused."""
+    want = max(1, min(b.used_before // 4, 64, limit // 256))
+    granted, left_s = await pg_attempts.take(kind, want, limit, window_s / 15)
+    b.ends = time.monotonic() + left_s
+    if granted:
+        b.left += granted
+    else:
+        b.refused = True
+        _refused_at[kind] = time.monotonic()
 
 
 def full_kinds() -> list[str]:
