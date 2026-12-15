@@ -2153,14 +2153,16 @@ the claim. A client that does not make
 it (a third-party MCP client connected straight to Loom) is refused like any other. The
 condition is the one row of `loom.knowledge_mirror_latch` (under the Postgres authority,
 its Postgres row, [below](#the-latch-under-the-postgres-authority)) or the process's own
-switch: a process refuses while its switch is on, row or no row, and writes the row
-whenever it reads the switch on and finds it absent, so neither a lost write nor a restore
-of a copy without it lifts the refusal. Only the mirror-erase command deletes the row,
-last, once no namespace of the `acl-` form holds rows in any store, and it refuses while
-any live process reports the switch on. The check fails closed: a process that cannot read
-the row refuses within 5 seconds of its last read of it (below), and the first mirrored
-`add` waits until every live process reports the switch on, as the schema check does. Since
-the refusal lifts only then, it says nothing of when another org's mirrors went.
+switch: a process refuses while its switch is on, row or no row, and writes the row whenever
+it reads the switch on and finds it absent, so neither a lost write nor a restore of a copy
+without it lifts the refusal. Only the mirror-erase command clears the latch: under the
+ClickHouse authority it deletes the row, and under the Postgres authority it sets `set_at`
+to NULL and keeps the row. It runs last, once no namespace of the `acl-` form holds rows in
+any store, and it refuses while any live process reports the switch on. The check fails
+closed: a process that cannot read the row refuses within 5 seconds of its last read of it
+(below), and the first mirrored `add` waits until every live process reports the switch on,
+as the schema check does. Since the refusal lifts only then, it says nothing of when another
+org's mirrors went.
 
 A process with the switch on confirms durable protection before startup can admit
 clients or start workers. Its existing instance heartbeat reasserts that state, so a

@@ -149,14 +149,15 @@ def mirror_latch_world(monkeypatch):
     latch row, and makes no claim about native Keeper ordering, real checked HTTP sessions
     or Postgres's own statements.
     """
-    from server.knowledge.store import mirror_latch, pg_mirror_latch
+    from server.knowledge.store import mirror_latch
     from tests.unit.mirror_latch_fake import KeeperWorld
 
     world = KeeperWorld()
     monkeypatch.setattr(mirror_latch, "get_client", lambda: world)
-    # Under a patched Postgres authority the proofs read the same latch.
-    monkeypatch.setattr(pg_mirror_latch, "read", world.pg_read)
-    monkeypatch.setattr(pg_mirror_latch, "ensure", world.pg_ensure)
+    # Under a patched Postgres authority the proofs read the same latch. The real module
+    # stays as it is: a test of its statements hands it back (`pg_latch_fake.installed`).
+    fake = types.SimpleNamespace(read=world.pg_read, ensure=world.pg_ensure)
+    monkeypatch.setattr(mirror_latch, "pg_mirror_latch", fake)
     yield world
 
 

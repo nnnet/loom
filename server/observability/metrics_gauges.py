@@ -542,11 +542,20 @@ def _register_pg_pool_gauges(meter: Any) -> None:
         return _cb
 
     for key, desc in (
-        ("in_use", "Pooled Postgres connections in use by this process"),
+        ("in_use", "Pooled Postgres connections in use by this process, its latch proofs' aside"),
         ("idle", "Pooled Postgres connections open and idle in this process"),
-        ("size", "Pooled Postgres connections open in this process"),
-        ("max", "Most pooled Postgres connections this process opens"),
+        ("size", "Pooled Postgres connections open in this process, its latch proofs' included"),
+        ("max", "Most pooled Postgres connections this process opens, its latch proofs' aside"),
         ("waiters", "Tasks waiting for a pooled Postgres connection in this process"),
+        (
+            "latch_proof_in_use",
+            "Pooled Postgres connections this process's mirror latch proofs hold",
+        ),
+        (
+            "latch_proof_max",
+            "Pooled Postgres connections a serving process opens beside loom.pg.pool.max "
+            "for its mirror latch proofs",
+        ),
     ):
         meter.create_observable_gauge(
             name=f"loom.pg.pool.{key}", callbacks=[_pool_cb(key)], description=desc, unit="1"

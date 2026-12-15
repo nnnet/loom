@@ -18,7 +18,7 @@ from server.knowledge.app import latch_boot, suites_boot
 from server.knowledge.store import mirror_latch, pg_mirror_latch
 from server.settings import settings
 from tests.unit.lifespan_calls import lifespan_calls
-from tests.unit.pg_latch_fake import READ, Pool, Table
+from tests.unit.pg_latch_fake import Table, installed
 
 DURABLE_COPY = ["BEGIN", pg_mirror_latch._COPY, pg.DURABLE_MESSAGE, "COMMIT"]
 DURABLE_MARKER = ["BEGIN", pg_mirror_latch._COPIED, pg.DURABLE_MESSAGE, "COMMIT"]
@@ -34,14 +34,7 @@ def erase(table: Table) -> None:
 def table(monkeypatch: pytest.MonkeyPatch) -> Table:
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "_pool_places_by_loop", weakref.WeakKeyDictionary())
-    latch = Table()
-
-    async def _pool() -> Pool:
-        return latch.pool
-
-    monkeypatch.setattr(pg, "_pool_for_loop", _pool)
-    monkeypatch.setattr(pg_mirror_latch, "read", READ)
-    return latch
+    return installed(monkeypatch)
 
 
 def keeper(monkeypatch: pytest.MonkeyPatch, answer: bool | BaseException) -> AsyncMock:

@@ -374,8 +374,8 @@ A rollout takes 9 steps of 26 pods, each a pod's startup plus the 100 s grace pe
 `helm upgrade --wait` with a `--timeout` of 30 minutes or more ([upgrades and
 scaling](kubernetes.md#upgrades-and-scaling)). A publish replaces every web pod at once, so
 it holds twice the pods, which the budget holds at 131 pods, with or without the analytics
-export. Lower `autoscaling.maxReplicas` to 131 in an upgrade of its own at a quiet hour, publish
-once the HPA has scaled down, then raise it again.
+export. Lower `autoscaling.maxReplicas` to 131 in an upgrade of its own at a quiet hour,
+publish once the HPA has scaled down, then raise it again.
 
 ## Size a hosted cell's re-embedding
 

@@ -437,8 +437,8 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     """The regression suites and instance transfers a ClickHouse-only deployment left, and
     the KeeperMap mirror latch an earlier build left, moved into Postgres before this
     process or a worker it leads serves them from Postgres alone. Under ClickHouse-only
-    each returns before any statement. Before `require_session_protection`: its `ensure`
-    reads the Postgres latch alone."""
+    each returns before any statement. Runs before `require_session_protection`, whose
+    `ensure` reads the Postgres latch alone."""
     from server.identity.app import transfers_boot
     from server.knowledge.app import latch_boot, suites_boot
 

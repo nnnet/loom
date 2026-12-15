@@ -6,12 +6,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from server.core import pg
-from server.knowledge.store import pg_mirror_latch
+import pytest
 
-# The real proof statements: the autouse `mirror_latch_world` fixture puts fakes in their
-# place, and a test of the statements puts these back.
-READ, ENSURE = pg_mirror_latch.read, pg_mirror_latch.ensure
+from server.core import pg
+from server.knowledge.store import mirror_latch, pg_mirror_latch
 
 
 class Table:
@@ -86,15 +84,30 @@ class Conn:
 
 
 class Pool:
-    """asyncpg's pool as `pg._acquire` uses it; `out` counts its connections out."""
+    """asyncpg's pool as `pg._acquire` uses it; `out` counts its connections out, and
+    `peak` the most out at once."""
 
     def __init__(self, table: Table) -> None:
         self.table = table
-        self.out = 0
+        self.out = self.peak = 0
 
     async def acquire(self, *, timeout: float) -> Conn:  # noqa: ASYNC109 — asyncpg's API
         self.out += 1
+        self.peak = max(self.peak, self.out)
         return Conn(self.table)
 
     async def release(self, conn: Conn, *, timeout: float) -> None:  # noqa: ASYNC109
         self.out -= 1
+
+
+def installed(monkeypatch: pytest.MonkeyPatch) -> Table:
+    """A `Table` behind pg's own pool code, with `mirror_latch` calling the real
+    `pg_mirror_latch` again in place of the autouse `mirror_latch_world` fixture's fakes."""
+    latch = Table()
+
+    async def _pool() -> Pool:
+        return latch.pool
+
+    monkeypatch.setattr(pg, "_pool_for_loop", _pool)
+    monkeypatch.setattr(mirror_latch, "pg_mirror_latch", pg_mirror_latch)
+    return latch

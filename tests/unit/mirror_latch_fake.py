@@ -7,7 +7,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 
 from server.core.ch import PROOF_SLOTS
-from server.core.pg import PROOF_CONNECTIONS
+from server.core.pg import LATCH_PROOF_CONNECTIONS
 from server.knowledge.store import mirror_latch
 
 A = "11111111-1111-4111-8111-111111111111"
@@ -38,7 +38,7 @@ class KeeperWorld:
         # The Postgres half (`pg_mirror_latch.read` and `ensure`): the same latch, behind
         # the process's proof connection.
         self.pg_calls = []
-        self.pg_places = asyncio.Semaphore(PROOF_CONNECTIONS)
+        self.pg_places = asyncio.Semaphore(LATCH_PROOF_CONNECTIONS)
 
     def coordination_refused(self):
         return False

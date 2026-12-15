@@ -419,7 +419,7 @@ pgDedicatedLongMax: {{ dig "pgDedicatedLongMax" 2 $w }}
 (docs/operations/postgres.md#connection-budget). One process opens at most its pool, its
 two session caps and one retirement proof session, and a web process 3 more: 2 for the
 pool's tenant reserve and 1 for its session-protection proofs (server/core/pg.py
-RESERVED_CONNECTIONS, PROOF_CONNECTIONS). A web pod runs webWorkers processes
+RESERVED_CONNECTIONS, LATCH_PROOF_CONNECTIONS). A web pod runs webWorkers processes
 (8 when the image sizes them itself: web_workers.MAX_WORKERS, which
 scripts/gates/helm_postgres.py pins), and with workers.enabled false one web pod also
 runs the workers child. `web` and `workers` are each Deployment's figure with one

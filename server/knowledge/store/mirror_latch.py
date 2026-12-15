@@ -177,9 +177,10 @@ class _ProofProgress:
         self.stage, self.timed = stage, timed
 
     def session(self, prefix: str = "") -> Callable[[str], None]:
-        """The report a coordination session makes as each part of its entry begins.
-        With a `prefix` each part is a stage of its own; without one the stage keeps
-        its name."""
+        """The report a coordination session or a Postgres proof makes as each part
+        begins: a session's parts of its entry, a Postgres proof's wait, connection and
+        statements. With a `prefix` each part is a stage of its own; without one the
+        stage keeps its name."""
 
         def entering(part: str) -> None:
             # A Postgres proof also reports the statements it sends.
@@ -472,10 +473,7 @@ async def _prove(ch: CHClient, proof: str, group: _Group) -> None:
             del ch.proof_waiting[proof]
 
     postgres = pg.enabled()
-    if postgres or proof == "enabled":
-        first = proof + ".gate"
-    else:
-        first = "ensure.coordination_before"
+    first = "ensure.coordination_before" if proof == "ensure" and not postgres else proof + ".gate"
     progress = _ProofProgress(first)
     try:
         if postgres:

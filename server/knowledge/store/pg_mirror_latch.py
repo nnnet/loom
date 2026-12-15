@@ -1,12 +1,13 @@
 """The knowledge mirror latch under the Postgres authority: the one row of
-`loom.knowledge_mirror_latch` in Postgres (schemas/pg_migrations/051_knowledge_mirror_latch.sql).
+`loom.knowledge_mirror_latch` in Postgres
+(schemas/pg_migrations/051_knowledge_mirror_latch.sql).
 
 A missing row and a NULL `set_at` both read absent. A proof (`read`, `ensure`) waits for the
-process's proof connection (`pg.proof_place`), which no request takes, and reports each part
-to its `stage`: `gate` as it starts to wait, `channel` once it holds the place, and then the
-statement it sends. `ensure` sets the row in a transaction whose commit writes a logical
-message, so it waits for the synchronous standbys whether or not it wrote: a row another
-commit left on the primary alone (a cancelled standby wait) is on the standbys once
+process's proof connection (`pg.latch_proof_place`), which no request takes, and reports
+each part to its `stage`: `gate` as it starts to wait, `channel` once it holds the place,
+and then the statement it sends. `ensure` sets the row in a transaction whose commit writes
+a logical message, so it waits for the synchronous standbys whether or not it wrote: a row
+another commit left on the primary alone (a cancelled standby wait) is on the standbys once
 `ensure` answers. The boot copy (`server/knowledge/app/latch_boot.py`) reads and sets
 `keeper_copied_at` the same way.
 
@@ -63,7 +64,7 @@ async def read(*, stage: Callable[[str], None]) -> bool:
     standby wait: a set it reads refuses, and an absence misses only a commit whose writer
     has not been answered."""
     stage("gate")
-    async with pg.proof_place():
+    async with pg.latch_proof_place():
         stage("channel")
         async with pg.connection() as conn:
             stage("read")
@@ -73,7 +74,7 @@ async def read(*, stage: Callable[[str], None]) -> bool:
 async def ensure(*, stage: Callable[[str], None]) -> None:
     """Set the latch, on the proof connection; returns once the standbys hold it set."""
     stage("gate")
-    async with pg.proof_place():
+    async with pg.latch_proof_place():
         stage("channel")
         async with pg.durable_transaction() as conn:
             stage("set")

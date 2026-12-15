@@ -135,7 +135,7 @@ A cell that holds many orgs behind `loom router serve` ([cells](../architecture/
 adds `deploy/helm/loom/values-cell.yaml` over the two overlays, and
 `deploy/helm/loom/values-cell-postgres.yaml` last, as its header shows. The last one sizes
 the web pods and Postgres connections for a cell's design peak, on a Postgres with
-`max_connections` 4000 ([sizing a cell's web
+`max_connections` 4500 ([sizing a cell's web
 tier](cell-administration.md#size-a-cells-web-tier)). The cell names its bucket with
 `--set settingsFile.document_s3_bucket=...`: `values-cell.yaml` leaves it empty, so an
 install without one refuses to start. The cell's name and the router's URL are set per cell

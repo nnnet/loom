@@ -16,7 +16,7 @@ import asyncpg
 import pytest
 from pydantic import ValidationError
 
-from server.core import background, pg, request_work
+from server.core import background, pg, request_work, retirement
 from server.erasure.app import saga
 from server.erasure.app.saga_steps import ErasureStepError
 from server.memory.app import after_write
@@ -26,7 +26,7 @@ from server.settings.catalog import StorageSettings
 from server.workers import child
 from tests.unit.pg_lock_fake import LockConn, Opens, idle_lock_sessions, idle_stack, short, until
 from tests.unit.pg_lock_fake import idle_locks as idle_locks
-from tests.unit.pg_pool_fake import FakePool
+from tests.unit.pg_pool_fake import FakePool, opened_max_size
 
 ROOT = Path(__file__).resolve().parents[2]
 # A test that waits on a pool or session deadline takes `pg_clock`, which needs a function
@@ -489,6 +489,20 @@ async def test_the_router_directory_sessions_send_the_dead_client_checks(monkeyp
         assert startup["application_name"] == "loom-router"
 
 
+@pytest.mark.parametrize("role", ["server", "worker", "command"])
+async def test_a_serving_process_opens_its_pool_with_the_reserve_and_the_latch_proof(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    """Fails when a server process's pool has no room beside pg_pool_max_size for the
+    tenant reserve and the latch proofs' connection, so a pool full of requests refuses the
+    proof, or when another process's pool opens them."""
+    monkeypatch.setattr(retirement.get_gate(), "role", role)
+    serving = role == "server"
+    assert pg.pool_reading()["latch_proof_max"] == (pg.LATCH_PROOF_CONNECTIONS if serving else 0)
+    beside = pg.RESERVED_CONNECTIONS + pg.LATCH_PROOF_CONNECTIONS if serving else 0
+    assert await opened_max_size(monkeypatch) == settings.pg_pool_max_size + beside
+
+
 def test_the_readings_carry_no_tenant() -> None:
     reading = pg.pool_reading()
     assert set(reading) == {
@@ -497,6 +511,8 @@ def test_the_readings_carry_no_tenant() -> None:
         "idle",
         "size",
         "max",
+        "latch_proof_in_use",
+        "latch_proof_max",
         "dedicated",
         "overloaded_total",
     }

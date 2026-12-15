@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import weakref
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -21,7 +23,8 @@ from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
 from server.transport import gates
 from tests.unit.clock_fake import ManualClock, idle_time
-from tests.unit.pg_latch_fake import ENSURE, READ, Conn, Pool, Table
+from tests.unit.pg_latch_fake import Conn, Table, installed
+from tests.unit.pg_lock_fake import until
 
 UNREADABLE = {
     "code": "BACKEND_UNAVAILABLE",
@@ -40,7 +43,7 @@ DECLARED: dict[str, Any] = {"headers": [(b"x-loom-session-protection", b"v1")]}
 def postgres(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(settings, "knowledge_mirrored_sources_enabled", False)
-    monkeypatch.setattr(pg, "_proof_places_by_loop", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(pg, "_latch_proof_places_by_loop", weakref.WeakKeyDictionary())
     monkeypatch.setattr(pg, "_pool_places_by_loop", weakref.WeakKeyDictionary())
 
 
@@ -54,15 +57,28 @@ def kept_clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
 @pytest.fixture
 def table(monkeypatch: pytest.MonkeyPatch) -> Table:
     """The real Postgres statements over `Table`, through pg's own pool code."""
-    latch = Table()
+    return installed(monkeypatch)
 
-    async def _pool() -> Pool:
-        return latch.pool
 
-    monkeypatch.setattr(pg, "_pool_for_loop", _pool)
-    monkeypatch.setattr(pg_mirror_latch, "read", READ)
-    monkeypatch.setattr(pg_mirror_latch, "ensure", ENSURE)
-    return latch
+@asynccontextmanager
+async def requests_holding(table: Table, n: int) -> AsyncIterator[None]:
+    """`n` requests holding a pooled connection each for the block."""
+    leave = asyncio.Event()
+    entered = [asyncio.Event() for _ in range(n)]
+
+    async def hold(event: asyncio.Event) -> None:
+        async with pg._acquire(table.pool):
+            event.set()
+            await leave.wait()
+
+    holders = [asyncio.create_task(hold(event)) for event in entered]
+    for event in entered:
+        await event.wait()
+    try:
+        yield
+    finally:
+        leave.set()
+        await asyncio.gather(*holders)
 
 
 async def test_an_absent_latch_is_one_postgres_read_and_no_clickhouse_statement(
@@ -114,26 +130,12 @@ async def test_a_full_request_pool_never_refuses_the_proof(
     request is admitted, the proof's connection is beside them and goes back."""
     monkeypatch.setattr(settings, "pg_pool_max_size", 2)
     monkeypatch.setattr(settings, "pg_acquire_wait_ms", 50)
-    leave = asyncio.Event()
-    entered = [asyncio.Event(), asyncio.Event()]
-
-    async def hold(event: asyncio.Event) -> None:
-        async with pg._acquire(table.pool):
-            event.set()
-            await leave.wait()
-
-    holders = [asyncio.create_task(hold(event)) for event in entered]
-    for event in entered:
-        await event.wait()
-    try:
+    async with requests_holding(table, 2):
         assert pg._pool_places().in_use == 2
         with request_declaration(UNDECLARED):
             await gates.session_content(OPERATIONS_BY_NAME["code.search"], None)
         assert table.sent == [pg_mirror_latch._READ]
         assert pg._pool_places().in_use == 2 and table.pool.out == 2
-    finally:
-        leave.set()
-        await asyncio.gather(*holders)
 
 
 @pytest.mark.parametrize(
@@ -217,30 +219,47 @@ async def test_a_request_after_the_proof_left_the_gate_waits_for_the_next(
 
 
 async def test_one_proof_at_a_time_and_later_requests_join_one_group(
-    monkeypatch: pytest.MonkeyPatch, mirror_latch_world
+    monkeypatch: pytest.MonkeyPatch, mirror_latch_world, table: Table
 ) -> None:
-    """Fails when more proofs than the process's proof connections send a statement at
-    once, or when requests that arrive while one runs start a proof each."""
-    world = mirror_latch_world
+    """Fails when a second proof takes a pooled connection while the first holds one, which
+    no request place counts, or when requests that arrive while a proof runs start a proof
+    each."""
+    monkeypatch.setattr(settings, "pg_pool_max_size", 2)
     held, release = asyncio.Event(), asyncio.Event()
-    statement = world.pg_statement
+    fetchrow = Conn.fetchrow
 
-    async def first_read_waits(name: str) -> None:
-        await statement(name)
-        if len(world.pg_calls) == 1:
+    async def first_read_waits(self: Conn, sql: str, *args: Any) -> Any:
+        row = await fetchrow(self, sql, *args)
+        if len(table.sent) == 1:
             held.set()
             await release.wait()
+        return row
 
-    monkeypatch.setattr(world, "pg_statement", first_read_waits)
-    first = asyncio.create_task(mirror_latch.enabled())
-    await held.wait()
-    later = [asyncio.create_task(mirror_latch.enabled()) for _ in range(10)]
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert len(world.proof_tasks) == 2  # the running proof, and one group waiting
-    release.set()
-    assert await asyncio.gather(first, *later) == [False] * 11
-    assert world.pg_calls == ["read", "read"] and world.peak == pg.PROOF_CONNECTIONS
+    monkeypatch.setattr(Conn, "fetchrow", first_read_waits)
+    arrived: list[int] = []
+    place = pg.latch_proof_place
+
+    @asynccontextmanager
+    async def counted() -> AsyncIterator[None]:
+        arrived.append(1)
+        async with place():
+            yield
+
+    monkeypatch.setattr(pg, "latch_proof_place", counted)
+    async with requests_holding(table, 2):
+        first = asyncio.create_task(mirror_latch.enabled())
+        await held.wait()
+        later = [asyncio.create_task(mirror_latch.enabled()) for _ in range(10)]
+        await until(lambda: len(arrived) == 2)
+        # The running proof, and one group whose proof waits for the place.
+        assert len(mirror_latch_world.proof_tasks) == 2
+        assert table.sent == [pg_mirror_latch._READ] and table.pool.out == 3
+        assert pg.pool_reading()["latch_proof_in_use"] == 1
+        release.set()
+        assert await asyncio.gather(first, *later) == [False] * 11
+    assert table.sent == [pg_mirror_latch._READ] * 2
+    assert table.pool.peak == 2 + pg.LATCH_PROOF_CONNECTIONS
+    assert pg.pool_reading()["latch_proof_in_use"] == 0
 
 
 @pytest.mark.parametrize("found_set", [False, True], ids=["writes", "finds_set"])

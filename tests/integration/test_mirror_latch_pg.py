@@ -113,7 +113,8 @@ async def test_the_server_under_test_proves_the_latch_in_postgres_alone(
 @pytest.mark.parametrize("mode", ["copy", "fresh", "cleared"])
 def test_a_boot_copies_the_keeper_latch_once(ch_client: Any, mode: str) -> None:
     """Fails when a Postgres-mode boot loses a KeeperMap latch, copies it again over an
-    erasure, or sends a latch statement to ClickHouse once the row is marked."""
+    erasure, or sends a latch statement to ClickHouse once the row is marked, and when the
+    copy statement writes over a marked row or clears a latch the row holds."""
     _pg_dsn()
     name = "it_latch_pg_" + uuid.uuid4().hex
 
@@ -156,6 +157,10 @@ ERASE = (
     "VALUES (0, NULL, now()) ON CONFLICT (id) DO UPDATE "
     "SET set_at = NULL, keeper_copied_at = COALESCE(l.keeper_copied_at, now())"
 )
+ROW = (
+    "SELECT set_at IS NOT NULL AS latched, keeper_copied_at IS NOT NULL AS copied "
+    "FROM loom.knowledge_mirror_latch WHERE id = 0"
+)
 
 
 async def _now_us(client: Any) -> int:
@@ -190,6 +195,7 @@ async def _copy(mode: str) -> None:
     from server.core.paths import MIGRATIONS_DIR
     from server.core.schema.migrate_lease import LOCK_DDL
     from server.knowledge.app import latch_boot, session_admission
+    from server.knowledge.store import pg_mirror_latch
 
     client = get_client()
     await client.connect()
@@ -212,8 +218,20 @@ async def _copy(mode: str) -> None:
             assert await latch_boot.copy_at_boot(client) is False
             assert await mirror_latch.enabled() is False
             assert await _sent_since(client, since_us) == 0
+            # A boot whose KeeperMap read went stale (another boot copied, and the eraser
+            # cleared the latch since) writes nothing over the marked row.
+            await pg_mirror_latch.copy(True)
+            assert dict(await pg.fetchrow(ROW)) == {"latched": False, "copied": True}
             return
         if mode == "fresh":
+            # A latch set in Postgres before any copy stays set through a copy of an absent
+            # KeeperMap latch.
+            await pg.execute(
+                "UPDATE loom.knowledge_mirror_latch "
+                "SET set_at = now(), keeper_copied_at = NULL WHERE id = 0"
+            )
+            await pg_mirror_latch.copy(False)
+            assert dict(await pg.fetchrow(ROW)) == {"latched": True, "copied": True}
             return
         since_us = await _now_us(client)
         refusals = await asyncio.gather(

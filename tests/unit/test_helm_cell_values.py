@@ -14,6 +14,7 @@ from scripts.gates.helm_metadata_egress import render, sets
 from server.core import pg, retirement
 from server.settings import Settings, settings
 from server.settings._file import read_settings_file
+from tests.unit.pg_pool_fake import opened_max_size
 
 pytestmark = pytest.mark.skipif(
     not shutil.which("helm"), reason="needs helm (the CI helm job runs it)"
@@ -24,13 +25,13 @@ def test_the_cell_values_gate_passes() -> None:
     helm_cell_values.main()
 
 
-def test_a_postgres_cell_web_process_opens_the_8_connections_the_chart_counts(
+async def test_a_postgres_cell_web_process_opens_the_8_connections_the_chart_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The Postgres cell's sizes, loaded as its web pods load them, give a serving process
-    the caps server/core/pg.py keeps: its pool with the tenant reserve's connections, its
-    session-protection proofs' connection beside them, and its short, long and retirement
-    proof sessions. They add up to 8, the chart's figure a process."""
+    the caps server/core/pg.py keeps: the pool it opens, with the tenant reserve's and the
+    latch proofs' connections, and its short, long and retirement proof sessions. They add
+    up to 8, the chart's figure a process."""
     overlays = helm_cell_values.POSTGRES_CELL
     cell = helm_cell_values.postgres_cell(render(*overlays, *sets(helm_cell_values.bucket_set())))
     path = tmp_path / "loom.yaml"
@@ -51,9 +52,8 @@ def test_a_postgres_cell_web_process_opens_the_8_connections_the_chart_counts(
     ):
         monkeypatch.setattr(settings, field, getattr(loaded, field))
     monkeypatch.setattr(retirement.get_gate(), "role", "server")
-    reading = pg.pool_reading()
-    dedicated = sum(c["max"] for c in reading["dedicated"].values())
-    connections = reading["max"] + pg.PROOF_CONNECTIONS + dedicated
+    dedicated = sum(c["max"] for c in pg.pool_reading()["dedicated"].values())
+    connections = await opened_max_size(monkeypatch) + dedicated
     assert connections == helm_cell_values.PROCESS_CONNECTIONS == 8
     assert cell.pod_figure == connections * int(cell.env["LOOM_WEB_WORKERS"])
 
