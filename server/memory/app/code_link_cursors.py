@@ -10,7 +10,7 @@ The worker's state namespace (`memory_links.MEMORY_CURSOR_NS`, org '') holds:
 - `rescan/<org>/<namespace>`, or `rescan/<org>/` for the whole org: a range of
   `loom.memory` still to rescan, with the identity its rescan has read to (`after`);
 - `revisions`: the first pass has run. The pass then drops the view that fills the queue,
-  as every later migrate run does (`server.core.schema.link_queue_view`).
+  as a later boot or migrate run does (`server.core.schema.link_queue_view`).
 Only the worker writes them, under its `code_links/queue` lease, which the erasure steps
 of the link tables also take.
 """
@@ -184,14 +184,7 @@ async def link_revisions(
     the cell-wide backfill's cursor as the pass's sequential read found it, or as the first
     pass restarted it."""
     state = await _State.read()
-    first = MARKER not in state.keys and await store.queue_view_listed()
-    if first:
-        generations, clock = await _first_pass(batch, state)
-    else:
-        if MARKER not in state.keys:
-            # The view is gone, so a first pass ran: it drops the view only after this.
-            await code.set_link_cursor(MARKER, "1", namespace=NS)
-        generations, clock = await pg_memory.link_generations()
+    generations, clock = await _hand_over(batch, state) or await pg_memory.link_generations()
     links = _RevisionPass(batch, result, refused, generations, clock, state)
     await links.drop_deleted_orgs()
     # on the first pass too: a repository configured after the queue reader's last pass
@@ -201,6 +194,28 @@ async def link_revisions(
     await links.rescans(deadline)
     links.report()
     return dict(json.loads(state.keys.get("backfill") or "{}"))
+
+
+async def hand_over(batch: int) -> None:
+    """The first pass alone, for a pass with no repository configured, which links
+    nothing: the view goes in a deployment that never configures one, and the cursors
+    stay until one is. Once the first pass has run, one read of the marker."""
+    with sequential_reads():
+        marked = await code.named_worker_cursors([MARKER], namespace=NS)
+    if not marked:
+        await _hand_over(batch, await _State.read())
+
+
+async def _hand_over(batch: int, state: _State) -> tuple[dict[Scope, int], float] | None:
+    """The first pass, when its marker is not written: its generations and clock, or None
+    when it has run."""
+    if MARKER in state.keys:
+        return None
+    if await store.queue_view_listed():
+        return await _first_pass(batch, state)
+    # The view is gone, so a first pass ran: it drops the view only after this.
+    await code.set_link_cursor(MARKER, "1", namespace=NS)
+    return None
 
 
 async def _first_pass(batch: int, state: _State) -> tuple[dict[Scope, int], float]:
@@ -236,15 +251,17 @@ async def _first_pass(batch: int, state: _State) -> tuple[dict[Scope, int], floa
 
 
 async def _drop_queue_view() -> None:
-    """Drop the queue's view now, in the boot that upgrades, rather than at the next migrate
-    run. The statement is synchronous and on a Replicated database waits for the replicas,
-    so it runs in a thread, never on the workers' loop, its wait bounded by the link
-    phase's budget. A failure leaves the view to the next migrate run: the marker is
-    written, and the view only costs a part per insert."""
-    seconds = max(1, int(settings.memory_code_links_interval_seconds))
+    """Drop the queue's view now, in the boot that upgrades. The statement is synchronous
+    and on a Replicated database waits for the replicas, so it runs in a thread, never on
+    the workers' loop, its wait bounded by the link interval or the pass deadline,
+    whichever is shorter. A failure leaves the view to the next boot or migrate run: the
+    marker is written, and the view only costs a part per insert."""
+    budget = min(
+        settings.memory_code_links_interval_seconds, settings.memory_code_links_max_pass_seconds
+    )
     try:
-        await asyncio.to_thread(link_queue_view.drop_within, seconds)
-    except Exception as e:  # noqa: BLE001 — the pass goes on; the next migrate run drops the view
+        await asyncio.to_thread(link_queue_view.drop_within, max(1, int(budget)))
+    except Exception as e:  # noqa: BLE001 — the pass goes on; the next boot or migrate run drops the view
         log.warning("memory_code_links: the queue's view was not dropped: %s", e)
 
 

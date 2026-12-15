@@ -1,9 +1,10 @@
-"""Under the Postgres authority every non-dry `loom migrate` run drops the code-link queue's
-view once the link worker's first pass has written its marker, with files pending or
-not, outside the migration lease (`server.core.schema.link_queue_view`). ClickHouse-only
-sends none of its statements. The worker's own call is in
-tests/unit/test_memory_code_link_cursors_pg.py, and the statements run on a live
-ClickHouse in tests/integration/test_code_link_view_drop_pg.py."""
+"""Under the Postgres authority a non-dry `loom migrate` run, with files pending or not,
+and a boot with none pending drop the code-link queue's view once the link worker's first
+pass has written its marker, outside the migration lease
+(`server.core.schema.link_queue_view`). ClickHouse-only sends none of the step's
+statements. The worker's own call is in tests/unit/test_memory_code_link_cursors_pg.py,
+and the statements run on a live ClickHouse in
+tests/integration/test_code_link_view_drop_pg.py."""
 
 from __future__ import annotations
 
@@ -187,7 +188,7 @@ def test_clickhouse_only_sends_none_of_the_step_s_statements(
 
 
 def test_the_worker_s_drop_bounds_the_replicas_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    ch = _CH({}, listed=True, marked=True)
+    ch = _CH({}, listed=True, marked=False)
     opened: list[dict[str, Any]] = []
 
     def client(**kw: Any) -> _CH:
@@ -195,11 +196,47 @@ def test_the_worker_s_drop_bounds_the_replicas_wait(monkeypatch: pytest.MonkeyPa
         return ch
 
     monkeypatch.setattr(_migrate, "client", client)
-    assert link_queue_view.drop_within(60) is True
+    link_queue_view.drop_within(60)
+    # the worker has just written the marker: no read, wherever the step looks for it
+    assert ch.reads == []
     assert ch.drops() == [(_DROP, {"distributed_ddl_task_timeout": 60})]
     # one attempt, no session, a read that outlasts the server's own wait
     assert opened == [{"receive_timeout_s": 70, "retries": False, "session": False}]
     assert ch.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postgres", [True, False])
+async def test_a_boot_with_nothing_pending_runs_the_step_alone_under_postgres(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    # Fails before the fix: a boot with nothing pending never reached the step, so a view
+    # a ClickHouse restore brought back stayed until a release shipped a migration file.
+    from server import boot
+
+    ch = _CH({}, listed=True, marked=True)
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    monkeypatch.setattr(_migrate, "client", lambda: ch)
+
+    def migrate(argv: list[str]) -> int:
+        raise AssertionError("no migration runs")
+
+    rc = await boot.run_fenced_boot_migrations(object(), migrate, enabled=True, pending=lambda: [])
+    assert rc == 0
+    assert ch.drops() == ([(_DROP, None)] if postgres else [])
+    assert ch.closed is postgres  # ClickHouse-only opens no client
+
+
+def test_the_boot_s_step_leaves_the_view_when_clickhouse_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    def client() -> _CH:
+        raise ConnectionError("refused")
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(_migrate, "client", client)
+    _migrate.drop_link_queue_view()
+    assert "memory_code_link_queue_mv not dropped: refused" in caplog.text
 
 
 def test_the_step_reads_the_worker_s_marker() -> None:

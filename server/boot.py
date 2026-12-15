@@ -507,9 +507,17 @@ async def _fenced_boot_migrations(
     if not enabled:
         return run_boot_migrations_if_enabled(migrate, enabled=False, pending=pending)
     if not pending():
-        # A no-op restart performs no DDL and needs no provider Keeper lock.
+        # A no-op restart applies no migration and needs no provider Keeper lock.
         # In particular, never turn an advisory/fail-open ledger probe into
         # permission to invoke a migration runner that could apply changes.
+        from server.core import pg
+
+        if pg.enabled():
+            # the code-link queue's view, when a ClickHouse restore brought it back or the
+            # link worker failed to drop it: two reads, and the drop when it is due
+            from server.core.schema.migrate import drop_link_queue_view
+
+            await asyncio.to_thread(drop_link_queue_view)
         return 0
     from server.insights.app.provider_barrier import enroll_before_migrations
 

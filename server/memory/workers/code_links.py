@@ -184,7 +184,10 @@ async def _link_revisions(batch: int, result: PassResult, refused: list[str]) ->
     except RegistryUnread:
         configured = []
     if not configured:
-        return  # nothing links, and every cursor stays where it is, as the queue's does
+        # nothing links, and every cursor stays where it is, as the queue's does; the first
+        # pass runs all the same, so the view goes in a deployment that never configures one
+        await code_link_cursors.hand_over(batch)
+        return
     # the backfill's cursor as the pass's sequential read found it: a plain read may see the
     # value before the first pass restarted the scan
     backfill = Backfill.from_json(

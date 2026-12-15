@@ -5,11 +5,12 @@ only costs a part per insert. ClickHouse-only keeps the view, and its queue.
 
 The drop waits for the marker that pass writes, because the first pass finds the writes
 the queue's reader had not linked through the queue: a row published between a drop and
-that pass would be neither queued nor above a first-pass cursor. Every non-dry
-`loom migrate` run under the Postgres authority runs the step after its files, so a view
-a ClickHouse restore brings back goes again, and the worker's first pass runs it right
-after writing the marker (`server.memory.app.code_link_cursors`). It takes no lease and
-keeps no ledger record: two processes that drop the view at once both succeed.
+that pass would be neither queued nor above a first-pass cursor. The worker's first pass
+drops the view right after writing the marker (`server.memory.app.code_link_cursors`).
+A boot with no migration file pending and every non-dry `loom migrate` run check the
+view and the marker and drop it again, so a view a ClickHouse restore brings back, or one
+the worker failed to drop, goes. The step takes no lease and keeps no ledger record: two
+processes that drop the view at once both succeed.
 """
 
 from __future__ import annotations
@@ -20,8 +21,8 @@ if TYPE_CHECKING:
     from clickhouse_connect.driver.client import Client
 
 VIEW = "memory_code_link_queue_mv"
-# Where the worker's first pass records that it ran: org '', the worker's state namespace
-# (`memory_links.MEMORY_CURSOR_NS`).
+# Where the worker's first pass records that it ran, for the boot and migrate step: org '',
+# the worker's state namespace (`memory_links.MEMORY_CURSOR_NS`).
 STATE_NAMESPACE = "memory_code_links"
 MARKER = "revisions"
 
@@ -51,23 +52,23 @@ def due(ch: Client) -> bool:
     return bool(marked and marked[0][0])
 
 
-def drop(ch: Client, *, settings: dict[str, int] | None = None) -> bool:
+def drop(ch: Client) -> bool:
     """Drop the view when it is due; whether it did."""
     if not due(ch):
         return False
-    ch.command(_DROP_SQL, settings=settings)
+    ch.command(_DROP_SQL)
     return True
 
 
-def drop_within(seconds: int) -> bool:
-    """`drop` on a client of its own, for the worker, which runs it in a thread: on a
-    Replicated database the drop waits for the replicas, here for at most `seconds`
-    (`distributed_ddl_task_timeout`), and the client waits a little longer, so the
-    server's own timeout is the one that ends it."""
+def drop_within(seconds: int) -> None:
+    """The worker's drop, right after it writes the marker, on a client of its own, run in
+    a thread: on a Replicated database the drop waits for the replicas, here for at most
+    `seconds` (`distributed_ddl_task_timeout`), and the client waits a little longer, so
+    the server's own timeout is the one that ends it."""
     from server.core.schema.migrate import client
 
     ch = client(receive_timeout_s=seconds + 10, retries=False, session=False)
     try:
-        return drop(ch, settings={"distributed_ddl_task_timeout": seconds})
+        ch.command(_DROP_SQL, settings={"distributed_ddl_task_timeout": seconds})
     finally:
         ch.close()

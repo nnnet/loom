@@ -28,6 +28,7 @@ from server.memory.app import code_link_pass, code_links, code_unlinked, event_r
 from server.memory.store import code_links as store
 from server.memory.store import pg_memory
 from server.memory.workers import code_links as worker
+from server.settings import settings
 from tests.unit.test_memory_code_links_pg import _head
 
 NOW = 2_000_000_000.0  # Postgres's clock, epoch seconds
@@ -55,6 +56,7 @@ class World:
     keys: dict[str, str] = field(default_factory=lambda: {"repos": '[["o0", "code-a"]]'})
     view: bool = True
     drop_fails: bool = False
+    drop_waits: list[int] = field(default_factory=list)  # the replicas' wait of each drop
     queued: list[tuple[str, str, int]] = field(default_factory=list)  # org, ns, µs
     # ClickHouse's loom.memory: identities a rescan reads
     stored: list[tuple[str, ...]] = field(default_factory=list)
@@ -176,16 +178,14 @@ class World:
         self.log.append("ch:view")
         return self.view
 
-    def drop_view(self, seconds: int) -> bool:
-        """The migrate runner's drop step, run in a thread: drops the view once the marker
-        is written."""
+    def drop_view(self, seconds: int) -> None:
+        """The worker's drop, run in a thread, the replicas' wait bounded by `seconds`."""
         assert threading.current_thread() is not threading.main_thread(), "off the loop"
         self.log.append("ch:drop view")
+        self.drop_waits.append(seconds)
         if self.drop_fails:
             raise TimeoutError("the replicas did not answer in time")
-        dropped = self.view and bool(self.keys.get(cursors.MARKER))
-        self.view = self.view and not dropped
-        return dropped
+        self.view = False
 
     async def queue_namespaces(self, since_us: int) -> list[tuple[str, str]]:
         assert ch_module.sequential_reads_active(), "the queue's tail is read sequentially"
@@ -415,13 +415,26 @@ async def test_the_first_pass_drops_the_view_once_its_marker_is_written(world: W
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("interval", "wait"), [(60, 60), (900, 600)])
+async def test_the_drop_waits_no_longer_than_the_interval_or_the_pass_deadline(
+    world: World, monkeypatch: pytest.MonkeyPatch, interval: int, wait: int
+) -> None:
+    monkeypatch.setattr(settings, "memory_code_links_interval_seconds", interval)
+    monkeypatch.setattr(settings, "memory_code_links_max_pass_seconds", 600.0)
+    world.commit("o0", "n0")
+    world.keys["queue"] = "[]"
+    await _pass(world)
+    assert world.drop_waits == [wait]
+
+
+@pytest.mark.asyncio
 async def test_a_drop_that_fails_leaves_the_pass_and_its_marker(world: World) -> None:
     world.commit("o0", "n0", n=2)
     world.owed.add(("o0", "n0", 1))  # both read by seq after the first pass
     world.keys["queue"] = "[]"
     world.drop_fails = True
     result = await _pass(world)
-    assert world.keys[cursors.MARKER] == "1" and world.view  # the next migrate run drops it
+    assert world.keys[cursors.MARKER] == "1" and world.view  # the next boot or migrate run drops it
     assert world.cursor("o0", "n0").seq == 2
     assert {_mid("o0", "n0", 1), _mid("o0", "n0", 2)} <= _linked(world)
     assert result.errors == []
@@ -752,7 +765,36 @@ async def test_with_no_repository_configured_a_pass_reads_and_writes_nothing(
     before = dict(world.keys)
     monkeypatch.setattr(code, "configured_code_namespaces", lambda: [])
     await worker._link_revisions(500, code_link_pass.PassResult(), [])
-    assert world.keys == before and "pg:generations" not in world.log
+    assert world.keys == before and world.log == []  # the marker's read alone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registry", ["empty", "unread"])
+async def test_with_no_repository_configured_the_first_pass_runs_and_drops_the_view(
+    world: World, monkeypatch: pytest.MonkeyPatch, registry: str
+) -> None:
+    # Fails before the fix: a pass with no repository returned before the first pass, so
+    # a deployment that never configures one kept the view.
+    from server.code.domain.index.repos import RegistryUnread
+
+    def configured() -> list[list[str]]:
+        if registry == "unread":
+            raise RegistryUnread("not read")
+        return []
+
+    world.commit("o0", "n0")
+    world.keys["queue"] = "[]"
+    monkeypatch.setattr(code, "configured_code_namespaces", configured)
+    await worker._link_revisions(500, code_link_pass.PassResult(), [])
+    assert world.keys[cursors.MARKER] == "1" and not world.view
+    assert world.cursor("o0", "n0").seq == 1  # at its watermark, read on once one is
+    assert "pg:generations" not in world.log and world.linked == []
+    # the repository the queue reader acknowledged, configured again: read on by seq,
+    # and its org not rescanned
+    world.commit("o0", "n0")
+    await _pass(world)
+    assert _linked(world) == {_mid("o0", "n0", 2)}
+    assert not any(k.startswith("rescan/") for k in world.keys)
 
 
 # ---- rescans -------------------------------------------------------------------------

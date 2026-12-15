@@ -24,9 +24,10 @@ Invariants:
   ledger that holds file N, and `stranded` (refused) for one that holds only
   some of the files it replaces.
 - The non-dry apply runs under the cross-container lock (`migrate_lease`).
-- Under the Postgres authority every non-dry run, with files pending or not, ends by
-  dropping the code-link queue's view once the link worker's first pass has run
-  (`link_queue_view`), outside the lock and with no ledger record.
+- Under the Postgres authority a non-dry run that has nothing to apply, or applied its
+  files, ends by dropping the code-link queue's view once the link worker's first pass
+  has run (`link_queue_view`), outside the lock and with no ledger record; a boot with
+  nothing pending runs that step alone (`drop_link_queue_view`).
 
 Connection: the `LOOM_CH_*` settings, read through `server.settings` so `.env`
 applies; port 8443 or `LOOM_CH_SECURE=true` opens TLS.
@@ -1193,6 +1194,21 @@ def main(
         # after the files: one of them may create the view
         _drop_link_queue_view(ch, dry=False)
     return rc
+
+
+def drop_link_queue_view() -> None:
+    """The step alone, for a boot with nothing pending (`server.boot`), which runs no
+    migration: a view a ClickHouse restore brought back, or the worker failed to drop,
+    goes at the next boot. Two reads, and the drop when it is due."""
+    try:
+        ch = client()
+    except Exception as e:  # noqa: BLE001 — a view left in place only costs parts; the next boot drops it
+        logging.getLogger(__name__).warning("loom.%s not dropped: %s", link_queue_view.VIEW, e)
+        return
+    try:
+        _drop_link_queue_view(ch, dry=False)
+    finally:
+        ch.close()
 
 
 def _drop_link_queue_view(ch: Client, *, dry: bool) -> None:

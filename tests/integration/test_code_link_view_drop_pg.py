@@ -1,11 +1,11 @@
 """Under the Postgres authority the code-link queue's view stays until the link worker's
-first pass and is gone after it, so a `loom.memory` insert then queues no row; a migrate
-run with nothing pending drops the view again when a ClickHouse restore brings it back.
-Against a live ClickHouse migrated from this checkout and a Postgres database of the
-test's own. The worker's keys live in a state namespace of the test's own, which the drop
-step reads its marker from, and the view is created again after each test, as the
-migration creates it, for the tests that read the queue. Skips without LOOM_CH_HOST or
-LOOM_PG_DSN."""
+first pass and is gone after it, so a `loom.memory` insert then queues no row, with a
+repository configured or none; a migrate run or a boot with nothing pending drops the view
+again when a ClickHouse restore brings it back. Against a live ClickHouse migrated from
+this checkout and a Postgres database of the test's own. The worker's keys live in a
+state namespace of the test's own, which the boot and migrate step reads its marker from,
+and the view is created again after each test, as the migration creates it, for the
+tests that read the queue. Skips without LOOM_CH_HOST or LOOM_PG_DSN."""
 
 from __future__ import annotations
 
@@ -76,6 +76,7 @@ async def world(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[World]:
             monkeypatch.setattr(pg, "durable_transaction", transaction)
             state_ns = f"memory_code_links_{os.urandom(4).hex()}"
             monkeypatch.setattr(code_link_cursors, "NS", state_ns)
+            # where the boot and migrate step reads the worker's marker
             monkeypatch.setattr(link_queue_view, "STATE_NAMESPACE", state_ns)
             org = unique_org("linkview-pg")
             await memory_links.set_link_cursor("repos", json.dumps(_CONFIGURED), namespace=state_ns)
@@ -142,7 +143,19 @@ async def test_the_view_goes_with_the_first_pass_and_a_write_then_queues_nothing
     assert await _queued(world, "after") == 0
 
 
-async def test_a_migrate_run_with_nothing_pending_drops_a_view_a_restore_brought_back(
+async def test_with_no_repository_configured_the_first_pass_still_drops_the_view(
+    world: World,
+) -> None:
+    from server.code.app import memory_links
+    from server.memory.app import code_link_cursors
+
+    assert await _listed()
+    await code_link_cursors.hand_over(100)
+    assert "revisions" in await memory_links.worker_cursors("", namespace=world.ns)
+    assert not await _listed()
+
+
+async def test_a_boot_or_migrate_run_with_nothing_pending_drops_a_view_a_restore_brought_back(
     world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from server.code.app import memory_links
@@ -152,9 +165,13 @@ async def test_a_migrate_run_with_nothing_pending_drops_a_view_a_restore_brought
     # no marker: the first pass has not run, and the view stays
     assert await asyncio.to_thread(migrate.main, [], check_server=False) == 0
     assert "no pending migrations" in capsys.readouterr().out
+    await asyncio.to_thread(migrate.drop_link_queue_view)  # the boot's step
     assert await _listed()
     await memory_links.set_link_cursor("revisions", "1", namespace=world.ns)
     assert await asyncio.to_thread(migrate.main, [], check_server=False) == 0
     out = capsys.readouterr().out
     assert "dropped loom.memory_code_link_queue_mv" in out and "no pending migrations" in out
+    assert not await _listed()
+    await world.ch.execute(_view_ddl())  # brought back again
+    await asyncio.to_thread(migrate.drop_link_queue_view)
     assert not await _listed()

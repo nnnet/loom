@@ -1579,17 +1579,21 @@ are owed, a page costs a fixed number of statements and a pass past its deadline
 page.
 
 Right after it writes the marker, the first pass drops `memory_code_link_queue_mv`, the view
-that queues every `loom.memory` insert, and every later `loom migrate` run under the
-Postgres authority drops it again when a ClickHouse restore brings it back
-(`server/core/schema/link_queue_view.py`). The drop waits for the marker, since a row
-published between a drop and the first pass would be neither queued nor above a first-pass
-cursor; that is also why a pass takes a missing view as the marker. The worker runs the drop
-in a thread, the replicas' wait bounded by `LOOM_MEMORY_CODE_LINKS_INTERVAL_SECONDS`, and a
-drop that fails leaves the view, which costs a part per insert, to the next migrate run. A
-migrate run sends it outside the migration lease: two processes that drop the view at once
-both succeed. `/v1/admin/schema.status` does not count the dropped view as drift. The queue
-table stays, under erasure, and is empty once its TTL has passed. ClickHouse-only keeps the
-view.
+that queues every `loom.memory` insert (`server/core/schema/link_queue_view.py`). The first
+pass runs whether or not a repository is configured, so a deployment that never configures
+one drops the view too; with none configured a pass runs nothing else, and the cursors stay
+until one is. With `LOOM_MEMORY_CODE_LINKS_ENABLED` off no pass runs, and the view stays.
+The drop waits for the marker, since a row published between a drop and the first pass would
+be neither queued nor above a first-pass cursor; that is also why a pass takes a missing
+view as the marker. The worker runs the drop in a thread, the replicas' wait bounded by
+`LOOM_MEMORY_CODE_LINKS_INTERVAL_SECONDS` or `LOOM_MEMORY_CODE_LINKS_MAX_PASS_SECONDS`,
+whichever is shorter. Under the Postgres authority a boot with no migration file pending,
+and every `loom migrate` run that is not dry, read whether the view is listed and the marker
+written, and drop the view when both are: one a ClickHouse restore brought back, or one the
+worker failed to drop, which costs a part per insert until then. That step takes no lease:
+two processes that drop the view at once both succeed. `/v1/admin/schema.status` does not
+count the dropped view as drift. The queue table stays, under erasure, and is empty once its
+TTL has passed. ClickHouse-only keeps the view.
 
 A refused org's cursors and entries hold, and are read once the org is active again. The
 keys of an org the generation read returns no namespace of, a deleted org's, are deleted. A

@@ -61,6 +61,7 @@ async def world(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator
     from server.code.app import memory_links
     from server.code.domain.index.repos import RepoConfig, set_registry_repos
     from server.core.ch import get_client
+    from server.core.schema import link_queue_view
     from server.erasure.store import steps_memory
     from server.memory.app import code_link_cursors
 
@@ -83,6 +84,9 @@ async def world(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator
             state_ns = f"memory_code_links_{os.urandom(4).hex()}"
             monkeypatch.setattr(code_link_cursors, "NS", state_ns)
             monkeypatch.setattr(steps_memory, "_LINK_CURSOR_NS", state_ns)
+            # A test's first pass would drop the database's one view, which the next test's
+            # first pass needs; the drop is tested in test_code_link_view_drop_pg.py.
+            monkeypatch.setattr(link_queue_view, "drop_within", _kept)
             org = unique_org("linkcursors-pg")
             repo = Repo(tmp_path / "widgets")
             sha = repo.commit({PATH: _READER})
@@ -113,6 +117,10 @@ async def world(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator
 
 
 async def _nothing() -> None:
+    return None
+
+
+def _kept(seconds: int) -> None:
     return None
 
 

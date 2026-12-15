@@ -139,7 +139,7 @@ python dev/backup_loom.py --out-dir ./backups/$(date +%F) [--org acme] [--tables
 python dev/restore_loom.py --in-dir ./backups/<date> --database loom_restore --dry-run
 python dev/restore_loom.py --in-dir ./backups/<date> --database loom_restore --skip-idempotency
 python dev/restore_loom.py --in-dir ./backups/<date> --into-live \
-  --tables memory,memory_versions,memory_code_link_queue   # one end of a view needs the other (the queue's in ClickHouse-only)
+  --tables memory,memory_versions,memory_code_link_queue   # one end of a view needs the other (the queue pair: ClickHouse-only)
 ./scripts/ops/backup_drill.sh [--full-restore] [--postgres]   # round trip into scratch databases
 ```
 
