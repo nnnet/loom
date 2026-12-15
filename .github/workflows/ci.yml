@@ -1599,6 +1599,7 @@ jobs:
           tests/integration/test_oauth_signin_state_pg.py
           tests/integration/test_signing_keys_pg.py
           tests/integration/test_service_accounts_pg.py
+          tests/integration/test_namespace_invites_pg.py
           tests/integration/test_audit_verifier.py
           tests/integration/test_bench_drain_rate.py
           tests/integration/test_worker_refused_picks.py

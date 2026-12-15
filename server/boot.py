@@ -434,8 +434,16 @@ def table_copies() -> list[Any]:
     """The ClickHouse tables whose rows the upgrade's boot copies into the Postgres tables
     that replace them under the Postgres authority (`server.core.pg_copy`)."""
     from server.auth import attempts, claims, keyring, machines, service_accounts
+    from server.identity.store import invites
 
-    return [attempts.COPY, claims.COPY, keyring.COPY, machines.COPY, service_accounts.COPY]
+    return [
+        attempts.COPY,
+        claims.COPY,
+        keyring.COPY,
+        machines.COPY,
+        service_accounts.COPY,
+        invites.COPY,
+    ]
 
 
 async def copy_tables(ch: Any) -> int:

@@ -347,9 +347,9 @@ _WORKERS: tuple[_Worker, ...] = (
         runs_under="postgres",
     ),
     # Postgres retention: idempotency keys, deletion evidence, settled deliveries, expired
-    # ingestion jobs, attempt counts and sign-in state. Always on under the Postgres
-    # authority, whatever pg_delivery_enabled says: switching delivery off must not stop
-    # retention.
+    # ingestion jobs, attempt counts, sign-in state and invitations. Always on under the
+    # Postgres authority, whatever pg_delivery_enabled says: switching delivery off must
+    # not stop retention.
     _Worker(
         "pg_retention_sweep",
         "server.memory.workers.pg_retention_sweep",
@@ -369,6 +369,14 @@ _WORKERS: tuple[_Worker, ...] = (
     _Worker(
         "auth_pg_retention_sweep",
         "server.auth.pg_retention_sweep",
+        None,
+        "pg_delivery_interval_seconds",
+        idle_interval="pg_delivery_idle_interval_seconds",
+        runs_under="postgres",
+    ),
+    _Worker(
+        "identity_pg_retention_sweep",
+        "server.identity.workers.pg_retention_sweep",
         None,
         "pg_delivery_interval_seconds",
         idle_interval="pg_delivery_idle_interval_seconds",
@@ -1086,6 +1094,7 @@ ORG_FREE_WORKERS: dict[str, str] = {
     "pg_retention_sweep": "deletes rows past their retention, by age",
     "knowledge_pg_retention_sweep": "deletes rows past their retention, by age",
     "auth_pg_retention_sweep": "deletes rows past their retention, by age",
+    "identity_pg_retention_sweep": "deletes rows past their retention, by age",
     "pg_payload_clear": "drops payloads ClickHouse's history holds: a deletion",
     "pg_journal_partitions": "adds and drops the journal's empty hourly partitions; no org's rows",
     "orphan_vector_reconcile": "tombstones vectors whose memory is gone: a deletion",
@@ -1271,13 +1280,17 @@ ORG_PICKS: dict[str, OrgPicks] = {
 # Every other server function or statement constant that holds SKIP LOCKED, and why it
 # is no pick: a new Postgres claim cannot go unlisted.
 NOT_PICKS: dict[str, str] = {
+    "server.auth.pg_attempts._expire_sql": "deletes attempt counts past their window",
+    "server.auth.pg_claims.EXPIRE_SQL": "deletes expired sign-in keys",
     "server.core.idempotency.sweep_expired": "deletes expired keys",
     "server.core.jobs._SWEEP_ENQUEUED": "deletes jobs enqueued before their retention",
     "server.core.jobs._SWEEP_EXPIRED": "deletes jobs a retention past their expiry",
     "server.core.jobs._SWEEP_FINISHED": "deletes jobs finished before their retention",
     "server.core.jobs._TAKE": "takes by id what `jobs.claim` picked past the refused orgs",
+    "server.core.pg_copy._copy_all": "takes a table's copy marker at boot, no queued work",
     "server.core.scan_slots.CLAIM_SQL": "takes a scan slot for a search, no queued work",
     "server.erasure.store.pg_ledger.sweep": "deletes ledger rows by age",
+    "server.identity.store.pg_invites.EXPIRE_SQL": "deletes invitations a week past expiry",
     "server.knowledge.store.pg_documents.sweep_erasure_evidence": "deletes old evidence",
     "server.knowledge.store.pg_documents.sweep_settled": "deletes settled deliveries",
     "server.knowledge.store.pg_jobs._EXPIRE": "deletes expired jobs",

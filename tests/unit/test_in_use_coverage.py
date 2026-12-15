@@ -157,6 +157,7 @@ PG_EXEMPT: dict[str, str] = {
     "loom.job_memories": "which memories a job names; its job's own namespace is read",
     "loom.machine_identities": "a bot's roles, written only for a registered name, whose row stays",
     "loom.service_accounts": "its authority on a name is its creator's or its own live grant",
+    "loom.namespace_invites": "made only on an active name, whose registry row keeps it",
 }
 
 

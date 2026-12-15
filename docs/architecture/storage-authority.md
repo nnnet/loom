@@ -225,6 +225,7 @@ that moves it.
 | `loom.signing_keys`                     | `kid`                                                      | the token signing keys, each sealed under the root secret, and the root secret's own record (kid `default`), on the Postgres clock; copied from ClickHouse at the upgrade's boot, which then deletes the rows it copied there ([security](security.md))                                                                                                                                 |
 | `loom.service_accounts`                 | `(org, name)`                                              | service-account tokens: who made each, the namespaces and roles it names, the subjects above it (`lineage`) and whether it reads through its creator's grants, updated in place; copied from ClickHouse at the upgrade's boot, revoked and expired rows too ([security](security.md))                                                                                                   |
 | `loom.machine_identities`               | `(org, name)`                                              | bots and workload trusts with their public keys or trusted issuer, a name held in one org at a time; copied from ClickHouse at the upgrade's boot                                                                                                                                                                                                                                       |
+| `loom.namespace_invites`                | `(org, namespace, invite_id)`                              | invitations to a namespace: the email each was made for, the role it gives, who made and who accepted it, keyed by the SHA-256 of the link's secret and rewritten in place; copied from ClickHouse at the upgrade's boot; deleted a week past expiry ([retention sweeps](#retention-sweeps))                                                                                            |
 | `loom.pg_copies`                        | `name`                                                     | each moved table's copy from ClickHouse at the upgrade's boot: the last key a page copied, and when the copy was done (`server/core/pg_copy.py`)                                                                                                                                                                                                                                        |
 
 A head is the row `loom.memory FINAL` would serve: a commit replaces it only when its
@@ -1407,7 +1408,8 @@ of each that no head holds) and taken-over settled deliveries past the insert bo
 deliveries and ingestion jobs no run has saved for 30 days; `auth_pg_retention_sweep`
 deletes sign-in and sign-up attempt counts once past the longest window their kind counts
 over, a day for the kinds that count over a day and an hour for every other, and sign-in
-state keys once expired. They run whatever `LOOM_PG_DELIVERY_ENABLED` says, so switching
+state keys once expired; `identity_pg_retention_sweep` deletes namespace invitations a
+week past their expiry. They run whatever `LOOM_PG_DELIVERY_ENABLED` says, so switching
 delivery off around a ClickHouse incident does not stop retention, on the delivery passes'
 busy and idle intervals, and run only under the Postgres authority. One worker per plane,
 because each plane's sweeps live in its own store.
