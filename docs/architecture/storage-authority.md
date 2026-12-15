@@ -1562,7 +1562,10 @@ moves, so the rows ClickHouse holds below it are read again. A cursor is moved s
   namespace the queue holds writes of after the queue reader's cursor (or restarts the
   cell-wide backfill when that cursor is missing or older than the queue's TTL), then the
   marker; a pass cut before the marker runs it again whole. Without the marker and with the
-  view gone, the pass writes the marker and every namespace starts from seq 0;
+  view gone, the pass writes the marker and every namespace starts from seq 0. The pass that
+  sees the cell's first repository sets every cursor at its watermark again, with no entry:
+  nothing was linked before it, and the cell-wide backfill the first pass restarted has read
+  nothing yet, since it reads only in a pass that has recorded the repositories;
 - a repository configured since the last pass, the queue reader's last pass included, which
   writes its org's entry and moves each of the org's cursors to the lesser of itself and its
   watermark, then records the repositories as seen, so a pass that fails later does not
@@ -1585,15 +1588,17 @@ one drops the view too; with none configured a pass runs nothing else, and the c
 until one is. With `LOOM_MEMORY_CODE_LINKS_ENABLED` off no pass runs, and the view stays.
 The drop waits for the marker, since a row published between a drop and the first pass would
 be neither queued nor above a first-pass cursor; that is also why a pass takes a missing
-view as the marker. The worker runs the drop in a thread, the replicas' wait bounded by
+view as the marker. Under the Postgres authority, with boot migrations on (the default), a
+boot with no migration file pending, and every `loom migrate` run that is not dry, read
+whether the view is listed and the marker written, and drop the view when both are: one a
+ClickHouse restore brought back, or one the worker failed to drop, which costs a part per
+insert until then. That step takes no lease: two processes that drop the view at once both
+succeed. Every drop bounds its wait for the replicas by
 `LOOM_MEMORY_CODE_LINKS_INTERVAL_SECONDS` or `LOOM_MEMORY_CODE_LINKS_MAX_PASS_SECONDS`,
-whichever is shorter. Under the Postgres authority a boot with no migration file pending,
-and every `loom migrate` run that is not dry, read whether the view is listed and the marker
-written, and drop the view when both are: one a ClickHouse restore brought back, or one the
-worker failed to drop, which costs a part per insert until then. That step takes no lease:
-two processes that drop the view at once both succeed. `/v1/admin/schema.status` does not
-count the dropped view as drift. The queue table stays, under erasure, and is empty once its
-TTL has passed. ClickHouse-only keeps the view.
+whichever is shorter, the worker's in a thread, so a replica that does not answer holds a
+boot that long at most rather than the server's default of 180 s. `/v1/admin/schema.status`
+does not count the dropped view as drift. The queue table stays, under erasure, and is empty
+once its TTL has passed. ClickHouse-only keeps the view.
 
 A refused org's cursors and entries hold, and are read once the org is active again. The
 keys of an org the generation read returns no namespace of, a deleted org's, are deleted. A

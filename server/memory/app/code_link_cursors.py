@@ -45,7 +45,6 @@ from server.memory.domain.code_link_keys import (
 from server.memory.store import code_links as store
 from server.memory.store import pg_memory
 from server.memory.store.pg_memory import LinkShare, LinkWatermark
-from server.settings import settings
 from server.workers import pass_context
 
 log = logging.getLogger(__name__)
@@ -184,11 +183,15 @@ async def link_revisions(
     the cell-wide backfill's cursor as the pass's sequential read found it, or as the first
     pass restarted it."""
     state = await _State.read()
-    generations, clock = await _hand_over(batch, state) or await pg_memory.link_generations()
+    seen = json.loads(state.keys.get("repos") or "[]")
+    handed = await _first_pass_if_due(batch, state)
+    if handed is None and not seen:
+        handed = await _first_repository(batch, state)
+    generations, clock = handed if handed is not None else await pg_memory.link_generations()
     links = _RevisionPass(batch, result, refused, generations, clock, state)
     await links.drop_deleted_orgs()
     # on the first pass too: a repository configured after the queue reader's last pass
-    await links.new_repositories(configured, json.loads(state.keys.get("repos") or "[]"))
+    await links.new_repositories(configured, seen)
     await links.rewinds()
     await links.pages(deadline)
     await links.rescans(deadline)
@@ -199,14 +202,15 @@ async def link_revisions(
 async def hand_over(batch: int) -> None:
     """The first pass alone, for a pass with no repository configured, which links
     nothing: the view goes in a deployment that never configures one, and the cursors
-    stay until one is. Once the first pass has run, one read of the marker."""
+    stay until one is (`_first_repository`). Once the first pass has run, one read of the
+    marker."""
     with sequential_reads():
         marked = await code.named_worker_cursors([MARKER], namespace=NS)
     if not marked:
-        await _hand_over(batch, await _State.read())
+        await _first_pass_if_due(batch, await _State.read())
 
 
-async def _hand_over(batch: int, state: _State) -> tuple[dict[Scope, int], float] | None:
+async def _first_pass_if_due(batch: int, state: _State) -> tuple[dict[Scope, int], float] | None:
     """The first pass, when its marker is not written: its generations and clock, or None
     when it has run."""
     if MARKER in state.keys:
@@ -239,28 +243,45 @@ async def _first_pass(batch: int, state: _State) -> tuple[dict[Scope, int], floa
         await code.set_link_cursor("backfill", "{}", namespace=NS)
         state.keys["backfill"] = "{}"
     await state.write_entries({rescan_key(*scope): rescan_value(None) for scope in named})
+    generations = await _at_watermarks(state, marks, clock, batch)
+    await code.set_link_cursor(MARKER, "1", namespace=NS)
+    await _drop_queue_view()
+    return generations, clock
+
+
+async def _first_repository(batch: int, state: _State) -> tuple[dict[Scope, int], float]:
+    """The pass that sees the cell's first repository, after a first pass that ran with
+    none: every cursor moves to its watermark again, with no rescan entry, as the first
+    pass set it. Nothing was linked before, and the cell-wide backfill that first pass
+    restarted reads every row ClickHouse holds below them: it reads only in a pass that
+    has recorded `repos`, so it has not started. Returns the generations and the clock of
+    the read."""
+    marks, clock = await pg_memory.link_watermarks(None, batch + 1)
+    return await _at_watermarks(state, marks, clock, batch), clock
+
+
+async def _at_watermarks(
+    state: _State, marks: Sequence[LinkWatermark], clock: float, batch: int
+) -> dict[Scope, int]:
+    """Write each namespace's cursor at its watermark, with its parked seqs; returns their
+    generations."""
     cursors = {}
     for m in marks:
         c = repositioned(SeqCursor(), m, m.watermark, clock, batch)
         if c != SeqCursor():
             cursors[(m.org, m.namespace)] = c
     await state.write_cursors(cursors)
-    await code.set_link_cursor(MARKER, "1", namespace=NS)
-    await _drop_queue_view()
-    return {(m.org, m.namespace): m.generation for m in marks}, clock
+    return {(m.org, m.namespace): m.generation for m in marks}
 
 
 async def _drop_queue_view() -> None:
-    """Drop the queue's view now, in the boot that upgrades. The statement is synchronous
-    and on a Replicated database waits for the replicas, so it runs in a thread, never on
-    the workers' loop, its wait bounded by the link interval or the pass deadline,
-    whichever is shorter. A failure leaves the view to the next boot or migrate run: the
-    marker is written, and the view only costs a part per insert."""
-    budget = min(
-        settings.memory_code_links_interval_seconds, settings.memory_code_links_max_pass_seconds
-    )
+    """Drop the queue's view right after the marker is written. The statement is
+    synchronous and on a Replicated database waits for the replicas, so it runs in a
+    thread, never on the workers' loop, its wait bounded (`link_queue_view.wait_s`). A
+    failure leaves the view to the next boot or migrate run: the marker is written, and
+    the view only costs a part per insert."""
     try:
-        await asyncio.to_thread(link_queue_view.drop_within, max(1, int(budget)))
+        await asyncio.to_thread(link_queue_view.drop_within, link_queue_view.wait_s())
     except Exception as e:  # noqa: BLE001 — the pass goes on; the next boot or migrate run drops the view
         log.warning("memory_code_links: the queue's view was not dropped: %s", e)
 

@@ -1058,13 +1058,19 @@ class _Runner:
     def command(self, sql: str, settings: Any = None) -> None:
         self.ch.calls.append(("command", sql, {}))
 
+    def close(self) -> None: ...
+
 
 async def _queue_view_drop(ch: RecordingCH, c: dict[str, Any]) -> None:
     """Postgres mode's drop of the code-link queue's view, once the worker's marker is
-    written: the view and marker reads and the drop."""
-    from server.core.schema import link_queue_view
+    written: the view and marker reads and the drop, on a client of its own."""
+    from unittest import mock
 
-    link_queue_view.drop(_Runner(ch))  # type: ignore[arg-type]
+    from server.core.schema import link_queue_view, migrate
+
+    runner = _Runner(ch)
+    with mock.patch.object(migrate, "client", lambda **_: runner):
+        link_queue_view.drop(runner)  # type: ignore[arg-type]
 
 
 # The scrub finds one rescan entry whose `after` names a memory of the erased namespace.

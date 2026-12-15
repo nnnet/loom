@@ -156,6 +156,7 @@ class World:
 
     async def named_worker_cursors(self, names: Any, *, namespace: str) -> dict[str, str]:
         assert ch_module.sequential_reads_active()
+        self.log.append(f"ch:named {','.join(names)}")
         return {k: self.keys[k] for k in names if self.keys.get(k)}
 
     async def write_worker_cursors(self, values: dict[str, str], *, namespace: str) -> None:
@@ -756,7 +757,7 @@ async def test_a_failed_pass_keeps_a_new_repository_s_rescan_where_it_got(
 
 
 @pytest.mark.asyncio
-async def test_with_no_repository_configured_a_pass_reads_and_writes_nothing(
+async def test_with_no_repository_configured_a_later_pass_reads_the_marker_alone(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world.commit("o0", "n0")
@@ -765,7 +766,7 @@ async def test_with_no_repository_configured_a_pass_reads_and_writes_nothing(
     before = dict(world.keys)
     monkeypatch.setattr(code, "configured_code_namespaces", lambda: [])
     await worker._link_revisions(500, code_link_pass.PassResult(), [])
-    assert world.keys == before and world.log == []  # the marker's read alone
+    assert world.keys == before and world.log == [f"ch:named {cursors.MARKER}"]
 
 
 @pytest.mark.asyncio
@@ -795,6 +796,31 @@ async def test_with_no_repository_configured_the_first_pass_runs_and_drops_the_v
     await _pass(world)
     assert _linked(world) == {_mid("o0", "n0", 2)}
     assert not any(k.startswith("rescan/") for k in world.keys)
+
+
+@pytest.mark.asyncio
+async def test_the_first_repository_after_a_first_pass_with_none_rescans_no_namespace(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails before the fix: the cursors stood at the first pass's watermarks, so the first
+    # repository, configured longer after it than the queue keeps a write, had the Behind
+    # rule rescan every namespace written since, of every org, on top of the cell-wide
+    # backfill that pass restarted.
+    del world.keys["repos"]  # a cell that never configured one
+    world.commit("o0", "n0")
+    world.commit("o1", "n1")
+    monkeypatch.setattr(code, "configured_code_namespaces", lambda: [])
+    await worker._link_revisions(500, code_link_pass.PassResult(), [])
+    assert world.keys["backfill"] == "{}" and world.keys[cursors.MARKER] == "1"
+    world.commit("o0", "n0", at=NOW - 20 * DAY)
+    world.commit("o1", "n1", at=NOW - 20 * DAY)
+    await _pass(world, configured=[["o0", "code-a"]])
+    assert [line for line in world.log if line.startswith("ch:rescan")] == ["ch:rescan o0/"]
+    assert world.cursor("o0", "n0").seq == world.cursor("o1", "n1").seq == 2
+    assert world.backfill == {}  # it reads their rows, from the start
+    assert json.loads(world.keys["repos"]) == [["o0", "code-a"]]
+    await _pass(world, configured=[["o0", "code-a"]])  # once: the repository is recorded
+    assert "pg:generations" in world.log and "ch:write seq" not in world.log
 
 
 # ---- rescans -------------------------------------------------------------------------

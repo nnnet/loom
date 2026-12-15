@@ -1,10 +1,10 @@
 """Under the Postgres authority a non-dry `loom migrate` run, with files pending or not,
 and a boot with none pending drop the code-link queue's view once the link worker's first
-pass has written its marker, outside the migration lease
-(`server.core.schema.link_queue_view`). ClickHouse-only sends none of the step's
-statements. The worker's own call is in tests/unit/test_memory_code_link_cursors_pg.py,
-and the statements run on a live ClickHouse in
-tests/integration/test_code_link_view_drop_pg.py."""
+pass has written its marker, outside the migration lease, each drop's wait for the
+replicas bounded (`server.core.schema.link_queue_view`). ClickHouse-only sends none of
+the step's statements. The worker's own call is in
+tests/unit/test_memory_code_link_cursors_pg.py, and the statements run on a live
+ClickHouse in tests/integration/test_code_link_view_drop_pg.py."""
 
 from __future__ import annotations
 
@@ -20,8 +20,13 @@ from server.core.schema import link_queue_view
 from server.core.schema import migrate as _migrate
 from server.core.schema.replicated_mergetree import LEDGER_ENGINE_SQL
 from server.memory.app import code_link_cursors
+from server.settings import settings
 
 _DROP = "DROP VIEW IF EXISTS loom.memory_code_link_queue_mv"
+
+
+def _bounded() -> dict[str, Any]:
+    return {"distributed_ddl_task_timeout": link_queue_view.wait_s()}
 
 
 class _Result:
@@ -121,7 +126,7 @@ def run(monkeypatch: pytest.MonkeyPatch, mig_dir: Path):
             real(stmt, settings)
 
         ch.command = command  # type: ignore[method-assign]
-        monkeypatch.setattr(_migrate, "client", lambda: ch)
+        monkeypatch.setattr(_migrate, "client", lambda **_: ch)  # the drop's own one too
         rc = _migrate.main(["--migrations-dir", str(mig_dir), *args], check_server=False)
         return rc, log
 
@@ -135,7 +140,7 @@ def test_with_nothing_pending_the_run_drops_the_view_and_takes_no_lease(
     ch = _CH(_ledger(mig_dir, pending=False), listed=True, marked=True)
     rc, log = run(ch)
     assert rc == 0
-    assert ch.drops() == [(_DROP, None)]
+    assert ch.drops() == [(_DROP, _bounded())]
     assert log == ["drop"]  # no lease: one idempotent statement
     marker = [s for sql, s in ch.reads if "code_index_state" in sql]
     assert marker == [{"select_sequential_consistency": 1}]
@@ -215,16 +220,26 @@ async def test_a_boot_with_nothing_pending_runs_the_step_alone_under_postgres(
     from server import boot
 
     ch = _CH({}, listed=True, marked=True)
+    opened: list[dict[str, Any]] = []
+
+    def client(**kw: Any) -> _CH:
+        opened.append(kw)
+        return ch
+
     monkeypatch.setattr(pg, "enabled", lambda: postgres)
-    monkeypatch.setattr(_migrate, "client", lambda: ch)
+    monkeypatch.setattr(settings, "memory_code_links_interval_seconds", 30)
+    monkeypatch.setattr(_migrate, "client", client)
 
     def migrate(argv: list[str]) -> int:
         raise AssertionError("no migration runs")
 
     rc = await boot.run_fenced_boot_migrations(object(), migrate, enabled=True, pending=lambda: [])
     assert rc == 0
-    assert ch.drops() == ([(_DROP, None)] if postgres else [])
-    assert ch.closed is postgres  # ClickHouse-only opens no client
+    # a replica that does not answer holds the boot 30 s, not the server's 180 s
+    assert ch.drops() == ([(_DROP, {"distributed_ddl_task_timeout": 30})] if postgres else [])
+    reads = {"receive_timeout_s": 40, "retries": False, "session": False}
+    assert opened == ([{}, reads] if postgres else [])  # ClickHouse-only opens no client
+    assert ch.closed is postgres
 
 
 def test_the_boot_s_step_leaves_the_view_when_clickhouse_does_not_answer(

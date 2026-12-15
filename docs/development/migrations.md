@@ -140,8 +140,8 @@ Under the Postgres authority a run that is not dry, with files pending or not, e
 dropping `memory_code_link_queue_mv` once the code-link worker's first pass has run. The
 step runs after the files, outside the migration lock, and keeps no ledger record; a dry run
 with nothing pending says whether a run would drop the view. A boot reaches the runner only
-when files are pending, so a boot with none runs this step alone. ClickHouse-only keeps the
-view ([storage
+when files are pending, so with boot migrations on (the default) a boot with none runs this
+step alone. ClickHouse-only keeps the view ([storage
 authority](../architecture/storage-authority.md#the-code-link-workers-cursors)).
 
 **Block-number columns.** A lightweight `UPDATE` needs `enable_block_number_column` and

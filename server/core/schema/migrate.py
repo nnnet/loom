@@ -1199,7 +1199,8 @@ def main(
 def drop_link_queue_view() -> None:
     """The step alone, for a boot with nothing pending (`server.boot`), which runs no
     migration: a view a ClickHouse restore brought back, or the worker failed to drop,
-    goes at the next boot. Two reads, and the drop when it is due."""
+    goes at the next boot. Two reads, and the drop when it is due, which waits for the
+    replicas no longer than `link_queue_view.wait_s`."""
     try:
         ch = client()
     except Exception as e:  # noqa: BLE001 — a view left in place only costs parts; the next boot drops it

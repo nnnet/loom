@@ -1639,15 +1639,15 @@ sweeps its dead keys in both modes and, in Postgres mode, the dead `loom.leases`
 in Postgres already (`server/transport/gates.py`), identity and admin ops included. A table
 that a Postgres-mode deployment deletes rather than moves while a build still reads or feeds
 it retires there by rolling-upgrades rule 8: N stops using it, keeping what feeds it while
-N-1 may read it, and a later release drops it in that mode alone. `memory_code_link_queue`
-is not deleted: in Postgres mode the code-link worker stops reading it, and its first pass
-drops the view that fills it there, after which no request reads or writes the queue, its
-rows leave by its TTL, and an erasure deletes from it; ClickHouse-only keeps both. A
-deployment already past such a release when it moves to Postgres has the mover make its
-drops after the authority migration's switch, from the record, and re-apply any it did not
-finish before a process boots, as requirement 8 does a flip's ClickHouse steps. A wave-4
-merge inside ClickHouse is a backfill of the merged table, then the same retirement of the
-old ones; ClickHouse-only keeps the unmerged tables.
+N-1 may read it, and a later release drops it in that mode alone. A deployment already past
+such a release when it moves to Postgres has the mover make its drops after the authority
+migration's switch, from the record, and re-apply any it did not finish before a process
+boots, as requirement 8 does a flip's ClickHouse steps. `memory_code_link_queue` is not
+deleted: in Postgres mode the code-link worker stops reading it, and its first pass drops
+the view that fills it there, in a deployment that moves to Postgres later too, after which
+no request reads or writes the queue, its rows leave by its TTL, and an erasure deletes from
+it; ClickHouse-only keeps both. A wave-4 merge inside ClickHouse is a backfill of the merged
+table, then the same retirement of the old ones; ClickHouse-only keeps the unmerged tables.
 
 ### Restores
 
