@@ -555,8 +555,8 @@ def test_the_worker_writes_only_the_terms_slot() -> None:
     of the slot, on a worker that writes another slot of the table (it would overwrite
     a method or a build row), on a row written with the process's clock, on a copy of
     the statement outside core's module, and on a fill start recorded under another key
-    than the one an erasure's wait reads. Under the Postgres authority each of the two
-    slots has its own statement in core's Postgres module, with its slot a literal."""
+    than the one an erasure's wait reads. Under the Postgres authority the slot has its own
+    statement in core's Postgres module, with its slot a literal."""
     sources = _sources()
     insert = re.compile(r"INSERT\s+INTO\s+loom\.chunk_vector_state\b")
     # The Postgres authority's statements on its table.
@@ -590,21 +590,9 @@ def test_the_worker_writes_only_the_terms_slot() -> None:
         )
     }
     assert callers == {"server/knowledge/workers/chunk_terms.py"}
-    for statement, slot in (
-        (pg_state.WRITE_TERMS, terms.TERMS),
-        (pg_state.WRITE_TERMS_RESET, terms.TERMS_RESET),
-    ):
-        written = statement.split(" FROM ")[0]
-        assert f", '{slot}', " in written and "clock_timestamp()" in statement
-        others = (*vi.SLOTS, terms.TERMS, terms.TERMS_RESET)
-        assert not any(f"'{other}'" in written for other in others if other != slot)
-    # Postgres's `terms_reset` writer has no caller yet.
-    reset = re.compile(r"(?<![\w.])(?:\w+\.)*write_terms_reset\(")
-    assert not any(
-        reset.search(line) and not line.lstrip().startswith(("async def ", "def "))
-        for text in sources.values()
-        for line in text.splitlines()
-    )
+    written = pg_state.WRITE_TERMS.split(" FROM ")[0]
+    assert f", '{terms.TERMS}', " in written and "clock_timestamp()" in pg_state.WRITE_TERMS
+    assert not any(f"'{slot}'" in written for slot in (*vi.SLOTS, terms.TERMS_RESET))
     # The reset's writer is the operator's command
     # (tests/unit/test_cli_lexical_postings.py); the worker's module does not name the slot.
     assert "TERMS_RESET" not in sources["server/knowledge/workers/chunk_terms.py"]
