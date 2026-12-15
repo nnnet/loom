@@ -6688,10 +6688,10 @@ class StorageSettings(BaseModel):
     # Seconds each process keeps its own backlog reading for
     # `GET /v1/health?include=postgres`.
     pg_backlog_health_cache_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
-    # Seconds a memory write waits for the publication lanes to publish its commit before
-    # it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes
-    # ClickHouse rows of its own for; also how long a knowledge write holds its
-    # document's delivery.
+    # Seconds a memory write waits for the publication lanes to publish its commit (on a
+    # replicated ClickHouse, with their confirm) before it answers PUBLICATION_PENDING, and
+    # holds the deliveries of a commit it writes ClickHouse rows of its own for; also how
+    # long a knowledge write holds its document's delivery.
     pg_request_lease_seconds: int = Field(default=5, ge=1)
     # Ms between the starts of a publication lane's passes, at least 50: how long a
     # commit can wait for its first send.
@@ -6702,6 +6702,7 @@ class StorageSettings(BaseModel):
     # On a replicated ClickHouse, ms a publication lane waits for every replica to show
     # its send before it clears the deliveries with unconfirmed markers, which a read in
     # their namespace waits on (self-managed replicas) or reads sequentially past (shared).
+    # A memory write's answer waits for the confirm too.
     pg_publish_confirm_budget_ms: Annotated[int, LIVE] = Field(default=1000, ge=0)
     # Seconds a publication lane holds the memory revisions' deliveries it claimed, for
     # each send, before another may take them.

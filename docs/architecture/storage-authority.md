@@ -802,7 +802,9 @@ every 25 ms for two lane passes, within which a lane usually sends them, and the
 long after each read, up to a pass, until they owe nothing but a deleted decision's record
 (`pg_publish.publish`). It answers `PUBLICATION_PENDING` when they still do
 `LOOM_PG_REQUEST_LEASE_SECONDS` after its commit started. A write is in ClickHouse about one
-lane pass and one insert after its commit.
+lane pass and one insert after its commit. On a replicated ClickHouse a write also waits for
+its lane's confirm, up to `LOOM_PG_PUBLISH_CONFIRM_BUDGET_MS`, since the lane clears its
+memory rows only after it ([confirmed publication](#confirmed-publication)).
 
 Measured, for merges alone, on one ClickHouse node: inserts of this shape at about 21 new
 parts a second into one partition of each memory table, for two minutes, peaked at 58

@@ -235,7 +235,7 @@ async def test_request_diagnostic_retains_request_or_required_record_failure(
 def _drained_block() -> gate.Block:
     """A staged block of one revision whose delivery the lanes have already sent."""
     block = gate.Block([{}], [{}], [{}], seqs=[("org", "ns", 1)])
-    block.committed_ns = time.perf_counter_ns() - 1_000_000_000
+    block.due_ns = time.perf_counter_ns() - 1_000_000_000
     return block
 
 

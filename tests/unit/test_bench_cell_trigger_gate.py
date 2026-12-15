@@ -585,13 +585,12 @@ async def test_a_delivery_block_times_the_lanes_from_its_due_time_until_none_is_
 ):
     """The fixture's server runs the publication lanes: the driver sends nothing and reads
     the block's deliveries, from when they come due, until none owes a target."""
-    from server.memory.store import pg_memory
     from server.settings import settings
 
     monkeypatch.setattr(settings, "pg_delivery_batch_rows", 2)
     monkeypatch.setattr(gate, "DRAIN_POLL_S", 0)
     block = _staged_block(4)
-    block.committed_ns = 1_000_000_000 - round(pg_memory.DUE_AFTER_S * 1_000_000_000)
+    block.due_ns = 1_000_000_000
     owed = AsyncMock(side_effect=[4, 2, 0])
     monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: 3_000_000_000)
     events = []
@@ -663,7 +662,12 @@ async def test_canonical_full_rows_audits_and_expected_vectors_use_real_fake_emb
 
 
 @pytest.mark.asyncio
-async def test_stage_commits_the_block_with_its_documents_through_the_real_interface(monkeypatch):
+@pytest.mark.parametrize(("commit_ms", "due_ms"), [(10, 50), (200, 200)])
+async def test_stage_commits_the_block_with_its_documents_through_the_real_interface(
+    monkeypatch, commit_ms, due_ms
+):
+    """The block is due when a lane can first claim it: when the commit returns, or
+    `DUE_AFTER_S` after it began when the commit took less."""
     from server.memory.store import pg_memory
 
     block = gate.Block(
@@ -682,6 +686,8 @@ async def test_stage_commits_the_block_with_its_documents_through_the_real_inter
     real = inspect.signature(pg_memory.commit_versions)
     monkeypatch.setattr(pg_memory, "commit_versions", commit)
     conn = SimpleNamespace(fetchval=AsyncMock(return_value=0))
+    clock = iter([0, commit_ms * 1_000_000])
+    monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: next(clock))
     assert await gate._stage(conn, object(), block) is committed
     assert commit.await_args.kwargs == {
         "writer": gate.SUBJECT,
@@ -693,7 +699,8 @@ async def test_stage_commits_the_block_with_its_documents_through_the_real_inter
     real.bind(*commit.await_args.args, **commit.await_args.kwargs)
     assert block.seqs == [("org", "ns", 1)]
     assert [call.args[1] for call in debt.await_args_list] == [0]
-    assert block.committed_ns > 0
+    assert pg_memory.DUE_AFTER_S == 0.05
+    assert block.due_ns == due_ms * 1_000_000
     absent.assert_awaited_once()
 
 

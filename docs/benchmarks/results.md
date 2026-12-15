@@ -2570,14 +2570,15 @@ trigger cost for independent writes, not semantic conflict resolution. Each API 
 4,096-byte values, with five runs per arm in counterbalanced order. Each delivery block
 stages 2,500 revisions with their vectors and times the fixture server's publication lanes
 draining them at the unchanged configured batch size, with five blocks per arm. The timer
-starts when the deliveries come due, 50 ms after the commit, since no lane claims one
-before, and stops at the first of its reads, 10 ms apart, that finds none owed; the driver
-checks the committed rows after it. The time still holds the wait for a lane's next pass,
-up to one `LOOM_PG_PUBLISH_INTERVAL_MS` (100 ms by default), which both arms share, so it
-draws the throughput loss toward zero by its share of a block's time. The latency gate
-reads the p99 rise (on minus off) of each counterbalanced pair after the first. The first
-pair's on arm runs on the empty namespace, where latency climbs fastest. `p99_delta_ms` is
-the rises' mean and `p99_delta_bounds_ms` their paired bootstrap interval
+starts when a lane can first claim the deliveries: when the commit returns, or 50 ms after
+it began if the commit took less, since a delivery comes due 50 ms after the start of its
+commit's transaction. It stops at the first of its reads, 10 ms apart, that finds none
+owed; the driver checks the committed rows after it. The time still holds the wait for a
+lane's next pass, up to one `LOOM_PG_PUBLISH_INTERVAL_MS` (100 ms by default), which both
+arms share, so it draws the throughput loss toward zero by its share of a block's time.
+The latency gate reads the p99 rise (on minus off) of each counterbalanced pair after the
+first. The first pair's on arm runs on the empty namespace, where latency climbs fastest.
+`p99_delta_ms` is the rises' mean and `p99_delta_bounds_ms` their paired bootstrap interval
 (`bench/bootstrap.py`, `paired_bootstrap`), narrower than its nominal 95% with four pairs.
 `latency_verdict` is `fail` when the lower bound is above 10 ms, `pass` when the upper
 bound is at most 10 ms, and `unresolved` otherwise, which does not fail the gate. A run's

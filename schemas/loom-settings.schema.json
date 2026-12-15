@@ -7120,7 +7120,7 @@
           "default": 1000,
           "minimum": 0,
           "type": "integer",
-          "description": "On a replicated ClickHouse, ms a publication lane waits for every replica to show its send before it clears the deliveries with unconfirmed markers, which a read in their namespace waits on (self-managed replicas) or reads sequentially past (shared)."
+          "description": "On a replicated ClickHouse, ms a publication lane waits for every replica to show its send before it clears the deliveries with unconfirmed markers, which a read in their namespace waits on (self-managed replicas) or reads sequentially past (shared). A memory write's answer waits for the confirm too."
         },
         "pg_publish_interval_ms": {
           "default": 100,
@@ -7145,7 +7145,7 @@
           "default": 5,
           "minimum": 1,
           "type": "integer",
-          "description": "Seconds a memory write waits for the publication lanes to publish its commit before it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes ClickHouse rows of its own for; also how long a knowledge write holds its document's delivery."
+          "description": "Seconds a memory write waits for the publication lanes to publish its commit (on a replicated ClickHouse, with their confirm) before it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes ClickHouse rows of its own for; also how long a knowledge write holds its document's delivery."
         },
         "pg_restore_batch_rows": {
           "default": 500,

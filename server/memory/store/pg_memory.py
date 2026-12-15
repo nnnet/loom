@@ -137,8 +137,8 @@ UNSENT_TOKEN = 0
 # The token of a delivery's first claim: no earlier holder can still be sending, so a
 # completion under it deletes the delivery at once.
 FIRST_TOKEN = UNSENT_TOKEN + 1
-# How long after its commit a delivery is due, unless its writer holds it for follow-ups
-# (`commit_versions`): the publication lanes send it from then.
+# How long after the start of its commit's transaction a delivery is due, unless its writer
+# holds it for follow-ups (`commit_versions`): the publication lanes send it from then.
 # not a setting: a commit's batching delay, well under one lane pass
 DUE_AFTER_S = 0.05
 # A claim with no staged vectors for a version younger than this is held back for a later

@@ -9670,14 +9670,16 @@ async def test_a_refusal_step_does_not_wait_for_a_delivery_send_and_the_next_cap
     assert recorded > 0
     assert refusal.value.extra["reason"] == "forgotten"
     if table == "loom.memory_embeddings":
-        documents_landed = ch_client.query(
-            "SELECT count() FROM loom.memory_embeddings WHERE org = {o:String} "
-            "AND user_id = {u:String}",
+        documents_landed, versions = ch_client.query(
+            "SELECT (SELECT count() FROM loom.memory_embeddings WHERE org = {o:String} "
+            "AND user_id = {u:String}), "
+            "(SELECT count() FROM loom.memory_versions WHERE org = {o:String} "
+            "AND user_id = {u:String})",
             parameters={"o": org, "u": user},
             settings=_SEQUENTIAL,
-        ).result_rows[0][0]
-        # The held document landed before the capture read it.
-        assert documents_landed == 1
+        ).result_rows[0]
+        # The held document landed, and the capture paged it beside the memory rows.
+        assert documents_landed == 1 and recorded == versions + 1
 
 
 async def test_a_member_deleted_in_postgres_ahead_of_clickhouse_skips_the_cluster(

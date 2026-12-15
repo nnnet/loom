@@ -291,7 +291,7 @@ async def _setup_published(org: str) -> None:
     from server.memory.store import pg_memory
 
     deadline = time.monotonic() + _SETTLE_S
-    while (await pg_memory.barrier(org, None, pg_memory.SEARCHED, 0.0)).behind:
+    while (await pg_memory.barrier(org, None, pg_memory.SEARCHED)).behind:
         assert time.monotonic() < deadline, f"{org}: the setup's writes are not published"
         await asyncio.sleep(0.2)
 

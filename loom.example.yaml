@@ -6604,10 +6604,10 @@ settings:
   # /v1/health?include=postgres`. [restart]
   # pg_backlog_health_cache_seconds: 10.0
 
-  # Seconds a memory write waits for the publication lanes to publish its commit before
-  # it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes
-  # ClickHouse rows of its own for; also how long a knowledge write holds its document's
-  # delivery. [restart]
+  # Seconds a memory write waits for the publication lanes to publish its commit (on a
+  # replicated ClickHouse, with their confirm) before it answers PUBLICATION_PENDING,
+  # and holds the deliveries of a commit it writes ClickHouse rows of its own for; also
+  # how long a knowledge write holds its document's delivery. [restart]
   # pg_request_lease_seconds: 5
 
   # Ms between the starts of a publication lane's passes, at least 50: how long a commit
@@ -6621,7 +6621,7 @@ settings:
   # On a replicated ClickHouse, ms a publication lane waits for every replica to show
   # its send before it clears the deliveries with unconfirmed markers, which a read in
   # their namespace waits on (self-managed replicas) or reads sequentially past
-  # (shared). [live]
+  # (shared). A memory write's answer waits for the confirm too. [live]
   # pg_publish_confirm_budget_ms: 1000
 
   # Seconds a publication lane holds the memory revisions' deliveries it claimed, for

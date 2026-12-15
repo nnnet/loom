@@ -707,7 +707,9 @@ async def test_a_clear_marks_each_searched_target_it_clears_unless_confirmed(
     assert _marks(log) == [[("o", "n", 1, pg_memory.MEMORY_ROW, "")]]
     # A search document's marker needs its model.
     with pytest.raises(ValueError, match="model"):
-        await pg_memory.complete([("o", "n", 1)], pg_memory.SEARCH_DOC, tokens=1)
+        await pg_memory.complete(
+            [("o", "n", 1)], pg_memory.SEARCH_DOC, tokens=pg_memory.FIRST_TOKEN
+        )
 
 
 def test_a_markers_witness_is_its_tables_key_as_rmt_carry_holds_it() -> None:

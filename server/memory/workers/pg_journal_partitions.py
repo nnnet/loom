@@ -37,11 +37,7 @@ async def run_pass() -> dict[str, int]:
     """The partitions this pass added and dropped, and 1 in `refused` when a lock refused
     one."""
     found = await pg_journal.existing()
-    due = [
-        h
-        for h in pg_journal.hours_ahead(found.now)
-        if pg_journal.partition_name(h) not in found.attached
-    ]
+    due = pg_journal.missing(found)
     past = pg_journal.behind(found.now, found.tables)
     outcome = {"added": 0, "dropped": 0, "refused": 0}
     added: set[str] = set()
@@ -51,7 +47,7 @@ async def run_pass() -> dict[str, int]:
         return outcome
     try:
         with record_pass(WORKER) as rec:
-            refused = await pg_journal.add_due(found, added)
+            refused = await pg_journal.add_due(due, added)
             outcome["added"] = len(added)
             if past and not refused:
                 outcome["dropped"], refused = await pg_journal.drop_empty(past)

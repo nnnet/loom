@@ -256,6 +256,7 @@ async def test_the_publication_lanes_search_documents_go_without_a_fence(
         row=row,
         audit={},
         deadline=time.monotonic() + 60,
+        staged=pg_memory.Staged("m", [1.0, 0.0], []),
     )
     cleared: list[Any] = []
 
@@ -268,7 +269,7 @@ async def test_the_publication_lanes_search_documents_go_without_a_fence(
     async def heads(owed: Any, deadline: float) -> Any:
         return owed
 
-    async def documents(built: Any, **_: Any) -> list[dict[str, Any]]:
+    def documents(built: Any, **_: Any) -> list[dict[str, Any]]:
         return [_document(c.row) for c in built]
 
     async def complete_each(clears: list[pg_memory.Clear]) -> None:

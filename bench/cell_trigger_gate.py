@@ -1009,7 +1009,8 @@ class Block:
     audits: list[dict[str, Any]]
     documents: list[dict[str, Any]]
     seqs: list[tuple[str, str, int]] = field(default_factory=list)
-    committed_ns: int = 0  # `time.perf_counter_ns()` once `_stage` committed the block
+    # The `time.perf_counter_ns()` from which a lane can claim the deliveries (`_stage`).
+    due_ns: int = 0
 
 
 async def _build_block(args: argparse.Namespace, batch: int) -> Block:
@@ -1100,6 +1101,7 @@ async def _stage(conn: Any, ch: Any, block: Block) -> Any:
         )
         _require(fresh == 0, "fresh absent authority identity")
     await _absent(ch, block)
+    began = time.perf_counter_ns()
     committed = await pg_memory.commit_versions(
         block.rows,
         block.audits,
@@ -1110,7 +1112,9 @@ async def _stage(conn: Any, ch: Any, block: Block) -> Any:
         # Staged as a writer stages them: the lanes build each document from its vectors.
         documents=block.documents,
     )
-    block.committed_ns = time.perf_counter_ns()
+    # A lane claims a delivery once it is visible, when the commit returns, and due,
+    # `DUE_AFTER_S` after the commit's transaction began (after `began`).
+    block.due_ns = max(time.perf_counter_ns(), began + round(pg_memory.DUE_AFTER_S * 1e9))
     _require(
         len(committed.seqs) == len(block.rows) and all(t == 7 for t in committed.targets),
         "staged delivery count/targets",
@@ -1135,18 +1139,16 @@ async def _delivery(
     conn: Any, block: Block, batch: int, *, emit: Callable[..., None], arm: int
 ) -> float:
     """Time the cell's publication lanes, which the fixture's server runs as every serving
-    process does, draining the staged block: from when its deliveries come due
-    (`DUE_AFTER_S` after the commit), since no lane claims one before, until none of them
-    owes a target. The time still holds the wait for a lane's next pass, up to one
-    `LOOM_PG_PUBLISH_INTERVAL_MS`, and the last `DRAIN_POLL_S`, the same in both arms."""
-    from server.memory.store import pg_memory
+    process does, draining the staged block: from when a lane can first claim its
+    deliveries (`Block.due_ns`) until none of them owes a target. The time still holds the
+    wait for a lane's next pass, up to one `LOOM_PG_PUBLISH_INTERVAL_MS`, and the last
+    `DRAIN_POLL_S`, the same in both arms."""
     from server.settings import settings
 
     _require(settings.pg_delivery_batch_rows == batch, "unchanged delivery batch")
     org, namespace = block.seqs[0][0], block.seqs[0][1]
     seqs = [seq for _, _, seq in block.seqs]
-    due_ns = block.committed_ns + round(pg_memory.DUE_AFTER_S * 1_000_000_000)
-    await asyncio.sleep(max(0, due_ns - time.perf_counter_ns()) / 1_000_000_000)
+    await asyncio.sleep(max(0, block.due_ns - time.perf_counter_ns()) / 1_000_000_000)
     end = time.monotonic() + SETTLE_S
     while await conn.fetchval(
         "SELECT count(*) FROM loom.memory_deliveries WHERE org=$1 AND namespace=$2 "
@@ -1157,7 +1159,7 @@ async def _delivery(
     ):
         _require(time.monotonic() < end, "lanes drained the delivery block")
         await asyncio.sleep(DRAIN_POLL_S)
-    elapsed = (time.perf_counter_ns() - due_ns) / 1_000_000_000
+    elapsed = (time.perf_counter_ns() - block.due_ns) / 1_000_000_000
     _require(math.isfinite(elapsed) and elapsed > 0, "positive delivery block elapsed")
     rps = len(block.rows) / elapsed
     emit("delivery_block", arm=arm, elapsed_seconds=elapsed, rows=len(block.rows), rps=rps)

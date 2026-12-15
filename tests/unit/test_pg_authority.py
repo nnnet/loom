@@ -4085,7 +4085,7 @@ async def test_a_pooled_connection_counts_its_statements_in_the_callers_bag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each connection the pool opens logs its statements to the bag of the request that
-    ran them; with no bag bound (the publication flush) nothing is counted."""
+    ran them; with no bag bound (a publication lane's statements) nothing is counted."""
     import asyncpg
 
     from server.core import pg, request_work

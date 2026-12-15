@@ -153,14 +153,17 @@ async def add_partition(hour: datetime) -> bool:
     return True
 
 
-async def add_due(found: Partitions, added: set[str]) -> str:
-    """Add the partitions from the current hour through AHEAD that `found` lacks, in hour
-    order, each into `added` once made: the first a lock refused ('' for none), where it
-    stopped."""
-    for hour in hours_ahead(found.now):
+def missing(found: Partitions) -> list[datetime]:
+    """The hours from the current one through AHEAD whose partitions `found` lacks, in
+    order."""
+    return [h for h in hours_ahead(found.now) if partition_name(h) not in found.attached]
+
+
+async def add_due(hours: Sequence[datetime], added: set[str]) -> str:
+    """Add the partitions of `hours` in order, each into `added` once made: the first a
+    lock refused ('' for none), where it stopped."""
+    for hour in hours:
         name = partition_name(hour)
-        if name in found.attached:
-            continue
         if not await add_partition(hour):
             return name
         added.add(name)
@@ -175,7 +178,7 @@ async def prepare() -> None:
     if not await pg.fetchval("SELECT to_regclass('loom.memory_journal') IS NOT NULL"):
         return
     found = await existing()
-    refused = await add_due(found, set())
+    refused = await add_due(missing(found), set())
     if refused == partition_name(found.now):
         raise RuntimeError(f"journal partition {refused}: a lock was not taken")
 
