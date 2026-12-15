@@ -1094,9 +1094,10 @@ rewinds only one of them. So after a restore of either store, once the erasures 
 `loom reconcile` resets every document index in one statement, with the reason `restore`: no
 restored `ready` row vouches for partitions that changed after the point, and searches scan
 until each index is built again. After a Postgres restore it also runs a user erasure's
-`chunk_vectors.drop` again: its two resets are Postgres rows that mark nothing in the
-erasure ledger, so a restore between them brings back the `drop: pending` reset, on which
-the build would wait for good, while ClickHouse records the erasure as done ([backup and
+`chunk_vectors.drop` again, for one abandoned since the point or left pending by a replay
+too: its two resets are Postgres rows that mark nothing in the erasure ledger, so a restore
+between them brings back the `drop: pending` reset, on which the build would wait for good,
+while ClickHouse records the step as done ([backup and
 recovery](../operations/backup-and-recovery.md)).
 
 **Setting the method.** `knowledge.vector_search_set`

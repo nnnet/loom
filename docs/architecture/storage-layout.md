@@ -1716,9 +1716,11 @@ restore used to rewind together, so the ledger rule then applies after a restore
 store. The document vector index's state (`chunk_vector_state`) is such a move: under the
 Postgres authority `loom reconcile` resets every document index once the erasures ran again,
 so each is built again from its chunks. After a Postgres restore it also runs a user
-erasure's `chunk_vectors.drop` again (`PG_USER_STEPS` in `server/erasure/app/replay.py`):
-the step's resets are Postgres rows that no mark in `erasure_ledger.pg_steps` records. A
-ClickHouse-only restore rewinds the state and the partitions together and needs neither.
+erasure's `chunk_vectors.drop` again (`PG_USER_STEPS` and `drop_index_again` in
+`server/erasure/app/replay.py`), for one abandoned since the point or left pending by a
+replay too: the step's resets are Postgres rows that no mark in `erasure_ledger.pg_steps`
+records. A ClickHouse-only restore rewinds the state and the partitions together and needs
+neither.
 
 Which record a restore re-applies revocations and the other narrowing changes from, how
 that record is written durably before the change answers, and how long it is kept, are

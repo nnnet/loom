@@ -180,6 +180,7 @@ def _unrelated_restore_participants(monkeypatch, before_publish):
     monkeypatch.setattr(leases, "forget_rows_after_restore", zero)
     monkeypatch.setattr(replay, "completed_since", empty)
     monkeypatch.setattr(replay, "still_open", empty)
+    monkeypatch.setattr(replay, "stopped_users", empty)
     monkeypatch.setattr(replay, "copy_refusals", zero)
     monkeypatch.setattr(memory_restore, "redactions_lost_by", empty)
     monkeypatch.setattr(memory_restore, "hold", zero)
@@ -189,6 +190,7 @@ def _unrelated_restore_participants(monkeypatch, before_publish):
     monkeypatch.setattr(knowledge_restore, "hold_documents_behind", zero)
     monkeypatch.setattr(knowledge_restore, "held_sources", empty)
     monkeypatch.setattr(knowledge_restore, "dataset_sources_lost", empty)
+    monkeypatch.setattr(knowledge_restore, "document_indexes", zero)
     monkeypatch.setattr(knowledge_restore, "reset_document_indexes", zero)
     monkeypatch.setattr(knowledge_restore, "publish_held", publish)
 

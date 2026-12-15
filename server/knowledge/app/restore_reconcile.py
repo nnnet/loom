@@ -47,15 +47,28 @@ async def hold_documents_behind(ch: Any, *, page: int = 2000) -> int:
         after = keys[-1]
 
 
-async def reset_document_indexes() -> None:
-    """Ask every document vector index to be built again, once the erasures ran again. Under
-    the Postgres authority the index's state is in Postgres and its partitions in
-    ClickHouse, so a restore of either leaves `ready` rows that vouch for partitions they no
-    longer describe. The reset is not written over an erasure's pending drop: that erasure,
-    still open, writes its own once its drop is done."""
+async def document_indexes() -> int:
+    """How many document vector indexes are built again after `reset_document_indexes`: the
+    namespaces whose method is `hnsw`, one whose drop is still to come included, which that
+    drop resets."""
+    states = await index_state.build_states(DOCUMENT_INDEX)
+    return sum(state.method == vi.HNSW for state in states)
+
+
+async def reset_document_indexes() -> int:
+    """Ask every document vector index to be built again, once the erasures ran again; how
+    many are built again (`document_indexes`). Under the Postgres authority the index's
+    state is in Postgres and its partitions in ClickHouse, so a restore of either leaves
+    `ready` rows that vouch for partitions they no longer describe. The reset is not
+    written over a pending drop. After a Postgres restore the user erasures run again first
+    wrote `drop: done` over theirs, those abandoned or left pending by a replay included
+    (`replay.drop_index_again`), so a pending drop left is an open erasure's, whose resumed
+    drop writes its own reset."""
+    indexes = await document_indexes()
     await index_state.request_reset_every_index(
         DOCUMENT_INDEX, vi.RESET_RESTORE, actor="process:reconcile"
     )
+    return indexes
 
 
 async def held_sources() -> list[dict[str, Any]]:
