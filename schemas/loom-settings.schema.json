@@ -6895,7 +6895,7 @@
           "default": 200,
           "minimum": 1,
           "type": "integer",
-          "description": "Revisions committed in a write's namespace during its check that its commit reads to clear them; a longer gap sends the write back to its check. Also the revisions per namespace ClickHouse may not hold yet that a search scores from Postgres; a search past it waits for their publication."
+          "description": "Revisions committed in a write's namespace during its check that its commit reads to clear them; a longer gap sends the write back to its check."
         },
         "pg_admission_help_rows": {
           "default": 20,
@@ -7076,6 +7076,12 @@
           "minimum": 1,
           "type": "integer",
           "description": "Memories one Postgres commit of a `namespace.restore` writes; each batch commits within a request's lease (`pg_request_lease_seconds`)."
+        },
+        "pg_search_overlay_rows": {
+          "default": 64,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Revisions per namespace ClickHouse may not hold yet that a memory.search scores from Postgres beside its legs; a search of a namespace with more waits for them."
         },
         "pg_statement_timeout_ms": {
           "default": 5000,

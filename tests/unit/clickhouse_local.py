@@ -218,10 +218,15 @@ class KeptCH:
             )
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: Any = None,
+        external_data: Any = None,
     ) -> list[Any]:
         lines = _output(
-            [],
+            _external_tables(external_data, self.path),
             sql,
             params,
             path=self.path,
@@ -257,6 +262,23 @@ class KeptCH:
         return int([line for line in lines if "progress" in line][-1]["progress"]["read_rows"])
 
 
+def _external_tables(data: Any, path: Path) -> list[str]:
+    """The statements that make each file of `data` (the driver's ExternalData) the
+    temporary table of its name that ClickHouse makes of an external table, which
+    clickhouse-local does not take: written beside the database under `path`, read in."""
+    if data is None:
+        return []
+    statements = []
+    for file in data.files:
+        written = path / f"{file.name}.external"
+        written.write_bytes(file.data)
+        statements += [
+            f"CREATE TEMPORARY TABLE {file.name} ({file.structure}) ENGINE = Memory",
+            f"INSERT INTO {file.name} FROM INFILE '{written}' FORMAT {file.fmt}",
+        ]
+    return statements
+
+
 class FieldBoundCH(KeptCH):
     """KeptCH that refuses a read binding a parameter longer than one form field carries
     (`server.core.ch_params.FIELD_BYTES`), as ClickHouse refuses one past its
@@ -271,10 +293,17 @@ class FieldBoundCH(KeptCH):
         self.statements += 1
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: Any = None,
+        external_data: Any = None,
     ) -> list[Any]:
         self._bound(params)
-        return await super().query_all(sql, params, settings=settings)
+        return await super().query_all(
+            sql, params, settings=settings, external_data=external_data
+        )
 
     async def raw_bytes(
         self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None

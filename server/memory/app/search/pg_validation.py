@@ -61,7 +61,7 @@ async def admit(
         window_s = settings.ch_read_your_writes_window_s
     seen = await pg_memory.barrier(org, namespaces, owed, window_s, parked=parked)
     if seen.parked:
-        _note_parked()
+        note_parked()
     if not seen.behind:
         return seen.fresh
     started = time.monotonic()
@@ -81,11 +81,11 @@ async def admit(
         and not seen.parked
         and await pg_memory.parked_in(org, list(seen.behind), owed, parked)
     ):
-        _note_parked()
+        note_parked()
     return True
 
 
-def _note_parked() -> None:
+def note_parked() -> None:
     degradations.partial("memory.search", "writes_parked")
 
 

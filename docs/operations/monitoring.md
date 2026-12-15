@@ -558,7 +558,7 @@ Under the Postgres authority a write answers at its commit and becomes searchabl
 memory row and search document are in ClickHouse
 ([storage authority](../architecture/storage-authority.md#publication)). A search scores
 writes not yet there from Postgres; a read at the barrier, or a search of a namespace with
-more of them than `LOOM_PG_ADMISSION_GAP_ROWS`, waits for them, up to
+more of them than `LOOM_PG_SEARCH_OVERLAY_ROWS`, waits for them, up to
 `LOOM_PG_PROJECTION_WAIT_MS` (default 2000 ms), and answers 503 `PROJECTION_BEHIND` past
 it.
 

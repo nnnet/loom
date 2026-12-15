@@ -1,6 +1,7 @@
 """The gap leg scores a search document the search overlay carries as the fact leg scores
-the same document once ClickHouse holds it, and the merge drops the fact leg's rows of a
-key the overlay replaces (`server.memory.app.retrieval.gap_leg`)."""
+the same document once ClickHouse holds it, sending the documents as external tables and
+never in the statement's text, and the merge drops the fact leg's rows of a key the
+overlay replaces (`server.memory.app.retrieval.gap_leg`)."""
 
 from __future__ import annotations
 
@@ -102,10 +103,12 @@ class _Legs:
         self.ch = ch
         self.gap_reads = 0
 
-    async def query_all(self, sql: str, params: Any = None, **_: Any) -> list[Any]:
-        if "format(JSONEachRow" in sql:
+    async def query_all(
+        self, sql: str, params: Any = None, *, external_data: Any = None, **_: Any
+    ) -> list[Any]:
+        if "FROM gap_rows" in sql:
             self.gap_reads += 1
-            return await self.ch.query_all(sql, params)
+            return await self.ch.query_all(sql, params, external_data=external_data)
         if "FROM loom.memory_embeddings AS e" in sql:
             return await self.ch.query_all(sql, params)
         return []
@@ -135,7 +138,7 @@ async def test_an_overlaid_document_scores_as_its_stored_row(
     published = await vector_search(_query(None, mode, key_axis), ch=_Legs(stored))
 
     empty = _Legs(FieldBoundCH(tmp_path / "empty", *EMBEDDINGS))
-    overlay = Overlay(tuple(documents), {("a", "u", "-", "k1"): 10, ("a", "u", "-", "k2"): 11})
+    overlay = gap_leg.overlay(documents, {("a", "u", "-", "k1"): 10, ("a", "u", "-", "k2"): 11})
     overlaid = await vector_search(_query(overlay, mode, key_axis), ch=empty)
 
     assert published and _scored(overlaid) == _scored(published)
@@ -152,7 +155,7 @@ async def test_the_overlay_replaces_the_rows_of_its_keys(tmp_path: Path) -> None
         "loom.memory_embeddings",
         [_document("k1", _vector(5), 10), _document("k2", _vector(7), 30)],
     )
-    overlay = Overlay(
+    overlay = gap_leg.overlay(
         (_document("k1", _vector(11), 20), _document("k2", _vector(13), 20)),
         {("a", "u", "-", "k1"): 20, ("a", "u", "-", "k2"): 20, ("a", "u", "-", "k3"): 5},
     )
@@ -172,7 +175,7 @@ async def test_without_an_overlay_no_gap_statement_is_sent() -> None:
 
     await vector_search(_query(None, "semantic", False), ch=_CH())
     await vector_search(_query(Overlay(), "semantic", False), ch=_CH())
-    assert sent and not any("format(JSONEachRow" in sql for sql in sent)
+    assert sent and not any("gap_rows" in sql for sql in sent)
 
 
 def _row(key: str, version: int, distance: float, rank: float) -> dict[str, Any]:
@@ -195,7 +198,7 @@ def test_the_merge_keeps_the_legs_order_and_limit(mode: str) -> None:
     fact = [_row("old", 4, 0.1, 0.9), _row("far", 1, 0.5, 0.2), _row("near", 2, 0.3, 0.6)]
     # "near" was published at 2 after the overlay's revision 1 of it was read
     gap = [_row("old", 5, 0.2, 0.7), _row("new", 6, 0.4, 0.4), _row("near", 1, 0.05, 0.95)]
-    merged = gap_leg.overlaid(q, fact, gap, 3)
+    merged = gap_leg.overlaid(overlay, fact, gap, mode=q.search_mode, limit=3)
     assert [(r["memory_key"], r.get("overlaid", False)) for r in merged] == [
         ("old", True),
         ("near", False),
@@ -203,19 +206,21 @@ def test_the_merge_keeps_the_legs_order_and_limit(mode: str) -> None:
     ]
 
 
-def test_each_parameter_of_a_document_fits_one_form_field() -> None:
-    """A staged 3,072-dim vector of 24-character values fits the 128 KiB form field
-    ClickHouse takes a parameter in, and so does its row."""
-    from server.core.ch import driver_params
+@pytest.mark.parametrize("key_axis", [False, True])
+def test_a_documents_content_goes_in_the_tables_and_not_in_the_statement(key_axis: bool) -> None:
+    """ClickHouse writes a statement's parameters into its text in system.query_log and
+    system.processes, so nothing of a document is bound as one: its row and vectors travel
+    as external tables in the request's body, the key vectors only on the key axis."""
     from server.memory.app.retrieval.fact_rank import _FactRankTerms
-    from server.memory.store.pg_memory import bfloat16_bytes, bfloat16_floats
 
-    longest = bfloat16_floats(bfloat16_bytes([-(255 / 256) * 2**-13] * 3072))
-    document = _document("k" * 512, longest, 10)
-    t = _FactRankTerms(*["0.0"] * 12, distance_expr="least(value_distance, key_distance)")
-    gap = gap_leg.gap_leg_sql(_query(Overlay((document,), {}), "semantic", True), ["1"], {}, t)
+    document = _document("secret-key", _vector(5), 10)
+    overlay = gap_leg.overlay([document], {})
+    t = _FactRankTerms(*["0.0"] * 12)
+    gap = gap_leg.gap_leg_sql(_query(overlay, "semantic", key_axis), ["1"], t, key_axis)
     assert gap is not None
-    _, bound = gap
-    sent = {k: str(v) for k, v in driver_params(bound).items() if k.startswith("gap_")}
-    assert {"gap_row_0", "gap_vec_0", "gap_key_0"} <= set(sent)
-    assert max(len(text.encode()) for text in sent.values()) <= 128 * 1024
+    sql, data = gap
+    assert "secret-key" not in sql and "deploy window" not in sql
+    assert [f.name for f in data.files] == ["gap_rows", "gap_vectors"] + ["gap_keys"] * key_axis
+    assert b"secret-key" in data.files[0].data
+    # Each vector as its 3,072 BFloat16 values, two bytes each, not as text.
+    assert len(data.files[1].data) == 4 + 2 + 2 * 3072

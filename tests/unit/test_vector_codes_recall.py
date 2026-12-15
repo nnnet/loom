@@ -1130,13 +1130,9 @@ def test_the_memory_leg_limits_are_the_ones_the_sites_bind(
 
     top_k = MemorySearchInput.model_fields["top_k"].default
 
-    async def no_key_axis(*_: Any, **__: Any) -> str:
-        return "value_distance"
-
     async def codes(*_: Any, **__: Any) -> bool:
         return True
 
-    monkeypatch.setattr(fact_sql, "_fact_distance_expr", no_key_axis)
     monkeypatch.setattr(fact_sql, "fact_codes_first", codes)
     q = SearchQuery(
         org="o",
@@ -1165,7 +1161,7 @@ def test_the_memory_leg_limits_are_the_ones_the_sites_bind(
         },
     )()
     params: dict[str, Any] = {}
-    asyncio.run(fact_sql._fact_leg_sql(q, None, [], params, terms))  # type: ignore[arg-type]
+    asyncio.run(fact_sql._fact_leg_sql(q, None, [], params, terms, False))  # type: ignore[arg-type]
     assert params["internal_limit"] == _limit("fact_leg")
 
     sent: list[dict[str, Any]] = []

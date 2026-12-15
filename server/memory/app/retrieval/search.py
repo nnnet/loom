@@ -9,6 +9,8 @@ import logging
 from collections.abc import Awaitable, Sequence
 from typing import Any
 
+from clickhouse_connect.driver.external import ExternalData
+
 from server.core import tenant_slots
 from server.core.background import gather_or_cancel
 from server.core.hashing import hash_text
@@ -22,7 +24,8 @@ from server.memory.app.retrieval.fact_rank import (
 )
 from server.memory.app.retrieval.fact_sql import _fact_leg_sql
 from server.memory.app.retrieval.fusion import _rerank_fact_pool
-from server.memory.app.retrieval.gap_leg import gap_leg_sql, overlaid
+from server.memory.app.retrieval.gap_leg import gap_leg_sql, gap_rows, overlaid
+from server.memory.app.retrieval.key_axis import resolve_key_axis
 from server.memory.app.retrieval.lexical import _bm25_precursor, compound_match
 from server.memory.app.retrieval.pool import _finish_pool
 from server.memory.app.retrieval.retry import (
@@ -146,10 +149,10 @@ def _fact_rows_task(
     q: SearchQuery,
     params: dict[str, Any],
     fact_sql: str,
-    gap: tuple[str, dict[str, Any]] | None = None,
+    gap: tuple[str, ExternalData] | None = None,
 ) -> Awaitable[list[dict[str, Any]]]:
     """Phase 7 of `vector_search`: the fact leg's read as one awaitable, with the gap leg
-    beside it (`gap`, its statement and parameters) and the overlay merged into its rows
+    beside it (`gap`, its statement and tables) and the overlay merged into its rows
     (`gap_leg.overlaid`), and the reinforcement fold riding inside."""
     fact_rows_task = _spanned(
         "ch.query.memory_embeddings.ann",
@@ -157,15 +160,16 @@ def _fact_rows_task(
     )
 
     async def _with_overlay() -> list[dict[str, Any]]:
-        gap_rows: list[dict[str, Any]] = []
+        found: list[dict[str, Any]] = []
         if gap is None:
             fact_rows: list[dict[str, Any]] = await fact_rows_task
         else:
-            gap_task = _spanned("ch.query.memory_gap", ch.query_all(*gap))
-            fact_rows, gap_rows = await gather_or_cancel(fact_rows_task, gap_task)
+            gap_task = _spanned("ch.query.memory_gap", gap_rows(ch, gap, params))
+            fact_rows, found = await gather_or_cancel(fact_rows_task, gap_task)
         if q.overlay is None:
             return fact_rows
-        return overlaid(q, fact_rows, gap_rows, int(params["internal_limit"]))
+        limit = int(params["internal_limit"])
+        return overlaid(q.overlay, fact_rows, found, mode=q.search_mode, limit=limit)
 
     # The usage fold's reinforcement lives in a side table;
     # read it for the candidates by key (one primary-key statement, ~25 KB,
@@ -445,8 +449,9 @@ async def _vector_search(q: SearchQuery, ch: _CHClient) -> list[SearchHit]:
 
     _fact_rank_tail(q, params, t)
 
-    fact_sql = await _fact_leg_sql(q, ch, where, params, t)
-    rows_task = _fact_rows_task(ch, q, params, fact_sql, gap_leg_sql(q, where, params, t))
+    key_axis = await resolve_key_axis(q, ch=ch)
+    fact_sql = await _fact_leg_sql(q, ch, where, params, t, key_axis)
+    rows_task = _fact_rows_task(ch, q, params, fact_sql, gap_leg_sql(q, where, t, key_axis))
     rows, chunk_hits, lexical_pool, record_hits = await _gather_legs(ch, q, params, rows_task)
 
     hits = _fact_rows_to_hits(rows, q, t.lexical_score_expr)

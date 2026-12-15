@@ -7,7 +7,6 @@ from typing import Any
 from server.core.vectors.patch_parts import fact_codes_first
 from server.core.vectors.search_settings import vector_search_settings
 from server.memory.app.retrieval.fact_rank import _FactRankTerms
-from server.memory.app.retrieval.key_axis import resolve_key_axis
 from server.memory.domain.search_types import SearchQuery, _CHClient
 
 
@@ -21,16 +20,15 @@ def _main_leg_threads_sql(settings_obj: Any) -> str:
     return f"max_threads = {pin},\n            " if pin > 0 else ""
 
 
-async def _fact_distance_expr(q: SearchQuery, ch: _CHClient, settings_obj: Any) -> str:
+def _fact_distance_expr(key_axis: bool) -> str:
     """Phase 6's vector fragment: the `distance` expression over the statement's
-    `value_distance`. Resolves the key axis for this read."""
+    `value_distance`, on the key axis (`resolve_key_axis`) or off it."""
     # Key-embedding axis. Referencing `memory_key_embedding`
     # at all makes ClickHouse read the whole bf16 column for every candidate
     # row — the eager IF cannot skip it, and lazy materialization does not
     # defer a column the ORDER BY's SELECT list computes on. Off, `distance`
     # is the bare value distance and the column is never named in the query.
-    key_axis_on = await resolve_key_axis(q, ch=ch, settings_obj=settings_obj)
-    if not key_axis_on:
+    if not key_axis:
         return "value_distance"
     return (
         "least(value_distance, cosineDistance("
@@ -56,9 +54,9 @@ def fact_order(q: SearchQuery) -> str:
     return "ORDER BY rank_score DESC, distance ASC, e.memory_key ASC"
 
 
-def fact_columns(t: _FactRankTerms) -> str:
+def fact_columns(t: _FactRankTerms, key_axis: bool) -> str:
     """The fact leg's select list over `e`, a `loom.memory_embeddings` row, with the rank
-    terms `t` (its `distance_expr` set)."""
+    terms `t`, on the key axis or off it."""
     return f"""            e.memory_key       AS memory_key,
             e.memory_type      AS memory_type,
             e.content_excerpt  AS content_excerpt,
@@ -72,7 +70,7 @@ def fact_columns(t: _FactRankTerms) -> str:
             -- so we can't gate cosineDistance on key-dim; the inner IF falls
             -- back to the value embedding on dim mismatch, making `least` a
             -- no-op for rows without a key embedding.
-            {t.distance_expr} AS distance,
+            {_fact_distance_expr(key_axis)} AS distance,
             ({t.entity_boost_expr}) AS entity_boost_sql,
             ({t.lexical_score_expr}) AS lexical_sql,
             -- Decomposition of the user-derived terms, so a
@@ -104,10 +102,15 @@ def fact_columns(t: _FactRankTerms) -> str:
 
 
 async def _fact_leg_sql(
-    q: SearchQuery, ch: _CHClient, where: list[str], params: dict[str, Any], t: _FactRankTerms
+    q: SearchQuery,
+    ch: _CHClient,
+    where: list[str],
+    params: dict[str, Any],
+    t: _FactRankTerms,
+    key_axis: bool,
 ) -> str:
-    """Phase 6 of `vector_search`: the fact leg's statement. Binds
-    `internal_limit` into `params`."""
+    """Phase 6 of `vector_search`: the fact leg's statement, on the key axis or off it.
+    Binds `internal_limit` into `params`."""
     # Over-fetch 4× top_k (floor 60) so weak semantic candidates can rerank up
     # on lexical / entity signals; truncate to top_k after the SQL returns.
     internal_limit = max(int(q.top_k) * 4, 60)
@@ -138,10 +141,9 @@ async def _fact_leg_sql(
     where_sql = " WHERE " + " AND ".join(rest_clauses) if rest_clauses else ""
 
     # use_query_cache is deliberately NOT set — it breaks write-then-read.
-    t.distance_expr = await _fact_distance_expr(q, ch, _vs_settings)
     select_from = f"""
         SELECT
-{fact_columns(t)}
+{fact_columns(t, key_axis)}
         {from_sql}
         {prewhere_sql}
         {where_sql}

@@ -327,12 +327,18 @@ async def _still_heads(claims: list[Claimed], deadline: float) -> list[Claimed]:
 
 def _served(c: Claimed, heads: dict[IdentityKey, dict[str, Any]]) -> dict[str, Any] | None:
     """The row `c`'s document is built from (`_still_heads`), None for none."""
-    head = heads.get(identity_key(c.row))
+    return served_row(c.row, heads.get(identity_key(c.row)))
+
+
+def served_row(row: dict[str, Any], head: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The row the search document of revision `row` is built from, given its key's
+    `head`: `row` while it is the head, the head when that is a newer copy of it, else
+    None. A search overlay builds the same (`server.memory.app.search.overlay`)."""
     if head is None or head.get("redacted_at") is not None:
         return None
-    if int(head["version"]) <= int(c.row["version"]):
-        return c.row
-    return head if pg_memory.newer_copy(head, c.row) else None
+    if int(head["version"]) <= int(row["version"]):
+        return row
+    return head if pg_memory.newer_copy(head, row) else None
 
 
 async def _retire_old_vectors(

@@ -1855,6 +1855,7 @@ class CHClient:
         sql: str,
         params: dict[str, Any] | None,
         settings: dict[str, Any] | None = None,
+        external_data: ExternalData | None = None,
     ) -> Any:
         """Run a SELECT with the standard retry; if the server rejects the
         quantized-codes setting (a replica that does not know it), turn the
@@ -1862,12 +1863,17 @@ class CHClient:
         more without the fragment. The codec path is a speed-up; a read that
         fails for want of it is the wrong trade."""
         bound = driver_params(params)  # refused before the schema guard and the pool slot
+        # Passed only with tables, so every other read, chDB's included, is sent as before.
+        payload: dict[str, Any] = (
+            {"external_data": external_data} if external_data is not None else {}
+        )
 
         async def _q(text: str) -> Any:
             res = await self._statement_client().query(
                 text,
                 parameters=bound,
                 settings=statement_settings(text, settings, cls="read"),
+                **payload,
                 **_reader_auth(),
             )
             note_result_summary(res)
@@ -1901,8 +1907,12 @@ class CHClient:
         params: dict[str, Any] | None = None,
         *,
         settings: dict[str, Any] | None = None,
+        external_data: ExternalData | None = None,
     ) -> list[dict[str, Any]]:
-        result = await self._query_fail_open("query_all", sql, params, settings)
+        """A SELECT's rows as dicts. `external_data` sends tables in the request's body,
+        which ClickHouse does not log, unlike a parameter, which it writes into the
+        statement's text in `system.query_log`."""
+        result = await self._query_fail_open("query_all", sql, params, settings, external_data)
         return [dict(zip(result.column_names, row, strict=False)) for row in result.result_rows]
 
     async def query_columns(

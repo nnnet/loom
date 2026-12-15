@@ -1698,15 +1698,40 @@ LATE_DELIVERY_S = 15 * 60.0
 # The `last_error` of a delivery parked because its revision's payload was cleared and
 # the revision is no longer its key's head.
 PAYLOAD_CLEARED = "payload cleared, nothing to send"
-# The row a delivery of revision `r` sends: its own payload, or for a cleared revision
-# that is still its key's head, that head, its typed columns and row as one object for
-# `decode_head` (read only then, through the `memory_current_by_id` index).
-_SENT_ROW = (
-    "coalesce(r.row, (SELECT jsonb_build_object("
+# Head `c`'s typed columns and row as one object, for `decode_head`.
+_HEAD_OBJECT = (
+    "jsonb_build_object("
     + ", ".join(f"'{col}', c.{col}" for col in (*TYPED_HEAD_FIELDS, "row"))
-    + ") FROM loom.memory_current c WHERE c.org = r.org AND c.memory_id = r.memory_id "
-    "AND c.namespace = r.namespace AND c.seq = r.seq))"
+    + ")"
 )
+# The row a delivery of revision `r` sends: its own payload, or for a cleared revision
+# that is still its key's head, that head (`_HEAD_OBJECT`, read only then, through the
+# `memory_current_by_id` index).
+_SENT_ROW = (
+    f"coalesce(r.row, (SELECT {_HEAD_OBJECT} FROM loom.memory_current c "
+    "WHERE c.org = r.org AND c.memory_id = r.memory_id AND c.namespace = r.namespace "
+    "AND c.seq = r.seq))"
+)
+# A revision's metadata column, or for one written before the columns existed (NULL
+# there) its payload's field, with the loom.memory column's default
+# (`003_revision_metadata.sql`). Read as `_meta(col)`, or `_meta(col, "r")` aliased.
+_META_DEFAULTS = {
+    "agent": "''",
+    "session_id": "''",
+    "memory_key": "''",
+    "status": "'active'",
+    "redaction_reason": "''",
+}
+
+
+def _meta(col: str, alias: str = "") -> str:
+    """The journal's `col` for every revision, its typed column or its payload's field."""
+    a = f"{alias}." if alias else ""
+    if col == "redacted_at":
+        return f"coalesce({a}redacted_at, {a}row->>'redacted_at')"
+    return f"coalesce({a}{col}, {a}row->>'{col}', {_META_DEFAULTS[col]})"
+
+
 # The staged vectors of the revisions `emptied` (org, namespace, seq), published with
 # them, then those revisions delivered late ($6: LATE_DELIVERY_S) stamped at this
 # statement's time.
@@ -2035,22 +2060,26 @@ def _staged(r: Mapping[str, Any], row: Mapping[str, Any]) -> Staged | None:
 @dataclass(frozen=True)
 class GapRow:
     """A revision ClickHouse may not hold yet: an unsettled delivery owing a searched
-    target, the row a lane would send for it and the vectors its writer staged."""
+    target, whether it is parked, the row a lane would send for it, the vectors its writer
+    staged, and its key's head: `row` itself while the revision is the head, the newer
+    head's row otherwise, None when the key has none."""
 
     seq: int
     targets: int
+    parked: bool
     row: dict[str, Any]
     staged: Staged | None
+    head: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
 class Gap:
-    """What a search's gap read saw (`gap`): each namespace's gap rows, oldest first; each
-    namespace whose gap is longer than the cap, with its generation; and whether one of
-    them has a write stamp within the read-your-writes window."""
+    """What a search's gap read saw (`gap`): each namespace's gap rows, oldest first; the
+    namespaces whose gap is longer than the cap; and whether one of them has a write stamp
+    within the read-your-writes window."""
 
     rows: dict[str, list[GapRow]]
-    over: dict[str, int]
+    over: set[str]
     fresh: bool
 
 
@@ -2059,7 +2088,8 @@ def _gap_leg(which: str) -> str:
     first, at most $4, of one kind (`which`: `_OWED_DELIVERY` or `_PARKED_DELIVERY`), so the
     planner reads them through that kind's partial index."""
     return (
-        "SELECT d.seq, d.targets FROM loom.memory_deliveries d "
+        "SELECT d.seq, d.targets, d.lease_until = 'infinity' AS parked "
+        "FROM loom.memory_deliveries d "
         f"WHERE d.org = $1 AND d.namespace = g.scope AND d.seq <= g.generation AND {which} "
         "AND d.targets & $3 <> 0 ORDER BY d.seq LIMIT $4"
     )
@@ -2067,21 +2097,29 @@ def _gap_leg(which: str) -> str:
 
 # Each namespace's gap: its deliveries not settled, the owed ones (memory_deliveries_owed)
 # and the parked ones (memory_deliveries_parked) merged by seq, each with what a lane would
-# send for it (`_SENT_ROW`) and its staged vectors (`_STAGED`). A namespace with none still
+# send for it (`_SENT_ROW`), its key's head (one probe of the primary key), whole only when
+# it is another revision, and its staged vectors (`_STAGED`). A namespace with none still
 # gives one row, so the stamp test (`{fresh}`) always comes back.
 _GAP = f"""
-SELECT n.namespace, g.generation, x.seq, x.targets, {_SENT_ROW} AS row,
-    {key_sql("r")} AS content_key, r.row IS NULL AS from_head, st.agent AS staged_agent,
+SELECT n.namespace, x.seq, x.targets, x.parked, {_SENT_ROW} AS row,
+    {key_sql("r")} AS content_key, r.row IS NULL AS from_head, h.seq AS head_seq,
+    CASE WHEN h.seq <> x.seq THEN h.head END AS head, st.agent AS staged_agent,
     st.user_id AS staged_user_id, st.session_id AS staged_session_id, st.embedding_model,
     st.embedding, st.key_embedding, st.conflict_checked_at, {{fresh}} AS fresh
 FROM unnest($2::text[]) AS n(namespace)
 LEFT JOIN loom.scope_generations g ON g.org = $1 AND g.scope = n.namespace
 LEFT JOIN LATERAL (
-    SELECT u.seq, u.targets
+    SELECT u.seq, u.targets, u.parked
     FROM (({_gap_leg(_OWED_DELIVERY)}) UNION ALL ({_gap_leg(_PARKED_DELIVERY)})) u
     ORDER BY u.seq LIMIT $4
 ) x ON true
 LEFT JOIN loom.memory_revisions r ON (r.org, r.namespace, r.seq) = ($1, n.namespace, x.seq)
+LEFT JOIN LATERAL (
+    SELECT c.seq, {_HEAD_OBJECT} AS head FROM loom.memory_current c
+    WHERE c.org = $1 AND c.namespace = n.namespace AND c.agent = {_meta("agent", "r")}
+    AND c.user_id = r.user_id AND c.session_id = {_meta("session_id", "r")}
+    AND c.memory_key = {_meta("memory_key", "r")}
+) h ON true
 LEFT JOIN LATERAL ({_STAGED}) st ON true
 ORDER BY n.namespace, x.seq
 """
@@ -2090,14 +2128,14 @@ ORDER BY n.namespace, x.seq
 async def gap(org: str, namespaces: Sequence[str], cap: int, window_s: float) -> Gap:
     """One statement, so one snapshot: the gap of each of `namespaces`, every revision
     committed so far that still owes ClickHouse its memory row or search document, parked
-    ones included, with what a lane would send for it; one whose payload was cleared and
-    is no longer its key's head has nothing to send and is left out. A namespace with more
-    than `cap` such revisions is in `over` instead. Also whether one of them has a write
-    stamp within `window_s` on Postgres's clock, widened by `write_stamps.SLACK_S` as the
-    barrier widens it; `window_s` <= 0 reads no stamps."""
+    ones included, with what a lane would send for it and its key's head; one whose
+    payload was cleared and is no longer its key's head has nothing to send and is left
+    out. A namespace with more than `cap` such revisions is in `over` instead. Also
+    whether one of them has a write stamp within `window_s` on Postgres's clock, widened
+    by `write_stamps.SLACK_S` as the barrier widens it; `window_s` <= 0 reads no stamps."""
     held = [n for n in namespaces if not pg.unstorable(n)]
     if pg.unstorable(org) or not held:
-        return Gap({}, {}, False)  # Postgres holds no such scope, so nothing of it is owed
+        return Gap({}, set(), False)  # Postgres holds no such scope, so none of it is owed
     args: list[Any] = [org, held, SEARCHED, cap + 1]
     fresh = "false"
     if window_s > 0:
@@ -2109,30 +2147,34 @@ async def gap(org: str, namespaces: Sequence[str], cap: int, window_s: float) ->
         )
     records = await pg.fetch(_GAP.format(fresh=fresh), *args)
     seen: dict[str, list[Mapping[str, Any]]] = {}
-    generations: dict[str, int] = {}
     for r in records:
         if r["seq"] is not None:
             seen.setdefault(r["namespace"], []).append(r)
-            generations[r["namespace"]] = int(r["generation"])
     rows: dict[str, list[GapRow]] = {}
-    over: dict[str, int] = {}
+    over: set[str] = set()
     for namespace, owed in seen.items():
         if len(owed) > cap:
-            over[namespace] = generations[namespace]
+            over.add(namespace)
         else:
             rows[namespace] = [g for r in owed if (g := _gap_row(r)) is not None]
     return Gap(rows, over, any(r["fresh"] for r in records))
 
 
 def _gap_row(r: Mapping[str, Any]) -> GapRow | None:
-    """One row of `gap`'s statement as a gap row; None for a revision with nothing to send."""
+    """One row of `gap`'s statement as a gap row; None for a revision with nothing to
+    send."""
     if r["row"] is None:
         return None
     if r["from_head"]:
         row = decode_head({**r["row"], "content_key": r["content_key"]})
     else:
         row = decode_row(r["row"], r["content_key"])
-    return GapRow(int(r["seq"]), int(r["targets"]), row, _staged(r, row))
+    # A cleared payload is sent from its head, so that revision is its key's head; a key's
+    # revisions share its content key.
+    head = row if r["from_head"] or r["head_seq"] is not None else None
+    if r["head"] is not None:
+        head = decode_head({**r["head"], "content_key": r["content_key"]})
+    return GapRow(int(r["seq"]), int(r["targets"]), bool(r["parked"]), row, _staged(r, row), head)
 
 
 async def defer_audits(claims: Sequence[Claimed], bound_s: float) -> None:
@@ -3372,26 +3414,6 @@ async def profile_keys_built_from(
         mid,
     )
     return [{**dict(r), "newest": int(r["newest"])} for r in rows]
-
-
-# A revision's metadata column, or for one written before the columns existed (NULL
-# there) its payload's field, with the loom.memory column's default
-# (`003_revision_metadata.sql`). Read as `_meta(col)`, or `_meta(col, "r")` aliased.
-_META_DEFAULTS = {
-    "agent": "''",
-    "session_id": "''",
-    "memory_key": "''",
-    "status": "'active'",
-    "redaction_reason": "''",
-}
-
-
-def _meta(col: str, alias: str = "") -> str:
-    """The journal's `col` for every revision, its typed column or its payload's field."""
-    a = f"{alias}." if alias else ""
-    if col == "redacted_at":
-        return f"coalesce({a}redacted_at, {a}row->>'redacted_at')"
-    return f"coalesce({a}{col}, {a}row->>'{col}', {_META_DEFAULTS[col]})"
 
 
 async def history_target(org: str, memory_id: str, version: int) -> dict[str, Any] | None:

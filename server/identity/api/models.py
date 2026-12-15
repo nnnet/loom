@@ -881,8 +881,8 @@ class NamespaceRestoreInput(BaseModel):
 class NamespaceRestoreOutput(BaseModel):
     # False when this `snapshot_id` was already restored into the target (nothing written).
     restored: bool
-    # Some memories this call wrote are committed but not yet searchable (Postgres
-    # authority): the delivery worker publishes them.
+    # Some memories this call wrote are committed but ClickHouse does not hold them yet
+    # (Postgres authority): the delivery worker publishes them.
     publication_pending: bool = False
     # The namespace written to (echoes the request).
     target_namespace: str

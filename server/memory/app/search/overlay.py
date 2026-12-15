@@ -11,10 +11,12 @@ from collections.abc import Sequence
 
 from server.core import pg
 from server.core.ch import sequential_reads_active
-from server.memory.app.pg_delivery import search_document
+from server.memory.app.pg_delivery import search_document, served_row
+from server.memory.app.retrieval import gap_leg
 from server.memory.app.search import pg_validation
-from server.memory.domain.search_types import Overlay, RowKeyInNamespace, key_in_namespace
+from server.memory.domain.search_types import Overlay
 from server.memory.store import pg_memory, read_your_writes_enabled
+from server.memory.store.rows import KeyInNamespace, key_in_namespace
 from server.settings import settings
 
 # The targets that change what a key's search document is: a new one, or the retirement
@@ -28,20 +30,24 @@ async def admit(
     """Each namespace's overlay, for those whose gap changes a search document, and
     whether the rest of the pass reads sequentially: one of them has a write stamp within
     LOOM_CH_READ_YOUR_WRITES_WINDOW_S. A namespace whose gap is longer than
-    LOOM_PG_ADMISSION_GAP_ROWS waits at the barrier instead (`pg_validation.admit`, no
-    longer than `cap_s` when set). Under ClickHouse alone nothing is read."""
+    LOOM_PG_SEARCH_OVERLAY_ROWS waits at the barrier instead (`pg_validation.admit`, no
+    longer than `cap_s` when set). A parked revision that is its key's live head and gets
+    no document from the overlay is named in `degraded`, as the barrier names it. Under
+    ClickHouse alone nothing is read."""
     if not pg.enabled():
         return {}, False
     window_s = 0.0
     if read_your_writes_enabled() and not sequential_reads_active():
         window_s = settings.ch_read_your_writes_window_s
-    gap = await pg_memory.gap(org, namespaces, settings.pg_admission_gap_rows, window_s)
+    gap = await pg_memory.gap(org, namespaces, settings.pg_search_overlay_rows, window_s)
     sequential = gap.fresh
     if gap.over and await pg_validation.admit(org, sorted(gap.over), cap_s, parked="heads"):
         sequential = True
     overlays = {}
     for namespace, rows in gap.rows.items():
         overlay = overlay_of(rows)
+        if _parked_unserved(rows, overlay):
+            pg_validation.note_parked()
         if overlay.replaced:
             overlays[namespace] = overlay
     return overlays, sequential
@@ -49,16 +55,19 @@ async def admit(
 
 def overlay_of(rows: Sequence[pg_memory.GapRow]) -> Overlay:
     """A namespace's overlay from its gap rows. For each key, the newest revision owing a
-    document change replaces the key's documents through its version. One owing its search
-    document, live, embedded and with vectors its writer staged under the embedder's
-    model, adds that document, built as the lane will build it, from the key's newest
-    revision when that is a copy of it (a pin, a touch, a status). A stub, which the
-    embedding worker fills later, adds nothing, as it ranks nowhere once published. A
-    revision owing only its memory row changes no document."""
+    document change replaces the key's stored documents below its version. One owing its
+    search document adds the document a lane will build for it, from the row its key's head
+    still serves (`served_row`: its own, or a newer copy of it such as a pin, a touch or a
+    status) when that row is live and embedded and its writer staged vectors under the
+    embedder's model; the document replaces through its version. A stub, which the
+    embedding worker fills later, adds nothing, as it ranks nowhere once published, and
+    neither does a revision whose head serves no document; ClickHouse's row at its
+    version, which its writer may have inserted itself, is kept. A revision owing only its
+    memory row changes no document."""
     from server.embedding import get_embedder
 
     model = get_embedder().model_name
-    by_key: dict[RowKeyInNamespace, list[pg_memory.GapRow]] = {}
+    by_key: dict[KeyInNamespace, list[pg_memory.GapRow]] = {}
     for g in rows:
         by_key.setdefault(key_in_namespace(g.row), []).append(g)
     documents = []
@@ -68,18 +77,31 @@ def overlay_of(rows: Sequence[pg_memory.GapRow]) -> Overlay:
         if not owing:
             continue
         last = max(owing, key=_version)
-        replaced[key] = _version(last)
+        replaced[key] = _version(last) - 1
         if not last.targets & pg_memory.SEARCH_DOC or last.staged is None:
             continue
-        newest = max(revisions, key=_version).row
-        row = newest if pg_memory.newer_copy(newest, last.row) else last.row
-        if row.get("tombstoned_at") is not None or not pg_memory.embedded(row):
+        row = served_row(last.row, last.head)
+        if row is None or row.get("tombstoned_at") is not None or not pg_memory.embedded(row):
             continue
         document = search_document(row, last.staged, model)
         if document["embedding"]:
             documents.append(document)
             replaced[key] = int(document["version"])
-    return Overlay(tuple(documents), replaced)
+    return gap_leg.overlay(documents, replaced)
+
+
+def _parked_unserved(rows: Sequence[pg_memory.GapRow], overlay: Overlay) -> bool:
+    """Whether a parked revision is its key's live head and the overlay adds no document of
+    its key: ClickHouse may hold an older version of the key, or none."""
+    served = {key_in_namespace(d) for d in overlay.documents}
+    return any(
+        g.parked
+        and g.head is not None
+        and int(g.head["version"]) == _version(g)
+        and g.row.get("tombstoned_at") is None
+        and key_in_namespace(g.row) not in served
+        for g in rows
+    )
 
 
 def _version(g: pg_memory.GapRow) -> int:

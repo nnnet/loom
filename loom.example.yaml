@@ -6489,10 +6489,13 @@ settings:
   # pg_admission_deadline_ms: 3000
 
   # Revisions committed in a write's namespace during its check that its commit reads to
-  # clear them; a longer gap sends the write back to its check. Also the revisions per
-  # namespace ClickHouse may not hold yet that a search scores from Postgres; a search
-  # past it waits for their publication. [restart]
+  # clear them; a longer gap sends the write back to its check. [restart]
   # pg_admission_gap_rows: 200
+
+  # Revisions per namespace ClickHouse may not hold yet that a memory.search scores from
+  # Postgres beside its legs; a search of a namespace with more waits for them.
+  # [restart]
+  # pg_search_overlay_rows: 64
 
   # Vectors of this process's recent writes kept to rule out a commit landing in another
   # write's check without reading ClickHouse; at least 1. [restart]

@@ -1071,28 +1071,37 @@ ClickHouse retrieves and ranks; Postgres says what is current
 
 - **Overlay.** Before any leg, a `memory.search` reads, in one statement, the gap of each
   namespace it reads: the revisions through the namespace's generation whose delivery
-  still owes a searched target, owed or parked, each with the row a lane would send for it
-  and the vectors its writer staged (`pg_memory.gap`). The statement merges two legs by
-  `seq`, the owed deliveries through `memory_deliveries_owed` and the parked ones through
-  `memory_deliveries_parked`: the two predicates are disjoint and together are every
-  delivery not settled, so the read needs no index of its own. For each key, the newest
-  revision of the gap owing a search document, or the retirement of the vectors below it,
-  replaces the key's documents through its version; one owing its search document, live,
-  embedded and with vectors staged under the embedder's model, also adds the document a
-  lane will build for it (`pg_delivery.search_document`), from the key's newest revision
-  when that is a copy of it (`server/memory/app/search/overlay.py`). The fact leg scores
-  those documents in a statement of its own beside its read of `loom.memory_embeddings`:
-  the same select list, filters and order over the documents, bound as parameters, their
-  vectors cast to the table's BFloat16, so a document ranks as it will once published
-  (`server/memory/app/retrieval/gap_leg.py`). The leg's rows of a key the overlay
+  still owes a searched target, owed or parked, each with the row a lane would send for
+  it, its key's head and the vectors its writer staged (`pg_memory.gap`). The statement
+  merges two legs by `seq`, the owed deliveries through `memory_deliveries_owed` and the
+  parked ones through `memory_deliveries_parked`: the two predicates are disjoint and
+  together are every delivery not settled, so the read needs no index of its own. For
+  each key, the newest revision of the gap owing a search document, or the retirement of
+  the vectors below it, replaces the key's documents below its version. One owing its
+  search document also adds the document a lane will build for it
+  (`pg_delivery.search_document`), from the row its key's head still serves, as the lane
+  chooses it (`pg_delivery.served_row`: its own, or a newer copy of it such as a pin or a
+  status), when that row is live and embedded and its writer staged vectors under the
+  embedder's model; that document replaces the key's documents through its version
+  (`server/memory/app/search/overlay.py`). A revision whose head serves no document, or
+  whose document the lane sends as a stub for the embedding worker to fill, adds nothing,
+  and ClickHouse's row at its version stays: a writer with follow-ups (a restore, a merge,
+  a summary's copy) inserts that document itself. The fact leg scores the documents in a
+  statement of its own beside its read of `loom.memory_embeddings`: the same select list,
+  filters and order over the documents, which travel as external tables in the request's
+  body, their vectors as the table's BFloat16, so a document ranks as it will once
+  published and none of its content is written into the statement's text, which
+  ClickHouse keeps in `system.query_log` (`server/memory/app/retrieval/gap_leg.py`). The
+  tables are encoded once for every leg of the pass. The leg's rows of a key the overlay
   replaces are dropped, an overlaid row of a key ClickHouse holds newer is dropped, and
-  validation (below) judges the overlaid rows as any other. A document the lane sends as
-  a stub, for the embedding worker to fill, adds nothing, as it ranks nowhere once
-  published. The other legs read ClickHouse alone. Nothing waits for a parked delivery,
-  and a search names none, since it serves what the delivery owes. The same statement
-  reads the write stamps (below), and the search reads ClickHouse sequentially when one is
-  within the window, as at the barrier. A namespace whose gap holds more than
-  `LOOM_PG_ADMISSION_GAP_ROWS` revisions is not overlaid: the search waits at the barrier
+  validation (below) judges the overlaid rows as any other. The other legs read ClickHouse
+  alone. Nothing waits for a parked delivery. A parked revision that is still its key's
+  live head and gets no document from the overlay (no staged vectors, as for a hold of a
+  restore's reconcile, or vectors of another model) is named in `degraded` as
+  `memory.search: writes_parked`, as the barrier names it. The same statement reads the
+  write stamps (below), and the search reads ClickHouse sequentially when one is within
+  the window, as at the barrier. A namespace whose gap holds more than
+  `LOOM_PG_SEARCH_OVERLAY_ROWS` revisions is not overlaid: the search waits at the barrier
   for it instead, as a re-entrant pass no longer than its parent's time left, and names a
   parked write of it. A hit scored from the overlay does not count toward the fresh-hit
   re-read ([read-your-writes](clickhouse.md#read-your-writes)): it was read from
@@ -2458,7 +2467,7 @@ such table and runs no statement on it.
 | ClickHouse unreachable after a commit                | the write is durable; its delivery is published once ClickHouse answers; semantic admissions and the reads that wait at the barrier in the namespace answer 503 `PROJECTION_BEHIND` until then                                                                                                                                                                                                                                                                                                                             |
 | A writer dies after its commit                       | its lease runs out within `LOOM_PG_REQUEST_LEASE_SECONDS`; the next admission in the namespace, or the worker, publishes the revision                                                                                                                                                                                                                                                                                                                                                                                      |
 | Two publishers of one delivery                       | both copies collapse; only the current token clears the target                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| A row ClickHouse keeps refusing                      | parked after `LOOM_PG_DELIVERY_MAX_ATTEMPTS` failed publishes; the namespace's other revisions publish, and while the parked revision is its key's live head a `memory.search` of the namespace answers with `memory.search: writes_parked` in `degraded`                                                                                                                                                                                                                                                                  |
+| A row ClickHouse keeps refusing                      | parked after `LOOM_PG_DELIVERY_MAX_ATTEMPTS` failed publishes; the namespace's other revisions publish, and while the parked revision is its key's live head a `memory.search` of the namespace scores it from Postgres, or, when it cannot (no staged vectors, or past `LOOM_PG_SEARCH_OVERLAY_ROWS`), answers with `memory.search: writes_parked` in `degraded`                                                                                                                                                          |
 | A write built from an erased memory                  | 404 `RESOURCE_NOT_FOUND`, nothing committed: the erasure's deletion evidence refuses it at the commit                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | A string holding a NUL character or a lone surrogate | 422 `VALIDATION_FAILED` before the commit: Postgres text and jsonb cannot store it (a knowledge document keeps such text in base64, and refuses it only in a source URI or a writer's id)                                                                                                                                                                                                                                                                                                                                  |
 | An erasure's idempotency fence                       | a request with an `Idempotency-Key` in that org answers 503 `IDEMPOTENT_IN_PROGRESS` while the fence's two statements run, and retries                                                                                                                                                                                                                                                                                                                                                                                     |

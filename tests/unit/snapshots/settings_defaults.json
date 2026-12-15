@@ -1226,6 +1226,7 @@
  "pg_publish_lease_seconds": 5,
  "pg_request_lease_seconds": 5,
  "pg_restore_batch_rows": 500,
+ "pg_search_overlay_rows": 64,
  "pg_statement_timeout_ms": 5000,
  "pg_sweep_rescan_seconds": 600,
  "platform_admins": "",

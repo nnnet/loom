@@ -651,10 +651,10 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
 ) -> None:
     # Fails when the gap read misses an owed or a parked delivery owing a searched target,
     # counts one settled, owing no searched target, past the namespace's generation or of
-    # another namespace or org, comes back out of seq order or past its bound, or reads
-    # memory_deliveries other than through memory_deliveries_owed and
-    # memory_deliveries_parked (without the parked index the parked leg reads the queue's
-    # memory_deliveries_due).
+    # another namespace or org, comes back out of seq order or past its bound, reads a
+    # revision's head other than its key's, or reads memory_deliveries other than through
+    # memory_deliveries_owed and memory_deliveries_parked (without the parked index the
+    # parked leg reads the queue's memory_deliveries_due).
     import asyncpg
 
     from server.memory.store.rows import MemoryRow, build_memory_version_row
@@ -679,24 +679,46 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
                 "SELECT org, namespace, seq, 0, now() FROM loom.memory_revisions"
             )
 
-            async def owe(org: str, namespace: str, seq: int, targets: int, lease: str) -> None:
+            def version_row(
+                org: str, namespace: str, key: str, version: int, memory_id: str
+            ) -> str:
                 head = MemoryRow(
-                    memory_id=str(uuid.uuid4()),
+                    memory_id=memory_id,
                     org=org,
                     namespace=namespace,
                     agent="a",
                     user_id="-",
                     session_id="-",
-                    memory_key=f"k{seq}",
+                    memory_key=key,
                     memory_type="semantic",
-                    value=f"value {seq}",
+                    value=f"value {key}",
                     confidence=1.0,
-                    version=seq,
+                    version=version,
                     pinned=False,
                     created_at=datetime(2026, 1, 1),
                     expires_at=None,
                 )
-                row = pg_memory.encode_row(build_memory_version_row(head))
+                return pg_memory.encode_row(build_memory_version_row(head))
+
+            async def current(namespace: str, key: str, seq: int, memory_id: str) -> None:
+                # The key's head at `seq`: version `seq`, as `owe` numbers them.
+                await conn.execute(
+                    "INSERT INTO loom.memory_current (org, namespace, agent, user_id, "
+                    "session_id, memory_key, memory_id, version, seq, content_sha256, row) "
+                    "VALUES ($1, $2, 'a', '-', '-', $3, $4::uuid, $5, $5, 'x', $6::jsonb)",
+                    ORG,
+                    namespace,
+                    key,
+                    memory_id,
+                    seq,
+                    version_row(ORG, namespace, key, seq, memory_id),
+                )
+
+            ids: dict[int, str] = {}
+
+            async def owe(org: str, namespace: str, seq: int, targets: int, lease: str) -> None:
+                ids[seq] = str(uuid.uuid4())
+                row = version_row(org, namespace, f"k{seq}", seq, ids[seq])
                 await conn.execute(
                     "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, "
                     "memory_id, version, content_sha256, actor, source_class, audit, row) "
@@ -705,7 +727,7 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
                     org,
                     namespace,
                     seq,
-                    head.memory_id,
+                    ids[seq],
                     row,
                 )
                 await conn.execute(
@@ -729,6 +751,15 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
             await owe(ORG, "n1", 40, doc, leased)  # past the generation
             await owe(ORG, "n2", 21, doc, parked)
             await owe(OTHER, "n1", 28, doc, leased)
+            # k21 and k22 are their own heads; k25's head is a newer revision of its key;
+            # the id of k26 is also under another key, with a newer version there (a
+            # namespace restored into itself), which is not k26's head; k27 has no head
+            # (erased).
+            await current("n1", "k21", 21, ids[21])
+            await current("n1", "k22", 22, ids[22])
+            await current("n1", "k25", 30, ids[25])
+            await current("n1", "k26", 26, ids[26])
+            await current("n1", "k26-restored", 31, ids[26])
             await conn.execute(
                 "INSERT INTO loom.scope_generations (org, scope, generation) "
                 "SELECT org, namespace, 39 FROM loom.memory_revisions GROUP BY org, namespace"
@@ -745,8 +776,17 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
 
             monkeypatch.setattr(pg, "fetch", fetch)
             gap = await pg_memory.gap(ORG, ["n1", "n3"], 10, 0.0)
-            assert gap.over == {} and not gap.fresh and list(gap.rows) == ["n1"]
+            assert gap.over == set() and not gap.fresh and list(gap.rows) == ["n1"]
             assert [g.seq for g in gap.rows["n1"]] == [21, 22, 25, 26, 27]
+            assert [
+                g.head and (g.head["memory_key"], g.head["version"]) for g in gap.rows["n1"]
+            ] == [
+                ("k21", 21),
+                ("k22", 22),
+                ("k25", 30),
+                ("k26", 26),
+                None,
+            ]
             assert [g.row["memory_key"] for g in gap.rows["n1"]] == [
                 "k21",
                 "k22",
@@ -756,7 +796,7 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
             ]
             # Past the cap: the read stops at its bound, in seq order.
             gap = await pg_memory.gap(ORG, ["n1", "n2"], 2, 0.0)
-            assert gap.over == {"n1": 39} and [g.seq for g in gap.rows["n2"]] == [21]
+            assert gap.over == {"n1"} and [g.seq for g in gap.rows["n2"]] == [21]
             _, _, rows = sent[-1]
             assert [(r["namespace"], r["seq"]) for r in rows] == [
                 ("n1", 21),

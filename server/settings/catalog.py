@@ -6603,10 +6603,11 @@ class StorageSettings(BaseModel):
     # commits land in its namespaces, then answers 503 ADMISSION_CONTENDED.
     pg_admission_deadline_ms: int = Field(default=3000, ge=100)
     # Revisions committed in a write's namespace during its check that its commit
-    # reads to clear them; a longer gap sends the write back to its check. Also the
-    # revisions per namespace ClickHouse may not hold yet that a search scores from
-    # Postgres; a search past it waits for their publication.
+    # reads to clear them; a longer gap sends the write back to its check.
     pg_admission_gap_rows: int = Field(default=200, ge=1)
+    # Revisions per namespace ClickHouse may not hold yet that a memory.search scores
+    # from Postgres beside its legs; a search of a namespace with more waits for them.
+    pg_search_overlay_rows: int = Field(default=64, ge=1)
     # Vectors of this process's recent writes kept to rule out a commit landing
     # in another write's check without reading ClickHouse; at least 1.
     pg_admission_recent_vectors: int = Field(default=4096, ge=1)

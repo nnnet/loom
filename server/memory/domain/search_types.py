@@ -26,24 +26,29 @@ class _CHClient(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
-# A stored row's key within its namespace: (agent, user_id, session_id, memory_key).
-RowKeyInNamespace = tuple[str, str, str, str]
+class OverlayTables(NamedTuple):
+    """An overlay's documents as the gap leg sends them, external tables in the request's
+    body (`server.memory.app.retrieval.gap_leg.overlay`): each document's columns but its
+    vectors as one JSONEachRow line numbered `i`, and its value and key vectors as
+    RowBinary rows of that number."""
 
-
-def key_in_namespace(row: Mapping[str, Any]) -> RowKeyInNamespace:
-    return (str(row["agent"]), str(row["user_id"]), str(row["session_id"]), str(row["memory_key"]))
+    rows: bytes = b""
+    vectors: bytes = b""
+    keys: bytes = b""
 
 
 @dataclass(frozen=True)
 class Overlay:
     """A namespace's revisions ClickHouse may not hold yet, as a search under the Postgres
     authority scores them (`server.memory.app.search.overlay`): the search documents the
-    publication lanes will send, scored beside the fact leg, and for each key a revision
-    replaces the document of, the version through which the fact leg's rows of the key
-    are replaced."""
+    publication lanes will send, scored beside the fact leg and encoded once for every leg
+    of the pass (`tables`), and for each key, (agent, user_id, session_id, memory_key) as
+    `rows.key_in_namespace` reads it, the version through which the fact leg's rows of the
+    key are replaced. Built by `gap_leg.overlay`."""
 
     documents: tuple[dict[str, Any], ...] = ()
-    replaced: Mapping[RowKeyInNamespace, int] = field(default_factory=dict)
+    replaced: Mapping[tuple[str, str, str, str], int] = field(default_factory=dict)
+    tables: OverlayTables = OverlayTables()
 
 
 @dataclass(frozen=True)
