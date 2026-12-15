@@ -157,6 +157,7 @@ PG_EXEMPT: dict[str, str] = {
     "loom.job_memories": "which memories a job names; its job's own namespace is read",
     "loom.run_claims": "a run id claimed until its run row is written; ids, no content",
     "loom.task_counts": "counts of loom.tasks rows, which the in-use check reads; no content",
+    "loom.task_outbox": "task events not yet sent, each beside its task in loom.tasks",
 }
 
 

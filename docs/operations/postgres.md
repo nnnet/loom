@@ -407,8 +407,8 @@ running it.
 `GET /v1/health` reports `storage_authority` and, under Postgres, `pg_ok`; with
 `?include=postgres` also a `postgres` block of `standby`, `parked_deliveries`,
 `parked_audits`, `parked_knowledge_deliveries` and `backlog` (each source's pending
-and parked deliveries counted up to `LOOM_PG_BACKLOG_COUNT_CAP`, `capped` past it, the
-oldest one's age and the reading's,
+and parked deliveries, `task_outbox`'s task events among them, counted up to
+`LOOM_PG_BACKLOG_COUNT_CAP`, `capped` past it, the oldest one's age and the reading's,
 [pipeline SLOs](monitoring.md#pipeline-slos)), statements the default answer leaves
 out of a liveness probe. `pg_ok` is false when a query on the request pool got no answer
 within two seconds, every pooled connection busy included. `/v1/health/ready` does not
@@ -523,6 +523,24 @@ An audit row retried by the `loom.memory_deliveries` or the `loom.audit_outbox` 
 keeps the time of its first commit, in a window the audit verifier may have passed: its
 publisher queues that window to be verified again
 ([verifier](../features/observability/audit.md#the-verifier-worker)).
+
+### Parked task events
+
+A task event reaches `loom.task_events` through `loom.task_outbox`, sent by the
+`task_event_send` worker ([deliveries](../architecture/storage-layout.md#deliveries)).
+`backlog.task_outbox` counts the events waiting and those parked: refused by ClickHouse
+`LOOM_PG_DELIVERY_MAX_ATTEMPTS` times, each time sent alone. An insert ClickHouse did not
+answer counts no attempt. A parked event holds no cursor: a webhook, `task.updates` or
+`task.watch` cursor of its inbox or poster passes it, and the worker logs it with its org,
+inbox, task and seq. Its `last_error` in `loom.task_outbox` holds the error's type and
+code. This statement retries one:
+
+```sql
+UPDATE loom.task_outbox SET attempts = 0, lease_until = NULL WHERE …
+```
+
+A retried event lands below the cursors that passed it: `task.history` serves it, and
+those cursors do not.
 
 ## Vacuum and wraparound
 

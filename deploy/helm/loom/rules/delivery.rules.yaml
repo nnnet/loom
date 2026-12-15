@@ -24,6 +24,16 @@ groups:
           summary: "The oldest pending memory delivery is older than its target"
           description: "The delivery worker is not keeping up with the writes, or ClickHouse refuses them."
           runbook_url: __RUNBOOK_URL__#loomdeliverybehind
+      - alert: LoomTaskEventsBehind
+        expr: max(loom_pg_oldest_pending_age_s_seconds{job="__JOB__",source="task_outbox"}) > __TASK_EVENTS_OLDEST_PENDING_SECONDS__
+        for: 5m
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "The oldest task event not yet in ClickHouse is older than its target"
+          description: "Task event cursors of its inbox and poster (webhooks, task.updates, task.watch) wait for it: the task_event_send worker does not run, or ClickHouse does not answer it."
+          runbook_url: __RUNBOOK_URL__#loomtaskeventsbehind
       - alert: LoomDeliveryParked
         expr: max(loom_pg_backlog_ratio{job="__JOB__",state="parked"}) > 0
         for: 5m
@@ -32,7 +42,7 @@ groups:
           job: __JOB__
         annotations:
           summary: "A delivery to ClickHouse is parked"
-          description: "ClickHouse kept refusing a delivery, or a restore reconcile holds one; its last_error says which."
+          description: "ClickHouse kept refusing a delivery or a task event, or a restore reconcile holds a delivery; its last_error says which."
           runbook_url: __RUNBOOK_URL__#loomdeliveryparked
       # Fires only while the release exports its own telemetry and also exported it a
       # startup probe's budget ago: a booting release has read nothing yet, and a release

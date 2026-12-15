@@ -6959,7 +6959,7 @@
           "default": 10,
           "minimum": 1,
           "type": "integer",
-          "description": "Times a delivery is tried before it is parked: a search document it cannot build is published as a stub for the embedding worker; a memory row ClickHouse keeps refusing is left out of claims and of its namespace's watermark, and counted in /v1/health?include=postgres (`postgres.parked_deliveries`). An audit row waiting in the outbox (a row an erasure moved there, or one a claim deferred because the holder it replaced may still insert it) is parked the same way (`postgres.parked_audits`), and so is a knowledge document's row (`postgres.parked_knowledge_deliveries`). An unavailable ClickHouse counts no attempt."
+          "description": "Times a delivery is tried before it is parked: a search document it cannot build is published as a stub for the embedding worker; a memory row ClickHouse keeps refusing is left out of claims and of its namespace's watermark, and counted in /v1/health?include=postgres (`postgres.parked_deliveries`). An audit row waiting in the outbox (a row an erasure moved there, or one a claim deferred because the holder it replaced may still insert it) is parked the same way (`postgres.parked_audits`), and so is a knowledge document's row (`postgres.parked_knowledge_deliveries`) and a task event in loom.task_outbox (`postgres.backlog.task_outbox`). An unavailable ClickHouse counts no attempt."
         },
         "pg_durability": {
           "default": "synchronous",
@@ -7744,6 +7744,18 @@
           "minimum": 24,
           "type": "integer",
           "description": "auto mode: seconds a lease holder that stops renewing keeps the workers before another process takes them over (failover time). At least 24: below that a renewal blocked for its 2 s timeout leaves no retry before the holder must give up (server/workers/leader.py has the timings)."
+        },
+        "task_event_send_interval_seconds": {
+          "default": 1,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Under the Postgres authority, seconds between passes of the always-on worker that sends the task events committed in loom.task_outbox to ClickHouse."
+        },
+        "task_event_send_lease_seconds": {
+          "default": 30,
+          "minimum": 5,
+          "type": "integer",
+          "description": "Seconds that worker holds the task events it claimed; a failed send's events are taken again this long, plus the insert bound, after its claim."
         },
         "task_lease_sweep_enabled": {
           "default": true,

@@ -930,6 +930,55 @@ async def delete_pg_tasks_by_user(org: str, spellings: Sequence[str]) -> int:
     return removed
 
 
+# The task events the send pass has not sent (server/tasks/store/pg_task_outbox.py), a
+# namespace's found through outbox_inbox's org prefix. A row goes once no send of it can
+# still land: never claimed, parked, or its lease ended the insert bound ago, as a claim
+# takes it. A row a pass holds is waited for and the delete runs again, so the step keeps
+# nothing between its statements: one cut off runs again and still waits for each send.
+_DELETE_UNSENT = (
+    "WITH gone AS (DELETE FROM loom.task_outbox WHERE org = $1 AND namespace = ANY($2::text[]) "
+    "AND (lease_until IS NULL OR lease_until = 'infinity' "
+    "OR lease_until <= now() - make_interval(secs => $3)) RETURNING 1) SELECT count(*) FROM gone"
+)
+_SENDING = (
+    "SELECT extract(epoch FROM max(lease_until) - now()) FROM loom.task_outbox "
+    "WHERE org = $1 AND namespace = ANY($2::text[])"
+)
+# Waits for rows a pass holds before the step fails and the saga runs it again: a pass that
+# takes them again after each wait is one whose sends ClickHouse does not answer.
+_OUTBOX_WAITS = 3
+
+
+async def delete_pg_task_outbox_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
+    """The namespaces' task events not yet sent, each once no send of it can land, before
+    the ClickHouse step deletes the events that landed. `pg_tasks.delete` ran first, so no
+    transition of their tasks commits another."""
+    names = sorted(
+        {
+            n
+            for n in ([namespace] if isinstance(namespace, str) else namespace)
+            if not pg.unstorable(n)
+        }
+    )
+    if pg.unstorable(org) or not names:
+        return 0
+    removed = 0
+    for waits in range(_OUTBOX_WAITS + 1):
+        async with pg.transaction() as conn:
+            await pg.bound_lock_waits(conn)
+            removed += int(await conn.fetchval(_DELETE_UNSENT, org, names, pg.insert_bound_s()))
+            left_s = await conn.fetchval(_SENDING, org, names)
+            if left_s is None:
+                await _mark_step(conn, org)
+        if left_s is None:
+            return removed
+        if waits == _OUTBOX_WAITS:
+            break
+        # A send of a held row starts by its lease's end and lands within the bound.
+        await pg.wait_out([float(left_s)])
+    raise RuntimeError("the task event send pass still holds this namespace's events; retry")
+
+
 async def delete_pg_idempotency(org: str) -> int:
     """The org's replay answers: as loom.idempotency's step, the scope is the org (no
     column names the namespace or the end user). A claim a request in flight holds is
@@ -994,10 +1043,15 @@ PG_CENSUS: dict[str, str] = {
     # user's reminder tasks, whose brief names the accounts that should act. Counted
     # below, since a task has no user column.
     "pg:loom.tasks": "pg_tasks.delete",
+    # A task event's note and reason quote what its caller wrote. An event names user '-'
+    # (an ordinary task write sets no user), so a user scope holds none.
+    "pg:loom.task_outbox": "pg_task_outbox.delete",
     **{f"pg:{table}": "knowledge_suites.delete" for table in _PG_SUITES},
 }
 # Substrates of PG_CENSUS a user scope holds no row of, so counts only in a namespace's.
-PG_NAMESPACE_ONLY = frozenset("pg:" + t for t in (*_PG_WORKER_METADATA, *_PG_SUITES))
+PG_NAMESPACE_ONLY = frozenset(
+    "pg:" + t for t in (*_PG_WORKER_METADATA, *_PG_SUITES, "loom.task_outbox")
+)
 
 
 def pg_census(scope_type: str) -> dict[str, str]:
@@ -1245,6 +1299,15 @@ async def pg_residue(
                 "SELECT count(*) FROM loom.tasks WHERE org = $1 AND namespace = ANY($2::text[])",
                 org,
                 arg,
+            )
+            out["pg:loom.task_outbox"] = int(
+                await conn.fetchval(
+                    "SELECT count(*) FROM loom.task_outbox "
+                    "WHERE org = $1 AND namespace = ANY($2::text[])",
+                    org,
+                    arg,
+                )
+                or 0
             )
         else:
             names = [s for s in spellings or [str(scope_value).lower()] if not pg.unstorable(s)]

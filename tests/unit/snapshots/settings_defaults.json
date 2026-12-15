@@ -1345,6 +1345,8 @@
  "structured_profile_scan_max_memory_bytes": 4294967296,
  "structured_profile_scan_timeout_seconds": 60,
  "supervisor_lease_ttl_s": 30,
+ "task_event_send_interval_seconds": 1,
+ "task_event_send_lease_seconds": 30,
  "task_lease_sweep_enabled": true,
  "task_lease_sweep_idle_interval_seconds": 300,
  "task_lease_sweep_interval_seconds": 60,

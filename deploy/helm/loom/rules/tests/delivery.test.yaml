@@ -68,6 +68,40 @@ tests:
       - eval_time: 15m
         alertname: LoomDeliveryBehind
         exp_alerts: []
+  - name: the oldest task event 300 s old on two processes
+    interval: 1m
+    input_series:
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="task_outbox"}
+        values: 300x30
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-2",source="task_outbox"}
+        values: 300x30
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="memory"}
+        values: 300x30
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LoomTaskEventsBehind
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The oldest task event not yet in ClickHouse is older than its target
+              description: "Task event cursors of its inbox and poster (webhooks, task.updates, task.watch) wait for it: the task_event_send worker does not run, or ClickHouse does not answer it."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtaskeventsbehind
+  - name: the oldest task event waits out one failed send
+    interval: 1m
+    input_series:
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="task_outbox"}
+        values: 120x30
+      - series: loom_pg_oldest_pending_age_s_seconds{job="loom/loom.loom",instance="web-1",source="memory"}
+        values: 300x30
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
   - name: a parked delivery
     interval: 1m
     input_series:
@@ -87,7 +121,7 @@ tests:
               job: loom/loom.loom
             exp_annotations:
               summary: A delivery to ClickHouse is parked
-              description: ClickHouse kept refusing a delivery, or a restore reconcile holds one; its last_error says which.
+              description: ClickHouse kept refusing a delivery or a task event, or a restore reconcile holds a delivery; its last_error says which.
               runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomdeliveryparked
   - name: nothing parked
     interval: 1m

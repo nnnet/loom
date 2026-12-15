@@ -491,14 +491,29 @@ The oldest pending memory delivery has been older than `deliveryOldestPendingSec
 First step: `GET /v1/health?include=postgres` (`postgres.backlog`) and the `pg_delivery`
 worker's status.
 
+## LoomTaskEventsBehind
+
+The oldest task event not yet in ClickHouse has been older than
+`taskEventsOldestPendingSeconds` for 5 minutes. Under the Postgres authority a task event
+cursor (a webhook, `task.updates`, `task.watch`) stops before its inbox's or poster's
+oldest event not sent, so those cursors stop until it lands: the `task_event_send` worker
+does not run, or ClickHouse does not answer its inserts.
+
+First step: the `task_event_send` worker's status and log, then ClickHouse reachability.
+`postgres.backlog.task_outbox` in `GET /v1/health?include=postgres` counts the events
+waiting.
+
 ## LoomDeliveryParked
 
-A delivery is parked for 5 minutes: ClickHouse kept refusing it, or a restore reconcile
-holds it.
+A delivery or a task event is parked for 5 minutes: ClickHouse kept refusing it, or a
+restore reconcile holds a delivery.
 
 First step: the delivery's `last_error`, which says which
 ([storage authority](../architecture/storage-authority.md#delivery)), and
-`parked_deliveries` in `GET /v1/health?include=postgres`.
+`parked_deliveries` in `GET /v1/health?include=postgres`. With `source="task_outbox"` it
+is a task event, logged by the `task_event_send` worker with its org, inbox, task and seq;
+its row in `loom.task_outbox` carries the `last_error`, and a cursor of its scope may
+have passed it ([parked task events](postgres.md#parked-task-events)).
 
 ## LoomBacklogNotRead
 
@@ -506,8 +521,8 @@ No process has exported a delivery backlog reading for `backlogNotReadSeconds`, 
 export periods, while the release exports its telemetry: the backlog read fails, no
 delivery pass starts, or two passes start further apart than two export periods.
 
-First step: the `backlog not read` warning in the `pg_delivery` and
-`knowledge_pg_delivery` workers' logs.
+First step: the `backlog not read` warning in the `pg_delivery`, `knowledge_pg_delivery`
+and `task_event_send` workers' logs.
 
 ## LoomMeterUnlanded
 
