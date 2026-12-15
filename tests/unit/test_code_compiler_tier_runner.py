@@ -229,7 +229,7 @@ async def test_a_refusal_holds_until_a_cap_or_the_window_changes(
     monkeypatch.setattr(settings, "code_scip_delta_max_nodes", 3)
     assert not await held("c" * 40)
 
-    def raced(path: Path, caps: Any) -> Any:
+    def raced(path: Path, caps: Any, *, versions: tuple[int, ...]) -> Any:
         raise changed_while_read(path)
 
     monkeypatch.setattr(delta_file, "open_delta", raced)

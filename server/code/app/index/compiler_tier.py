@@ -38,6 +38,7 @@ from server.code.app.index.pass_budget import cut_key, rotate_to
 from server.code.app.index.producer_inference import worker_owns
 from server.code.app.index.repo_modes import PRIVATE_DIR_MODE, set_repo_dir_mode
 from server.code.app.index.sandbox import JobOptions, run_job, sandbox_available
+from server.code.app.index.scip_delta import DELTA_VERSIONS
 from server.code.app.index.untrusted_files import FileRefused
 from server.code.domain.index import tier_health as tier_health_rules
 from server.code.domain.index.repos import checkout_for, externally_indexed
@@ -702,18 +703,21 @@ async def open_tier_delta(
     target: str,
     path: Path,
     shape: Mapping[str, object],
+    *,
+    versions: tuple[int, ...] = DELTA_VERSIONS,
 ) -> DeltaFile:
-    """`open_delta` for the tier's run from `base` to `target` under `shape`. A refusal
-    the same run would meet again (over a cap, a link, not a regular file) holds the
-    tier (`refusal_held`) under the caps that open read, not the ones in effect once it
-    failed; a delta that changed while it was read holds nothing."""
+    """`open_delta` for the tier's run from `base` to `target` under `shape`, applying
+    the delta `versions` the tier reads. A refusal the same run would meet again (over a
+    cap, a link, not a regular file) holds the tier (`refusal_held`) under the caps that
+    open read, not the ones in effect once it failed; a delta that changed while it was
+    read holds nothing."""
     import asyncio
 
     from server.code.app.index.delta_file import delta_caps, open_delta
 
     caps = delta_caps()
     try:
-        return await asyncio.to_thread(open_delta, path, caps)
+        return await asyncio.to_thread(open_delta, path, caps, versions=versions)
     except FileRefused as e:
         if not e.changed:
             check_held()

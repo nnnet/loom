@@ -31,8 +31,9 @@ when the deployment indexes more than one repository.
 ## Prerequisites
 
 - **The image.** It includes the parser grammars (the `code` extra), Go with scip-go,
-  Node with scip-typescript and scip-python, and npm, pnpm, Yarn and Bun for
-  automatic TypeScript dependency preparation. Docker users do not install these
+  Node with scip-typescript and scip-python, npm, pnpm, Yarn and Bun for
+  automatic TypeScript dependency preparation, and a JDK, Maven and scip-java for the
+  JVM harness ([JVM toolchain](#jvm-toolchain)). Docker users do not install these
   on the host. ClickHouse is the only required running service.
 - **Native server toolchains.** Install Python 3.12+, Git and Node.js 22+ with npm,
   then run these commands from the Loom checkout before starting the server:
@@ -634,7 +635,7 @@ index does.
 
 Java and Scala have no worker. For an entry that names `jvm` as its `scip_producer` or in
 `scip_extra_producers`, run `scripts/scip_harness/run_jvm_delta.sh` with a writer token on
-a host or CI job that has `mvn`, a JDK 11 or later and scip-java, under
+a host or CI job that has `mvn`, a JDK 17 or later and scip-java ([JVM toolchain](#jvm-toolchain)), under
 `loom code entry-lock --org ORG --namespace NS --tier jvm -- <command>` so that no other
 pass runs on the entry at the same time and the run is recorded as the tier's health.
 `code_scip_apply` must be on: it applies the upload and moves `scip_commit_jvm`. Each Maven
@@ -960,6 +961,33 @@ memory the workers process has. The full index of such a tree takes about an hou
 - **Manual and CI producers** live in `scripts/scip_harness/` (`run_delta.sh`,
   `run_typescript_delta.sh`, `run_python_delta.sh`, `run_go_monorepo_delta.sh`,
   `run_jvm_delta.sh`, `scip_to_delta.py`; see its README).
+
+### JVM toolchain
+
+The image carries the JVM toolchain under `/opt/loom-jvm`, with `/opt/loom-jvm/bin` on
+`PATH`: Eclipse Temurin JDK 21.0.13.1+2 (`java`, `javac`, `jar`), Maven 3.10.3 (`mvn`)
+and scip-java 0.14.2 (`scip-java`, a wrapper that runs the jar on that JDK and passes
+`SCIP_JAVA_OPTS` to `java`). The pins and their checksums are in
+`scripts/code-toolchains/jvm-toolchain.env`. scip-java 0.14 needs a JDK 17 or later.
+
+For a native install on Linux, run the same script the image runs, as a user that can
+create the prefix:
+
+```bash
+bash scripts/install-jvm-toolchain.sh --prefix /opt/loom-jvm
+export PATH="/opt/loom-jvm/bin:$PATH"
+```
+
+It downloads the pinned JDK for the machine's architecture (amd64 or arm64; `--arch`
+overrides the detected one), Maven and the scip-java jar, checks each against its pinned checksum and
+installs them into a staging directory beside the prefix, which then replaces the
+prefix. A download or checksum failure exits 1 and leaves the prefix as it was. The
+prefix must be outside `HOME` and outside the Loom checkout, where the repository-job
+sandbox mounts no toolchain, and must be empty, absent or an earlier install by this
+script (its `.loom-jvm-toolchain` file); anything else exits 2 and nothing is removed.
+Put the prefix's `bin` first on `PATH` where the JVM harness runs. The script runs on
+Linux only, as the pinned JDK builds are: on macOS, for an upload run, install JDK 21
+and Maven 3.9 or later with the package manager and the scip-java jar by hand.
 
 ### Disk reserve
 

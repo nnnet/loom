@@ -34,6 +34,52 @@ def test_notices_name_the_non_permissive_material_accurately() -> None:
     assert "MPL-2.0" in notice
     assert "https://creativecommons.org/licenses/by-sa/4.0/" in third_party
     assert "Changes: none" in third_party
+    assert "GPL-2.0 with the Classpath Exception" in notice
+
+
+def _notice_entry(text: str, title: str) -> str:
+    """The entry from its title line to the next entry's title."""
+    lines = text.splitlines()
+    start = lines.index(title)
+    end = next(
+        (i - 1 for i in range(start + 2, len(lines)) if set(lines[i]) == {"-"}),
+        len(lines),
+    )
+    return "\n".join(lines[start:end])
+
+
+NOTICES = (
+    ROOT / "THIRD_PARTY_NOTICES",
+    ROOT / "examples" / "course-starter" / "THIRD_PARTY_NOTICES",
+)
+
+
+@pytest.mark.parametrize("notices", NOTICES, ids=lambda p: str(p.relative_to(ROOT)))
+def test_the_semanticdb_schema_notice_names_its_bsd_licence(notices: Path) -> None:
+    entry = _notice_entry(notices.read_text(encoding="utf-8"), "SemanticDB schema")
+    assert "License: BSD 3-Clause License" in entry
+    assert "Copyright (c) 2014-2018 EPFL" in entry
+    assert "Redistribution and use in source and binary forms" in entry
+    assert "Apache" not in entry
+    vendor = (ROOT / "scripts" / "scip_harness" / "vendor" / "README.md").read_text(
+        encoding="utf-8"
+    )
+    semanticdb = vendor.split("SemanticDB:", 1)[1].split("Generator for both", 1)[0]
+    assert "BSD-3-Clause" in semanticdb
+    assert "Apache" not in semanticdb
+
+
+@pytest.mark.parametrize("notices", NOTICES, ids=lambda p: str(p.relative_to(ROOT)))
+def test_the_jvm_toolchain_in_the_image_has_its_notices(notices: Path) -> None:
+    text = notices.read_text(encoding="utf-8")
+    jdk = _notice_entry(text, "Eclipse Temurin JDK 21")
+    assert "GNU General Public License, version 2, with the Classpath Exception" in jdk
+    assert "/opt/loom-jvm/jdk/legal/" in jdk
+    assert "Source: https://github.com/adoptium/jdk21u" in jdk
+    assert "License: Apache License 2.0" in _notice_entry(text, "Apache Maven")
+    scip_java = _notice_entry(text, "scip-java")
+    assert "License: Apache License 2.0" in scip_java
+    assert "/opt/loom-jvm/lib/scip-java-0.14.2.jar" in scip_java
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")

@@ -29,6 +29,7 @@ from server.code.domain.index.repos import registry_repos
 from server.code.store.index import CodeRepo
 from server.code.workers import ingest, scip_go_delta, scip_py_delta, scip_ts_delta
 from server.core.ch import get_client
+from server.core.paths import SCIP_HARNESS_DIR
 from server.settings import settings
 
 ROOT = Path("/app/var/code_repos")
@@ -37,16 +38,35 @@ MANIFEST = ROOT / "docker-smoke.json"
 # pause between two of them.
 SEED_TIMEOUT_S = 180
 SEED_POLL_S = 1.0
+# The JVM toolchain at the versions scripts/code-toolchains/jvm-toolchain.env pins, and
+# the inline Maven project scip-java indexes with it.
+JDK_VERSION = "21.0.13"
+MAVEN_VERSION = "3.10.3"
+SCIP_JAVA_JAR = Path("/opt/loom-jvm/lib/scip-java-0.14.2.jar")
+JVM_POM = """<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>smoke</groupId>
+  <artifactId>hello</artifactId>
+  <version>1</version>
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+</project>
+"""
+JVM_SOURCE = 'package smoke;\n\npublic class Hello { public String greet() { return "hi"; } }\n'
+# How long scip-java may build the project: Maven downloads its plugins first.
+JVM_INDEX_TIMEOUT_S = 600
 
 
-def run(root: Path, *command: str, env: dict[str, str] | None = None) -> str:
+def run(root: Path, *command: str, env: dict[str, str] | None = None, timeout: float = 180) -> str:
     result = subprocess.run(
         command,
         cwd=root,
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=timeout,
     )
     if result.returncode:
         raise RuntimeError(f"{command[0]} failed: {result.stdout[-1500:]} {result.stderr[-1500:]}")
@@ -145,6 +165,41 @@ def fixture(name: str, root: Path) -> tuple[Path, str]:
         "fixture",
     )
     return source, run(source, "git", "rev-parse", "HEAD")
+
+
+def jvm_toolchain() -> None:
+    """The pinned JDK, Maven and scip-java on PATH, and scip-java, run without the
+    sandbox, indexing the inline Maven project into symbols of its own scheme, which the
+    converter names and places as the fast tier does."""
+    java = subprocess.run(["java", "-version"], capture_output=True, text=True, timeout=60)
+    assert JDK_VERSION in java.stderr, f"JDK {JDK_VERSION} expected: {java.stderr}"
+    assert SCIP_JAVA_JAR.is_file(), f"{SCIP_JAVA_JAR} missing"
+    with tempfile.TemporaryDirectory(prefix="smoke-jvm-") as tmp:
+        work = Path(tmp)
+        maven = run(work, "mvn", "-v")
+        assert MAVEN_VERSION in maven, f"Maven {MAVEN_VERSION} expected: {maven}"
+        project = work / "hello"
+        source = project / "src/main/java/smoke/Hello.java"
+        source.parent.mkdir(parents=True)
+        (project / "pom.xml").write_text(JVM_POM)
+        source.write_text(JVM_SOURCE)
+        index, delta = work / "index.scip", work / "delta.json"
+        # Maven's local repository goes with the directory, not into the image user's HOME.
+        env = {**os.environ, "MAVEN_OPTS": f"-Dmaven.repo.local={work / 'm2'}"}
+        build = ("--batch-mode", "--no-transfer-progress", "package", "-DskipTests")
+        scip_java = ("scip-java", "index", "--build-tool=Maven", "--output", str(index))
+        run(project, *scip_java, "--", *build, env=env, timeout=JVM_INDEX_TIMEOUT_S)
+        assert index.is_file(), "scip-java wrote no index"
+        converter = (sys.executable, str(SCIP_HARNESS_DIR / "scip_to_delta.py"))
+        args = ("--index", str(index), "--commit", "0" * 40, "--producer", "scip-java")
+        run(work, *converter, *args, "--source-root", str(project), "--dry-run", str(delta))
+        (entry,) = json.loads(delta.read_text())["files"]
+    assert entry["path"] == "src/main/java/smoke/Hello.java", entry["path"]
+    symbols = [s["scip_symbol"] for s in entry["symbols"]]
+    assert symbols and all(s.startswith("scip-java maven ") for s in symbols), symbols
+    lines = {s["qualified_name"]: s["line_start"] for s in entry["symbols"]}
+    assert lines.get("src.main.java.smoke.Hello::Hello.greet") == 3, lines
+    print(f"PASS JVM toolchain: scip-java indexed {entry['path']}: {symbols}", flush=True)
 
 
 async def seed(repo: CodeRepo) -> list[dict[str, str]]:
@@ -389,6 +444,7 @@ async def main() -> None:
         lifecycle = "--link-lifecycle" in sys.argv or "--verify-only" in sys.argv
         if not lifecycle:
             assert not settings.code_ingest_enabled, "Seed before starting scheduled ingest"
+            await asyncio.to_thread(jvm_toolchain)
         entries = json.loads(MANIFEST.read_text()) if lifecycle else await seed(repo)
         if lifecycle:
             await code_link_lifecycle(repo, entries)

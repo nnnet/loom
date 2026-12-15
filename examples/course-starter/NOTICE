@@ -12,6 +12,7 @@ Third-party components
 
 Loom contains third-party software and data distributed under their own
 licenses, including Apache-2.0, MIT, BSD, ISC, MPL-2.0, the SIL Open Font
-License, and CC BY-SA 4.0 material. The required attributions and links are in
+License, GPL-2.0 with the Classpath Exception (the JDK in the server image), and
+CC BY-SA 4.0 material. The required attributions and links are in
 THIRD_PARTY_NOTICES. Distribution-specific dependency notices accompany the
 corresponding binary artifacts.

@@ -20,7 +20,8 @@ SemanticDB:
 - Upstream: https://github.com/scalameta/scalameta, main, commit
   `eb1ee293d8b6efecc74f71929c0aa887c4996bcb`, file
   `semanticdb/semanticdb/shared/src/main/proto/semanticdb.proto`.
-- License: Apache-2.0 (upstream `LICENSE`), the same as this repository.
+- License: BSD-3-Clause (upstream `LICENSE.md`); its text is in
+  `THIRD_PARTY_NOTICES`.
 - Local modifications: the `import "scalapb/scalapb.proto"` line and the
   file-level scalapb options are removed — protoc cannot resolve them without
   the ScalaPB plugin, and they change no field number, so the bindings are

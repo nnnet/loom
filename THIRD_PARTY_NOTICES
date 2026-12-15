@@ -128,13 +128,85 @@ Files:
   scripts/scip_harness/vendor/semanticdb_pb2.py
 Project: scalameta/scalameta, https://github.com/scalameta/scalameta
 Version: main, commit eb1ee293d8b6efecc74f71929c0aa887c4996bcb
-License: Apache License 2.0
+License: BSD 3-Clause License
 Changes: the `import "scalapb/scalapb.proto"` line and the file-level
 scalapb options are removed (they need the ScalaPB protoc plugin and change
 no field number); semanticdb_pb2.py is generated from the result.
 
-The Apache License 2.0 text is in the repository's LICENSE file. See
-scripts/scip_harness/vendor/README.md for checksums and regeneration details.
+Copyright (c) 2014-2018 EPFL
+Copyright (c) 2016-2018 Twitter, Inc.
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+  * Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+  * Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+  * Neither the name of the EPFL nor the names of its contributors
+    may be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+See scripts/scip_harness/vendor/README.md for checksums and regeneration details.
+
+Eclipse Temurin JDK 21
+----------------------
+
+Files: /opt/loom-jvm/jdk/ in the server image
+Project: Eclipse Temurin, https://adoptium.net
+Version: 21.0.13.1+2, pinned with its checksums in
+scripts/code-toolchains/jvm-toolchain.env
+License: GNU General Public License, version 2, with the Classpath Exception
+Source: https://github.com/adoptium/jdk21u and https://github.com/adoptium/temurin-build
+Changes: jmods/, lib/src.zip, man/ and demo/ are removed; nothing else is
+changed.
+
+The license texts of the JDK and of the libraries it includes are in
+/opt/loom-jvm/jdk/legal/ in the server image, kept with the JDK, and its
+notices in /opt/loom-jvm/jdk/NOTICE.
+
+Apache Maven
+------------
+
+Files: /opt/loom-jvm/maven/ in the server image
+Project: Apache Maven, https://maven.apache.org
+Version: 3.10.3, pinned with its checksum in scripts/code-toolchains/jvm-toolchain.env
+License: Apache License 2.0
+Changes: none.
+
+Maven's LICENSE and NOTICE, with the notices of the libraries it includes, are in
+/opt/loom-jvm/maven/ in the server image. The Apache License 2.0 text is in the
+repository's LICENSE file.
+
+scip-java
+---------
+
+File: /opt/loom-jvm/lib/scip-java-0.14.2.jar in the server image
+Project: scip-code/scip-java, https://github.com/scip-code/scip-java
+Version: 0.14.2, the release asset, pinned with its checksum in
+scripts/code-toolchains/jvm-toolchain.env
+License: Apache License 2.0
+Changes: none.
+
+The jar includes the libraries it runs on, among them the Kotlin compiler and
+its analysis libraries (Apache License 2.0); each stays under its publisher's
+license. The jar carries the Apache License 2.0 as META-INF/LICENSE, and its
+text is in the repository's LICENSE file.
 
 Runtime packages and dashboard assets
 -------------------------------------

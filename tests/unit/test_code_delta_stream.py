@@ -695,3 +695,34 @@ def test_a_delta_version_the_build_does_not_apply_is_refused(
         return
     with pytest.raises(ValueError, match=rf"unsupported delta_version {version}"):
         open_delta(path)
+
+
+def test_a_reader_applies_only_the_delta_versions_it_names(tmp_path: Path, caps: None) -> None:
+    """The one reader that names version 3 (the JVM worker's) opens a version-3 file,
+    which every reader at the default refuses, and refuses the versions they read."""
+    jvm, cpp = tmp_path / "jvm.json", tmp_path / "cpp.json"
+    _write(jvm, 1, delta_version=3)
+    _write(cpp, 1, delta_version=2)
+    assert open_delta(jvm, versions=(3,)).paths == ["src/Storages/S0.cpp"]
+    with pytest.raises(ValueError, match="unsupported delta_version 3"):
+        open_delta(jvm)
+    with pytest.raises(ValueError, match="unsupported delta_version 2"):
+        open_delta(cpp, versions=(3,))
+
+
+async def test_a_tier_s_delta_opens_at_the_versions_it_names(tmp_path: Path, caps: None) -> None:
+    """`open_tier_delta` passes its tier's versions to `open_delta`: an invalid delta
+    holds nothing, so no state is read or written."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from server.code.app.index.compiler_tier import open_tier_delta
+
+    path = tmp_path / "delta.json"
+    _write(path, 1, delta_version=3)
+    repo, cfg = AsyncMock(), SimpleNamespace(org="o", namespace="code-x")
+    args = (repo, cfg, "scip_commit_jvm", "", "c" * 40, path, {})
+    assert (await open_tier_delta(*args, versions=(3,))).commit == "c" * 40  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unsupported delta_version 3"):
+        await open_tier_delta(*args)  # type: ignore[arg-type]
+    assert repo.mock_calls == []

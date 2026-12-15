@@ -147,6 +147,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
          && chmod 0755 /out/bin/scip-clang; \
        fi
 
+# JDK 21, Maven and scip-java for the JVM compiler tier's harness
+# (scripts/scip_harness/run_jvm_delta.sh), pinned and checked by
+# scripts/install-jvm-toolchain.sh against the checksums in
+# scripts/code-toolchains/jvm-toolchain.env; TARGETARCH picks the JDK.
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS jvm-builder
+ARG TARGETARCH
+COPY scripts/install-jvm-toolchain.sh /tmp/jvm/install-jvm-toolchain.sh
+COPY scripts/code-toolchains/jvm-toolchain.env /tmp/jvm/code-toolchains/jvm-toolchain.env
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && bash /tmp/jvm/install-jvm-toolchain.sh --prefix /opt/loom-jvm --arch "${TARGETARCH:-amd64}"
+
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
 # git: the code_ingest worker and async code.refresh maintain the bare
 # repo mirror (fetch + cat-file) by shelling out to git. Mounted repos are
@@ -190,7 +202,9 @@ COPY --from=go-builder /usr/local/bin/scip-go /usr/local/bin/scip-go
 # so code_scip_ts_delta can run in the workers container (a repository's
 # TypeScript compiler tier refreshes per merge instead of by a host-side run)
 COPY --from=node-builder /usr/local/node /usr/local/node
-ENV PATH=/opt/venv/bin:/usr/local/node/bin:/usr/local/go/bin:$PATH GOFLAGS=-mod=mod GOMODCACHE=/app/var/gomodcache GOCACHE=/app/var/gocache
+# java, javac, jar, mvn and scip-java on PATH for the JVM harness
+COPY --from=jvm-builder /opt/loom-jvm /opt/loom-jvm
+ENV PATH=/opt/venv/bin:/usr/local/node/bin:/usr/local/go/bin:/opt/loom-jvm/bin:$PATH GOFLAGS=-mod=mod GOMODCACHE=/app/var/gomodcache GOCACHE=/app/var/gocache
 COPY server ./server
 COPY sdk ./sdk
 # Schema migrations: the `/v1/admin/schema.status` endpoint reads these

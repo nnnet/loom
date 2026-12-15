@@ -455,13 +455,16 @@ def delta_caps() -> DeltaCaps:
     )
 
 
-def open_delta(path: Path, caps: DeltaCaps | None = None) -> DeltaFile:
+def open_delta(
+    path: Path, caps: DeltaCaps | None = None, *, versions: tuple[int, ...] = DELTA_VERSIONS
+) -> DeltaFile:
     """The delta a compiler-tier harness wrote, every value parsed once and checked
     under `caps` (`delta_caps` when none): at most `code_scip_delta_file_max_mb` and
     `code_scip_delta_max_nodes` in all, no value over `code_scip_delta_round_max_nodes`,
     every file entry a valid one, one `files` array. Only an absent file raises
     FileNotFoundError; a link, even a dangling one, is refused. An invalid delta raises
-    a short ValueError."""
+    a short ValueError. `versions` are the delta versions this reader applies: a reader
+    of a harness that writes another version names it (the JVM converter writes 3)."""
     caps = caps or delta_caps()
     round_nodes = caps.round_max_nodes
     max_bytes = caps.file_max_mb * 1024 * 1024
@@ -479,6 +482,6 @@ def open_delta(path: Path, caps: DeltaCaps | None = None) -> DeltaFile:
         checked = ScipDelta.model_validate(parsed.header)
     except ValidationError as e:
         raise ValueError(f"delta invalid: {e.error_count()} error(s)") from None
-    if checked.delta_version not in DELTA_VERSIONS:
+    if checked.delta_version not in versions:
         raise ValueError(f"delta invalid: unsupported delta_version {checked.delta_version}")
     return DeltaFile(path, stamp, checked, parsed, round_nodes=round_nodes, max_bytes=max_bytes)

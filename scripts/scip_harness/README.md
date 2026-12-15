@@ -319,9 +319,13 @@ manifest by repository-wide scans; copy the tree and name them `pom.xml`
 before a real-tool run).
 
 What the converter makes of a maven symbol — scip-java's
-`semanticdb maven maven/<group>/<artifact> <version> example/App#main().`
-and the Scala converter's `scip maven <group>:<artifact> <version>`
-spelling, one branch for both:
+`scip-java maven maven/<group>/<artifact> <version> example/App#main().`
+(older releases spell the scheme `semanticdb`; the package is `jdk` for a JDK
+symbol and `.` for one outside any artifact) and the Scala converter's
+`scip maven <group>:<artifact> <version>` spelling, one branch for all of them.
+scip-java writes each occurrence's range in SCIP's typed form
+(`single_line_range` or `multi_line_range`), which the converter reads as the
+range when an occurrence has no untyped one:
 
 - the qualified name is the fast tier's Java lane spelling: the document's
   path dotted with the extension dropped, then the type/member chain
@@ -342,8 +346,10 @@ spelling, one branch for both:
   definition) falls back to the chain map's first definer — the split-package
   ambiguity;
 - a reference to a function is a `calls` edge from the nearest preceding
-  callable by line and column (neither JVM producer emits enclosing ranges)
-  only inside that callable's body as the source bounds it: the body ends at
+  callable by line and column only inside that callable's body as the source
+  bounds it (the Scala converter writes no enclosing range, and scip-java's
+  typed enclosing ranges are not read: spans bind a call by line alone, so two
+  methods on one line would share a call): the body ends at
   a `;` or `}` after the definition on its line, and at the first later
   non-blank line indented no deeper than the definition's line (a closing
   `}`, the next statement of a class or object body, a `static {` block).
@@ -381,7 +387,8 @@ spelling, one branch for both:
   line ends the body before any statement.
 
 ```bash
-# scip-java: the release jar on PATH as a launcher, or SCIP_JAVA=<command>
+# scip-java: the image's /opt/loom-jvm/bin/scip-java (on a host,
+# scripts/install-jvm-toolchain.sh installs it), or SCIP_JAVA=<command>
 DELTA_OUT=/tmp/delta.json SCIP_JAVA=scip-java MAVEN=mvn \
   scripts/scip_harness/run_jvm_delta.sh <checkout> --full $(git -C <checkout> rev-parse HEAD)
 LOOM_API_KEY=<writer> scripts/scip_harness/run_jvm_delta.sh <checkout> http://127.0.0.1:7777 <org> <namespace>
@@ -473,5 +480,8 @@ what the Scala plugin (or a declared `semanticdb-javac`) wrote there. The
 `DELTA_OUT` mode only: an upload refuses it before reading the store, since the
 watermark would pass the other modules.
 A 431-file Scala module converts its 293,714 occurrences in about 3 s. The
-pass needs `mvn`, a JDK 11+, and the protobuf runtime the converter already
-needs.
+pass needs `mvn`, a JDK 17+ (scip-java 0.14's class files), and the protobuf
+runtime the converter already needs. The image carries JDK 21, Maven and
+scip-java at pinned versions under `/opt/loom-jvm`;
+`scripts/install-jvm-toolchain.sh` installs the same into a prefix on a Linux host
+(`docs/operations/code-index-operations.md`, "JVM toolchain").

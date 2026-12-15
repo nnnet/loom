@@ -100,10 +100,12 @@ _DESC_RE = re.compile(
 # getScoreById`), and reads merge the two tiers by qualified name.
 # --------------------------------------------------------------------------
 TS_SCHEME = "scip-typescript"
-# The JVM producers: scip-java writes `semanticdb maven <name> <version> …`,
-# the SemanticDB converter `scip maven <name> <version> …`. Both are one
-# maven scheme; the branch below recognises either spelling.
-JVM_SCHEMES = ("scip", "semanticdb")
+# The JVM producers: scip-java writes `scip-java maven <package> <version> …`
+# (older releases `semanticdb maven …`), the SemanticDB converter
+# `scip maven <name> <version> …`. All are one maven scheme; the branch below
+# recognises each spelling. scip-java's <package> is `maven/<group>/<artifact>`,
+# `jdk` or `.` (unknown): the qualified name never reads it.
+JVM_SCHEMES = ("scip", "semanticdb", "scip-java")
 JVM_MANAGER = "maven"
 # The producer names an upload applies as the JVM tier under, matched as the server's
 # `watermark_key_for` matches them: alone or before a version (`scip-java 0.10`,
@@ -1315,7 +1317,30 @@ def _document(payload: bytes, scip_pb2):
         if path not in _TEXT_REPAIRED:
             _TEXT_REPAIRED.add(path)
             print(f"scip_to_delta: {path}: read text that is not UTF-8 as '?'", file=sys.stderr)
+    _read_typed_ranges(doc)
     return doc
+
+
+def _read_typed_ranges(doc) -> None:
+    """Each occurrence's typed range (`single_line_range`, `multi_line_range`) put in
+    the `repeated int32` range every reader here takes, the typed form winning as SCIP
+    says. scip-java writes only the typed form. A producer writes one form for a whole
+    document, so one whose first occurrence has an untyped range is read as it is, at
+    no cost per occurrence. A typed enclosing range is not read: spans bind a call by
+    line alone, so between two one-line methods they would bind it to the wrong one,
+    and the JVM fallback, which bounds a body by column, stays the regime of
+    scip-java's documents (`_jvm_fallback`)."""
+    occurrences = doc.occurrences
+    if not occurrences or occurrences[0].range:
+        return
+    for occ in occurrences:
+        which = occ.WhichOneof("typed_range")
+        if which == "single_line_range":
+            r = occ.single_line_range
+            occ.range[:] = (r.line, r.start_character, r.end_character)
+        elif which == "multi_line_range":
+            r = occ.multi_line_range
+            occ.range[:] = (r.start_line, r.start_character, r.end_line, r.end_character)
 
 
 # The documents whose text this run read as `?`, each named once on stderr.
@@ -1356,9 +1381,9 @@ _TS_TYPE_KINDS = frozenset({"class", "interface", "type", "enum"})
 def _index_head(data: bytes, scip_pb2, skips: _Skips) -> tuple[str, str]:
     """The scheme and the manager (its first two tokens) of the first non-local symbol
     in the index: (`cxx`, …) for scip-clang, (`scip-python`, …), (`scip-typescript`, …),
-    (`scip-go`, `gomod`); the JVM producers are one maven scheme under two spellings,
-    (`semanticdb`, `maven`) for scip-java and (`scip`, `maven`) for the SemanticDB
-    converter. Reads up to that symbol only."""
+    (`scip-go`, `gomod`); the JVM producers are one maven scheme under the spellings of
+    `JVM_SCHEMES`, (`scip-java`, `maven`) or (`semanticdb`, `maven`) for scip-java and
+    (`scip`, `maven`) for the SemanticDB converter. Reads up to that symbol only."""
     for doc in _stream_documents(data, scip_pb2, skips=skips):
         for symbol in itertools.chain(
             (si.symbol for si in doc.symbols), (occ.symbol for occ in doc.occurrences)

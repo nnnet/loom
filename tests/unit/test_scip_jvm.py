@@ -1,11 +1,10 @@
-"""The maven-scheme branch of the delta converter: scip-java's `semanticdb
-maven` symbols and the Scala converter's `scip maven` symbols resolve to
-qualified names spelled like the fast tier's Java lane (the document's path
-dotted, extension dropped, then the type/member chain), signatures are the
-descriptor chain on rows and edge endpoints alike (the full symbol string
-rides in scip_symbol), definitions keep their own module's scope while a
-cross-spelling reference falls back to the chain's first definer, and only
-chains the index itself defines become edges."""
+"""The maven-scheme branch of the delta converter: scip-java's `scip-java maven` and
+`semanticdb maven` symbols and the Scala converter's `scip maven` symbols resolve to
+qualified names spelled like the fast tier's Java lane (the document's path dotted,
+extension dropped, then the type/member chain), signatures are the descriptor chain on
+rows and edge endpoints alike (the full symbol string rides in scip_symbol), definitions
+keep their own module's scope while a cross-spelling reference falls back to the chain's
+first definer, and only chains the index itself defines become edges."""
 
 from __future__ import annotations
 
@@ -435,6 +434,126 @@ def test_definitions_keep_their_own_module_scope_on_a_chain_collision(tmp_path: 
     (edge,) = out["edges"]  # module two's caller reaches module two's row
     assert edge["from_qualified_name"] == "two.src.main.java.example.Driver::Driver.run"
     assert edge["to_qualified_name"] == "two.src.main.java.example.App::App.main"
+
+
+# A definition as scip-java 0.14 spells it, in each package form it writes.
+_SCIP_JAVA_GREET = "com/acme/Greeter#greet()."
+_GREETER = "src/main/java/com/acme/Greeter.java"
+
+
+def _converted(tmp_path: Path, *documents, root: str = "") -> list[dict]:
+    """The delta's file entries for `documents`, converted as the command line converts
+    them: the index written, then read back record by record."""
+    index = tmp_path / "index.scip"
+    index.write_bytes(_index(*documents))
+    return c.convert(str(index), None, [], "c" * 40, "", source_root=root, delta_version=3)["files"]
+
+
+def _greet_rows(tmp_path: Path, symbol: str) -> list[tuple[str, str]]:
+    """(qualified name, signature) of each row `symbol`'s definition in `_GREETER` converts to."""
+    (entry,) = _converted(tmp_path, _document(_GREETER, [_occ(symbol, 3, 11, 16, 1)]))
+    return [(s["qualified_name"], s["signature"]) for s in entry["symbols"]]
+
+
+def test_scip_java_scheme_names_a_maven_package_symbol(tmp_path: Path):
+    """scip-java's own scheme, `scip-java maven maven/<group>/<artifact> <version>`, is a
+    JVM index: the name is the fast tier's Java spelling, never the generic chain a
+    scheme outside `JVM_SCHEMES` gets (`com::acme::Greeter::greet`)."""
+    symbol = "scip-java maven maven/com.acme/lib 1.0 " + _SCIP_JAVA_GREET
+    assert _greet_rows(tmp_path, symbol) == [
+        ("src.main.java.com.acme.Greeter::Greeter.greet", _SCIP_JAVA_GREET)
+    ]
+
+
+def test_scip_java_unknown_package_symbol(tmp_path: Path):
+    """scip-java writes `.` for a package and version it does not know: the name comes
+    from the defining document and the descriptor alone."""
+    assert _greet_rows(tmp_path, "scip-java maven . . " + _SCIP_JAVA_GREET) == [
+        ("src.main.java.com.acme.Greeter::Greeter.greet", _SCIP_JAVA_GREET)
+    ]
+
+
+def test_scip_java_jdk_reference_is_no_edge_target(tmp_path: Path):
+    """A reference to the JDK (`scip-java maven jdk 21 …`), which no document of the
+    index defines, is no edge target; the call beside it in the same body is one."""
+    src = (
+        "package com.acme;\n\npublic class Greeter {\n    int greet() {\n"
+        '        return helper() + "hi".length();\n    }\n    int helper() { return 0; }\n}\n'
+    )
+    root = _source(tmp_path, _GREETER, src)
+    lib = "scip-java maven maven/com.acme/lib 1.0 "
+    jdk = "scip-java maven jdk 21 java/lang/String#length()."
+    occs = [
+        _occ(lib + _SCIP_JAVA_GREET, *_at(src, "greet"), 1),
+        _occ(lib + "com/acme/Greeter#helper().", *_at(src, "helper"), 0),
+        _occ(jdk, *_at(src, "length"), 0),
+        _occ(lib + "com/acme/Greeter#helper().", *_at(src, "helper", 1), 1),
+    ]
+    (entry,) = _converted(tmp_path, _document(_GREETER, occs), root=root)
+    assert c._parse_symbol(jdk) is None
+    assert [(e["from_qualified_name"], e["to_qualified_name"]) for e in entry["edges"]] == [
+        (
+            "src.main.java.com.acme.Greeter::Greeter.greet",
+            "src.main.java.com.acme.Greeter::Greeter.helper",
+        )
+    ]
+
+
+def test_scip_java_version_is_not_in_the_identity(tmp_path: Path):
+    """A version bump changes the symbol string, not the row: the same name and
+    signature, so the same symbol id and the edges into it."""
+    one = _greet_rows(tmp_path, "scip-java maven maven/com.acme/lib 1.0 " + _SCIP_JAVA_GREET)
+    two = _greet_rows(tmp_path, "scip-java maven maven/com.acme/lib 1.1 " + _SCIP_JAVA_GREET)
+    assert one == two == [("src.main.java.com.acme.Greeter::Greeter.greet", _SCIP_JAVA_GREET)]
+
+
+def _typed(symbol: str, rng: list[int], roles: int, span: list[int] | None = None):
+    """An occurrence with typed ranges only, as scip-java writes it: a three-element
+    `rng` is a single-line range, a four-element one a multi-line range; `span` is a
+    single-line enclosing range."""
+    o = pb.Occurrence()
+    o.symbol, o.symbol_roles = symbol, roles
+    if len(rng) == 3:
+        r = o.single_line_range
+        r.line, r.start_character, r.end_character = rng
+    else:
+        m = o.multi_line_range
+        m.start_line, m.start_character, m.end_line, m.end_character = rng
+    if span is not None:
+        e = o.single_line_enclosing_range
+        e.line, e.start_character, e.end_character = span
+    return o
+
+
+def test_a_typed_range_is_read_and_a_typed_enclosing_range_is_not(tmp_path: Path):
+    """scip-java writes typed ranges only: they give the rows their lines and the
+    fallback its columns. Its typed enclosing ranges are not read: each of the two
+    one-line methods' spans covers the whole line, so by line alone both calls would
+    bind to the last method, where the fallback binds each to the body holding it."""
+    rel = "src/main/java/example/A.java"
+    src = (
+        "package example;\n\nclass A {\n"
+        "    void first() { target(); } void second() { other(); }\n"
+        "    void target() {}\n    void other() {}\n}\n"
+    )
+    whole = [3, 4, len(src.splitlines()[3])]
+    occs = [
+        _typed(_JAVA + "example/A#", [2, 6, 2, 7], 1),
+        _typed(_JAVA + "example/A#first().", _at(src, "first"), 1, whole),
+        _typed(_JAVA + "example/A#target().", _at(src, "target"), 0),
+        _typed(_JAVA + "example/A#second().", _at(src, "second"), 1, whole),
+        _typed(_JAVA + "example/A#other().", _at(src, "other"), 0),
+        _typed(_JAVA + "example/A#target().", _at(src, "target", 1), 1),
+        _typed(_JAVA + "example/A#other().", _at(src, "other", 1), 1),
+    ]
+    (entry,) = _converted(tmp_path, _document(rel, occs), root=_source(tmp_path, rel, src))
+    lines = {s["qualified_name"].rsplit(".", 1)[-1]: s["line_start"] for s in entry["symbols"]}
+    assert lines == {"A::A": 3, "first": 4, "second": 4, "target": 5, "other": 6}
+    edges = [(e["from_qualified_name"], e["to_qualified_name"]) for e in entry["edges"]]
+    assert [(f.rsplit(".", 1)[-1], t.rsplit(".", 1)[-1]) for f, t in edges] == [
+        ("first", "target"),
+        ("second", "other"),
+    ]
 
 
 def test_the_jvm_batch_carries_version_three():
