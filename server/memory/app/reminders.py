@@ -34,7 +34,7 @@ from datetime import datetime
 
 from server.auth import revocation
 from server.auth.machines import fleet_at
-from server.core import org_registry
+from server.core import org_registry, pg
 from server.core.ch import get_client
 from server.core.datetimes import as_aware_utc, naive_utc_now
 from server.core.leases import LeaseBusy, cluster_lease
@@ -47,6 +47,7 @@ from server.memory.domain import reminders as rules
 from server.memory.domain.definitions import PRIVATE_CANDIDATE_KINDS
 from server.memory.store import curator as curator_store
 from server.memory.store import learnings
+from server.memory.store import pg_learnings
 from server.memory.store import reminders as store
 from server.settings import settings
 from server.tasks.app import reminders as tasks
@@ -101,14 +102,19 @@ async def waiting(org: str, namespace: str, now: datetime) -> dict[str, int]:
     `document_drafts_oldest_days` the whole days the oldest has waited, present when it
     has waited at least a day. The eight are read side by side. A count that cannot be
     read raises, and nothing is posted from a partial read."""
+    drafts_read = (
+        pg_learnings.quality_counts(org, [namespace], private_drafts=True)
+        if pg.enabled()
+        else learnings.quality_by_namespace(
+            _DRAFTS, {"org": org, "ns": namespace, "kinds": list(PRIVATE_CANDIDATE_KINDS)}, None
+        )
+    )
     # Nested: one gather keeps the types of at most six reads.
     (queue, reports, drafts, alert, checks, sources), stale, held = await asyncio.gather(
         asyncio.gather(
             curator_store.proposal_queue(org, namespace),
             open_report_counts(org, namespace),
-            learnings.quality_by_namespace(
-                _DRAFTS, {"org": org, "ns": namespace, "kinds": list(PRIVATE_CANDIDATE_KINDS)}, None
-            ),
+            drafts_read,
             finding_counts.alert(org, namespace, now),
             schema_checks.failing_count(org, namespace),
             copy_freshness.waiting_counts(org, namespace, now),
@@ -121,7 +127,8 @@ async def waiting(org: str, namespace: str, now: datetime) -> dict[str, int]:
         "proposals_pending": queue["pending"],
         "proposals_oldest_days": queue["oldest_days"],
         "reports_open": reports.total,
-        # One row a namespace, so at most one; none for a namespace with no draft.
+        # At most one row a namespace (and private group); none for a namespace with no
+        # draft.
         "drafts_pending": sum(int(row["pending"]) for row in drafts),
         "stale_sections": stale[0],
         "stale_sections_oldest_days": stale[1],

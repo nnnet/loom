@@ -289,6 +289,18 @@ _UNFINISHED = (
 )
 
 
+# The erasures of `_UNFINISHED` ($1, $2) that may reach a row of the namespace $4: its own,
+# the user scopes of $5 (of every user for NULL), and every other scope; an abandoned one
+# left out when $3.
+_REACHING = (
+    f"SELECT scope_type, scope_value FROM loom.erasure_ledger WHERE {_UNFINISHED} "
+    "AND NOT ($3 AND abandoned_at IS NOT NULL) "
+    "AND ((scope_type = 'namespace' AND scope_value = $4) "
+    "OR (scope_type = 'user_id' AND ($5::text IS NULL OR scope_value = $5)) "
+    "OR scope_type NOT IN ('namespace', 'user_id'))"
+)
+
+
 def _since(since_s: int, margin_s: int) -> datetime:
     """The instant a fence reads from: `since_s` (seconds) less the clock margin."""
     return datetime.fromtimestamp(since_s - margin_s, UTC)
@@ -327,16 +339,35 @@ async def unfinished_reaching(
     the caller parses (namespace lists). `skip_abandoned` leaves out an abandoned one.
     Each row has `scope_type` and `scope_value`."""
     rows = await pg.fetch(
-        f"SELECT scope_type, scope_value FROM loom.erasure_ledger WHERE {_UNFINISHED} "
-        "AND NOT ($3 AND abandoned_at IS NOT NULL) "
-        "AND ((scope_type = 'namespace' AND scope_value = $4) "
-        "OR (scope_type = 'user_id' AND ($5::text IS NULL OR scope_value = $5)) "
-        "OR scope_type NOT IN ('namespace', 'user_id'))",
+        _REACHING,
         org,
         _since(since_s, margin_s),
         skip_abandoned,
         namespace,
         user_id,
+    )
+    return [dict(r) for r in rows]
+
+
+async def unfinished_reaching_on(
+    conn: Any,
+    org: str,
+    namespace: str,
+    user_id: str | None,
+    since_s: int,
+    margin_s: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Up to `limit` of the erasures `unfinished_reaching` reads, an abandoned one
+    included, on the caller's transaction."""
+    rows = await conn.fetch(
+        f"{_REACHING} LIMIT $6",
+        org,
+        _since(since_s, margin_s),
+        False,
+        namespace,
+        user_id,
+        limit,
     )
     return [dict(r) for r in rows]
 

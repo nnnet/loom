@@ -566,13 +566,23 @@ async def test_an_approval_retried_after_results_writes_once(queue: _Queue, conn
     assert await _shared(connected, queue, DEFINITION_KEY) == DEFINITION
     assert await _shared_vectors(connected, queue) == [DEFINITION_KEY]
     scope = {"org": queue.org, "ns": NS, "cid": candidate}
-    decided = await connected.query_all(
-        "SELECT status FROM loom.learnings_queue "
-        "WHERE org = {org:String} AND namespace = {ns:String} "
-        "AND toString(candidate_id) = {cid:String} AND status != 'pending' "
-        "SETTINGS select_sequential_consistency = 1",
-        params=scope,
-    )
+    if pg.enabled():
+        # The Postgres authority's queue keeps one row a candidate.
+        decided = await pg.fetch(
+            "SELECT status FROM loom.learning_candidates WHERE org = $1 AND namespace = $2 "
+            "AND candidate_id = $3 AND status <> 'pending'",
+            queue.org,
+            NS,
+            uuid.UUID(candidate),
+        )
+    else:
+        decided = await connected.query_all(
+            "SELECT status FROM loom.learnings_queue "
+            "WHERE org = {org:String} AND namespace = {ns:String} "
+            "AND toString(candidate_id) = {cid:String} AND status != 'pending' "
+            "SETTINGS select_sequential_consistency = 1",
+            params=scope,
+        )
     assert [str(r["status"]) for r in decided] == ["promoted"]
 
     def _promotions() -> list[dict[str, Any]] | None:

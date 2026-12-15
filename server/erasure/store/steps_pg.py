@@ -50,7 +50,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from server.core import jobs, org_quota, pg, usage_counts
+from server.core import jobs, lease_writes, org_quota, pg, usage_counts
 from server.core.datetimes import to_naive_utc
 from server.erasure.domain.scopes import ERASED
 from server.erasure.store.predicates import PERSON_COLUMNS, PRINCIPAL_KINDS
@@ -58,7 +58,7 @@ from server.knowledge.domain.suites import PG_TABLES
 from server.memory.domain.assistant_rules import SOURCE_KIND as ASSISTANT_RULE_KIND
 from server.memory.domain.content_keys import key_sql, open_row
 from server.memory.domain.curator import REPORT_SOURCE_PREFIX
-from server.memory.domain.definitions import CURATOR_DRAFT_KIND
+from server.memory.domain.definitions import CURATOR_DRAFT_KIND, writer_fence
 from server.memory.domain.head_row import TYPED_HEAD_FIELDS, head_row
 from server.memory.domain.pg_followers import (
     DELETE_CONTENT_KEYS_SQL,
@@ -934,6 +934,11 @@ async def delete_pg_learnings_by_namespace(org: str, namespace: str | Sequence[s
     removed = 0
     async with pg.dedicated(session_class="long") as conn:
         for ns in names:
+            # A private review holds the namespace's writer fence from its ledger check
+            # through its publication: once it is let go, the review's facts were refused
+            # or landed before this erasure deleted the namespace's memories.
+            async with lease_writes.fenced_many([writer_fence(org, ns)]):
+                pass
             for table, cols, drop in (
                 ("loom.learning_supporters", _SUPPORTER_ROW, _DROP_NAMESPACE_SUPPORTERS),
                 ("loom.learning_candidates", ("candidate_id",), _DROP_NAMESPACE_CANDIDATES),

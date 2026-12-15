@@ -21,9 +21,12 @@ from typing import Any
 import httpx
 import pytest
 
+from server.core import pg
+from server.memory.store import learnings as learnings_repo
 from server.settings import settings
 from server.settings.catalog import OP_BUDGETS_P99_MS
 from tests.integration._eventually import eventually
+from tests.integration._in_process import stores
 from tests.integration._resources import minted_identity, past_rate_limit, unique_org
 
 _TEXTS = {
@@ -541,10 +544,11 @@ _STRESS_ROWS = 500
 _STRESS_READS = 20
 
 
-def _seed_stress(ch_client: Any, org: str, namespace: str) -> None:
+async def _seed_stress(ch_client: Any, org: str, namespace: str) -> None:
     """500 pending proposals over the five kinds, a hundred a kind, each naming a source
     of its own that exists: rows written straight to the store, as no op writes 500
-    proposals inside this test's time."""
+    proposals inside this test's time. The learnings go to the queue the storage
+    authority keeps."""
     now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
     version = int(now.timestamp() * 1_000_000_000)
     kinds = ("conversation", "learning", "run", "contrast", "document")
@@ -603,25 +607,30 @@ def _seed_stress(ch_client: Any, org: str, namespace: str) -> None:
         ],
         column_names=["org", "namespace", "agent", "thread_id", "msg_id", "role", "content"],
     )
-    ch_client.insert(
-        "loom.learnings_queue",
-        [
-            [org, namespace, candidates[i], f"lesson/{i}", "lesson", "a rule", "review", now]
-            + [version + i]
-            for i in of_kind["learning"]
-        ],
-        column_names=[
-            "org",
-            "namespace",
-            "candidate_id",
-            "memory_key",
-            "memory_type",
-            "proposed_value",
-            "source_kind",
-            "proposed_at",
-            "version",
-        ],
-    )
+    learnings = [
+        {
+            "org": org,
+            "namespace": namespace,
+            "candidate_id": candidates[i],
+            "memory_key": f"lesson/{i}",
+            "memory_type": "lesson",
+            "proposed_value": "a rule",
+            "source_kind": "review",
+            "proposed_at": now,
+            "version": version + i,
+        }
+        for i in of_kind["learning"]
+    ]
+    if pg.enabled():
+        async with stores():
+            for row in learnings:
+                await learnings_repo.insert_row({**row, "status": "pending"})
+    else:
+        ch_client.insert(
+            "loom.learnings_queue",
+            [list(row.values()) for row in learnings],
+            column_names=list(learnings[0]),
+        )
     runs = [(f"run-{i}", "-") for i in of_kind["run"]]
     runs += [
         (f"run-{side}-{i}", f"{side}-{i}") for i in of_kind["contrast"] for side in ("bad", "good")
@@ -647,7 +656,7 @@ async def test_a_page_of_500_proposals_with_sources_stays_inside_the_budget(
             "knowledge.add",
             {"content": f"Section {i} of the runbook.", "source_uri": f"stress/{i}.md"},
         )
-    _seed_stress(ch_client, desk.org, desk.namespace)
+    await _seed_stress(ch_client, desk.org, desk.namespace)
 
     async def page() -> dict[str, Any]:
         return await desk.call("memory.proposals", {"limit": _STRESS_ROWS})

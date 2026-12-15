@@ -70,6 +70,7 @@ from server.knowledge.domain.schema_checks import (
 )
 from server.knowledge.domain.source_push import writer_lease_name as push_writer_lease_name
 from server.knowledge.domain.suites import PG_TABLES
+from server.memory.domain.definitions import writer_fence
 from server.observability import events_stream
 from server.observability.budget_notifications import writer_lease_name
 from server.settings import settings
@@ -1136,8 +1137,13 @@ _LEARNINGS_TABLES = ("loom.learnings_supporters", "loom.learnings_queue")
 async def delete_learnings_queue_by_namespace(
     org: str, namespace: str | Sequence[str], *, ch: _CHClient | None = None
 ) -> int:
-    """Promotion candidates quote the proposed value; their supporters name users."""
-    async with lease_writes.fenced(f"definition.writer/{org}", ch=ch) as uncertain:
+    """Promotion candidates quote the proposed value; their supporters name users. Under
+    the Postgres authority no build writes these tables, so no writer fence is taken:
+    the rows are what a ClickHouse-only build left, and `pg_learnings.delete` waits out
+    each namespace's private review."""
+    if pg.enabled():
+        return await _delete_many(_LEARNINGS_TABLES, org, NS_EQ, {"ns": namespace}, ch)
+    async with lease_writes.fenced(writer_fence(org), ch=ch) as uncertain:
         uncertain(True)
         count = await _delete_many(_LEARNINGS_TABLES, org, NS_EQ, {"ns": namespace}, ch)
         uncertain(False)

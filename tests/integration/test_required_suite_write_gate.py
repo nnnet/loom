@@ -404,7 +404,8 @@ def test_a_curator_draft_promotion_of_a_covered_key_leaves_the_draft_pending(
     )
     done = space.ok(space.alice, "learnings.review", **promote)
     assert done["new_status"] == "promoted", done
-    assert len(space.facts(ch_client)) == 1
+    # Under the Postgres authority the fact reaches ClickHouse after the review answers.
+    wait_until(lambda: len(space.facts(ch_client)) == 1, description="the fact to be published")
 
 
 def test_a_refused_write_retried_with_the_same_idempotency_key_is_written_after_results(

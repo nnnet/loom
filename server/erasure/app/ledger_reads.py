@@ -71,6 +71,26 @@ async def namespace_erasure_open_on(conn: Any, org: str, namespace: str) -> bool
     )
 
 
+async def evidence_erased_on(conn: Any, org: str, namespace: str, since_s: int) -> bool:
+    """Whether Postgres's ledger, read on the caller's transaction, holds an erasure of the
+    org unfinished at `since_s` (seconds, less the clock margin) that may reach the
+    namespace's rows: a private candidate proposed then may rest on what it deleted. A
+    full page counts as one. Every user scope counts: no candidate records the users its
+    evidence rests on."""
+    rows = await pg_ledger.unfinished_reaching_on(
+        conn, org, namespace, None, since_s, LEDGER_CLOCK_MARGIN_S, _OPEN_SCOPE_ROWS
+    )
+    return len(rows) >= _OPEN_SCOPE_ROWS or any(
+        may_cover(str(r["scope_type"]), str(r["scope_value"]), namespace) for r in rows
+    )
+
+
+async def evidence_erased(org: str, namespace: str, since_s: int) -> bool:
+    """`evidence_erased_on`, on a pooled connection of its own."""
+    async with pg.connection() as conn:
+        return await evidence_erased_on(conn, org, namespace, since_s)
+
+
 async def unfinished_reaching(
     org: str,
     namespace: str,

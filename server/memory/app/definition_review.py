@@ -25,7 +25,12 @@ from server.memory.app import promote
 from server.memory.app.sensitivity_level import decoded_text, detect_level
 from server.memory.domain import definition_review as plan
 from server.memory.domain.definition_check import sensitivity_lapse
-from server.memory.domain.definitions import CURATOR_DRAFT_KIND, definition_names, fold_name
+from server.memory.domain.definitions import (
+    CURATOR_DRAFT_KIND,
+    definition_names,
+    fold_name,
+    writer_fence,
+)
 from server.memory.domain.delete_marks import correction_of
 from server.memory.store import shared as shared_repo
 from server.settings import settings
@@ -169,14 +174,20 @@ async def promote_candidate(
 
 
 async def _scrub(org: str, namespace: str, cid: str) -> None:
-    """Blank one private candidate, serially with its review decision."""
-    from server.core import leases
+    """Blank one private candidate, serially with its review decision. Under the Postgres
+    authority the blank is one statement under the org's definition lock, so it takes no
+    writer fence; the review claim still keeps it from running between a review's read
+    and its publication."""
+    from server.core import leases, pg
     from server.memory.store import learnings
 
     async with leases.holding(f"definition.review/{org}/{namespace}/{cid}", ttl_s=30) as held:
         if not held:
             raise OverloadedError("a draft is being reviewed; retry redaction", retry_after_s=1)
-        async with lease_writes.fenced(f"definition.writer/{org}") as uncertain:
+        if pg.enabled():
+            await learnings.scrub_private_candidate(org, namespace, cid)
+            return
+        async with lease_writes.fenced(writer_fence(org)) as uncertain:
             uncertain(True)
             await learnings.scrub_private_candidate(org, namespace, cid)
             uncertain(False)

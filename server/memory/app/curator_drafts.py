@@ -46,7 +46,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from server.core import lease_writes, leases
+from server.core import lease_writes, leases, pg
 from server.core.datetimes import UNIX_EPOCH, to_naive_utc
 from server.core.errors import LoomServerError
 from server.core.naming import is_reserved_name
@@ -74,7 +74,7 @@ from server.memory.domain.curator_prompts import (
 from server.memory.domain.definitions import CURATOR_DRAFT_KIND
 from server.memory.domain.prompt_fence import new_nonce
 from server.memory.domain.sensitivity import detect_sensitivity
-from server.memory.store import learnings
+from server.memory.store import learnings, pg_learnings
 from server.memory.store.rows import next_version
 from server.observability import capture_consent, cost_accumulator, genai
 from server.settings.budgets import llm_max_tokens
@@ -309,7 +309,17 @@ async def write(row: dict[str, Any], began: float) -> str:
     row. A claim or a writer fence still busy after a short wait inside the time bound
     of the pass that began at `began` answers `store_busy`. Raises
     `definition_queue.EvidenceErased` when an erasure may have reached the namespace
-    since the pass started."""
+    since the pass started.
+
+    Under the Postgres authority the insert's key conflict is the claim: a row already
+    there answers `already_drafted`, and the org's definition lock waited for past
+    `pg_commit_lock_timeout_ms` answers `store_busy`."""
+    if pg.enabled():
+        try:
+            drafted = await definition_queue.insert_first(row)
+        except pg_learnings.LearningsBusy:
+            return codes.QUESTION_STORE_BUSY
+        return codes.QUESTION_DRAFTED if drafted else codes.QUESTION_ALREADY_DRAFTED
     org, namespace, cid = str(row["org"]), str(row["namespace"]), str(row["candidate_id"])
     left = codes.PASS_SECONDS - (time.monotonic() - began)
     wait_s = max(0.0, min(codes.DRAFT_FENCE_WAIT_SECONDS, left))

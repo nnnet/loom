@@ -220,6 +220,17 @@ token, an inbox, a poster rule, a task, and the names a setting grants a role.
 `tests/unit/test_package_contracts.py` keeps the store modules separate; each rewrite
 lives in the store module of the table that moved.
 
+The learnings queue binds parameters both ways. An org's rollup (`learnings.quality`)
+groups its candidates in Postgres and keeps the namespaces the caller's scope admits
+through `context.admitted` (`server/auth/context.py`), which applies the scope's
+ClickHouse filter to the names bound as an array, one statement per parameter's worth of
+names, reading no table; a member's names go through it before the Postgres read. A user
+erasure's `pg_learnings.delete` step reads `loom.knowledge_reports` with the (namespace,
+report) pairs of each page of curator drafts. Whether an assistant rule is served
+(`rule_promoted`) no longer crosses the stores: it joins the candidates with
+`knowledge_heads` in Postgres, and only a decided rule copied from ClickHouse whose
+document has no head is looked up in `loom.documents`.
+
 ## Shared Postgres structures
 
 These structures hold the queues, claims, leases, cursors, change counters and the
@@ -638,6 +649,17 @@ deletions](#merges-and-deletions)). Requirements:
   primary-key conflict where its check reads only that table, and otherwise a
   `pg_advisory_xact_lock` on the claim key, taken in today's order inside the change's
   transaction (the sign-up check, `trusts_change`);
+- the learnings queue takes these forms: a curator draft's write takes no claim, and its
+  insert's primary-key conflict answers that the draft is there; a definition draft's
+  text over its `'null'` placeholder is one update conditional on the version read. Two
+  keys stay `leases` rows, because each spans memory writes that commit in transactions
+  of their own, which no row lock or primary-key conflict can hold: the review claim
+  `definition.review/<org>/<namespace>/<candidate>`, on `learnings.review` and on a
+  redaction's blank of a private candidate, and the writer fence
+  `definition.writer/<org>/<namespace>`, which a private review holds from its ledger
+  check through its decided row and a namespace erasure's `pg_learnings.delete` takes
+  once a namespace before its walk. ClickHouse-only keeps the org's fence
+  `definition.writer/<org>`;
 - a Postgres restore runs with every process stopped, starts with no lease held (it empties
   `leases`) and moves the token sequence to the microseconds since the epoch where it is
   lower, so every token issued after the restore is larger than any issued before it, held

@@ -28,6 +28,13 @@ CURATOR_DRAFT_MIGRATION = 139
 PRIVATE_CANDIDATE_KINDS = (*DEFINITION_DRAFT_KINDS, CURATOR_DRAFT_KIND)
 
 
+def writer_fence(org: str, namespace: str | None = None) -> str:
+    """The lease that orders private candidate writes against a namespace's erasure: the
+    org's, or with `namespace` that namespace's, which under the Postgres authority a
+    private review holds through its publication and a namespace erasure waits out."""
+    return f"definition.writer/{org}" + (f"/{namespace}" if namespace is not None else "")
+
+
 def fold_name(name: str) -> str:
     """`name` in the form two names are compared in."""
     return unicodedata.normalize("NFKC", query_text(name).casefold())

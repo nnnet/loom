@@ -2674,6 +2674,19 @@ erasure and historical redaction cannot finish while the insert may still land. 
 model generation runs outside the lease. Private writes in one org serialize with its
 queue erasure, including erasure of a namespace list.
 
+Under the Postgres authority a private write takes no lease: its ledger check and its
+row commit in one transaction under the org's definition lock, held shared, so an
+erasure registered before the lock refuses the write and one registered after deletes
+its row. A wait for the lock past `pg_commit_lock_timeout_ms`, an erasure's batch,
+answers a retryable 503. A private review's publication commits apart from its decided
+row, so the review keeps a lease, the namespace's `definition.writer/<org>/<namespace>`,
+from its ledger check through its decided row. The decided row is a compare-and-set on
+the version the review read: a row an erasure deleted since answers 404, and one it or a
+redaction changed is refused. The namespace step of `pg_learnings.delete` takes that
+lease once a namespace before its walk and lets it go: a review that holds it fails the
+step, which the saga runs again, and a review that starts after it sees the erasure in
+the ledger.
+
 Query-history registration and removal share a separate org writer lease with registry
 erasure. The ledger check uses the operation's start before its first await. Remote
 credential probes run outside this lease. Successful inserts finish before erasure can

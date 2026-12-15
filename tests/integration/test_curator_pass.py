@@ -58,6 +58,7 @@ from typing import Any
 import httpx
 import pytest
 
+from server.core import pg
 from server.core.errors import OverloadedError, PreconditionFailedError
 from server.knowledge.app import gaps as gaps_app
 from server.knowledge.domain.gaps import gap_id, normalize_query
@@ -1740,6 +1741,21 @@ async def _reported(org: _Org, case: dict[str, Any]) -> tuple[str, str]:
 def _report_drafts(ch_client: Any, org: _Org, namespace: str) -> list[tuple[Any, ...]]:
     scope = {"org": org.org, "ns": namespace}
     return [tuple(r) for r in ch_client.query(_DRAFTS, parameters=scope).result_rows]
+
+
+# `_DRAFTS` of the Postgres authority's queue.
+_PG_DRAFTS = (
+    "SELECT candidate_id::text, status, source_kind, source_resource_id, agent, memory_key, "
+    "proposed_value, rationale, evidence FROM loom.learning_candidates "
+    "WHERE org = $1 AND namespace = $2 ORDER BY candidate_id"
+)
+
+
+async def _held_drafts(ch_client: Any, org: _Org, namespace: str) -> list[tuple[Any, ...]]:
+    """`_report_drafts` of the queue the storage authority keeps."""
+    if pg.enabled():
+        return [tuple(r) for r in await pg.fetch(_PG_DRAFTS, org.org, namespace)]
+    return _report_drafts(ch_client, org, namespace)
 
 
 def _draft_id(org: _Org, namespace: str, report: str) -> str:

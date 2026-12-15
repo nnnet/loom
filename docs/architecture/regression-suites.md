@@ -547,7 +547,9 @@ is made there, once for all four:
   so `held_total` is 1; 503 when the suites did not answer and the content is not
   already shared. A source graded `high` is refused before the check, so the hash is
   always served. A review of a definition draft clears its writer fence's uncertain
-  mark on the refusal, writes no decision and leaves the draft pending.
+  mark on the refusal, writes no decision and leaves the draft pending. The fence is the
+  org's under ClickHouse-only and the namespace's under the Postgres authority, held with
+  the draft's review claim, both `loom.leases` rows there.
   `memory.promote` refuses a token narrowed below the namespace before the suites are
   read.
 - **What is not held.** A demotion writes a tombstone through another admission. A

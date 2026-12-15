@@ -152,6 +152,7 @@ async def handle_memory_lineage(input: MemoryLineageInput) -> MemoryLineageOutpu
     response.
     """
     from server.insights.app.audit import audit_rows_for_request
+    from server.memory.store import learnings as learnings_repo
     from server.memory.store import shared as shared_repo
     from server.observability.otel import traced
 
@@ -197,8 +198,6 @@ async def handle_memory_lineage(input: MemoryLineageInput) -> MemoryLineageOutpu
             cand_id_raw = target.get("promoted_from_candidate_id")
             cand_id = str(cand_id_raw) if cand_id_raw else ""
             if cand_id:
-                from server.memory.store import learnings as learnings_repo
-
                 cand_row = await learnings_repo.find_candidate(
                     input.org,
                     input.namespace,
@@ -223,7 +222,7 @@ async def handle_memory_lineage(input: MemoryLineageInput) -> MemoryLineageOutpu
             elif promoted_at is not None and not is_definition(target):
                 # A definition without an explicit candidate cannot use a key/time
                 # match: it could name another draft of the same key.
-                cand_row = await shared_repo.find_candidate_for_promotion(
+                cand_row = await learnings_repo.find_candidate_for_promotion(
                     input.org,
                     input.namespace,
                     input.memory_key,

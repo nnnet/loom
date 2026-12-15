@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
-from server.core import leases
+from server.core import leases, pg
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import OverloadedError, ValidationError
-from server.memory.app.definition_queue import persist
+from server.memory.app import definition_queue
 from server.memory.app.definition_review import require_draft_fleet
 from server.memory.domain.definition_drafts import DefinitionDraft
 from server.memory.store import learnings
@@ -60,7 +61,7 @@ async def draft(
     await require_draft_fleet()
     cid = candidate_id(org, namespace, kind, resource_id)
     claim = f"definition.review/{org}/{namespace}/{cid}"
-    async with leases.holding(claim, ttl_s=30) as held:
+    async with _claimed(claim) as held:
         if not held:
             raise OverloadedError("this definition draft is being claimed", retry_after_s=1)
         if await learnings.find_candidate(org, namespace, cid) is not None:
@@ -94,7 +95,12 @@ async def draft(
             "decision_reason": "",
             "version": next_version(),
         }
-        await persist(row)
+        if pg.enabled():
+            # The insert's key conflict is the claim: a writer that lost it returns the id.
+            if not await definition_queue.insert_first(row):
+                return cid
+        else:
+            await definition_queue.persist(row)
     if not await still_valid():
         await learnings.delete_candidate_through(org, namespace, cid, int(row["version"]))
         return cid
@@ -124,7 +130,7 @@ async def draft(
         "body": value.body,
         "rests_on": rests_on,
     }
-    async with leases.holding(claim, ttl_s=30) as held:
+    async with _claimed(claim) as held:
         if not held:
             raise OverloadedError("this definition draft is being reviewed", retry_after_s=1)
         current = await learnings.find_candidate(org, namespace, cid)
@@ -133,7 +139,7 @@ async def draft(
             and current["status"] == "pending"
             and current["proposed_value"] == "null"
         ):
-            row = {
+            drafted = {
                 **row,
                 "proposed_value": json.dumps(proposal),
                 "rationale": " ".join(
@@ -141,10 +147,27 @@ async def draft(
                 ),
                 "version": version_over(int(current["version"])),
             }
-            await persist(row)
+            if not pg.enabled():
+                await definition_queue.persist(drafted)
+                row = drafted
+            # Over the placeholder the read found, or nothing once a review decided it.
+            elif await definition_queue.rewrite_null_draft(drafted, int(current["version"])):
+                row = drafted
     if not await still_valid():
         await learnings.delete_candidate_through(org, namespace, cid, int(row["version"]))
     return cid
+
+
+@asynccontextmanager
+async def _claimed(claim: str) -> AsyncIterator[bool]:
+    """The candidate's review claim, held for the block; under the Postgres authority
+    none, since the write's own statement is the claim (`definition_queue.insert_first`,
+    `definition_queue.rewrite_null_draft`)."""
+    if pg.enabled():
+        yield True
+        return
+    async with leases.holding(claim, ttl_s=30) as held:
+        yield held
 
 
 async def already_claimed(org: str, namespace: str, kind: str, resource_id: str) -> bool:

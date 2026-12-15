@@ -260,53 +260,6 @@ async def fetch_shared(
     )
 
 
-async def find_candidate_for_promotion(
-    org: str,
-    namespace: str,
-    memory_key: str,
-    promoted_at: datetime,
-    window_seconds: int,
-    *,
-    ch: _CHClient | None = None,
-) -> dict[str, Any] | None:
-    """Best-effort match a learnings_queue candidate to a promotion event,
-    for a shared row whose `promoted_from_candidate_id` is empty (only the
-    learnings.review path sets it; auto-promote bypasses the queue). The
-    candidate is then recoverable by matching:
-      (org, namespace, memory_key, status='promoted',
-       decided_at within +/- window of promoted_at)
-
-    Returns the candidate row or None. The handler tags the result
-    with `match_confidence='inferred'` so callers know this isn't a
-    foreign-key join.
-    """
-    ch = ch or _default_client()
-    return await ch.query_one(
-        """
-        SELECT candidate_id, source_kind, supporter_count, rationale,
-               decided_at, decided_by, status,
-               seeded_from_thread_id, seeded_from_msg_id
-        FROM loom.learnings_queue FINAL
-        WHERE org = {org:String}
-          AND namespace = {ns:String}
-          AND memory_key = {k:String}
-          AND status = 'promoted'
-          AND decided_at BETWEEN
-              ({pa:DateTime} - INTERVAL {win:UInt32} SECOND)
-              AND ({pa:DateTime} + INTERVAL {win:UInt32} SECOND)
-        ORDER BY abs(toUnixTimestamp(decided_at) - toUnixTimestamp({pa:DateTime})) ASC
-        LIMIT 1
-        """,
-        params={
-            "org": org,
-            "ns": namespace,
-            "k": memory_key,
-            "pa": promoted_at,
-            "win": int(window_seconds),
-        },
-    )
-
-
 async def tombstone_shared_embedding(
     org: str,
     namespace: str,

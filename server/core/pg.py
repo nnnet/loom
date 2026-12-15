@@ -1629,16 +1629,20 @@ async def wait_out(leases_left_s: list[float]) -> None:
         await asyncio.sleep(wait)
 
 
-async def retry_lock_waits[T](what: str, attempt: Callable[[], Awaitable[T]]) -> T:
-    """Await `attempt`, trying again after a lock wait past `lock_timeout`, five tries in
-    all; the last one's error is raised."""
+async def retry_lock_waits[T](
+    what: str, attempt: Callable[[], Awaitable[T]], *, busy: tuple[type[Exception], ...] = ()
+) -> T:
+    """Await `attempt`, trying again after a lock wait past `lock_timeout`, or one of
+    `busy`, the error the attempt answers such a wait with, five tries in all; the last
+    one's error is raised."""
     import asyncpg
 
+    waits = (asyncpg.exceptions.LockNotAvailableError, *busy)
     attempts = 5
     for n in range(1, attempts):
         try:
             return await attempt()
-        except asyncpg.exceptions.LockNotAvailableError:
+        except waits:
             log.warning("%s waited too long for a lock; retrying", what)
             await sleep(n)
     return await attempt()

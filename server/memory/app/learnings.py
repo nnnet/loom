@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from typing import Any, Literal
 
+from server.core import pg
 from server.core.datetimes import naive_utc_now
 from server.core.errors import ChecksRequiredError, PreconditionFailedError, ValidationError
 from server.core.pg_lease import PublicationPending
@@ -39,6 +40,7 @@ from server.memory.domain.definitions import (
 )
 from server.memory.domain.memory_types import is_definition
 from server.memory.store import learnings as learnings_repo
+from server.memory.store import pg_learnings
 from server.memory.store.rows import version_over
 from server.observability.budget_shape import note_budget_shape
 
@@ -150,6 +152,8 @@ async def handle_learnings_quality(
     """
     from server.auth.context import resolve_org_scope
 
+    if pg.enabled():
+        return await _quality_postgres(input)
     params: dict[str, Any] = {"org": input.org}
     where = "org = {org:String}"
     if input.namespace:
@@ -180,6 +184,67 @@ async def handle_learnings_quality(
             for r in rows
         ]
     )
+
+
+async def _quality_postgres(input: LearningsQualityInput) -> LearningsQualityOutput:
+    """`handle_learnings_quality` under the Postgres authority: the counts by namespace
+    and by private kind (`learnings_repo.quality_counts`), kept for the namespaces the
+    caller's scope admits (`context.admitted`). A member's names are resolved first and
+    read alone; an every-namespace scope admits nearly the whole org, so the org is
+    grouped first and the names it holds are filtered, an `org_wide` request. A private
+    group is kept only in a namespace the caller administers."""
+    from server.auth import context
+
+    kind = input.source_kind
+    if input.namespace:
+        groups = await learnings_repo.quality_counts(input.org, [input.namespace], source_kind=kind)
+    else:
+        scope = await context.resolve_org_scope(input.org)
+        if not scope.accessible:
+            return LearningsQualityOutput(rows=[])
+        if scope.names is not None:
+            names = await context.admitted(scope, scope.names)
+            groups = await learnings_repo.quality_counts(input.org, names, source_kind=kind)
+        else:
+            note_budget_shape("org_wide")
+            groups = await learnings_repo.quality_counts(input.org, None, source_kind=kind)
+            kept = set(await context.admitted(scope, [str(g["namespace"]) for g in groups]))
+            groups = [g for g in groups if g["namespace"] in kept]
+    private = sorted({str(g["namespace"]) for g in groups if g["private"]})
+    visible = set(await _visible_private(input, private))
+    counts: dict[str, list[int]] = {}
+    for g in groups:
+        if g["private"] and g["namespace"] not in visible:
+            continue
+        n = counts.setdefault(str(g["namespace"]), [0, 0, 0])
+        for i, status in enumerate(("pending", "promoted", "rejected")):
+            n[i] += int(g[status])
+    rows = [
+        LearningsQualityRow(
+            namespace=ns,
+            pending=pending,
+            promoted=promoted,
+            rejected=rejected,
+            approve_ratio=promoted / (promoted + rejected) if promoted + rejected else 0.0,
+        )
+        for ns, (pending, promoted, rejected) in counts.items()
+    ]
+    return LearningsQualityOutput(rows=sorted(rows, key=lambda r: (-r.pending, r.namespace)))
+
+
+async def _visible_private(input: LearningsQualityInput, names: list[str]) -> list[str]:
+    """Those of `names` whose private counts the caller reads, as
+    `_private_quality_namespaces` decides: every one with auth off and not required."""
+    from server.auth.context import current_auth
+    from server.settings import settings
+
+    if not names:
+        return []
+    if current_auth() is None:
+        return [] if settings.auth_actually_required() else names
+    if input.namespace:
+        return names if await private_candidates_visible(input.org, input.namespace) else []
+    return await private_candidates_visible_in(input.org, names)
 
 
 async def _private_quality_namespaces(
@@ -225,6 +290,9 @@ async def handle_learnings_review(
     """
     from fastapi import HTTPException
 
+    if pg.enabled():
+        # Before anything is published: the decided row stores both.
+        pg_learnings.require_storable({"reason": input.reason, "approver": input.approver})
     if input.reason.startswith(curator.REWRITTEN_PREFIX):
         # The prefix marks a rewritten draft: only a rewrite's own record begins with it.
         raise ValidationError(
@@ -368,6 +436,9 @@ async def _record(
     back-pointer (read by memory.lineage), and the support counts and proposal time
     stay what learnings.list and the lineage's candidate report."""
     private = row.get("source_kind") in PRIVATE_CANDIDATE_KINDS
+    if pg.enabled():
+        await _decide(input, row, status, reason, now, uncertain)
+        return
     if uncertain is not None:
         uncertain(True)
     await learnings_repo.insert_row(
@@ -399,6 +470,54 @@ async def _record(
     )
     if uncertain is not None:
         uncertain(False)
+
+
+async def _decide(
+    input: LearningsReviewInput,
+    row: dict[str, Any],
+    status: Literal["promoted", "rejected"],
+    reason: str,
+    now: datetime,
+    uncertain: Callable[[bool], None] | None,
+) -> None:
+    """`_record` under the Postgres authority: the decision columns over the version the
+    review read, never the text. A row an erasure deleted since answers 404, one that
+    changed (blanked, scrubbed, decided by another review) is refused; neither wrote
+    anything, so the writer fence is let go at once. Only the commit, whose answer can be
+    lost, leaves it to expire."""
+    from fastapi import HTTPException
+
+    private = row.get("source_kind") in PRIVATE_CANDIDATE_KINDS
+    decided_by = (deciding_actor() or "learnings-reviewer") if private else input.approver
+    pg_learnings.require_storable({"decided_by": decided_by})
+    read = int(row.get("version") or 0)
+    if uncertain is not None:
+        uncertain(True)
+    outcome = await learnings_repo.decide(
+        input.org,
+        input.namespace,
+        str(row["candidate_id"]),
+        read,
+        status=status,
+        decided_at=now,
+        decided_by=decided_by,
+        reason=reason,
+        version=version_over(read),
+    )
+    if uncertain is not None:
+        uncertain(False)
+    if outcome == "gone":
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "RESOURCE_NOT_FOUND",
+                "message": f"candidate not found: {input.candidate_id}",
+            },
+        )
+    if outcome == "changed":
+        raise PreconditionFailedError(
+            "the candidate changed while it was reviewed; list the queue again and review it"
+        )
 
 
 @contextlib.contextmanager

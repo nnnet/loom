@@ -91,9 +91,16 @@ class _Conn:
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, conn: _Conn, held: set[tuple[str, str]]) -> list[Any]:
-    """Route the step to `conn`, its ClickHouse reports read to `held`, and refuse any
-    lease: what each reports read was given and whether a transaction was open."""
+    """Route the step to `conn`, its ClickHouse reports read to `held`, record each writer
+    fence it takes among its statements (`FENCE`), and refuse any other lease: what each
+    reports read was given and whether a transaction was open."""
     reads: list[Any] = []
+
+    @contextlib.asynccontextmanager
+    async def _fence(names: list[str], **kw: Any) -> AsyncIterator[Any]:
+        assert not kw, kw  # no wait: a review's fence fails the step, which runs again
+        conn.sent.append(("FENCE", tuple(names), conn.in_tx))
+        yield lambda _uncertain: None
 
     @contextlib.asynccontextmanager
     async def _dedicated(**_: Any) -> AsyncIterator[_Conn]:
@@ -112,8 +119,8 @@ def _run(monkeypatch: pytest.MonkeyPatch, conn: _Conn, held: set[tuple[str, str]
     monkeypatch.setattr(pg, "dedicated", _dedicated)
     monkeypatch.setattr(steps_pg, "_held_reports", _held)
     monkeypatch.setattr(steps_pg, "_mark_step", _mark)
-    for name in ("fenced", "fenced_many"):
-        monkeypatch.setattr(lease_writes, name, _no_lease)
+    monkeypatch.setattr(lease_writes, "fenced", _no_lease)
+    monkeypatch.setattr(lease_writes, "fenced_many", _fence)
     monkeypatch.setattr(leases, "holding", _no_lease)
     return reads
 
@@ -135,7 +142,8 @@ def test_a_namespace_run_reads_each_page_outside_a_transaction_and_deletes_it_by
     """Supporters, then candidates, of each storable namespace in order: a page of keys
     read with no transaction open, the next read starting after its last key, and one
     transaction per page that takes the lock alone first and deletes those keys. The last
-    transaction locks again and marks the step; no read under the lock."""
+    transaction locks again and marks the step; no read under the lock. Each namespace's
+    writer fence is taken once and let go, with no transaction open, before its walk."""
     full, rest = _keys(BATCH), _keys(3, BATCH)
     conn = _Conn(
         {
@@ -169,6 +177,28 @@ def test_a_namespace_run_reads_each_page_outside_a_transaction_and_deletes_it_by
     assert second[0][1][1] == "a" and len(second[0][1][2]) == 3
     assert third == [(steps_pg._DROP_NAMESPACE_CANDIDATES, ("o", "a", [UUID(int=7)]))]
     assert last == [("MARK", ("o",))]
+    fences = [(i, args, in_tx) for i, (sql, args, in_tx) in enumerate(conn.sent) if sql == "FENCE"]
+    first_b = next(i for i, (_, args, _) in enumerate(conn.sent) if args[1:2] == ("b",))
+    assert fences == [
+        (0, ("definition.writer/o/a",), False),
+        (first_b - 1, ("definition.writer/o/b",), False),
+    ]
+
+
+def test_a_review_holding_a_namespace_fence_fails_the_step_before_any_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The saga runs the step again, as it runs the ClickHouse step whose fence is busy."""
+    conn = _Conn({"SELECT ": []})
+    _run(monkeypatch, conn, set())
+
+    def _busy(names: list[str], **_k: Any) -> Any:
+        raise lease_writes.FenceUnavailableError("busy", kind="busy")
+
+    monkeypatch.setattr(lease_writes, "fenced_many", _busy)
+    with pytest.raises(lease_writes.FenceUnavailableError):
+        asyncio.run(steps_pg.delete_pg_learnings_by_namespace("o", ["a"]))
+    assert conn.sent == [] and conn.transactions == []
 
 
 def test_a_user_run_drops_a_page_of_supporters_with_its_counters_and_rules_then_orphan_drafts(
@@ -215,6 +245,8 @@ def test_a_user_run_drops_a_page_of_supporters_with_its_counters_and_rules_then_
     assert reads == [([("a", "r1"), ("a", "r2")], False)]
     assert drafts_tx == [(steps_pg._DROP_ORPHAN_DRAFTS, ("o", ["a"], [UUID(int=6)]))]
     assert last == [("MARK", ("o",))]
+    # A user's erasure deletes no namespace fact: it waits for no review.
+    assert not [s for s in conn.sent if s[0] == "FENCE"]
     assert not any(in_tx for sql, _, in_tx in conn.sent if sql == steps_pg._REPORT_DRAFTS)
 
 

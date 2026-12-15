@@ -634,8 +634,8 @@ async def test_a_reporter_s_erasure_removes_the_draft_of_their_report(
         CASES,
         _ByReport,
         _drafting,
+        _held_drafts,
         _report,
-        _report_drafts,
         _scripted,
     )
 
@@ -670,7 +670,7 @@ async def test_a_reporter_s_erasure_removes_the_draft_of_their_report(
             assert [r[0] for r in filed_by] == [reporter]
 
             assert (await worker.run_pass())["failed"] == 0
-            drafts = {row[3]: row for row in _report_drafts(ch_client, org, team)}
+            drafts = {row[3]: row for row in await _held_drafts(ch_client, org, team)}
             assert set(drafts) == {f"report:{r}" for r in (waiting, rejected, accepted)}
             assert {row[1] for row in drafts.values()} == {"pending"}
 
@@ -731,7 +731,7 @@ async def test_a_reporter_s_erasure_removes_the_draft_of_their_report(
             # The waiting draft left with its report; a decided one keeps its decision
             # and holds no text.
             left = {
-                row[3]: (row[1], row[2], row[6]) for row in _report_drafts(ch_client, org, team)
+                row[3]: (row[1], row[2], row[6]) for row in await _held_drafts(ch_client, org, team)
             }
             assert left == {
                 f"report:{rejected}": ("rejected", CURATOR_DRAFT_KIND, ""),

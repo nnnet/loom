@@ -8,6 +8,7 @@ fall back to an explicit `subject` in the input body.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from server.auth.directory import ClassificationUnavailable, directory
 from server.auth.fail_closed import note_answered_unverified, refused_unverified, reset
 from server.core.ch import set_quota_key
+from server.core.ch_params import chunks
 from server.core.naming import is_reserved_name, not_reserved_sql, present
 from server.core.principals import COLLECTION_PREFIX
 
@@ -324,12 +326,15 @@ class OrgScopeFilter:
     ``accessible=False`` → the caller may read none of the org's namespaces
     (none in scope, or classification unreadable); return empty.
     Otherwise append ``where`` + ``params``; every filter `resolve_org_scope`
-    returns, the widest included, leaves out the mirrors.
+    returns, the widest included, leaves out the mirrors. ``names`` are the
+    namespaces a member's scope lists, None for a scope that admits the org but
+    for its exclusions.
     """
 
     accessible: bool
     where: str
     params: dict[str, list[str]]
+    names: tuple[str, ...] | None = None
 
 
 async def rollup_member_namespaces(org: str) -> list[str]:
@@ -412,11 +417,33 @@ async def resolve_org_scope(org: str, *, column: str = "namespace") -> OrgScopeF
         accessible=True,
         where=f" AND {column} IN {{ns_list:Array(String)}}",
         params={"ns_list": ns_list},
+        names=tuple(ns_list),
     )
+
+
+async def admitted(scope: OrgScopeFilter, names: Sequence[str]) -> list[str]:
+    """Those of `names` that `scope` (a `resolve_org_scope` filter on the column
+    `namespace`) admits, sorted: the filter's one spelling applied to the names bound as
+    an array, one statement per parameter's worth of names, reading no table. For a
+    rollup whose rows a store other than ClickHouse holds."""
+    from server.core.ch import get_client
+
+    if not scope.accessible:
+        return []
+    kept: list[str] = []
+    for part in chunks(sorted(set(names))):
+        rows = await get_client().query_all(
+            "SELECT namespace FROM (SELECT arrayJoin({admit_names:Array(String)}) AS namespace) "
+            f"WHERE 1 = 1{scope.where} ORDER BY namespace",
+            params={**scope.params, "admit_names": part},
+        )
+        kept += [str(r["namespace"]) for r in rows]
+    return kept
 
 
 __all__ = [
     "OrgScopeFilter",
+    "admitted",
     "current_auth",
     "current_auth_var",
     "delegated_reach",

@@ -177,7 +177,7 @@ async def test_lineage_does_not_disclose_an_unapproved_drafts_rationale(
     ).install(monkeypatch)
     monkeypatch.setattr(learning_access, "private_candidates_visible", allowed)
     monkeypatch.setattr(repository, "find_candidate", find)
-    monkeypatch.setattr(shared, "find_candidate_for_promotion", find)
+    monkeypatch.setattr(repository, "find_candidate_for_promotion", find)
     monkeypatch.setattr(shared, "fetch_shared", fetch)
     result = await dedup.handle_memory_lineage(
         MemoryLineageInput(org="o", namespace="n", agent="-", memory_key="k")

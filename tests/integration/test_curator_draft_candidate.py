@@ -5,16 +5,22 @@ refused write leaves the draft pending, and it leaves with its namespace."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
+import asyncpg
 import httpx
 
+from server.core import pg
 from server.knowledge.domain import citation_pointer
 from server.memory.domain.definitions import CURATOR_DRAFT_KIND
+from server.memory.store import pg_learnings
+from server.settings import settings
 from tests.integration._resources import unique_org
 
 VALUE = "Returns are accepted within 30 days of delivery."
@@ -50,6 +56,11 @@ _CANDIDATE = (
     "SELECT status, decided_by, proposed_value, evidence FROM loom.learnings_queue FINAL "
     "WHERE org = {org:String} AND namespace = {ns:String} AND candidate_id = {cid:UUID}"
 )
+# The same read of the Postgres authority's queue.
+_PG_CANDIDATE = (
+    "SELECT status, decided_by, proposed_value, evidence FROM loom.learning_candidates "
+    "WHERE org = $1 AND namespace = $2 AND candidate_id = $3"
+)
 _FACT = (
     "SELECT agent, user_id, session_id, memory_type, tags, actor, source_class, source_trace, "
     "source_resource_id, grounding, evidence FROM loom.memory FINAL "
@@ -71,33 +82,47 @@ def _token(org: str, ns: str, subject: str, role: str, *, person: bool) -> str:
     )
 
 
+def _on_postgres[T](call: Callable[[Any], Awaitable[T]]) -> T:
+    """`call(conn)` on a Postgres connection of its own, on a loop of its own: these tests
+    are not async, and a pool opened on another loop than the tests' shared one could not
+    be closed while that loop holds its own (conftest.py)."""
+
+    async def inside() -> T:
+        conn = await asyncpg.connect(settings.pg_dsn)
+        try:
+            return await call(conn)
+        finally:
+            await conn.close()
+
+    return asyncio.run(inside())
+
+
 def _seed(ch_client: Any, org: str, ns: str, *, key: str = KEY, value: str = VALUE) -> str:
-    """One pending draft, written as the queue's writer would write it."""
+    """One pending draft, written as the queue's writer would write it, in the queue the
+    storage authority keeps."""
     cid = str(uuid.uuid4())
-    ch_client.insert(
-        "loom.learnings_queue",
-        [
-            [
-                cid,
-                org,
-                ns,
-                key,
-                "semantic",
-                json.dumps(value),
-                3,
-                0.0,
-                [],
-                "A model wrote this answer from the cited document.",
-                "pending",
-                datetime(2026, 1, 1),
-                1,
-                CURATOR_DRAFT_KIND,
-                "gap-returns",
-                json.dumps(POINTER),
-            ]
-        ],
-        column_names=_COLUMNS,
-    )
+    row = [
+        cid,
+        org,
+        ns,
+        key,
+        "semantic",
+        json.dumps(value),
+        3,
+        0.0,
+        [],
+        "A model wrote this answer from the cited document.",
+        "pending",
+        datetime(2026, 1, 1),
+        1,
+        CURATOR_DRAFT_KIND,
+        "gap-returns",
+        json.dumps(POINTER),
+    ]
+    if pg.enabled():
+        _on_postgres(lambda conn: pg_learnings.upsert(conn, dict(zip(_COLUMNS, row, strict=True))))
+    else:
+        ch_client.insert("loom.learnings_queue", [row], column_names=_COLUMNS)
     return cid
 
 
@@ -130,6 +155,11 @@ class _Namespace:
         return [r for r in rows if r["source_kind"] == CURATOR_DRAFT_KIND]
 
     def candidate(self, ch_client: Any, cid: str) -> tuple[Any, ...]:
+        if pg.enabled():
+            found = _on_postgres(
+                lambda conn: conn.fetchrow(_PG_CANDIDATE, self.org, self.ns, uuid.UUID(cid))
+            )
+            return tuple(found) if found else ()
         rows = ch_client.query(
             _CANDIDATE, parameters={"org": self.org, "ns": self.ns, "cid": cid}
         ).result_rows
