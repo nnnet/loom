@@ -588,7 +588,7 @@ async def test_at_the_key_limit_a_new_key_is_refused_and_a_session_key_still_mov
         with pytest.raises(claims.Busy) as refused:
             await claims.swap(own, "family:3", None, "v3", exp)
         assert "LIMIT_EXCEEDED" in str(refused.value.__cause__)
-        assert claims.keeper_full()
+        assert claims.full()
         assert await claims.swap(own, "family:0", "v0", "v0-next", exp) == "v0-next"
     finally:
         await ch.execute(f"DROP TABLE IF EXISTS loom.{name} SYNC")

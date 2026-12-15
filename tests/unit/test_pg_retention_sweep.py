@@ -21,7 +21,7 @@ import asyncpg
 import pytest
 from pydantic import ValidationError
 
-from server.auth import pg_attempts
+from server.auth import pg_attempts, pg_claims
 from server.core import idempotency, pg
 from server.knowledge.store import pg_documents, pg_jobs
 from server.memory.store import pg_memory
@@ -539,6 +539,7 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         (pg_documents, "sweep_settled", "settled_age"),
         (pg_jobs, "expire", "expired_age"),
         (pg_attempts, "expire", "expired_age"),
+        (pg_claims, "expire", "expired_age"),
     ):
         d, a = fake(f"{module.__name__}.{delete}", rows)
         monkeypatch.setattr(module, delete, d)
@@ -564,7 +565,10 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
             "server.knowledge.workers.pg_retention_sweep",
             ["expired_evidence", "swept_settled", "expired_jobs"],
         ),
-        ("server.auth.pg_retention_sweep", ["expired_attempts", "expired_day_attempts"]),
+        (
+            "server.auth.pg_retention_sweep",
+            ["expired_attempts", "expired_day_attempts", "expired_signin_state"],
+        ),
     ],
 )
 async def test_a_worker_pass_reports_its_outcome_and_idles_once_caught_up(
@@ -889,7 +893,7 @@ async def test_each_attempt_kind_is_swept_past_its_own_window(
     from server.auth.attempts import DAY_KINDS
 
     seen = _fetchrow(monkeypatch, (0, None))
-    hour, day = pg_retention_sweep.sweeps()
+    hour, day, _ = pg_retention_sweep.sweeps()
     await hour.delete(50, None)
     await day.delete(50, None)
     (hour_sql, hour_args), (day_sql, day_args) = seen

@@ -1,4 +1,5 @@
-"""Sign-in state that changes once, kept in ClickHouse Keeper.
+"""Sign-in state that changes once, kept in ClickHouse Keeper, or in Postgres under the
+Postgres authority.
 
 Whatever a sign-in spends or moves lives here, one key each, in
 loom.oauth_signin_state (KeeperMap, schemas/migrations/040_oauth_signin_state.sql):
@@ -17,6 +18,14 @@ proves our write landed. Each key carries the expiry of what it holds and is
 swept once it passes, 500 keys to a strict delete, so a key changed meanwhile
 delays only its own batch; the table's key limit is a backstop against a flood
 of unauthenticated sign-in starts, and /v1/health says when it is reached.
+
+Under the Postgres authority each key is a row of the Postgres table of that name
+(`server.auth.pg_claims`, schemas/pg_migrations/051_oauth_signin_state.sql), copied from
+the KeeperMap at the upgrade's boot. A change is one statement that answers whether it
+landed (an insert that does nothing on a key that is there, an update conditioned on the
+value read), so no read-back is needed; the auth retention worker sweeps expired keys.
+The one write nobody has authenticated, a device sign-in start, is bounded there by a
+count of starts (`DEVICE_STARTS`), not by a key limit.
 """
 
 from __future__ import annotations
@@ -26,11 +35,14 @@ import contextlib
 import logging
 import secrets
 import time
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from server.core import shielded
+from server.auth import attempts, pg_claims
+from server.core import pg, pg_copy, shielded
 from server.core.ch_errors import error_code, error_line, is_connection_failure, is_passing_state
+from server.core.ch_stream import stream_rows
 from server.core.errors import BackendTimeoutError
 from server.workers import pass_context
 
@@ -52,6 +64,11 @@ _sleep = asyncio.sleep
 
 # When an insert last found the table at its key limit (monotonic seconds).
 _full_at: float | None = None
+# Under Postgres, the kind of `attempts.admit_new` that bounds device sign-in starts.
+DEVICE_STARTS = "device.start.all"
+# Under Postgres, whether this process has found the upgrade's copy of the KeeperMap done: a
+# server boots only once it is, and a command run before then refuses.
+_copied = False
 
 
 class Busy(Exception):
@@ -71,8 +88,11 @@ def key_exists(e: BaseException) -> bool:
     return "Node exists" in str(e)
 
 
-def keeper_full() -> bool:
-    """Whether a sign-in found the table at its key limit lately."""
+def full() -> bool:
+    """Whether a sign-in found the table at its key limit lately; under Postgres, whether
+    this process was refused a device start's admission lately."""
+    if pg.enabled():
+        return DEVICE_STARTS in attempts.full_kinds()
     return _full_at is not None and time.monotonic() - _full_at < _FULL_FOR_S
 
 
@@ -81,7 +101,24 @@ def _lost_race(e: BaseException) -> bool:
     return key_exists(e) or "Bad version" in str(e) or "No node" in str(e)
 
 
+async def _postgres[T](what: str, statement: Callable[..., Awaitable[T]], *args: Any) -> T:
+    """A statement of `pg_claims`, once the copy is known done. Postgres failing is Busy,
+    as Keeper failing is: the request retries."""
+    global _copied
+    try:
+        if not _copied:
+            await pg_copy.require_copied(COPY_NAME)
+            _copied = True
+        return await statement(*args)
+    except pg_copy.CopyPending:
+        raise
+    except Exception as e:  # Postgres unreadable: the request retries
+        raise Busy(what) from e
+
+
 async def get(ch: Any, key: str) -> str | None:
+    if pg.enabled():
+        return await _postgres(key, pg_claims.get, key)
     try:
         row = await ch.query_one(
             "SELECT value FROM loom.oauth_signin_state WHERE claim_key = {k:String}",
@@ -97,6 +134,9 @@ async def get_many(ch: Any, keys: list[str]) -> dict[str, str]:
     found: dict[str, str] = {}
     for i in range(0, len(keys), _KEYS_PER_STATEMENT):
         batch = keys[i : i + _KEYS_PER_STATEMENT]
+        if pg.enabled():
+            found |= await _postgres(f"{len(batch)} keys", pg_claims.get_many, batch)
+            continue
         try:
             rows = await ch.query_all(
                 "SELECT claim_key, value FROM loom.oauth_signin_state "
@@ -171,7 +211,15 @@ async def _revert(ch: Any, key: str, old: str | None, new: str, expires_at: int)
         await _swap(ch, key, new, old, expires_at)
 
 
+async def live_under(prefix: str, after: str, limit: int) -> list[Any]:
+    """Under Postgres, up to `limit` unexpired keys that start with `prefix`, past the key
+    `after`, in key order (`pg_claims.live_under`)."""
+    return await _postgres(prefix, pg_claims.live_under, prefix, after, limit)
+
+
 async def _swap(ch: Any, key: str, old: str | None, new: str, expires_at: int) -> str | None:
+    if pg.enabled():
+        return await _pg_swap(key, old, new, expires_at)
     params = {"k": key, "v": new, "old": old or "", "e": expires_at}
     for attempt in range(3):
         try:
@@ -204,6 +252,23 @@ async def _swap(ch: Any, key: str, old: str | None, new: str, expires_at: int) -
     raise Busy(key)
 
 
+async def _pg_swap(key: str, old: str | None, new: str, expires_at: int) -> str | None:
+    """`_swap` in Postgres: the write answers whether it landed, and when it did not, a
+    read gives what the key holds. A read that finds `old` again saw the key put back
+    since (an undo), so the write is sent again."""
+    for _ in range(3):
+        if old is None:
+            landed = await _postgres(key, pg_claims.create, key, new, expires_at)
+        else:
+            landed = await _postgres(key, pg_claims.replace, key, old, new, expires_at)
+        if landed:
+            return new
+        now = await _postgres(key, pg_claims.get, key)
+        if now != old:  # the value another request wrote first, or the key gone
+            return now
+    raise Busy(key)
+
+
 def _note_full(e: BaseException) -> None:
     global _full_at
     if "LIMIT_EXCEEDED" in str(e):
@@ -211,6 +276,9 @@ def _note_full(e: BaseException) -> None:
 
 
 async def _drop(ch: Any, key: str, value: str) -> None:
+    if pg.enabled():
+        await _postgres(key, pg_claims.drop, key, value)
+        return
     try:
         await ch.execute(
             "ALTER TABLE loom.oauth_signin_state DELETE WHERE claim_key = {k:String} "
@@ -363,3 +431,60 @@ def _ends_short(done: Swept, e: BaseException) -> bool:
 async def _wait() -> None:
     pass_context.check_stop()
     await _sleep(_RETRY_WAIT_S)
+
+
+# -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
+
+COPY_NAME = "oauth_signin_state"
+
+
+async def _keeper_keys(ch: Any) -> AsyncGenerator[dict[str, Any], None]:
+    """Every key of the KeeperMap, read by one streamed statement: each read lists the
+    whole table in Keeper, so it is not read a page at a time."""
+    async for r in stream_rows(
+        ch, "SELECT claim_key, value, expires_at FROM loom.oauth_signin_state", {}
+    ):
+        yield {"claim_key": r["claim_key"], "value": r["value"], "expires_at": r["expires_at"]}
+
+
+async def _forget(ch: Any, rows: Sequence[dict[str, Any]]) -> None:
+    """Drop a page of keys from the KeeperMap once Postgres holds them, expired or not, 500
+    to a strict delete, so a resumed copy reads only keys not yet moved and none stays in
+    Keeper, where no sweep runs under Postgres."""
+    keys = [r["claim_key"] for r in rows]
+    for i in range(0, len(keys), _KEYS_PER_STATEMENT):
+        for attempt in range(3):
+            try:
+                await ch.execute(
+                    "ALTER TABLE loom.oauth_signin_state DELETE "
+                    "WHERE claim_key IN {keys:Array(String)} SETTINGS keeper_map_strict_mode = 1",
+                    {"keys": keys[i : i + _KEYS_PER_STATEMENT]},
+                )
+                break
+            except Exception as e:  # another booting process dropped one of them first
+                if attempt == 2 or not _lost_race(e):
+                    raise
+
+
+async def _forget_left(ch: Any) -> None:
+    """Once the walk has read every key: drop what the KeeperMap still holds, the keys of a
+    page a stopped boot copied and did not get to drop."""
+    while True:
+        rows = await ch.query_all(
+            "SELECT claim_key FROM loom.oauth_signin_state LIMIT {n:UInt32}",
+            {"n": _KEYS_PER_ROUND},
+        )
+        await _forget(ch, rows)
+        if len(rows) < _KEYS_PER_ROUND:
+            return
+
+
+COPY = pg_copy.Copy(
+    name=COPY_NAME,
+    page=None,
+    stream=_keeper_keys,
+    insert=pg_claims.copy_rows,
+    key=lambda r: r["claim_key"],
+    after_page=_forget,
+    after_copy=_forget_left,
+)

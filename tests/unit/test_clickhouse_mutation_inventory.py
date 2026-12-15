@@ -85,11 +85,11 @@ _EXPECTED_MUTATIONS = Counter(
         # KeeperMap keys, not a MergeTree part.
         ("server/core/instances.py", "instances", "DELETE"): 1,
         ("server/core/instances.py", "cell_heartbeats", "DELETE"): 1,
-        # Sign-in state, a KeeperMap key per pending login: a compare-and-swap
-        # on the key's value under strict mode, its drop when the login ends,
-        # and the sweep of expired keys.
+        # Sign-in state, a KeeperMap key per pending login: a compare-and-swap on the key's
+        # value under strict mode, its drop when the login ends, the sweep of expired keys,
+        # and the drop of the keys the copy into Postgres moved.
         ("server/auth/claims.py", "oauth_signin_state", "UPDATE"): 1,
-        ("server/auth/claims.py", "oauth_signin_state", "DELETE"): 2,
+        ("server/auth/claims.py", "oauth_signin_state", "DELETE"): 3,
         # Conditional Keeper key recovery, only after a kernel death proof and
         # a server-side quiescence check; not a MergeTree data mutation.
         # memory.redact scrubs the named historical version and the profile

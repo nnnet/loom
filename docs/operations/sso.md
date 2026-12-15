@@ -1025,24 +1025,27 @@ name `LOOM_OIDC_ISSUER` as their issuer. None of these calls follows a redirect.
 A plain `http` base sends the client secret and every person's codes and tokens
 unencrypted: use one only on a network you trust.
 
-## Sign-in state in ClickHouse Keeper
+## Sign-in state
 
-Sign-in keeps codes, device grants and each session's current refresh token in
-ClickHouse Keeper, in the KeeperMap table `loom.oauth_signin_state`, and changes them
-only by compare-and-set, so each is spent exactly once. Loom requires a Keeper and
-refuses to start without one; an embedded deployment runs its own.
+Sign-in keeps codes, device grants and each session's current refresh token one key each,
+and changes them only by compare-and-set, so each is spent exactly once. A ClickHouse-only
+deployment keeps them in ClickHouse Keeper, in the KeeperMap table
+`loom.oauth_signin_state`: Loom requires a Keeper and refuses to start without one, and an
+embedded deployment runs its own. Under the Postgres authority they are rows of the Postgres
+table of that name and Keeper holds none ([under the Postgres
+authority](#under-the-postgres-authority)).
 
-The table holds at most 2,000,000 keys: about 600 MB of Keeper memory when sessions fill
-it, and about 1.2 GB when a flood of device grants does, since a device grant's key takes
-about twice a session's. An embedded deployment's Keeper runs inside the Loom server
-process, so the server carries that memory: size its host for it. The limit is per
-ClickHouse service, each with its own Keeper: per cell under the Postgres authority with a
-router, and for the whole deployment without one. A session holds one key from its sign-in
-until 30 days after its last refresh or its end, so a sign-out frees no key for 30 days.
-Codes, device grants, identity-provider callback marks, MCP approvals awaiting their click,
-machine client assertions and revoked identity-provider tokens hold short-lived keys on
-top. A ClickHouse service therefore holds about 2,000,000 sessions signed in, refreshed or
-ended in the last 30 days, less its short-lived keys.
+### In ClickHouse Keeper
+
+The table holds at most 2,000,000 keys: about 600 MB of Keeper memory when sessions fill it,
+and about 1.2 GB when a flood of device grants does, since a device grant's key takes about
+twice a session's. An embedded deployment's Keeper runs inside the Loom server process, so
+the server carries that memory: size its host for it. A session holds one key from its
+sign-in until 30 days after its last refresh or its end, so a sign-out frees no key for 30
+days. Codes, device grants, identity-provider callback marks, MCP approvals awaiting their
+click, machine client assertions and revoked identity-provider tokens hold short-lived keys
+on top. A deployment therefore holds about 2,000,000 sessions signed in, refreshed or ended
+in the last 30 days, less its short-lived keys.
 
 Read the count on the service:
 
@@ -1050,18 +1053,11 @@ Read the count on the service:
 SELECT count() FROM loom.oauth_signin_state
 ```
 
-Past 1,000,000, half the limit:
-
-- **A ClickHouse-only deployment**, on a ClickHouse server or embedded, has no step that
-  spreads its keys: 2,000,000 sessions within 30 days is its bound ([known
-  limits](../architecture/failure-and-recovery.md#known-limits)). A deployment that
-  expects more starts on the Postgres authority.
-- **Under the Postgres authority with a router**, limit the cell's new orgs and attach a
-  cell for them, by the steps for its kind of cell in [when a cell nears its
-  budget](postgres.md#when-a-cell-nears-its-budget).
-- **Under the Postgres authority without a router**, the deployment's one service holds
-  every key. Attach it as the first cell behind a router ([attaching a
-  cell](cell-attach.md)), then attach a later cell for new orgs.
+Past 1,000,000, half the limit, act before it fills: a ClickHouse-only deployment, on a
+ClickHouse server or embedded, has no step that spreads its keys, so 2,000,000 sessions
+within 30 days is its bound ([known
+limits](../architecture/failure-and-recovery.md#known-limits)). A deployment that expects
+more runs under the Postgres authority.
 
 At the limit, a sign-in or a machine token request that needs a new key answers 503 until
 the sweep drops expired keys. A signed-in session keeps refreshing, since a refresh
@@ -1076,18 +1072,25 @@ nothing, so watch the count, not the flag. A flood of device sign-ins is one way
 the per-address limits on sign-in starts ([behind a proxy](#behind-a-proxy)) are the guard
 against it, so rate-limit the sign-in routes by network at your proxy too.
 
-Attaching a cell spreads new orgs, not keys already held. An org placed on a later cell
-signs in on that cell's host or its [org host](../architecture/cells.md#org-hosts), so
-its sessions hold keys in that cell's Keeper. Every session signed in on the
-deployment's shared host holds its key in the first cell's Keeper. With JIT provisioning
-on, that includes each person who signs in through the first cell's identity provider,
-all in `oidc_jit_org`: closing the first cell does not stop their keys, and no step moves
-an org to another cell. Past the limit the first cell's new sign-ins answer 503, while
-sign-ins on later cells go on.
+### Under the Postgres authority
 
-The [storage layout](../architecture/storage-layout.md#waves) places this table in
-Postgres, which has no key limit, under the Postgres authority from its wave 1. Under the
-ClickHouse authority it stays in Keeper with its limit.
+Each key is a row of `loom.oauth_signin_state` in Postgres, changed by one statement that
+answers whether it landed, and `auth_pg_retention_sweep` deletes the keys past their expiry;
+`oauth_signin_state_sweep` runs only under ClickHouse-only. The table has no key limit. The
+boot of the upgrade that moves it copies the KeeperMap's unexpired keys, reading the
+KeeperMap once, and drops every key from Keeper once Postgres holds it, so sessions signed
+in before the upgrade keep refreshing.
+
+Only a device sign-in start (`loom login`) writes sign-in state for a request nobody has
+authenticated: starting a browser sign-in writes nothing on the server, and every other key
+is written once the identity provider or a password has vouched for the person. So the
+deployment's device starts are bounded instead of its keys: at most
+`LOOM_OAUTH_DEVICE_STARTS_PER_WINDOW` (500,000) in 15 minutes, counted across every process,
+beside the per-address limit. Past it a new device sign-in answers 429 (`slow_down`), and
+`/v1/health` reports `oauth_signin_state_full` while the answering process was refused one
+in the last 15 minutes. Codes, sessions, browser sign-ins and the link and approval pages
+are never refused by it. A device grant lives 10 minutes, so the live device keys stay under
+twice the bound. Rate-limit `/oauth/device_authorization` by network at your proxy.
 
 ## Upgrading to this build
 

@@ -948,6 +948,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "per attempt kind, how many new keys each of its last 16 slots admitted; no keys "
         "and no tenant data."
     ),
+    "loom.oauth_signin_state": (
+        "sign-in state keyed by a digest (codes, device grants, sessions' current tokens), "
+        "including optional verified sign-in email metadata; swept past its expiry, no "
+        "memory content."
+    ),
     "loom.tenancy": (
         "the orgs this cell holds, by name and since when; no memory content, and kept "
         "after an erasure so an org's name never comes free for another cell."

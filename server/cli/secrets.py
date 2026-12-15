@@ -41,9 +41,10 @@ SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
     ),
     ("loom.analysis_secrets", "sealed", (), "analysis.secrets", ""),
     ("loom.assistant_service", "sealed", (), "assistant.service", ""),
-    # A live session's identity-provider refresh token. Keeper's sealed copies
-    # (a code, a device grant, an approval or link in flight) are not rewritten
-    # here, see `in_flight`; a `family:<id>` key holds a session's state, nothing sealed.
+    # A live session's identity-provider refresh token. Sign-in state's sealed copies (a
+    # code, a device grant, an approval or link in flight, in Keeper or under the Postgres
+    # authority in Postgres) are not rewritten here, see `in_flight`; a `family:<id>` key
+    # holds a session's state, nothing sealed.
     (
         "loom.oauth_state",
         "upstream_refresh",
@@ -329,31 +330,64 @@ async def _reseal_sources(
     return count, lost
 
 
+# The sign-in state keys that can hold a sealed IdP refresh token: a code, a device grant,
+# an approval or a link (`oauth_store`); a session's key or a mark holds nothing sealed.
+_SEALING_KEYS = ("code:", "device:", "pending:")
+
+
 async def in_flight(ch: Any) -> tuple[int, int]:
-    """Sign-ins in flight in Keeper whose IdP refresh token opens only with the
-    previous root: how many, and when the last expires (epoch seconds). Not
-    resealed: the request holding the value it read would lose its own
-    compare-and-set to the rewrite. They live minutes."""
+    """Sign-ins in flight in Keeper (in Postgres under the Postgres authority) whose IdP
+    refresh token opens only with the previous root: how many, and when the last expires
+    (epoch seconds). Not resealed: the request holding the value it read would lose its
+    own compare-and-set to the rewrite. They live minutes."""
+    from server.core import pg
+
+    if pg.enabled():
+        rows = await _pg_in_flight()
+    else:
+        rows = await ch.query_all(
+            "SELECT value, expires_at FROM loom.oauth_signin_state "
+            "WHERE expires_at > toUInt32(now())"
+        )
+    n, last = 0, 0
+    for row in rows:
+        if _sealed_under_previous(row["value"]):
+            n, last = n + 1, max(last, int(row["expires_at"]))
+    return n, last
+
+
+async def _pg_in_flight() -> list[Any]:
+    """The unexpired keys of `_SEALING_KEYS`' kinds, read by key prefix a page at a time."""
+    from server.auth import claims
+
+    rows: list[Any] = []
+    for prefix in _SEALING_KEYS:
+        after = ""
+        while True:
+            page = await claims.live_under(prefix, after, _PG_BATCH)
+            rows += page
+            if len(page) < _PG_BATCH:
+                break
+            after = page[-1]["claim_key"]
+    return rows
+
+
+def _sealed_under_previous(value: str) -> bool:
+    """Whether a sign-in state value holds an unspent IdP refresh token that opens only
+    with the previous root."""
     from server.auth.oauth_store import UPSTREAM_PURPOSE
     from server.core.secrets_at_rest import resealed
 
-    rows = await ch.query_all(
-        "SELECT value, expires_at FROM loom.oauth_signin_state WHERE expires_at > toUInt32(now())"
-    )
-    n, last = 0, 0
-    for row in rows:
-        try:
-            doc = json.loads(row["value"])
-        except ValueError:
-            continue  # a session's state or a used mark: nothing sealed
-        if not isinstance(doc, dict) or doc.get("spent"):
-            continue  # a spent code or grant has no sign-in left to finish
-        # A code's or a device grant's at the top, an approval's or a link's in its data.
-        data = doc["data"] if isinstance(doc.get("data"), dict) else {}
-        sealed = doc.get("upstream_refresh") or data.get("upstream_refresh")
-        if isinstance(sealed, str) and resealed(UPSTREAM_PURPOSE, sealed) is not None:
-            n, last = n + 1, max(last, int(row["expires_at"]))
-    return n, last
+    try:
+        doc = json.loads(value)
+    except ValueError:
+        return False  # a session's state or a used mark: nothing sealed
+    if not isinstance(doc, dict) or doc.get("spent"):
+        return False  # a spent code or grant has no sign-in left to finish
+    # A code's or a device grant's at the top, an approval's or a link's in its data.
+    data = doc["data"] if isinstance(doc.get("data"), dict) else {}
+    sealed = doc.get("upstream_refresh") or data.get("upstream_refresh")
+    return isinstance(sealed, str) and resealed(UPSTREAM_PURPOSE, sealed) is not None
 
 
 def _cmd_reseal(args: argparse.Namespace) -> int:

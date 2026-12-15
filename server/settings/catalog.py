@@ -581,6 +581,12 @@ class AuthSettings(BaseModel):
     # a key that made an attempt within the window is let in. It bounds the rows unseen
     # keys write; ClickHouse-only has no such bound.
     auth_attempts_new_keys_per_window: Annotated[int, LIVE] = Field(default=500000, ge=1)
+    # Under the Postgres authority, the device sign-ins (`loom login`) the deployment starts
+    # per 15 minutes: the only sign-in state written before anyone has authenticated. Past it
+    # a new device sign-in answers 429 (slow_down) and /v1/health reports
+    # `oauth_signin_state_full`; codes, sessions and browser sign-ins are never refused by
+    # it. ClickHouse-only bounds its sign-in state by the KeeperMap's key limit instead.
+    oauth_device_starts_per_window: Annotated[int, LIVE] = Field(default=500000, ge=1)
     # Workload-token exchanges (RFC 8693) one trust may make in 10 minutes,
     # deployment-wide; past it /oauth/token answers 429 until older ones age out.
     workload_exchanges_per_trust: int = Field(default=50000, ge=1)

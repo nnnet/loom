@@ -45,7 +45,6 @@ from server.cli.instance_export import (
     REFUSAL_COLUMNS,
     revocations,
     revoked_among,
-    stream_rows,
 )
 from server.cli.instance_plan import (
     NsDecision,
@@ -61,6 +60,7 @@ from server.cli.instance_plan import (
     revoked_subject,
     takes_approval,
 )
+from server.core.ch_stream import stream_rows
 from server.core.datetimes import (
     as_aware_utc,
     naive_utc_now_seconds,
