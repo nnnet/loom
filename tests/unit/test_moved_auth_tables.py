@@ -85,6 +85,81 @@ MOVED: dict[str, dict[str, str]] = {
         # keyring_not_loaded's ClickHouse wording.
         "server/observability/problems.py:_keyring_read_fix": "ch_only",
     },
+    "service_accounts": {
+        # The name-in-use read's token leg (`_HELD_TOKENS`).
+        "server/auth/self_signup.py:<module>": "pg:server.auth.pg_service_accounts.made_by_person",
+        "server/auth/self_signup.py:_provision_agent": "pg:server.auth.pg_service_accounts.upsert",
+        "server/auth/service_accounts.py:agent_signup_tokens": (
+            "pg:server.auth.pg_service_accounts.agent_signup_tokens"
+        ),
+        "server/auth/service_accounts.py:_creator_row": (
+            "pg:server.auth.pg_service_accounts.creator_row"
+        ),
+        "server/auth/service_accounts.py:inheriting_tokens_of": (
+            "pg:server.auth.pg_service_accounts.inheriting_tokens"
+        ),
+        "server/auth/service_accounts.py:hand_down_lineage": (
+            "pg:server.auth.pg_service_accounts.made_below"
+        ),
+        "server/auth/service_accounts.py:_add_lineage": (
+            "pg:server.auth.pg_service_accounts.set_lineage"
+        ),
+        "server/auth/service_accounts.py:revoke_created_by": (
+            "pg:server.auth.pg_service_accounts.made_by"
+        ),
+        "server/auth/service_accounts.py:_revoke_all": "pg:server.auth.pg_service_accounts.revoke",
+        "server/auth/service_accounts.py:_copy_page": "copy",
+        # `_SOURCES`'s services, read by `_services_page` under Postgres.
+        "server/cli/cell_scim.py:<module>": "pg:server.auth.pg_service_accounts.live_page",
+        "server/cli/instance_export.py:_identity_sections": (
+            "pg:server.auth.pg_service_accounts.export_rows"
+        ),
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+        "server/identity/app/me_service_accounts.py:_listed_clickhouse": (
+            "pg:server.identity.app.me_service_accounts._listed_postgres"
+        ),
+        "server/identity/app/me_service_accounts.py:_name_holder": (
+            "pg:server.auth.pg_service_accounts.name_holder"
+        ),
+        "server/identity/app/me_service_accounts.py:me_service_accounts_revoke": (
+            "pg:server.auth.pg_service_accounts.revoke"
+        ),
+        "server/identity/app/me_service_accounts.py:save_token": (
+            "pg:server.auth.pg_service_accounts.upsert"
+        ),
+        "server/identity/app/token_grants.py:_unrevoked_tokens_of": (
+            "pg:server.auth.pg_service_accounts.unrevoked_of"
+        ),
+        "server/insights/store/mentor.py:ProfileReads.granted_namespaces": (
+            "pg:server.insights.store.pg_service_accounts.inheriting_creators"
+        ),
+        "server/tasks/store/repo.py:list_service_accounts": (
+            "pg:server.tasks.store.pg_service_accounts.live"
+        ),
+        "server/tasks/store/repo.py:service_account_creator": (
+            "pg:server.tasks.store.pg_service_accounts.creator"
+        ),
+    },
+    "machine_identities": {
+        # TABLE, which only the ClickHouse statements and the copy load.
+        "server/auth/machines.py:<module>": "ch_only",
+        "server/auth/machines.py:get": "pg:server.auth.pg_machines.get",
+        "server/auth/machines.py:listed": "pg:server.auth.pg_machines.listed",
+        "server/auth/machines.py:naming": "pg:server.auth.pg_machines.naming",
+        "server/auth/machines.py:save": "pg:server.auth.pg_machines.save",
+        "server/auth/machines.py:verify_any_workload": "pg:server.auth.pg_machines.of_issuer",
+        "server/auth/machines.py:_copy_page": "copy",
+        "server/auth/scim_people.py:_Decision.ancestors": "pg:server.auth.pg_machines.active",
+        "server/cli/cell_scim.py:_cutoff": "pg:server.auth.pg_machines.active",
+        "server/cli/instance_export.py:_identity_sections": (
+            "pg:server.auth.pg_machines.export_rows"
+        ),
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+        # _AGENT_TRUSTS_SQL; under Postgres the auth retention worker reads the trusts.
+        "server/observability/otel_probes.py:<module>": "pg:server.auth.pg_machines.agent_trusts",
+    },
 }
 
 

@@ -49,8 +49,9 @@ once instead, by one streamed statement each booting process cuts into pages, si
 read of it lists the whole table in Keeper, and each page's keys are dropped from Keeper
 once Postgres holds them, so a resumed copy reads only the keys not yet moved. Once the
 signing keys are copied, their ClickHouse rows are deleted, so no key sealed under a root a
-later reseal retires stays where the reseal no longer reaches. ClickHouse-only reads and
-writes those tables in ClickHouse as before.
+later reseal retires stays where the reseal no longer reaches. Service-account tokens and
+bots are copied whole, revoked and disabled ones too, since a revocation still reaches what
+their tokens made. ClickHouse-only reads and writes those tables in ClickHouse as before.
 
 ## The rules
 

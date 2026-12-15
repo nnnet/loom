@@ -882,6 +882,13 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "including optional verified sign-in email metadata; swept past its expiry, no "
         "memory content."
     ),
+    "loom.service_accounts": (
+        "service-account tokens: who made each, the namespaces and roles it names and the "
+        "subjects above it; no memory content."
+    ),
+    "loom.machine_identities": (
+        "registered bots and workload trusts with their public keys; no memory content."
+    ),
     "loom.signing_keys": (
         "token signing keys sealed with the root secret, and the root secret's own record; "
         "no tenant data."

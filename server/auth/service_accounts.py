@@ -8,6 +8,11 @@ minted from the dashboard's Settings, false for an agent-signup token). The gate
 and every namespace listing read this one row through `inheriting_creator`, so
 they agree on what the token may read. A revoked row is written through
 `revoked_row`, here so the SCIM deactivation can write one too.
+
+Under the Postgres authority the rows are the Postgres table's
+(`server.auth.pg_service_accounts`, schemas/pg_migrations/053_service_accounts.sql),
+updated in place and copied from ClickHouse at the upgrade's boot (`COPY`);
+ClickHouse-only keeps the ClickHouse table.
 """
 
 from __future__ import annotations
@@ -19,9 +24,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from server.auth import pg_service_accounts
 from server.auth.fail_closed import note_unreadable
+from server.core import pg, pg_copy
 from server.core.datetimes import as_aware_utc
 from server.core.logging_config import log_value
+from server.core.repo_base import _CHClient
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
@@ -52,6 +60,10 @@ async def agent_signup_tokens(org: str, namespace: str, *, ch: Any | None = None
     namespace itself, under the agent name prefix no person's token can take."""
     from server.auth.self_signup import AGENT_CLIENT, AGENT_NAME_PREFIX
 
+    if pg.enabled():
+        return await pg_service_accounts.agent_signup_tokens(
+            org, namespace, AGENT_CLIENT, AGENT_NAME_PREFIX
+        )
     if ch is None:
         from server.core.ch import get_client
 
@@ -117,6 +129,10 @@ async def _creator_row(
     max_bytes: int = 65536,
 ) -> dict[str, Any] | None:
     """One current row, with ancestry projected only within the caller's budget."""
+    if pg.enabled():
+        return await pg_service_accounts.creator_row(
+            org, sa_subject, max_items=max_items, max_bytes=max_bytes
+        )
     if ch is None:
         from server.core.ch import get_client
 
@@ -162,16 +178,22 @@ async def inheriting_tokens_of(org: str, person: str, *, ch: Any | None = None) 
 
         ch = get_client()
     try:
-        rows = await ch.query_all(
-            """
-            SELECT sa_subject FROM loom.service_accounts FINAL
-            WHERE org = {org:String} AND lowerUTF8(created_by) = lowerUTF8({person:String})
-              AND inherit_creator_grants AND revoked_at IS NULL
-            ORDER BY created_at DESC
-            LIMIT {n:UInt32}
-            """,
-            params={"org": org, "person": person, "n": _INHERITING_TOKENS_MAX},
-        )
+        if pg.enabled():
+            subjects = await pg_service_accounts.inheriting_tokens(
+                org, person, _INHERITING_TOKENS_MAX
+            )
+        else:
+            rows = await ch.query_all(
+                """
+                SELECT sa_subject FROM loom.service_accounts FINAL
+                WHERE org = {org:String} AND lowerUTF8(created_by) = lowerUTF8({person:String})
+                  AND inherit_creator_grants AND revoked_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT {n:UInt32}
+                """,
+                params={"org": org, "person": person, "n": _INHERITING_TOKENS_MAX},
+            )
+            subjects = [str(r["sa_subject"]) for r in rows]
     except Exception as e:  # every read failure reaches the caller as RegistryUnreadable
         log.warning(
             "service_accounts tokens of %s/%s unread: %s",
@@ -180,7 +202,7 @@ async def inheriting_tokens_of(org: str, person: str, *, ch: Any | None = None) 
             log_value(e),
         )
         raise RegistryUnreadable("the service-account registry could not be read") from e
-    found = frozenset(str(r["sa_subject"]) for r in rows)
+    found = frozenset(subjects)
     _inheriting_tokens.put(key, found)
     return found
 
@@ -248,12 +270,15 @@ async def hand_down_lineage(org: str, name: str) -> None:
 
     ch = get_client()
     key = {"org": org, "name": name}
-    with own_write_reads():
-        former = await ch.query_one(
-            "SELECT sa_subject, created_by, lineage FROM loom.service_accounts FINAL "
-            "WHERE org = {org:String} AND name = {name:String}",
-            params=key,
-        )
+    if pg.enabled():
+        former = await pg_service_accounts.get(org, name)
+    else:
+        with own_write_reads():
+            former = await ch.query_one(
+                "SELECT sa_subject, created_by, lineage FROM loom.service_accounts FINAL "
+                "WHERE org = {org:String} AND name = {name:String}",
+                params=key,
+            )
     if former is None:
         return
     made_by = str(former["sa_subject"])
@@ -265,8 +290,11 @@ async def hand_down_lineage(org: str, name: str) -> None:
         f"AND NOT hasAll(lineage, {{above:Array(String)}}) AND {_UNEXPIRED}"
     )
     params = {"org": org, "by": made_by, "above": above}
-    with own_write_reads():
-        made = await ch.query_all(f"SELECT name {find}", params=params)
+    if pg.enabled():
+        made = [{"name": n} for n in await pg_service_accounts.made_below(org, made_by, above)]
+    else:
+        with own_write_reads():
+            made = await ch.query_all(f"SELECT name {find}", params=params)
     gate = asyncio.Semaphore(_CLAIMS_AT_ONCE)  # as `_revoke_all`: each its own claim
 
     async def add(child: str) -> None:
@@ -301,6 +329,13 @@ async def _add_lineage(
 
     ch = get_client()
     async with service_account_change(org, name):
+        if pg.enabled():  # again, under its claim
+            row = await pg_service_accounts.made_below_row(org, name, params["by"], above)
+            if row is not None:
+                with identity_write(org):
+                    lineage = sorted({*row["lineage"], *above})
+                    await pg_service_accounts.set_lineage(org, name, lineage)
+            return
         with own_write_reads():  # again, under its claim
             row = await ch.query_one(
                 f"SELECT * {find} AND name = {{name:String}}", params={**params, "name": name}
@@ -350,13 +385,16 @@ async def revoke_created_by(subjects: list[str], *, revoked_by: str) -> set[str]
         made: set[str] = set()
         for i in range(0, len(creators), _CREATORS_AT_ONCE):
             chunk = creators[i : i + _CREATORS_AT_ONCE]
-            with own_write_reads():
-                rows = await ch.query_all(
-                    "SELECT org, name, sa_subject, created_by, created_at, lineage, "
-                    "revoked_at IS NULL AS live FROM loom.service_accounts FINAL "
-                    f"WHERE {_MADE_BY} AND {_UNEXPIRED}",
-                    params={"subs": chunk},
-                )
+            if pg.enabled():
+                rows = await pg_service_accounts.made_by(chunk)
+            else:
+                with own_write_reads():
+                    rows = await ch.query_all(
+                        "SELECT org, name, sa_subject, created_by, created_at, lineage, "
+                        "revoked_at IS NULL AS live FROM loom.service_accounts FINAL "
+                        f"WHERE {_MADE_BY} AND {_UNEXPIRED}",
+                        params={"subs": chunk},
+                    )
             # Read after the list, so it tells whether each token listed is dead.
             revoked = await revocation.cutoffs(chunk, permanent=True)
             # Only those still dead: a row listed revoked is judged again, as the gate would.
@@ -423,13 +461,16 @@ async def _revoke_all(
         from server.auth.authz import identity_write
 
         async with gate, service_account_change(org, name):
-            with own_write_reads():
-                row = await ch.query_one(
-                    "SELECT * FROM loom.service_accounts FINAL "
-                    "WHERE org = {org:String} AND name = {name:String} "
-                    f"AND {_MADE_BY} AND revoked_at IS NULL AND {_UNEXPIRED}",
-                    params={"org": org, "name": name, "subs": creators},
-                )
+            if pg.enabled():
+                row = await pg_service_accounts.live_made_by(org, name, creators)
+            else:
+                with own_write_reads():
+                    row = await ch.query_one(
+                        "SELECT * FROM loom.service_accounts FINAL "
+                        "WHERE org = {org:String} AND name = {name:String} "
+                        f"AND {_MADE_BY} AND revoked_at IS NULL AND {_UNEXPIRED}",
+                        params={"org": org, "name": name, "subs": creators},
+                    )
             if row is None:
                 return None
             row = dict(row)
@@ -439,6 +480,12 @@ async def _revoke_all(
                 now_revoked = await revocation.cutoffs(sorted(_above(row)), permanent=True)
             if not _is_dead(row, now_revoked, dead):
                 return None
+            if pg.enabled():
+                with identity_write(org):
+                    await pg_service_accounts.revoke(
+                        org, name, revoked_at=naive_utc_now_seconds(), revoked_by=revoked_by
+                    )
+                return str(row["sa_subject"])
             revoked_copy = revoked_row(
                 row, revoked_at=naive_utc_now_seconds(), revoked_by=revoked_by
             )
@@ -452,6 +499,34 @@ async def _revoke_all(
     except ExceptionGroup as e:  # the failure itself, which the caller maps to a 503
         raise e.exceptions[0] from e
     return {subject for task in done if (subject := task.result()) is not None}
+
+
+# -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
+
+COPY_NAME = "service_accounts"
+
+
+async def _copy_page(ch: _CHClient, after: list[str] | None, limit: int) -> list[dict[str, Any]]:
+    """The next `limit` rows after the key `after`, in (org, name) order: every row, a
+    revoked or expired one too, since a revocation pass still reaches what it made."""
+    from server.core.ch import sequential_reads
+
+    org, name = after or ("", "")
+    with sequential_reads():
+        return await ch.query_all(
+            f"SELECT {', '.join(pg_service_accounts.COLUMNS)} FROM loom.service_accounts FINAL "
+            "WHERE org > {org:String} OR (org = {org:String} AND name > {name:String}) "
+            "ORDER BY org, name LIMIT {limit:UInt32}",
+            params={"org": org, "name": name, "limit": limit},
+        )
+
+
+COPY = pg_copy.Copy(
+    name=COPY_NAME,
+    page=_copy_page,
+    insert=pg_service_accounts.copy_rows,
+    key=lambda r: [r["org"], r["name"]],
+)
 
 
 __all__ = [

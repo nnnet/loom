@@ -5,14 +5,19 @@ an hour for every other kind), as ClickHouse's TTL drops the rows there, and eac
 the KeeperMap's under ClickHouse-only, in keyset batches from the cursor its last pass
 left, until each sweep is caught up or half the pass deadline has gone
 (`server.workers.pg_sweep`). Each pass first reads the swept tables' vacuum statistics for
-the gauges. Runs only under the Postgres authority.
+the gauges. Every five minutes a pass also reads the agent trusts' totals, which the
+process running it exports (`otel_probes.read_agent_trusts`): the trusts live in Postgres
+and their agents' namespaces in ClickHouse. Runs only under the Postgres authority.
 """
 
 from __future__ import annotations
 
 import functools
+import logging
 
 from server.workers import pg_sweep
+
+log = logging.getLogger(__name__)
 
 WORKER = "auth_pg_retention_sweep"
 TABLES = ("auth_attempts", "oauth_signin_state")
@@ -40,4 +45,16 @@ def sweeps() -> list[pg_sweep.Sweep]:
 
 
 async def run_pass() -> pg_sweep.SweepRun:
-    return await pg_sweep.run_worker(WORKER, TABLES, sweeps())
+    result = await pg_sweep.run_worker(WORKER, TABLES, sweeps())
+    await _read_agent_trusts()
+    return result
+
+
+async def _read_agent_trusts() -> None:
+    from server.core.ch import get_client
+    from server.observability import otel_probes
+
+    try:
+        await otel_probes.read_agent_trusts(get_client())
+    except Exception as e:  # noqa: BLE001 — a gauge reading must not fail the sweeps
+        log.warning("agent trust totals unread: %s", e)

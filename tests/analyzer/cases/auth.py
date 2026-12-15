@@ -1,8 +1,9 @@
 """The auth plane's own reads and writes (server/auth/): the grants a token's
 claim is capped at, the subject revocations a mint reads, the sign-in state's
 compare-and-set in Keeper and the copy's drop of its keys, the signing keyring's
-copy and its delete, the JIT registry reads, and SCIM's user, subject and
-revocation reads. The OAuth exchange and grant change claims are leases
+copy and its delete, the JIT registry reads, SCIM's user, subject and
+revocation reads, and the ClickHouse statements of the Postgres authority's paths for the
+tokens and bots. The OAuth exchange and grant change claims are leases
 (`server.core.leases`), whose statements are recorded with the leases."""
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from server.core.versions import next_version
+from server.identity.app import me_service_accounts
 from tests.analyzer.cases._common import NS, ORG
 from tests.analyzer.corpus import Case, RecordingCH
 
@@ -67,6 +69,28 @@ async def _scim(ch: RecordingCH, c: dict[str, Any]) -> None:
     await service_accounts.hand_down_lineage(ORG, "bot")
 
 
+async def _postgres_mode(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """Under the Postgres authority: the copy's pages of the tokens and bots at the
+    upgrade's boot, and the ClickHouse leg of each read split beside a Postgres one."""
+    from server.auth import machines, self_signup, service_accounts
+    from server.insights.store import mentor
+    from server.observability import otel_probes
+
+    await machines._copy_page(ch, "b1", 5000)
+    await service_accounts._copy_page(ch, [ORG, "t1"], 5000)
+    await ch.query_all(otel_probes._AGENT_MARKS_SQL, params={"window": 600})
+    subs = {"org": ORG, "subs": ["alice@x.io"]}
+    await ch.query_all(me_service_accounts._ADMIN_NAMESPACES, params=subs)
+    await ch.query_all(me_service_accounts._LAST_USED, params={"org": ORG, "subjects": ["sa:t1-1"]})
+    await ch.query_all(
+        mentor.GRANTED_NAMESPACES, params={"org": ORG, "subjects": ["sa:t1-1", "alice@x.io"]}
+    )
+    # The name-in-use read less its token leg, with and without the org admins' leg.
+    held = self_signup._HELD_ACCOUNTS + self_signup._HELD_TASKS
+    for admins in ("", self_signup._LIVE_ORG_ADMIN):
+        await ch.query_one(held + admins, params={"org": ORG, "name": "alice@x.io"})
+
+
 def _scim_rows(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     # The one-row answers a count and `next_version` read, and one live token
     # the person made, so its name's re-read under the claim runs too.
@@ -89,4 +113,5 @@ def cases() -> list[Case]:
     return [
         Case("auth_reads_and_claims", "server.auth", _auth, {}),
         Case("scim_reads", "server.auth", _scim, {"scim_token": ["s" * 32]}, rows=_scim_rows),
+        Case("postgres_mode_token_reads", "server.auth", _postgres_mode, {}),
     ]

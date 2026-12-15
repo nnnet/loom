@@ -155,6 +155,8 @@ PG_EXEMPT: dict[str, str] = {
     "loom.erasure_ledger": "the erasures requested of an org; holds no content",
     "loom.authority_mover_scopes": "a pre-copy's progress per scope; holds no content",
     "loom.job_memories": "which memories a job names; its job's own namespace is read",
+    "loom.machine_identities": "a bot's roles, written only for a registered name, whose row stays",
+    "loom.service_accounts": "its authority on a name is its creator's or its own live grant",
 }
 
 
