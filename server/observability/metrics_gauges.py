@@ -542,10 +542,22 @@ def _register_pg_pool_gauges(meter: Any) -> None:
         return _cb
 
     for key, desc in (
-        ("in_use", "Pooled Postgres connections in use by this process, its latch proofs' aside"),
+        (
+            "in_use",
+            "Pooled Postgres connections in use by this process, excluding the latch proof "
+            "connection",
+        ),
         ("idle", "Pooled Postgres connections open and idle in this process"),
-        ("size", "Pooled Postgres connections open in this process, its latch proofs' included"),
-        ("max", "Most pooled Postgres connections this process opens, its latch proofs' aside"),
+        (
+            "size",
+            "Pooled Postgres connections open in this process, including the latch proof "
+            "connection",
+        ),
+        (
+            "max",
+            "Most pooled Postgres connections this process opens, excluding the latch proof "
+            "connection",
+        ),
         ("waiters", "Tasks waiting for a pooled Postgres connection in this process"),
         (
             "latch_proof_in_use",

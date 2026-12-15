@@ -318,12 +318,12 @@ def _class_places(session_class: str) -> TenantPool:
 
 
 def pool_reading() -> dict[str, Any]:
-    """This process's pooled connections (`in_use`, `idle`, `size`, `max`, `waiters`), the
-    mirror latch proofs' among them apart (`latch_proof_in_use`, `latch_proof_max`: `size`
-    counts them, `in_use` and `max` do not), its dedicated sessions by class (`dedicated`:
-    each class's `in_use`, `max` and `idle_locks`, the idle lock sessions inside `in_use`,
-    short only) and its refusals by kind (`overloaded_total`): a snapshot, no store
-    touched."""
+    """This process's pooled connections (`in_use`, `idle`, `size`, `max`, `waiters`), its
+    dedicated sessions by class (`dedicated`: each class's `in_use`, `max` and `idle_locks`,
+    the idle lock sessions inside `in_use`, short only) and its refusals by kind
+    (`overloaded_total`): a snapshot, no store touched. `latch_proof_in_use` and
+    `latch_proof_max` report the latch proof connection on its own: `size` counts it,
+    `in_use` and `max` do not."""
     pools = list(_pools.values())
     pooled = list(_pool_places_by_loop.values())
     classes = list(_class_places_by_loop.values())

@@ -81,19 +81,18 @@ which no request takes ([the session
 rule](../architecture/document-sources.md#the-latch-under-the-postgres-authority)), and 2
 for the pool's [tenant reserve](../architecture/failure-and-recovery.md#tenant-reserve),
 which it opens only while `LOOM_TENANT_POOL_RESERVE` is above 0 and only for an org holding
-fewer than 2 pooled connections once the rest of the pool is in use.
-`loom.pg.pool.latch_proof_in_use` and `loom.pg.pool.latch_proof_max` count the proofs'
-connection, which `loom.pg.pool.in_use` and `loom.pg.pool.max` leave out and
-`loom.pg.pool.size` includes. The pool is `LOOM_PG_POOL_MAX_SIZE`, opened on first use. A
-request that finds every connection in use waits `LOOM_PG_ACQUIRE_WAIT_MS` and answers 503
-`OVERLOADED` with a `Retry-After`. One for an org with no row waits up to a second for the
-cell state read and three of its own waits, then answers 503 `BACKEND_UNAVAILABLE`, which
-`loom.pg.overloaded_total` does not count ([the org
-registry](../architecture/cells.md#the-org-registry)). Background work, and an erasure that
-holds its long session, wait up to `LOOM_PG_STATEMENT_TIMEOUT_MS`. Opening a connection is
-bounded apart, by the statement timeout, and a connect that fails answers 503
+fewer than 2 pooled connections once the rest of the pool is in use. The pool is
+`LOOM_PG_POOL_MAX_SIZE`, opened on first use. A request that finds every connection in use
+waits `LOOM_PG_ACQUIRE_WAIT_MS` and answers 503 `OVERLOADED` with a `Retry-After`. One for
+an org with no row waits up to a second for the cell state read and three of its own waits,
+then answers 503 `BACKEND_UNAVAILABLE`, which `loom.pg.overloaded_total` does not count
+([the org registry](../architecture/cells.md#the-org-registry)). Background work, and an
+erasure that holds its long session, wait up to `LOOM_PG_STATEMENT_TIMEOUT_MS`. Opening a
+connection is bounded apart, by the statement timeout, and a connect that fails answers 503
 `POSTGRES_UNAVAILABLE`, never `OVERLOADED`. Boot refuses a pool of fewer than 2, which one
-request can hold at once.
+request can hold at once. `loom.pg.pool.latch_proof_in_use` and
+`loom.pg.pool.latch_proof_max` report the session-protection proofs' connection on its own:
+`loom.pg.pool.size` counts it, and `loom.pg.pool.in_use` and `loom.pg.pool.max` do not.
 
 Sessions outside the pool take a place of their class first, waiting as above:
 
