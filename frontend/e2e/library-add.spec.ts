@@ -268,6 +268,20 @@ test("bulk actions fit the toolbar beside the sidebar and Ask AI", async ({ page
   }
 });
 
+test.describe("wide touch selection", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, hasTouch: true, isMobile: true });
+
+  test("keeps protection actions in the labeled menu", async ({ page }) => {
+    await open(page);
+    await page.getByRole("checkbox", { name: "Select Drain a lane", exact: true }).click();
+    const bar = page.getByLabel("Search and filters");
+    await expect(bar.getByRole("button", { name: "Remove protection" })).toBeHidden();
+    await bar.getByRole("button", { name: "Actions", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: "Protect…" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Remove protection" })).toBeVisible();
+  });
+});
+
 test.describe("375 px with touch", () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
 
