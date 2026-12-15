@@ -1,17 +1,27 @@
-"""Durable logging for best-effort memory projection failures."""
+"""Durable logging for best-effort memory projection failures.
+
+Under the Postgres authority a failure is a job of kind `projection_repair` in
+`loom.jobs` (`server/memory/store/pg_projection_repairs.py`, `server/core/jobs.py`), its
+id the failure id, and nothing here reads or writes the ClickHouse table, which the first
+boot copied and emptied (`server/memory/app/projection_repair_boot.py`). A batch is
+recorded in one statement; an intent falls due once its writer's flush had its chance,
+which withdraws it (`intent_marks`). A repair runs one claimed job at a time while the job
+is held, and ends it by its outcome: done once repaired, failed once given up on, else
+due again a pass later.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime
-from typing import Any, cast
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any, cast
 
-from server.core import org_registry
+from server.core import jobs, org_registry, pg, pg_lease
 from server.core.ch import get_client
 from server.core.ch_writes import async_insert_settings
 from server.core.datetimes import (
@@ -32,6 +42,7 @@ from server.identity.domain.read_scope import (
 from server.llm import customer
 from server.llm.identity import IdentityUnread, reads_writer
 from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry, _BulkSetResult
+from server.memory.app import intent_marks
 from server.memory.app.projection_errors import (
     EDGES_LINKED_PAIRS,
     LANDED_ENTRIES,
@@ -49,8 +60,13 @@ from server.memory.app.projection_errors import (
 )
 from server.memory.domain.graph_quality import IntervalRepair
 from server.memory.domain.trust import subject_of
+from server.memory.store import pg_projection_repairs as pg_repairs
 from server.memory.store.rows import IdentityKey
 from server.observability import degradations
+from server.settings import settings
+
+if TYPE_CHECKING:
+    from server.auth.context import OrgScopeFilter
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +87,8 @@ class ProjectionFailureRow:
     status: str = "active"
     created_at: datetime | None = None
     resolved_at: datetime | None = None
+    # Under the Postgres authority, the claimed job a run holds: its writes name its token.
+    job: jobs.Job | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -174,10 +192,58 @@ def projection_failure_row(
     }
 
 
-async def insert_projection_failures(rows: list[dict[str, Any]], *, ch: Any | None = None) -> None:
-    """Append `projection_failure_row`s in one waited async insert. Callers wrap this
-    helper in their own fail-open guard."""
+# Under the Postgres authority: a run's lease, renewed while it lasts, as an instance
+# transfer's is.
+_LEASE_S = 120  # not a setting: renewed while a run lasts
+# What `abandon` appends to a failure's stored message, before the reason.
+_ABANDONED = "; abandoned: "
+
+
+def _new_job(row: Mapping[str, Any], *, intent: bool) -> jobs.NewJob:
+    """A `projection_failure_row` as its job: the recorded payload under its writer, due
+    now, or for an intent its writer settles once its writer's flush has had its turn
+    (`OWED_GRACE_S` for those the repair leaves that long)."""
+    payload = _decode_payload(row["payload"])
+    writer = str(payload.get("user_id") or "-")
+    projection = str(row["projection"])
+    delay = 0.0
+    if projection in _GRACED:
+        delay = OWED_GRACE_S
+    elif intent:
+        delay = 2 * intent_marks.FLUSH_S
+    return jobs.NewJob(
+        org=str(row["org"]),
+        id=uuid.UUID(str(row["failure_id"])),
+        kind=pg_repairs.KIND,
+        payload={
+            "users": {writer: payload},
+            "memory_keys": [str(k) for k in row["memory_keys"]],
+            "source_resource_id": str(row["source_resource_id"]),
+            "error_message": str(row["error_message"]),
+        },
+        namespace=str(row["namespace"]),
+        agent=str(row["agent"]),
+        user_id=writer,
+        session_id=str(payload.get("session_id") or "-"),
+        summary={
+            "projection": projection,
+            "error_type": str(row["error_type"]),
+            "source_operation": str(row["source_operation"]),
+        },
+        delay_s=delay,
+    )
+
+
+async def insert_projection_failures(
+    rows: list[dict[str, Any]], *, ch: Any | None = None, intent: bool = False
+) -> None:
+    """Append `projection_failure_row`s in one waited async insert, or under the Postgres
+    authority one statement; `intent` for rows their writer settles itself once its work
+    lands. Callers wrap this helper in their own fail-open guard."""
     if not rows:
+        return
+    if pg.enabled():
+        await jobs.enqueue_many([_new_job(row, intent=intent) for row in rows])
         return
     await (ch or get_client()).insert(
         "loom.memory_projection_failures",
@@ -201,9 +267,12 @@ async def record_projection_failure(
     payload: dict[str, Any] | None = None,
     ch: Any | None = None,
     user_id: str = "",
+    intent: bool = False,
 ) -> str:
     """Append one projection failure row (`projection_failure_row`); returns its
-    failure_id. Callers wrap this helper in their own fail-open guard."""
+    failure_id. `intent`: a row its writer settles once its work lands
+    (`intent_marks.resolve_soon`). Callers wrap this helper in their own fail-open
+    guard."""
     row = projection_failure_row(
         org=org,
         namespace=namespace,
@@ -216,7 +285,7 @@ async def record_projection_failure(
         payload=payload,
         user_id=user_id,
     )
-    await insert_projection_failures([row], ch=ch)
+    await insert_projection_failures([row], ch=ch, intent=intent)
     return str(row["failure_id"])
 
 
@@ -251,6 +320,54 @@ def _row_from_ch(row: dict[str, Any]) -> ProjectionFailureRow:
     )
 
 
+# A job's state as the failure's status.
+_STATUS = {"ready": "active", "running": "active", "done": "resolved", "failed": "abandoned"}
+
+
+def _failure_of(row: Mapping[str, Any], job: jobs.Job | None = None) -> ProjectionFailureRow:
+    """A `projection_repair` job, a listed row or a claimed `job`, as the failure it holds:
+    an abandoned one's reason appended to its message, as the ClickHouse row's is."""
+    payload, summary = row["payload"], row["summary"]
+    state = str(row.get("state") or "running")
+    message = str(payload.get("error_message") or "")
+    if state == "failed":
+        message += _ABANDONED + str(row.get("last_error") or "")
+    finished = row.get("finished_at")
+    created = row.get("created_at")
+    return ProjectionFailureRow(
+        failure_id=str(row["id"]),
+        org=str(row["org"]),
+        namespace=str(row["namespace"]),
+        agent=str(row["agent"]),
+        projection=str(summary.get("projection") or ""),
+        source_operation=str(summary.get("source_operation") or ""),
+        source_resource_id=str(payload.get("source_resource_id") or ""),
+        memory_keys=[str(k) for k in payload.get("memory_keys") or []],
+        error_type=str(summary.get("error_type") or ""),
+        error_message=message,
+        payload=dict(next(iter(payload.get("users", {}).values()), None) or {}),
+        status=_STATUS.get(state, "active"),
+        created_at=None if created is None else to_naive_utc(created),
+        resolved_at=to_naive_utc(finished) if state == "done" and finished else None,
+        job=job,
+    )
+
+
+def _claimed(job: jobs.Job) -> ProjectionFailureRow:
+    fields = ("org", "id", "namespace", "agent", "payload", "summary", "created_at")
+    return _failure_of({f: getattr(job, f) for f in fields}, job)
+
+
+def _failure_id(text: str) -> uuid.UUID | None:
+    """The job id of a failure id as the list spells it; None for any other text, which
+    names no failure."""
+    try:
+        parsed = uuid.UUID(text)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return parsed if str(parsed) == text else None
+
+
 async def list_projection_failures(
     *,
     org: str,
@@ -258,17 +375,30 @@ async def list_projection_failures(
     projection: str = "",
     status: str = "active",
     limit: int = 100,
-    scope_where: str = "",
-    scope_params: dict[str, Any] | None = None,
+    scope: OrgScopeFilter | None = None,
     ch: Any | None = None,
 ) -> list[ProjectionFailureRow]:
-    """List durable projection failures newest-first. `scope_where` (a fragment that
-    starts with ` AND `) and `scope_params` narrow it to the caller's namespaces
-    (`resolve_org_scope`)."""
+    """List durable projection failures newest-first, within the caller's namespaces
+    (`resolve_org_scope`) when `scope` is given."""
 
+    if pg.enabled():
+        rows = await pg_repairs.page(
+            org,
+            namespace=namespace,
+            projection=projection,
+            status=status,
+            limit=limit,
+            scope=scope,
+        )
+        return [_failure_of(r) for r in rows]
     ch = ch or get_client()
+    scope_where = scope.where if scope is not None else ""
     where = ["org = {org:String}"]
-    params: dict[str, Any] = {**(scope_params or {}), "org": org, "lim": int(limit)}
+    params: dict[str, Any] = {
+        **(scope.params if scope is not None else {}),
+        "org": org,
+        "lim": int(limit),
+    }
     if namespace:
         where.append("namespace = {ns:String}")
         params["ns"] = namespace
@@ -309,20 +439,27 @@ async def mark_projection_failures_resolved(
     *,
     org: str | Sequence[str],
     failure_ids: list[str],
-    scope_where: str = "",
-    scope_params: dict[str, Any] | None = None,
+    scope: OrgScopeFilter | None = None,
     ch: Any | None = None,
 ) -> int:
     """Mark failures resolved with one ALTER UPDATE, narrow by UUID, in `org` (one, or
-    several for a batch of them), within `scope_where` as `list_projection_failures`
-    takes it. Callers batch the ids (`MARK_CHUNK`): every point write that retires rows
-    leaves an intent here, so a mutation per id would be one per write. Resolved rows
-    leave by the table's TTL."""
+    several for a batch of them), within `scope` as `list_projection_failures` takes it.
+    Callers batch the ids (`MARK_CHUNK`): every point write that retires rows leaves an
+    intent here, so a mutation per id would be one per write. Resolved rows leave by the
+    table's TTL. Under the Postgres authority one statement an org; a run under way
+    writes nothing more."""
 
     ids = [fid for fid in failure_ids if fid]
     if not ids:
         return 0
     orgs = [org] if isinstance(org, str) else sorted(set(org))
+    if pg.enabled():
+        parsed = [i for fid in ids if (i := _failure_id(fid)) is not None]
+        for one in orgs if parsed else []:
+            await pg_repairs.resolve(one, parsed, scope=scope)
+        return len(ids)
+    scope_where = scope.where if scope is not None else ""
+    scope_params = scope.params if scope is not None else {}
     ch = ch or get_client()
     await ch.execute(
         f"""
@@ -334,7 +471,7 @@ async def mark_projection_failures_resolved(
         """,
         # bound: a replicated table refuses now() in a mutation
         params={
-            **(scope_params or {}),
+            **scope_params,
             "orgs": orgs,
             "failure_ids": ids,
             "at": naive_utc_now_seconds(),
@@ -373,29 +510,124 @@ async def retry_failures(
     failures: list[ProjectionFailureRow], *, ch: Any | None = None
 ) -> list[ProjectionFailureRetryResult]:
     """Retry each failure, then mark what it repaired or gave up on (`mark_retried`). A
-    retry cut short leaves the rest active, and every kind is safe to replay."""
+    retry cut short leaves the rest active, and every kind is safe to replay. Under the
+    Postgres authority the ready ones are made due, and each is claimed by id right before
+    its retry, which ends its job, so the repair worker never runs it at the same time; one
+    a run holds is left `pending`."""
     ch = ch or get_client()
+    if pg.enabled():
+        by_org: dict[str, list[uuid.UUID]] = {}
+        for failure in failures:
+            by_org.setdefault(failure.org, []).append(uuid.UUID(failure.failure_id))
+        for org, ids in sorted(by_org.items()):
+            await pg_repairs.due_now(org, ids)
+        return [await _retry_listed(failure, ch=ch) for failure in failures]
     done: list[Retried] = []
     try:
         for failure in failures:
-            try:
-                with customer.for_org(
-                    failure.org,
-                    namespace=failure.namespace,
-                    subject=(
-                        ""
-                        if failure.projection == "entity_vectors"
-                        else await _writer(failure, ch=ch)
-                    ),
-                    user_id=str(failure.payload.get("user_id") or ""),
-                ):
-                    retry = await _retry(failure, ch=ch)
-            except customer.GROUP_HOLDS:
-                retry = _held(failure)
-            done.append((failure, retry))
+            done.append((failure, await _retry_as_writer(failure, ch=ch)))
     finally:
         await mark_retried(done, ch=ch)
     return [r for _, r in done]
+
+
+async def _retry_as_writer(
+    failure: ProjectionFailureRow, *, ch: Any
+) -> ProjectionFailureRetryResult:
+    """One failure's retry (`_retry`), its model calls billed to its org and writer."""
+    try:
+        with customer.for_org(
+            failure.org,
+            namespace=failure.namespace,
+            subject=(
+                "" if failure.projection == "entity_vectors" else await _writer(failure, ch=ch)
+            ),
+            user_id=str(failure.payload.get("user_id") or ""),
+        ):
+            return await _retry(failure, ch=ch)
+    except customer.GROUP_HOLDS:
+        return _held(failure)
+
+
+# The org the last claim of this process served: the next claim starts past it, so the
+# orgs holding due failures are served in turn.
+_served_last: str | None = None
+
+
+async def repair_due(
+    limit: int, *, refused: Sequence[str], ch: Any | None = None
+) -> list[ProjectionFailureRetryResult]:
+    """Under the Postgres authority, a pass of the projection repair: up to `limit` due
+    failures, one claimed a statement from the org served last and retried at once (the
+    `refused` orgs left out)."""
+    global _served_last
+    ch = ch or get_client()
+    results: list[ProjectionFailureRetryResult] = []
+    for _ in range(limit):
+        org, taken = await jobs.claim(
+            pg_repairs.KIND, limit=1, lease_s=_LEASE_S, after=_served_last, refused=refused
+        )
+        if org is None:
+            break
+        _served_last = org
+        for job in taken:
+            results.append(await _run_job(job, ch=ch))
+    return results
+
+
+async def _run_job(job: jobs.Job, *, ch: Any) -> ProjectionFailureRetryResult:
+    """A claimed failure retried while its job is held, its ClickHouse writes stopping
+    before the lease an erasure waits out ends, then ended by its outcome. A job an
+    erasure, a resolve or another claim took meanwhile is left to it: a retry cut short
+    reports `pending`."""
+    failure = _claimed(job)
+    retry = _pending(failure)
+    try:
+        async with jobs.renewed(job, _LEASE_S) as held:
+            with pg_lease.leased(held.job.deadline):
+                retry = await _retry_as_writer(failure, ch=ch)
+            held.stop()
+            await _end(held.job, retry)
+    except jobs.JobLost as e:
+        log.info("projection failure %s left to whoever took it: %s", failure.failure_id, e)
+    return retry
+
+
+async def _end(job: jobs.Job, retry: ProjectionFailureRetryResult) -> None:
+    """Done once repaired, failed with the reason once given up on, else due again a
+    pass later with what stopped it."""
+    if retry.resolved:
+        await jobs.complete(job)
+    elif retry.abandoned:
+        await jobs.fail(job, retry.reason)
+    else:
+        why = (retry.error or retry.reason)[:2000]
+        await jobs.fail(job, why, retry_after_s=settings.projection_repair_interval_seconds)
+
+
+async def withdraw_intents(by_org: Mapping[str, Collection[str]]) -> None:
+    """Under the Postgres authority, the intents their writers settled: deleted while no
+    repair started them, otherwise cancelled, one statement an org (`jobs.withdraw`)."""
+    for org, ids in sorted(by_org.items()):
+        parsed = [i for fid in sorted(ids) if (i := _failure_id(fid)) is not None]
+        if parsed:
+            await jobs.withdraw(org, pg_repairs.KIND, parsed)
+
+
+# A resolved failure's job is kept as long as the table's TTL keeps a resolved row.
+_KEEP_RESOLVED_S = 30 * 86400  # not a setting: follows the table's TTL (schemas/schema.sql)
+_SWEEP_PER_PASS = 1000  # not a setting: the rest are deleted on the next passes
+
+
+async def sweep_repairs() -> int:
+    """Under the Postgres authority, the jobs no reader needs: resolved ones 30 days after
+    they were resolved, and withdrawn or cancelled ones once no run can still send under
+    them. Abandoned ones stay until resolved. Returns how many."""
+    resolved = await jobs.sweep(
+        pg_repairs.KIND, _KEEP_RESOLVED_S, limit=_SWEEP_PER_PASS, states=("done",)
+    )
+    cancelled = await jobs.sweep(pg_repairs.KIND, 0, limit=_SWEEP_PER_PASS, states=("cancelled",))
+    return resolved + cancelled
 
 
 async def _writer(failure: ProjectionFailureRow, *, ch: Any | None = None) -> str:
@@ -564,11 +796,10 @@ async def retry_projection_failures(
     namespace: str | None = None,
     projection: str = "",
     limit: int = 50,
-    scope_where: str = "",
-    scope_params: dict[str, Any] | None = None,
+    scope: OrgScopeFilter | None = None,
     ch: Any | None = None,
 ) -> list[ProjectionFailureRetryResult]:
-    """Retry active failures in newest-first order, within `scope_where` as
+    """Retry active failures in newest-first order, within `scope` as
     `list_projection_failures` takes it."""
 
     ch = ch or get_client()
@@ -578,11 +809,17 @@ async def retry_projection_failures(
         projection=projection,
         status="active",
         limit=limit,
-        scope_where=scope_where,
-        scope_params=scope_params,
+        scope=scope,
         ch=ch,
     )
     return await retry_failures(rows, ch=ch)
+
+
+async def _retry_listed(failure: ProjectionFailureRow, *, ch: Any) -> ProjectionFailureRetryResult:
+    taken = await jobs.claim_ids(
+        failure.org, pg_repairs.KIND, [uuid.UUID(failure.failure_id)], lease_s=_LEASE_S
+    )
+    return await _run_job(taken[0], ch=ch) if taken else _pending(failure)
 
 
 async def scan_active_projection_failures(
@@ -1347,6 +1584,12 @@ async def _update_payload(
     """Write `changes` into the failure's payload, without the keys in `drop`."""
     payload = {k: v for k, v in failure.payload.items() if k not in drop}
     payload.update(changes)
+    if pg.enabled():
+        job = failure.job
+        if job is None:
+            raise RuntimeError(f"projection failure {failure.failure_id} is not held by a run")
+        await jobs.save(job, {**job.payload, "users": {job.user_id: payload}})
+        return
     # Synchronous: the next retry reads the payload this one leaves.
     await ch.execute(
         """
@@ -1362,4 +1605,87 @@ async def _update_payload(
             "failure_id": failure.failure_id,
             "payload": json.dumps(payload, sort_keys=True, default=str),
         },
+    )
+
+
+# The table's sort key, the boot copy's page order.
+KEY = ("org", "namespace", "projection", "created_at", "failure_id")
+
+
+async def carried_failures(ch: Any, after: list[str] | None, limit: int) -> list[dict[str, Any]]:
+    """Up to `limit` active and abandoned failures past the key `after` in the table's key
+    order: a page of the copy the first boot under the Postgres authority makes
+    (`projection_repair_boot`). The status is read first (PREWHERE), so the payloads of
+    resolved rows are not. The id is read as stored: an alias of its text would shadow the
+    column in the key's bound and order."""
+    where = ""
+    params: dict[str, Any] = {"lim": int(limit)}
+    if after is not None:
+        # The plain bound is what the key analysis uses; the tuple orders within it.
+        where = (
+            "AND org >= {k0:String} AND (org, namespace, projection, created_at, failure_id)"
+            " > ({k0:String}, {k1:String}, {k2:String}, {k3:DateTime}, {k4:UUID})"
+        )
+        params.update({f"k{n}": value for n, value in enumerate(after)})
+    rows = await ch.query_all(
+        f"""
+        SELECT
+            failure_id,
+            org,
+            namespace,
+            agent,
+            projection,
+            source_operation,
+            source_resource_id,
+            memory_keys,
+            error_type,
+            error_message,
+            payload,
+            status,
+            created_at
+        FROM loom.memory_projection_failures
+        PREWHERE status IN ('active', 'abandoned')
+        WHERE 1 {where}
+        ORDER BY org, namespace, projection, created_at, failure_id
+        LIMIT {{lim:UInt32}}
+        """,
+        params=params,
+    )
+    return [dict(r) for r in rows]
+
+
+def carried_key(row: Mapping[str, Any]) -> list[str]:
+    """A copied row's key as the step's cursor keeps it: JSON, in the read's spelling."""
+    created = to_naive_utc(row["created_at"]).strftime("%Y-%m-%d %H:%M:%S")
+    return [
+        str(row["org"]),
+        str(row["namespace"]),
+        str(row["projection"]),
+        created,
+        str(row["failure_id"]),
+    ]
+
+
+def carried_job(row: Mapping[str, Any]) -> jobs.Carried:
+    """An active or abandoned failure as the copy carries it, at its enqueue time: active
+    due now, or for one the repair leaves `OWED_GRACE_S`, once that has passed since it
+    was written; abandoned failed, its reason as the job's error."""
+    message, reason = str(row["error_message"]), ""
+    if row["status"] == "abandoned":
+        head, sep, tail = message.rpartition(_ABANDONED)
+        if sep:
+            message, reason = head, tail
+    job = _new_job({**row, "error_message": message}, intent=False)
+    created = as_aware_utc(row["created_at"])
+    if row["status"] == "abandoned":
+        return jobs.Carried(job, "failed", created_at=created, last_error=reason)
+    due = created + timedelta(seconds=OWED_GRACE_S) if row["projection"] in _GRACED else None
+    return jobs.Carried(job, "ready", due_at=due, created_at=created)
+
+
+async def clear_failures(ch: Any) -> None:
+    """Submit the delete of every failure, not waited for: under the Postgres authority no
+    path reads the table once the first boot copied the active and abandoned ones."""
+    await ch.execute(
+        "ALTER TABLE loom.memory_projection_failures DELETE WHERE 1 SETTINGS mutations_sync = 0"
     )

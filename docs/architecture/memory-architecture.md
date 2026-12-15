@@ -1515,6 +1515,18 @@ gave (`loom.entity_type_rows`) are the exception: a failed type write loses that
 votes only, and an entity keeps its type while another live row gives it, so it is not
 recorded or replayed; the reply names it as the `entity_types_dropped` degradation.
 
+Under the Postgres authority a failure is a job of kind `projection_repair` in
+`loom.jobs` ([jobs](storage-layout.md#jobs)), its id the `failure_id` and its payload
+held under its writer, so a user's erasure finds it. A failure the writer settles itself
+(an intent) falls due a flush later, and the flush withdraws it once its work landed. The
+worker claims one due failure a statement, one org after another, keeps its lease renewed
+while the replay runs, and ends the job by the outcome: done once repaired, failed with
+the reason once given up on, else due again a pass later.
+`ops.projection_failures.resolve` raises the job's token, so a replay under way writes
+nothing more. `ops.projection_failures.retry` makes the listed failures due, one waiting
+out a backoff included, and claims each by id, so the worker and the op never replay one
+failure at once.
+
 ### Deferred and ambient extraction
 
 | Path                                                                           | Writes first                                                            | Finished by                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -1723,7 +1735,7 @@ has what a caller sees.
 | `embedding_worker`        | Stubs and memories without an embedding row                  | Embedding rows at stub version + 1                                                                            | No  |
 | `usage_fold`              | `memory_usage_totals`, `memory_exposures`, `memory_versions` | `memory_reinforcement`, and under the Postgres authority `memory_usage_counters`                              | No  |
 | `entity_extractor`        | Memories with empty `entities`                               | Entities on `memory` and `memory_embeddings`; missed graph rows                                               | Yes |
-| `projection_repair`       | `memory_projection_failures`                                 | The failed chunk, evidence and graph projections, triple follow-up and expiry mirror left over                | No  |
+| `projection_repair`       | `memory_projection_failures` (Postgres: its jobs)            | The failed chunk, evidence and graph projections, triple follow-up and expiry mirror left over                | No  |
 | `orphan_vector_reconcile` | Live embedding rows whose memory is tombstoned or gone       | Tombstones on `memory_embeddings` and `entity_vectors` (no mutation)                                          | No  |
 | `memory_expiry_sweep`     | Rows past `expires_at`                                       | The `on_expire` action, and a projection failure for a search mirror that failed                              | No  |
 | `sensitivity_sweep`       | Recent rows from paths that skip detection                   | A labelled version; `high` rows' embedding rows tombstoned                                                    | No  |

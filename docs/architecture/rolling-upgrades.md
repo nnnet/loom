@@ -5697,6 +5697,27 @@ full stop covers it.
      `tests/unit/test_extraction_jobs.py` and `tests/integration/test_extraction_jobs_pg.py`
      check the paths; the mixed-version gate does not check this rule.
 
+294. **Projection failures are jobs under the Postgres authority** (no migration): N records
+     a projection failure as a job of kind `projection_repair` in `loom.jobs`, its id the
+     failure id and its payload under its writer, an intent due a flush later, which its
+     writer's flush withdraws; the `projection_repair` worker claims one due failure a
+     statement, renews its lease while the replay runs, ends the job by the outcome and
+     sweeps the resolved jobs 30 days after they were resolved;
+     `ops.projection_failures.list`, `ops.projection_failures.resolve` and
+     `ops.projection_failures.retry` read and write the jobs, and a user's or a namespace's
+     erasure deletes them (the step `pg_cell_jobs.delete`). N's first boot runs the step
+     `queue_carried:memory_projection_failures`, which copies the active and abandoned
+     failures from `loom.memory_projection_failures` at their ids and creation times, an
+     abandoned one failed with its reason, and then deletes every row of the ClickHouse
+     table. N-1 records and replays in ClickHouse alone, where N neither reads nor claims: N
+     is the first release after 1.4, whose upgrade is a full stop, so no N-1 process runs
+     beside N. Under the ClickHouse authority N records and replays in ClickHouse with the
+     statements N-1 runs. A rollback is the full stop's restore; N-1 ignores the jobs, so a
+     failure recorded on N is not replayed by N-1.
+     `tests/unit/test_projection_repair_jobs.py` and
+     `tests/integration/test_projection_repairs_pg.py` check the paths; the mixed-version
+     gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

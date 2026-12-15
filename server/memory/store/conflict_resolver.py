@@ -194,6 +194,16 @@ async def under_erasure(org: str, *, ch: _CHClient | None = None) -> bool:
     return bool(rows and int(rows[0]["n"]))
 
 
+async def erasing_orgs(*, ch: _CHClient | None = None) -> list[str]:
+    """The orgs `under_erasure` finds erasing, read once for a pass that leaves them out."""
+    ch = ch or _default_client()
+    rows = await ch.query_all(
+        f"SELECT DISTINCT org FROM ({ERASING_ORGS_SQL}) SETTINGS select_sequential_consistency = 1",
+        {},
+    )
+    return sorted(str(r["org"]) for r in rows)
+
+
 def _same_write(row: Mapping[str, Any], judged: Mapping[str, Any]) -> bool:
     sha = str(judged.get("content_sha256") or "")
     if sha:
@@ -656,6 +666,7 @@ __all__ = [
     "asserted_versions",
     "cluster_peers",
     "dead_flags",
+    "erasing_orgs",
     "key_identity",
     "owed_rows",
     "protected_ids",

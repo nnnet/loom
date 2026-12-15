@@ -123,6 +123,10 @@ _EXPECTED_MUTATIONS = Counter(
         # The repair's operator queue, narrow by failure id: one UPDATE resolves, one
         # abandons a failure no retry can repair, one carries a failed replay's closes.
         ("server/memory/app/projection_failures.py", "memory_projection_failures", "UPDATE"): 3,
+        # The first boot under the Postgres authority empties the table once its active
+        # and abandoned failures are jobs, not waited for: no path of that authority
+        # reads it.
+        ("server/memory/app/projection_failures.py", "memory_projection_failures", "DELETE"): 1,
         # A row's edge links, by link and by the values of rows with the entities each
         # keeps: after the write's response, in the sensitivity sweep and in the replay
         # of an owed drop, where `ops.projection_failures.retry` waits for it in its

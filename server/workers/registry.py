@@ -1110,7 +1110,10 @@ ORG_PICKS: dict[str, OrgPicks] = {
         "server.knowledge.workers.ingest.run_pass",
     ),
     "projection_repair": _picks(
-        "server.memory.app.projection_failures.scan_active_projection_failures",
+        (
+            "server.memory.app.projection_failures.scan_active_projection_failures",
+            "server.memory.app.projection_failures.repair_due",
+        ),
         "server.memory.workers.projection_repair.run_pass",
     ),
     "pg_delivery": _picks(

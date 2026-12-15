@@ -711,8 +711,7 @@ async def handle_projection_failures_list(
             projection=input.projection,
             status=input.status,
             limit=input.limit,
-            scope_where=scope.where,
-            scope_params=scope.params,
+            scope=scope,
         )
         if scope.accessible
         else []
@@ -733,8 +732,7 @@ async def handle_projection_failures_resolve(
         await mark_projection_failures_resolved(
             org=input.org,
             failure_ids=input.failure_ids,
-            scope_where=scope.where,
-            scope_params=scope.params,
+            scope=scope,
         )
         if scope.accessible
         else 0
@@ -756,8 +754,7 @@ async def handle_projection_failures_retry(
             namespace=input.namespace,
             projection=input.projection,
             limit=input.limit,
-            scope_where=scope.where,
-            scope_params=scope.params,
+            scope=scope,
         )
         if scope.accessible
         else []
