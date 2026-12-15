@@ -10,7 +10,6 @@ import { runsBadgeLabel } from "../api/runsNeedYou";
 import { readSession, useAfterPaint, writeSession } from "../lib/afterPaint";
 import {
   sharedBudgetStatus,
-  sharedHasAutoResolved,
   sharedReviewCount,
   sharedReviewDraftCounts,
   sharedUpstreamProbe,
@@ -315,7 +314,7 @@ export function Sidebar() {
   const review = reviewEntry(whoami, roleRead, namespaceHere, roleRead.rows);
   const pollsBadges = review === "counted";
   // Drafts, agents and health require the whole namespace. The server can scope
-  // conflicts and retirements to a pinned user. The sidebar has no IDs to supply.
+  // conflicts to a pinned user. The sidebar has no IDs to supply.
   const { readScope, pinned } = memoryReadLimits(storedToken(), whoami);
   const wholeNamespace = !readScope;
   const canCountRows = wholeNamespace || (readScope === "own_user" && pinned);
@@ -326,7 +325,7 @@ export function Sidebar() {
   const rail = railGroups(review, badges, runsNeedYou);
   const visibleAdmin = adminItems(whoami, myNamespaces, namespaceHere, badges);
 
-  // Fetch the conflict and proposal counts + recent auto-resolutions + budget + agents activity
+  // Fetch the review counts, budget status and agent activity
   // on identity change and refresh every 60s. All are fail-quiet — a missing backend op
   // just leaves its badge hidden. Only for a known role on this namespace: a token-only
   // principal would draw AUTH_INSUFFICIENT 403s on every page load. A viewer and a writer
@@ -350,7 +349,7 @@ export function Sidebar() {
     let cancelled = false;
     const fetch_ = async () => {
       const tasks: Promise<void>[] = [];
-      const next: AdminBadges = { conflicts: null, autoResolved: false, overCap: false, newAgents: 0 };
+      const next: AdminBadges = { conflicts: null, overCap: false, newAgents: 0 };
       // The first read after a decision counts again, where a minute's poll takes what is held.
       const fresh = decisionsCounted.current !== decisions;
       if (canCountRows && canCall("conflicts.list", roleHere, whoami)) {
@@ -383,28 +382,9 @@ export function Sidebar() {
             }),
         );
       }
-      // The three reads below are an admin's, as its drawer is: a viewer's token reaches
+      // The two reads below are an admin's, as its drawer is: a viewer's token reaches
       // them too, and a viewer has no entry that would show their answers.
       const drawer = roleHere === "admin";
-      // The Review queue shows the Auto-resolved tab only to a role that reaches both.
-      if (
-        drawer &&
-        canCountRows &&
-        canCall("memory.auto_retirements", roleHere, whoami) &&
-        canCall("audit.list", roleHere, whoami)
-      ) {
-        tasks.push(
-          // Whether the Auto-resolved tab has a row (`hasAutoResolved` says what it reads).
-          // Shared with the Review queue page, which asks the same question.
-          sharedHasAutoResolved({ org: identity.org, namespace: identity.namespace })
-            .then((found) => {
-              next.autoResolved = found;
-            })
-            .catch(() => {
-              /* hide */
-            }),
-        );
-      }
       if (drawer && canCall("cost.budget_status", roleHere, whoami)) {
         tasks.push(
           sharedBudgetStatus({ org: identity.org, namespace: identity.namespace })

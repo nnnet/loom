@@ -58,12 +58,12 @@ vi.mock("../../api", async (importOriginal) => {
     listSkillDrafts: vi.fn(async () => ({ skills: [], total: 0, next_cursor: "" })),
   };
 });
-// The page's yes/no probe is shared with the sidebar and lives in api/audit.
+// The tab checks for retirements before loading their details.
 vi.mock("../../api/audit", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/audit")>()),
   hasAutoResolved: vi.fn(),
 }));
-// Whether upstream notes wait is shared with the sidebar's dot too: none waits.
+// Whether upstream notes wait is shared with the sidebar's dot: none waits.
 vi.mock("../../api/upstreamProbe", () => ({
   readUpstreamProbe: vi.fn(async () => ({ flagged: 0, lowerBound: false, edges: false })),
 }));
@@ -1427,6 +1427,18 @@ describe("ReviewQueue", () => {
     await userEvent.click(screen.getByRole("tab", { name: /Skills/ }));
     await waitFor(() => expect(listSkillDrafts).toHaveBeenCalledTimes(1), WAIT);
     expect(new URLSearchParams(window.location.search).get("tab")).toBe("skills");
+  });
+
+  it("skips the namespace draft count when the token can read only one user's conflicts", async () => {
+    seed("ns-a", "admin");
+    useStore.setState({ whoami: { ...person, read_scope: "own_user", read_user_pinned: true } });
+    vi.mocked(countReview).mockResolvedValueOnce({ total: 0, proposals: 0 });
+    vi.mocked(listConflicts).mockResolvedValueOnce({ rows: [], next_before_version: null });
+    vi.mocked(countReviewDrafts).mockClear();
+    render(<ReviewQueue />);
+    await screen.findByText("No conflicts", {}, WAIT);
+    await act(async () => {});
+    expect(countReviewDrafts).not.toHaveBeenCalled();
   });
 
   // Fails if the page stays on Conflicts when only a skill draft waits, opens on Skills over

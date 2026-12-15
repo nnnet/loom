@@ -2542,9 +2542,10 @@ The Learnings, Auto-resolved and Exceptions checks read only what the caller may
 A token narrowed to one session, or to its own user without a pin, is refused the
 Auto-resolved check, which hides the tab; any other token pinned to one user
 (`read_user_id`) sees only that user's retirements among the namespace's 50 newest
-retirement records, so an older one leaves the tab hidden. The three checks run each time the page
-loads a namespace (Auto-resolved reuses an answer under 25 seconds old), and the
-Exceptions check runs again after an allow decision (**Allow both**, or **Both still
+retirement records, so an older one leaves the tab hidden. Only the open Review queue
+checks for retirements. It reuses an answer under 25 seconds old and reads restatement
+flags only when the conflict list has rows. The three checks run when the page loads a
+namespace. The Exceptions check runs again after an allow decision (**Allow both**, or **Both still
 hold** on a restatement); the tabs are not tracked live, so a tab whose last item goes
 stays until the next check. The later paragraphs of this section describe the Skills,
 Reports, Corrections, Proposals, Learnings and Curator tabs.
@@ -2558,8 +2559,9 @@ picks the tab as described below. A code or tracker namespace has no entry.
 The entry shows a count to a role the dashboard knows on the namespace. It reads open
 conflicts and pending proposals in one `conflicts.list` call with `count_only`. One
 `namespace.worklist` call with `count_only` reads the totals for the draft kinds the caller
-can decide on. A viewer counts conflicts and proposals. A writer also counts document
-drafts (`document_draft`). An admin counts those and skill drafts (`skill_draft`).
+can decide on. A token narrowed to a user or session skips the draft counts. With
+namespace-wide access, a viewer counts conflicts and proposals. A writer also counts
+document drafts (`document_draft`). An admin counts those and skill drafts (`skill_draft`).
 If the memory projection is behind or its authority is unavailable, `skill.list`
 supplies the skill draft total for an admin. An unavailable total stays unknown and contributes nothing to the badge. A review that is due on the Stewardship tab is not counted, and
 neither is a schema check, whatever its state. On the collapsed rail the count is part of the link's name. While the role is being read the

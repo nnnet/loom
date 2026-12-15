@@ -8,6 +8,7 @@ import { Tabs } from "@clickhouse/click-ui/Tabs";
 import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import {
   acceptResolverSuggestions,
+  storedToken,
   type ResolverAcceptItem,
   type ResolverAcceptResult,
   listConflicts,
@@ -71,13 +72,10 @@ import { useNamespaceRoleRead } from "../../lib/namespaceRole";
 import { callReason } from "../../lib/callReason";
 import { useOpReason } from "../../lib/useOpReason";
 import { GatedIconButton } from "../../components/ui/GatedIconButton";
+import { hasAutoResolved } from "../../api/audit";
 import { canCall } from "../../lib/canCall";
-import {
-  sharedHasAutoResolved,
-  sharedReviewCount,
-  sharedReviewDraftCounts,
-  sharedUpstreamProbe,
-} from "../../lib/sharedReads";
+import { memoryReadLimits } from "../../lib/readScope";
+import { shared, sharedReviewCount, sharedReviewDraftCounts, sharedUpstreamProbe } from "../../lib/sharedReads";
 import { useRowNav } from "../../lib/useRowNav";
 import {
   acceptAdds,
@@ -249,8 +247,9 @@ export function ReviewQueue() {
   // Shown to every role. One below admin sees what the shared list needs, and the list is
   // not read; the panel reads the names whose definitions differ for a viewer and up.
   const definitionsReason = callReason("memory.definitions.list", queueRole, whoami, identity.namespace);
-  // A role that decides on a skill draft: the first count asks how many wait only for it.
-  const decidesSkills = canCall("skill.decide", role, whoami);
+  // The worklist counts the whole namespace, even when the conflict count can be scoped.
+  const { readScope } = memoryReadLimits(storedToken(), whoami);
+  const decidesSkills = !readScope && canCall("skill.decide", role, whoami);
   const decidesDocuments = canCall("knowledge.draft_decide", role, whoami);
   // The name the Definitions tab's differing names are filtered to (`?term=`). Clearing it
   // rewrites the address in place, which draws nothing: the count draws the page again.
@@ -426,8 +425,9 @@ export function ReviewQueue() {
         setAutoOpened(false);
         return;
       }
-      // The same question the sidebar asks, so the page and the sidebar share one read.
-      sharedHasAutoResolved({ org: identity.org, namespace: identity.namespace })
+      shared(`auto_resolved:${scopeKey}`, 25_000, () =>
+        hasAutoResolved({ org: identity.org, namespace: identity.namespace }),
+      )
         .then((found) => {
           if (live()) setProbedAuto({ found, scope: scopeKey });
         })
@@ -728,8 +728,7 @@ function ConflictsPanel({
   // them: the refetch runs through the namespace-keyed effect, so a reply that lands after
   // a namespace switch is dropped.
   const [reload, setReload] = useState(0);
-  // The rows flagged for restating a value another row replaced: read with the queue.
-  const restates = useRestates(identity.org, identity.namespace, reload);
+  const restates = useRestates(identity.org, identity.namespace, rows?.length ? reload : null);
   const rowsOnlyReload = useRef<number | null>(null);
   const resolverGeneration = useRef(0);
   const resolverLive = useRef<() => boolean>(() => false);

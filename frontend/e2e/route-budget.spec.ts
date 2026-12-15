@@ -11,8 +11,7 @@ test.beforeAll(({ browser }, testInfo) => warmUp(browser, testInfo));
 
 const LCP_BUDGET_MS = 2000;
 const LONG_TASK_BUDGET_MS = 1500;
-// The 15 reads include the sidebar's Auto-resolved probe, its shared count of
-// skill and document drafts and the Runs badge.
+// The sidebar counts skill and document drafts together and reads the Runs badge.
 const CALL_BUDGET = 15;
 
 // A read a route makes exactly once on load: none means the page did not read what it

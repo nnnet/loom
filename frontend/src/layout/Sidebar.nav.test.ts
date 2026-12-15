@@ -183,7 +183,6 @@ describe("Review queue in the rail", () => {
   });
   const badges = (over: Partial<AdminBadges>): AdminBadges => ({
     conflicts: null,
-    autoResolved: false,
     overCap: false,
     newAgents: 0,
     ...over,

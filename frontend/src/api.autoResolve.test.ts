@@ -120,7 +120,7 @@ describe("hasAutoResolved", () => {
     vi.unstubAllGlobals();
   });
 
-  it("reads the newest five and answers whether any row came back", async () => {
+  it("checks the newest 50 retirement records without reading their statuses", async () => {
     const bodies = stubAudit([{ rows: [retirement("a")] }, { rows: [], next_cursor: "c2" }]);
     expect(await hasAutoResolved({ org: "o", namespace: "n" })).toBe(true);
     expect(await hasAutoResolved({ org: "o", namespace: "n" })).toBe(false);

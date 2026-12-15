@@ -181,6 +181,19 @@ describe("useRestates", () => {
     vi.mocked(listAuditLog).mockReset();
   });
 
+  it("reads flags only once the queue has rows and forgets them when it empties", async () => {
+    vi.mocked(listAuditLog).mockResolvedValue({ rows: [event(S, "staging_deploy_day", [item()])] });
+    const { result, rerender } = renderHook(({ hasRows }) => useRestates("acme", "ops", hasRows ? 0 : null), {
+      initialProps: { hasRows: false },
+    });
+    expect(listAuditLog).not.toHaveBeenCalled();
+    rerender({ hasRows: true });
+    await waitFor(() => expect(result.current.get(R)?.successorId).toBe(S));
+    rerender({ hasRows: false });
+    expect(result.current).toBe(NO_RESTATES);
+    expect(listAuditLog).toHaveBeenCalledTimes(1);
+  });
+
   it("reads the namespace's restate rows once", async () => {
     vi.mocked(listAuditLog).mockResolvedValue({ rows: [event(S, "staging_deploy_day", [item()])] });
     const { result } = renderHook(() => useRestates("acme", "ops", 0));

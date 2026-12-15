@@ -88,7 +88,7 @@ describe("mobileMoreItems", () => {
   // Fails if the sheet keeps the Review queue among its Admin groups or in a group of its
   // own, so that it lists the page twice or away from where the rail has it.
   it("the sheet's Admin groups hold no Review queue and there is no separate Review group", () => {
-    const badges = { conflicts: 1, proposals: 1, autoResolved: false, overCap: false, newAgents: 0 };
+    const badges = { conflicts: 1, proposals: 1, overCap: false, newAgents: 0 };
     const where = (role: MyNamespaceEntry["role"]) =>
       mobileMoreItems(writer, [row(role)], NS, badges, "counted")
         .filter((g) => g.items.some((i) => i.id === "admin:review_queue"))
@@ -132,7 +132,7 @@ describe("MobileNav", () => {
     useStore.setState({
       whoami: viewer,
       myNamespaces: [row("viewer")],
-      adminBadges: { conflicts: 2, proposals: 1, autoResolved: false, overCap: false, newAgents: 0 },
+      adminBadges: { conflicts: 2, proposals: 1, overCap: false, newAgents: 0 },
     });
     try {
       const { unmount } = render(<MobileNav />);
