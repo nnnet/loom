@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from server.cli._ch import OrgFree, reads, run_connected, writes
+from server.cli.signing_keys import PUBLISH_LATER
 
 # Every place in ClickHouse a value `server.core.secrets_at_rest.seal` made is kept: (table,
 # column, JSON path inside the column (() = the column itself), purpose, extra filter). A
@@ -66,8 +67,8 @@ PG_SEALED: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
         "",
     ),
 )
-# SEALED's tables that the Postgres authority holds in Postgres alone.
-_IN_POSTGRES = frozenset({"loom.signing_keys"})
+# SEALED's tables the Postgres authority holds in Postgres alone: those PG_SEALED lists.
+_IN_POSTGRES = frozenset({t for t, *_ in PG_SEALED} & {t for t, *_ in SEALED})
 # not a setting: rows per transaction of a one-off operator command
 _PG_BATCH = 500
 # Each table's key, to name a row whose value opens with neither root.
@@ -246,11 +247,11 @@ async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, l
     lost: dict[str, list[str]] = {}
     if not pg.enabled():
         return counts, lost
-    for table, keys, column, purpose, where in PG_SEALED:
+    for table, keys, column, purpose, row_filter in PG_SEALED:
         named = ", ".join(f"{k}::text AS {k}" for k in keys)
         rows = await pg.fetch(
             f"SELECT {named}, {column} FROM {table} WHERE {column} != ''"
-            + (f" AND {where}" if where else "")
+            + (f" AND {row_filter}" if row_filter else "")
             + f" ORDER BY {', '.join(keys)}"
         )
         changes: list[tuple[str, ...]] = []
@@ -267,9 +268,9 @@ async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, l
             lost[f"{table}.{column}"] = unopened
         if dry_run or not changes:
             continue
-        where = " AND ".join(f"{k}::text = ${i}" for i, k in enumerate(keys, start=1))
+        by_key = " AND ".join(f"{k}::text = ${i}" for i, k in enumerate(keys, start=1))
         n = len(keys)
-        update = f"UPDATE {table} SET {column} = ${n + 1} WHERE {where} AND {column} = ${n + 2}"
+        update = f"UPDATE {table} SET {column} = ${n + 1} WHERE {by_key} AND {column} = ${n + 2}"
         for start in range(0, len(changes), _PG_BATCH):
             async with pg.transaction() as conn:
                 await conn.executemany(update, changes[start : start + _PG_BATCH])
@@ -420,15 +421,16 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
 
     async def _go(ch: Any) -> int:
         from server.auth import keyring
+        from server.core import pg_copy
 
         try:
-            refusal = await keyring.copy_pending()
+            await keyring.require_copied()
+        except pg_copy.CopyPending as e:
+            # A publish hook runs `--dry-run` before any process of the new build copied.
+            print(f"✗ {e}; {PUBLISH_LATER}", file=sys.stderr)
+            return 1
         except Exception as e:  # noqa: BLE001 — reported with a failing exit
             print(f"✗ reseal failed: {e}", file=sys.stderr)
-            return 1
-        if refusal:
-            # A publish hook runs `--dry-run` before any process of the new build copied.
-            print(f"✗ {refusal}; {keyring.PUBLISH_LATER}", file=sys.stderr)
             return 1
         if not (args.dry_run or args.check):
             # A process on the old root seals under it until its next heartbeat

@@ -1,9 +1,6 @@
-"""The signing keyring under the Postgres authority, on a real Postgres (LOOM_PG_DSN) and
-ClickHouse (LOOM_CH_HOST), each test in a Postgres database of its own: the upgrade's copy
-moves every key with its retirement and the root's record, a page at a time, and leaves
-ClickHouse none; a keyring command before it refuses; the keyring reads, rotates, retires
-and records the root in Postgres on its clock; and `loom secrets reseal` seals the keys
-again and leaves the root's record (`server/auth/keyring.py`, `server/auth/pg_keyring.py`)."""
+"""The signing keyring under the Postgres authority on a real Postgres (LOOM_PG_DSN), each
+test in a database of its own, and ClickHouse (LOOM_CH_HOST): the upgrade's copy, the
+keyring's statements and `loom secrets reseal`."""
 
 from __future__ import annotations
 
@@ -16,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from server.auth import keyring
+from server.auth import keyring, pg_keyring
 from server.cli import secrets as secrets_cli
 from server.core import pg, pg_copy
 from server.core.ch import query_tag
@@ -30,12 +27,26 @@ pytestmark = pytest.mark.asyncio
 
 @pytest.fixture
 async def ch() -> AsyncIterator[Any]:
+    """A ClickHouse whose keyring holds only rows these tests seeded: the copy reads every
+    ClickHouse row and deletes what it copied, so a keyring a server signs with there would
+    be lost. A test stopped before its copy leaves its rows; they go at the end."""
     from server.core.ch import get_client
 
     client = get_client()
     await client.connect()
-    yield client
-    await client.disconnect()
+    held = await client.query_one(
+        "SELECT count() AS n FROM loom.signing_keys FINAL WHERE NOT startsWith(kid, 'test-')"
+    )
+    if held and held["n"]:
+        await client.disconnect()
+        pytest.skip("this ClickHouse holds a keyring a server may sign with; the copy deletes it")
+    try:
+        yield client
+    finally:
+        await client.execute(
+            "DELETE FROM loom.signing_keys WHERE kid = 'default' OR startsWith(kid, 'test-')"
+        )
+        await client.disconnect()
 
 
 @pytest.fixture
@@ -149,8 +160,9 @@ async def _logged(tag: str) -> list[str]:
 
 async def _copied(ch: Any, *, root: str | None = None) -> dict[str, dict[str, Any]]:
     """The keyring copied as the upgrade's boot copies it, with one key that signs."""
+    held = set(await pg_keyring.kids())
     rows = await _seed(ch, f"test-{uuid.uuid4().hex[:8]}-", 2, root=root)
-    assert await pg_copy.copy_at_boot(ch, [keyring.COPY]) >= len(rows)
+    assert await pg_copy.copy_at_boot(ch, [keyring.COPY]) == len(rows.keys() - held)
     return rows
 
 
@@ -162,22 +174,22 @@ async def test_the_copy_moves_every_key_and_leaves_clickhouse_none(
 ) -> None:
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 2)
     seeded = await _seed(ch, f"test-{uuid.uuid4().hex[:8]}-", 5)
-    assert await keyring.copy_pending() is not None
-    assert await pg_copy.copy_at_boot(ch, [keyring.COPY]) >= len(seeded)
-    copied = await _postgres_rows(admin)
-    assert {kid: copied[kid] for kid in seeded} == seeded
+    with pytest.raises(pg_copy.CopyPending):
+        await keyring.require_copied()
+    assert await pg_copy.copy_at_boot(ch, [keyring.COPY]) == len(seeded)
+    assert await _postgres_rows(admin) == seeded
     assert await _clickhouse_kids(ch, sorted(seeded)) == []
     marker = await admin.fetchrow(
         "SELECT walked, done_at FROM loom.pg_copies WHERE name = $1", keyring.COPY_NAME
     )
     assert marker["walked"] and marker["done_at"] is not None
-    assert await keyring.copy_pending() is None
+    await keyring.require_copied()
     assert await pg_copy.copy_at_boot(ch, [keyring.COPY]) == 0
 
 
 async def test_a_keyring_command_before_the_copy_refuses(admin: Any) -> None:
-    refusal = await keyring.copy_pending()
-    assert refusal is not None and "loom migrate" in refusal
+    with pytest.raises(pg_copy.CopyPending, match="loom migrate"):
+        await keyring.require_copied()
 
 
 # -- the keyring in Postgres --------------------------------------------------------------

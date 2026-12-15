@@ -94,8 +94,17 @@ class CopyPending(RuntimeError):
 
 
 async def require_copied(name: str) -> None:
-    """Raise CopyPending until the copy registered as `name` is done: one marker read."""
-    done = await pg.fetchval("SELECT done_at IS NOT NULL FROM loom.pg_copies WHERE name = $1", name)
+    """Raise CopyPending until the copy registered as `name` is done: one marker read. A
+    Postgres whose migrations have not yet created the marker table has copied nothing (an
+    upgrade's publish hook runs before any process of the new build has booted)."""
+    import asyncpg
+
+    try:
+        done = await pg.fetchval(
+            "SELECT done_at IS NOT NULL FROM loom.pg_copies WHERE name = $1", name
+        )
+    except asyncpg.exceptions.UndefinedTableError:
+        done = False
     if not done:
         raise CopyPending(name)
 

@@ -167,14 +167,13 @@ def sign_with_root_only() -> None:
 
 
 def load_for_offline_mint(*, run: Callable[..., Any] | None = None) -> bool:
-    """For a process that mints without serving (a CLI, a dev or bench
-    script): read the keyring once, or sign as kid `default` when ClickHouse
-    cannot be read. `run` can supply a connected read; without it the read
-    uses a client of its own. Native CLI minting uses `load_for_connected_mint`
-    inside its enrolled command instead. True when it was read. Raises ValueError when
-    the keyring was recorded under another root secret: no server would
-    accept what this process signs; through `run`, raises AuthorityMismatch
-    when the shell is configured for another deployment (`connect_checked`)."""
+    """For a process that mints without serving (a CLI, a dev or bench script): read the
+    keyring once, or sign as kid `default` when it cannot be read. `run` can supply a
+    connected read; without it the read uses a client of its own. Native CLI minting uses
+    `load_for_connected_mint` inside its enrolled command instead. True when it was read.
+    Raises ValueError when the keyring was recorded under another root secret: no server
+    would accept what this process signs; through `run`, raises AuthorityMismatch when the
+    shell is configured for another deployment (`connect_checked`)."""
 
     async def _read() -> bool:
         from server.core.ch import CHClient
@@ -720,8 +719,9 @@ async def slowest_refresh_s(*, ch: _CHClient) -> float | None:
     return float(row["s"]) if row and row["s"] else None
 
 
-# The start of the last day `loom.signing_keys.activate_at` (DateTime64) holds: a day's
-# slack for the host clock this check reads against the ClickHouse clock `rotate` adds to.
+# The start of the last day ClickHouse's `loom.signing_keys.activate_at` (DateTime64) holds:
+# a day's slack for the host clock this check reads against the store clock `rotate` adds
+# to. Postgres's timestamptz holds later times; the one cap serves both modes.
 _LATEST_ACTIVATION = datetime(2299, 12, 31, tzinfo=UTC)
 
 
@@ -927,26 +927,14 @@ async def listing(*, ch: _CHClient) -> list[dict[str, Any]]:
 # -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
 
 COPY_NAME = "signing_keys"
-# What a command that would publish a root says while the copy is pending: the publish hook
-# of the upgrade that copies runs before any process of the new build has booted.
-PUBLISH_LATER = (
-    "the upgrade that makes this copy publishes nothing: keep LOOM_JWT_SECRET as it is "
-    "(on Helm, mustMatchChange.publish too) and publish a root change with a later "
-    "upgrade, once this build serves"
-)
 
 
-async def copy_pending() -> str | None:
-    """Under the Postgres authority, why a keyring command refuses while the upgrade's copy
-    of the keyring is pending: it would read or change a keyring without ClickHouse's rows.
-    None once it is done, and under ClickHouse-only."""
-    if not pg.enabled():
-        return None
-    try:
+async def require_copied() -> None:
+    """Under the Postgres authority, raise pg_copy.CopyPending while the upgrade's copy of
+    the keyring is pending: a keyring command would read or change a keyring without
+    ClickHouse's rows. Nothing under ClickHouse-only."""
+    if pg.enabled():
         await pg_copy.require_copied(COPY_NAME)
-    except pg_copy.CopyPending as e:
-        return str(e)
-    return None
 
 
 async def _copy_page(ch: _CHClient, after: str | None, limit: int) -> list[dict[str, Any]]:

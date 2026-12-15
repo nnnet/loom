@@ -1,8 +1,9 @@
-"""The signing keyring's statements under the Postgres authority (`server.auth.keyring`):
-`loom.signing_keys` holds a row per kid, read whole by every process on its refresh, a
-rotation's new row, a retire set in place, the root secret's record (kid `default`), and
-the copy of ClickHouse's rows at the upgrade's boot. Every time is the Postgres clock,
-handed to the keyring as naive UTC, as ClickHouse hands it its own."""
+"""The signing keyring's statements under the Postgres authority (`server.auth.keyring`).
+
+`loom.signing_keys` has one row per kid, and kid `default` holds the root secret's record.
+Every process reads the whole table on its refresh. A rotation inserts a row, and a retire
+sets `retired_at` on the existing one. The upgrade's boot copies ClickHouse's rows in. Times
+come from the Postgres clock and reach the keyring as naive UTC, as ClickHouse's do."""
 
 from __future__ import annotations
 
@@ -47,7 +48,7 @@ async def rows(conn: Any = None) -> list[dict[str, Any]]:
 
 
 async def get(kid: str) -> dict[str, Any] | None:
-    """The row of `kid`; None for none, as for a kid no row can hold."""
+    """The row of `kid`, or None when there is none."""
     if pg.unstorable(kid):
         return None
     row = await pg.fetchrow(f"SELECT {_COLUMNS} FROM loom.signing_keys WHERE kid = $1", kid)
@@ -118,10 +119,11 @@ async def root_record(kid: str) -> str:
 # -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
 
 
-async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
+async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> int:
     """Insert a page of ClickHouse's rows; a kid Postgres holds already was written by the
     new build, so it is newer. A row holding text Postgres cannot store is left out and
-    logged: a missing key refuses its tokens, and no such row is a retirement."""
+    logged: a missing key refuses its tokens, and no such row is a retirement. The rows
+    inserted."""
     kept = []
     for r in page:
         if pg.unstorable([r["kid"], r["algorithm"], r["sealed_key"], r["public_pem"]]):
@@ -129,8 +131,8 @@ async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
             continue
         kept.append(r)
     if not kept:
-        return
-    await conn.execute(
+        return 0
+    status = await conn.execute(
         f"INSERT INTO loom.signing_keys ({_COLUMNS}) "
         "SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], "
         "$5::timestamptz[], $6::timestamptz[], $7::timestamptz[]) ON CONFLICT DO NOTHING",
@@ -142,6 +144,7 @@ async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
         [_aware(r["activate_at"]) for r in kept],
         [_aware(r["retired_at"]) for r in kept],
     )
+    return int(status.split()[-1])
 
 
 async def kids() -> list[str]:

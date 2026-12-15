@@ -1,14 +1,5 @@
-"""The signing keyring under the Postgres authority (`server/auth/keyring.py` over
-`server/auth/pg_keyring.py`): the refresh reads Postgres, rotate, retire and record_root
-write it on the Postgres clock, and the only ClickHouse statements on those paths are
-keyring_readers' (the refresh interval each process records, and rotate's floor); a root
-mismatch refuses as under ClickHouse-only; a Postgres that cannot be read leaves the keyring
-stale and the process unready; the commands refuse while the upgrade's copy is pending, the
-ones a publish hook runs naming a later publish; the reseal reads the root record and the
-sealed keys from Postgres; doctor's keyring line reads Postgres; the copy keeps every kid
-and retirement and deletes what it copied from ClickHouse. Under ClickHouse-only the
-statements are main's. The statements themselves run on a real Postgres in
-tests/integration/test_signing_keys_pg.py; here `pg_keyring` is faked."""
+"""The signing keyring under the Postgres authority, with `pg_keyring` faked; its statements
+run on a real Postgres in tests/integration/test_signing_keys_pg.py."""
 
 from __future__ import annotations
 
@@ -267,6 +258,37 @@ async def test_a_postgres_that_cannot_be_read_leaves_the_process_unready(
     assert not keyring.readiness_check().ok
 
 
+@pytest.mark.parametrize("stopping", [False, True])
+def test_an_offline_mint_reads_postgres_and_closes_the_pool_it_opened(
+    postgres: _Postgres, monkeypatch: pytest.MonkeyPatch, stopping: bool
+) -> None:
+    """The read runs on a loop of its own thread, so the pool it opens there is closed
+    before that loop ends; a process stopping meanwhile does not fail the mint."""
+    from server.core import ch as ch_module
+    from server.core.retirement import ProcessStopping
+
+    class _Client:
+        async def connect(self) -> None:
+            pass
+
+        async def disconnect(self) -> None:
+            pass
+
+    closed: list[bool] = []
+
+    async def close_pool() -> None:
+        closed.append(True)
+        if stopping:
+            raise ProcessStopping("this process is stopping")
+
+    postgres.add("k1")
+    monkeypatch.setattr(ch_module, "CHClient", _Client)
+    monkeypatch.setattr(pg, "close_pool", close_pool)
+    assert keyring.load_for_offline_mint()
+    assert keyring.signing_key().kid == "k1"
+    assert closed == [True] and postgres.calls == ["rows"]
+
+
 async def test_the_listing_reads_postgres(postgres: _Postgres) -> None:
     postgres.add("k1")
     listed = await keyring.listing(ch=_Recorder())
@@ -333,7 +355,33 @@ def test_reseal_refuses_while_the_copy_is_pending_naming_a_later_publish(
     assert postgres.calls == []
 
 
-async def test_reseal_reads_the_root_record_and_the_sealed_keys_from_postgres(
+@pytest.mark.parametrize(
+    "command", [["signing-key", "record-root"], ["secrets", "reseal", "--dry-run"]]
+)
+def test_a_postgres_not_yet_migrated_refuses_as_a_pending_copy(
+    postgres: _Postgres,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+) -> None:
+    """The publish hook runs these before any process of the new build has applied the
+    Postgres migrations, so the copy's marker table is missing."""
+    import asyncpg
+
+    async def no_table(sql: str, *args: Any) -> Any:
+        raise asyncpg.exceptions.UndefinedTableError('relation "loom.pg_copies" does not exist')
+
+    monkeypatch.setattr(pg, "fetchval", no_table)
+    monkeypatch.setattr(settings, "jwt_secret_previous", "p" * 40)
+    for module in (signing_keys, secrets_cli):
+        monkeypatch.setattr(module, "run_connected", lambda go, **_: asyncio.run(go(_Recorder())))
+    assert main(command) == 1
+    err = capsys.readouterr().err
+    assert "has not finished" in err and "publish a root change with a later upgrade" in err
+    assert postgres.calls == []
+
+
+async def test_reseal_checks_the_postgres_root_record_and_filters_default(
     postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """SEALED's signing_keys entry is skipped there; PG_SEALED's leaves out `default`,
@@ -439,14 +487,29 @@ async def test_the_copy_reads_every_row_by_kid_and_deletes_what_postgres_holds(
     assert keyring.COPY.key({"kid": "k1"}) == "k1"
 
 
+async def test_the_boot_copies_the_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server import boot
+
+    passed: list[pg_copy.Copy] = []
+
+    async def copy_at_boot(ch: object, copies: list[pg_copy.Copy]) -> int:
+        passed.extend(copies)
+        return 0
+
+    monkeypatch.setattr(pg_copy, "copy_at_boot", copy_at_boot)
+    await boot.copy_tables(object())
+    assert keyring.COPY in passed
+
+
 async def test_the_copy_leaves_out_a_row_postgres_cannot_store(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     inserted: list[list[Any]] = []
 
     class _Conn:
-        async def execute(self, sql: str, *args: Any) -> None:
+        async def execute(self, sql: str, *args: Any) -> str:
             inserted.append(args[0])
+            return f"INSERT 0 {len(args[0])}"
 
     at = datetime(2026, 1, 1)
     row = {
@@ -458,11 +521,11 @@ async def test_the_copy_leaves_out_a_row_postgres_cannot_store(
         "activate_at": at,
         "retired_at": None,
     }
-    await pg_keyring.copy_rows(_Conn(), [row, {**row, "kid": "k\x002"}])
+    assert await pg_keyring.copy_rows(_Conn(), [row, {**row, "kid": "k\x002"}]) == 1
     assert inserted == [["k1"]]
     assert "cannot store" in caplog.text
     inserted.clear()
-    await pg_keyring.copy_rows(_Conn(), [{**row, "kid": "k\x002"}])
+    assert await pg_keyring.copy_rows(_Conn(), [{**row, "kid": "k\x002"}]) == 0
     assert inserted == []
 
 
@@ -494,7 +557,7 @@ async def test_under_clickhouse_only_the_statements_are_mains(
     }
     root = {**signer, "kid": "default", "sealed_key": _record(ROOT_SECRET)}
     ch = _Recorder(strict=False, rows=[root, signer])
-    assert await keyring.copy_pending() is None
+    await keyring.require_copied()
     await keyring.refresh(ch=ch)
     await keyring.record_root(ch=ch)
     await keyring.rotate("HS256", activate_in_s=300, ch=ch)

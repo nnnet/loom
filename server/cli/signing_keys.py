@@ -9,9 +9,19 @@ from typing import Any
 from server.cli._ch import OrgFree, reads, revokes, run_connected, writes
 from server.core.errors import BackendUnavailableError
 
+# What `record-root` and `loom secrets reseal` add while the upgrade's copy of the keyring
+# is pending: the publish hook of that upgrade runs them before any process of the new build
+# has booted.
+PUBLISH_LATER = (
+    "the upgrade that makes this copy publishes nothing: keep LOOM_JWT_SECRET as it is "
+    "(on Helm, mustMatchChange.publish too) and publish a root change with a later "
+    "upgrade, once this build serves"
+)
+
 
 def _cmd_signing_key(args: argparse.Namespace) -> int:
     from server.auth import keyring
+    from server.core import pg_copy
     from server.settings import settings
 
     if args.signing_cmd in ("rotate", "record-root") and settings.jwt_secret_is_dev_default():
@@ -24,12 +34,13 @@ def _cmd_signing_key(args: argparse.Namespace) -> int:
 
     async def _go(ch: Any) -> int:
         try:
-            if refusal := await keyring.copy_pending():
-                # record-root runs in the publish hook of the upgrade that copies.
-                later = f"; {keyring.PUBLISH_LATER}" if args.signing_cmd == "record-root" else ""
-                print(f"✗ {refusal}{later}", file=sys.stderr)
-                return 1
+            await keyring.require_copied()
             return await _signing_key_cmd(args, keyring, ch)
+        except pg_copy.CopyPending as e:
+            # record-root runs in the publish hook of the upgrade that copies.
+            later = f"; {PUBLISH_LATER}" if args.signing_cmd == "record-root" else ""
+            print(f"✗ {e}{later}", file=sys.stderr)
+            return 1
         except (ValueError, BackendUnavailableError) as e:
             print(f"✗ {e}", file=sys.stderr)
             return 1
@@ -38,8 +49,9 @@ def _cmd_signing_key(args: argparse.Namespace) -> int:
 
 
 def _org_free(signing_cmd: str) -> OrgFree:
-    """What each subcommand does to the cell's stores: `retire` revokes, and runs through
-    a Postgres outage; `rotate` and `record-root` seal a key under this CLI's root secret."""
+    """What each subcommand does to the cell's stores: `retire` revokes, so the cell check
+    lets it through a Postgres outage, though its own write then fails, as Postgres holds
+    the keyring; `rotate` and `record-root` seal a key under this CLI's root secret."""
     if signing_cmd == "list":
         return reads("lists the cell's signing keys")
     if signing_cmd == "retire":
