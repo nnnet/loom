@@ -75,7 +75,6 @@ class Selection:
     withheld_sensitive: int
     elsewhere_count: int
     elsewhere_prs: tuple[int, ...]
-    added: tuple[str, ...]  # keys, in render order
     removed: tuple[Departed, ...]  # in the sent marker's order
 
 
@@ -221,6 +220,5 @@ def select(
         withheld_sensitive=withheld["sensitive"],
         elsewhere_count=sum(elsewhere.values()),
         elsewhere_prs=tuple(sorted(elsewhere)[:ELSEWHERE_PRS_MAX]),
-        added=tuple(c.key for c in shown if not c.in_block),
         removed=tuple(r for k in marker if (r := private_removed.get(k) or departed.get(k))),
     )

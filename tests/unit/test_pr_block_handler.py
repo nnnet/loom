@@ -8,6 +8,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,6 +27,7 @@ from server.memory.store.records import DecisionRecord
 from server.tasks.app import branch_runs, linked_runs, repo_ref
 from server.tasks.app.branch_runs import BranchRun
 from server.tasks.domain.repo_ref import NO_REPO, RepoRef
+from server.tasks.domain.run_visibility import Tier
 
 RID = "0123456789"
 NS = "coding"
@@ -44,7 +46,7 @@ class World:
     ref: RepoRef = field(default_factory=lambda: RepoRef(RID, ""))
     readable: Any = None
     links: list[dict[str, Any]] = field(default_factory=list)  # run_links.for_prs rows
-    linked: list[tuple[str, str]] = field(default_factory=list)  # (ns, run) views
+    linked: list[tuple[str, str]] = field(default_factory=list)  # (ns, run) read whole
     branch: list[BranchRun] = field(default_factory=list)
     keys: dict[str, list[tuple[str, str]]] = field(default_factory=dict)  # ns -> (run, key)
     at: dict[str, dict[str, AtKey]] = field(default_factory=dict)  # ns -> key -> AtKey
@@ -110,10 +112,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     async def for_prs(org: str, repo_id: str, prs: list[int]) -> list[dict[str, Any]]:
         return w.links
 
-    async def views_for_links(org: str, repo_id: str, links: Any, **_: Any) -> Any:
-        w.note("views_for_links", list(links))
-        views = [{"namespace": ns, "run_id": rid, "presence_only": False} for ns, rid in w.linked]
-        return linked_runs.LinkedViews({7: views}, 0, ())
+    async def link_tiers(org: str, repo_id: str, links: Any, *, scope: str) -> dict[Any, Tier]:
+        w.note("link_tiers", list(links.values()))
+        return {k: Tier.FULL if k[1:] in w.linked else Tier.PRESENCE for k in links}
 
     async def runs_on_branch(org: str, names: Any, *, repo_id: str, branch: str) -> Any:
         w.note("runs_on_branch", (list(names), branch))
@@ -123,7 +124,10 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         out = list(dict.fromkeys([namespace, *names]))
         return [n for n in out if w.readable_nss is None or n in w.readable_nss]
 
-    async def prs_of_runs(org: str, repo_id: str, pairs: Any) -> dict[Any, Any]:
+    async def prs_of_runs(
+        org: str, repo_id: str, pairs: Any, *, explicit_only: bool = False
+    ) -> dict[Any, Any]:
+        w.note("prs_of_runs", explicit_only)
         return {}
 
     async def merged_prs_files(org: str, ns: str, prs: Any) -> dict[int, list[str]]:
@@ -143,6 +147,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         return [f for f in w.facts.get(ns, []) if f.memory_key in keys]
 
     async def decisions_at_keys(org: str, ns: str, keys: Any) -> dict[str, AtKey]:
+        w.note("decisions_at_keys", (ns, list(keys)))
         return {k: a for k, a in w.at.get(ns, {}).items() if k in keys}
 
     async def key_states(org: str, ns: str, keys: Any, **_: Any) -> dict[str, Any]:
@@ -156,7 +161,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(app, "key_states", key_states)
     monkeypatch.setattr(run_links, "for_prs", for_prs)
     monkeypatch.setattr(run_links, "prs_of_runs", prs_of_runs)
-    monkeypatch.setattr(linked_runs, "views_for_links", views_for_links)
+    monkeypatch.setattr(linked_runs, "link_tiers", link_tiers)
     monkeypatch.setattr(branch_runs, "runs_on_branch", runs_on_branch)
     monkeypatch.setattr(history, "merged_prs_files", merged_prs_files)
     monkeypatch.setattr(records, "decision_keys_for_runs", keys_for_runs)
@@ -184,11 +189,43 @@ def test_unreadable_repo_is_served_as_unindexed(world: World) -> None:
     world.linked = [(NS, "r1")]
     world.decide(1)
     out = _call(pr_number=7)
-    (links,) = world.calls["views_for_links"]
+    (links,) = world.calls["link_tiers"]
     assert [link["run_id"] for link in links] == ["r1"]  # explicit links only
+    assert world.calls["prs_of_runs"] == [True]  # and the PRs the runs linked themselves
     assert "merged_prs_files" not in world.calls
     assert out.runs == ["r1"] and out.runs_from == ["linked"]
     assert [d.key for d in out.decisions] == [_key(1)] and out.forge == "github"
+
+
+def test_a_readable_trunk_reads_every_link_of_the_runs(world: World) -> None:
+    world.readable = SimpleNamespace(namespace="code-acme", cfg=SimpleNamespace(pr_source=""))
+    _call(run_id="r1")
+    assert world.calls["prs_of_runs"] == [False]
+
+
+def test_runs_seen_only_as_presence_take_no_linked_place(world: World) -> None:
+    """Five runs the caller sees only as presence, in namespaces that sort first, leave
+    the five linked places to the runs it reads whole."""
+    world.readable = SimpleNamespace(namespace="code-acme", cfg=SimpleNamespace(pr_source=""))
+    world.links = [
+        {"pr_number": 7, "namespace": ns, "run_id": rid, "link_source": "explicit"}
+        for ns, rid in [*((f"a{i}", f"p{i}") for i in range(5)), (NS, "r1")]
+    ]
+    world.linked = [(NS, "r1")]
+    world.decide(1)
+    out = _call(pr_number=7)
+    assert out.runs == ["r1"] and out.runs_from == ["linked"]
+    assert [d.key for d in out.decisions] == [_key(1)]
+
+
+def test_unread_runs_are_named_once(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fails(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(run_links, "for_prs", fails)
+    monkeypatch.setattr(branch_runs, "runs_on_branch", fails)
+    out = _call(pr_number=7, branch="feat/x")
+    assert out.degraded == ["runs_unread"] and out.runs == []
 
 
 def test_reserved_run_id_is_ignored(world: World) -> None:
@@ -276,6 +313,47 @@ def test_namespace_failure_keeps_sent_entries(world: World) -> None:
     assert fold in out.block and _key(2) in out.block
 
 
+def test_unread_decisions_are_counted_once(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The team namespace's read fails, then the departed keys of the namespace read: one
+    `decisions_unread` entry counts both."""
+
+    async def fails(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(records, "departed_decision_keys_for_runs", fails)
+    world.failing = {"team"}
+    out = _call(run_id="r1", namespaces=["team"])
+    assert out.decisions == [] and out.degraded == ["decisions_unread:2"]
+
+
+def test_successors_are_read_once_a_namespace(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sent decisions, each superseded, the first listed twice in the marker: one read
+    of both successors, and each sent key removed once with its successor's line."""
+    k1, k2 = world.decide(1), world.decide(2, minutes=1)
+    sent = _call(run_id="r1", body="Intro.\n").body or ""
+    world.facts[NS] = [f._replace(live=False) for f in world.facts[NS]]
+    s1, s2 = world.decide(3, run=""), world.decide(4, run="")
+    succ = {k1: s1, k2: s2}
+
+    async def key_states(org: str, ns: str, keys: Any, **_: Any) -> dict[str, Any]:
+        return {
+            k: SimpleNamespace(departure="superseded", successor_key=succ[k], live=False)
+            for k in keys
+        }
+
+    monkeypatch.setattr(app, "key_states", key_states)
+    world.calls.clear()
+    out = _call(run_id="r1", body=sent.replace(f"keys={k1},", f"keys={k1},{k1},", 1))
+    assert (NS, [s1, s2]) in world.calls["decisions_at_keys"]
+    assert len(world.calls["decisions_at_keys"]) == 2  # the namespace's keys, the successors'
+    assert [(r.key, r.why, r.successor_line) for r in out.removed] == [
+        (k1, "superseded", "Outcome 3"),
+        (k2, "superseded", "Outcome 4"),
+    ]
+
+
 def test_length_trim_drops_new_entries_then_refuses(world: World) -> None:
     for n in range(1, 4):
         world.decide(n, minutes=n)
@@ -291,6 +369,17 @@ def test_length_trim_drops_new_entries_then_refuses(world: World) -> None:
     refused = _call(run_id="r1", body=out.body)
     assert refused.degraded == ["body_too_long"] and refused.body == out.body
     assert not refused.changed and refused.body_chars == len(body) + 3
+
+
+def test_length_trim_refuses_rather_than_drop_the_last_entry(world: World) -> None:
+    """A body with no block, one character too long for a block of one entry: the answer
+    says the body is too long, never that nothing was recorded."""
+    world.decide(1)
+    one = len(_call(run_id="r1").block)
+    body = "x" * (pb.MAX_BODY_CHARS - one - 2)
+    out = _call(run_id="r1", body=body)
+    assert out.degraded == ["body_too_long"] and out.body == body and not out.changed
+    assert [d.key for d in out.decisions] == [_key(1)] and out.more == 0
 
 
 def test_broken_markers(world: World) -> None:

@@ -12,17 +12,18 @@ logs hold counts and ids, never body text. A part that cannot be read names itse
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections import Counter
+from collections.abc import Awaitable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Final
+from typing import Final, NamedTuple, cast
 
 from server.code.app import history, run_links
 from server.code.app.repo_scope import ReadableRepository, readable_repository
 from server.code.domain.index.remote import remote_parts
 from server.code.domain.index.repos import registry_unread
+from server.core.background import bounded_gather, gather_or_cancel
 from server.core.datetimes import to_naive_utc
 from server.core.errors import NotFoundError
 from server.core.logging_config import log_value
@@ -59,6 +60,7 @@ from server.memory.domain.request_repo import current_request_repo
 from server.memory.store import records
 from server.tasks.app import branch_runs, linked_runs, repo_ref
 from server.tasks.app.run_resolve import requested_run_id
+from server.tasks.domain.run_visibility import Tier
 from server.tasks.domain.session_runs import is_reserved_run_id
 
 log = logging.getLogger(__name__)
@@ -81,11 +83,20 @@ class _Run:
 @dataclass(frozen=True, slots=True)
 class _NsRead:
     namespace: str
-    rows: dict[str, DecisionRow]  # current decisions by key
+    at: dict[str, AtKey]  # key -> its current decision and who wrote it, for `run_of`'s keys
     run_of: dict[str, str]  # key -> its run id; "" for a sent key read by key
     facts: dict[str, list[KeyRowFacts]]  # key -> its rows in the caller's read scope
-    writers: dict[str, tuple[str, str, str]]  # key -> who wrote the record `rows` holds
     states: dict[str, KeyState]  # sent keys with rows, none of them live
+
+
+class _Places(NamedTuple):
+    """Where a run's decision may belong: each run's PRs in link order, by run id ({} when
+    unread, which gives every decision to the asked PR); the changed paths known for each
+    PR; the PRs whose known paths are their whole list."""
+
+    run_prs: dict[str, list[tuple[int, datetime]]]
+    paths: dict[int, list[str]]
+    complete: frozenset[int]
 
 
 async def handle_decision_pr_block(inp: DecisionPrBlockInput) -> DecisionPrBlockOutput:
@@ -110,11 +121,13 @@ async def handle_decision_pr_block(inp: DecisionPrBlockInput) -> DecisionPrBlock
     run_ids = [r.run_id for r in runs]
     marker = list(sent.keys) if sent else []
     scope = request_scope()
-    reads, failed = await _read_all(org, nss, run_ids, marker, scope)
-    if failed:
-        degraded.append(f"decisions_unread:{failed}")
-    run_prs = await _run_prs(org, ref.repo_id, runs, degraded)
-    paths, complete = await _pr_paths(org, trunk, inp, run_prs, degraded)
+    (reads, failed), places = cast(
+        tuple[tuple[list[_NsRead], int], _Places],
+        await gather_or_cancel(
+            _read_all(org, nss, run_ids, marker, scope),
+            _places(org, ref.repo_id, trunk, inp, runs, degraded),
+        ),
+    )
     cands, departed, unresolved = await _assemble(org, reads, marker, scope)
 
     # Select, render and splice; while the body is too long, one new entry fewer.
@@ -126,9 +139,9 @@ async def handle_decision_pr_block(inp: DecisionPrBlockInput) -> DecisionPrBlock
             sent,
             unresolved,
             pr=inp.pr_number,
-            paths=paths,
-            complete=complete,
-            run_prs=run_prs,
+            paths=places.paths,
+            complete=places.complete,
+            run_prs=places.run_prs,
             run_order=run_ids,
             room=room,
         )
@@ -139,10 +152,15 @@ async def handle_decision_pr_block(inp: DecisionPrBlockInput) -> DecisionPrBlock
         if all(c.in_block for c in sel.shown):
             break  # only sent entries left, and they never drop
         room = len(sel.kept_raw) + len(sel.shown) - 1
+        if room == 0:
+            break  # the one entry left does not fit: body_too_long, never an empty block
 
     not_current = PrBlockNotCurrent()
     if not sel.shown and not sel.kept_raw and runs:
-        not_current = await _not_current(org, reads, run_ids, degraded)
+        not_current, unread = await _not_current(org, reads, run_ids)
+        failed += unread
+    if failed:
+        degraded.append(f"decisions_unread:{failed}")
     body, changed, body_chars = None, False, 0
     if spliced is not None:
         body_chars = len(inp.body or "") - (sent.end - sent.start if sent else 0)
@@ -162,7 +180,7 @@ async def handle_decision_pr_block(inp: DecisionPrBlockInput) -> DecisionPrBlock
     return DecisionPrBlockOutput(
         block=rendered.text,
         hash=rendered.hash,
-        offer_hash=_offer_hash(cands, runs, inp, paths, complete, run_prs),
+        offer_hash=_offer_hash(cands, runs, inp.pr_number, places),
         preview=_preview(sel, footer) if rendered.text else "",
         body=body,
         changed=changed,
@@ -202,27 +220,27 @@ async def _runs(
     ignored: list[str],
 ) -> list[_Run]:
     """The runs whose decisions go in, each once, at its first source: the PR's linked
-    runs the caller reads whole, the run the call names, then the sent block's. Only when
-    neither a linked nor a named run is found, the caller's own runs on `branch`: an offer
-    sends no block and no branch, so the runs it reads decide the fallback alike."""
+    runs the caller reads whole (the first `LINKED_RUNS_MAX` in namespace and run order),
+    the run the call names, then the sent block's. Only when neither a linked nor a named
+    run is found, the caller's own runs on `branch`: an offer sends no block and no branch,
+    so the runs it reads decide the fallback alike."""
     runs: list[_Run] = []
+    unread = False
     if inp.pr_number > 0:
         try:
             links = await run_links.for_prs(org, repo_id, [inp.pr_number])
             if not trunk:  # only links a run made itself: others come from PR history
                 links = [link for link in links if link["link_source"] == "explicit"]
-            if links:
-                views = await linked_runs.views_for_links(
-                    org, repo_id, links, per_pr=LINKED_RUNS_MAX, most=LINKED_RUNS_MAX
-                )
-                runs += [
-                    _Run(v["namespace"], v["run_id"], "linked")
-                    for v in views.by_pr.get(inp.pr_number, [])
-                    if not v["presence_only"]
-                ]
+            # Only runs read whole go in, and a whole run's tier does not depend on the
+            # presence scope: "off" asks for no presence check.
+            tiers = await linked_runs.link_tiers(
+                org, repo_id, {linked_runs.link_key(link): link for link in links}, scope="off"
+            )
+            whole = sorted(key for key, tier in tiers.items() if tier is Tier.FULL)
+            runs += [_Run(ns, rid, "linked") for _, ns, rid in whole[:LINKED_RUNS_MAX]]
         except Exception as e:  # noqa: BLE001 — an unread link degrades the answer, never fails it
             log.warning("decision.pr_block: linked runs unread: %s", e)
-            degraded.append("runs_unread")
+            unread = True
     rid = requested_run_id(inp.run_id)
     if rid and is_reserved_run_id(rid):
         ignored.append("run_id")
@@ -235,12 +253,33 @@ async def _runs(
             runs += [_Run(b.namespace, b.run_id, "branch") for b in mine]
         except Exception as e:  # noqa: BLE001 — as above
             log.warning("decision.pr_block: branch runs unread: %s", e)
-            degraded.append("runs_unread")
+            unread = True
+    if unread:
+        degraded.append("runs_unread")
     runs += [_Run("", b, "block") for b in (sent.run_ids if sent else ())]
     once: dict[str, _Run] = {}
     for r in runs:
         once.setdefault(r.run_id, r)
     return list(once.values())
+
+
+async def _at_keys(
+    org: str, ns: str, keys: list[str], scope: ReadFilters
+) -> tuple[dict[str, AtKey], dict[str, list[KeyRowFacts]]]:
+    """The current decision at each of `keys` in `ns` with who wrote it, and each key's
+    rows in the caller's scope, read side by side."""
+    if not keys:
+        return {}, {}
+    at, rows = cast(
+        tuple[dict[str, AtKey], list[KeyRowFacts]],
+        await gather_or_cancel(
+            decisions_at_keys(org, ns, keys), records.key_row_facts(org, ns, keys, scope=scope)
+        ),
+    )
+    facts: dict[str, list[KeyRowFacts]] = {}
+    for f in rows:
+        facts.setdefault(f.memory_key, []).append(f)
+    return at, facts
 
 
 async def _read_ns(
@@ -253,15 +292,7 @@ async def _read_ns(
     pairs = (
         await records.decision_keys_for_runs(org, ns, run_ids, per_run=PER_RUN) if run_ids else []
     )
-    keys = sorted({k for _, k in pairs} | set(marker))
-    facts: dict[str, list[KeyRowFacts]] = {}
-    at: dict[str, AtKey] = {}
-    if keys:
-        found, at = await asyncio.gather(
-            records.key_row_facts(org, ns, keys, scope=scope), decisions_at_keys(org, ns, keys)
-        )
-        for f in found:
-            facts.setdefault(f.memory_key, []).append(f)
+    at, facts = await _at_keys(org, ns, sorted({k for _, k in pairs} | set(marker)), scope)
     order = {rid: i for i, rid in enumerate(run_ids)}
     run_of: dict[str, str] = {}
     for rid, key in sorted(pairs, key=lambda p: order[p[0]]):  # stable: newest first a run
@@ -273,40 +304,61 @@ async def _read_ns(
     gone = [k for k in marker if k in facts and not any(f.live for f in facts[k])]
     return _NsRead(
         ns,
-        rows={k: at[k].row for k in run_of},
+        at={k: at[k] for k in run_of},
         run_of=run_of,
         facts=facts,
-        writers={k: at[k].writer for k in run_of},
         states=await key_states(org, ns, gone) if gone else {},
     )
+
+
+async def _each_namespace[T](nss: Sequence[str], reads: Iterable[Awaitable[T]]) -> list[T | None]:
+    """Each read's result, one a namespace of `nss` in order, at most `NAMESPACE_READS` at
+    once; None for one that failed, which degrades the answer and never fails it."""
+    got = await bounded_gather(NAMESPACE_READS, reads, return_exceptions=True)
+    out: list[T | None] = []
+    for ns, g in zip(nss, got, strict=True):
+        if isinstance(g, BaseException):
+            log.warning("decision.pr_block: %s unread: %s", log_value(ns), g)
+            out.append(None)
+        else:
+            out.append(g)
+    return out
 
 
 async def _read_all(
     org: str, nss: list[str], run_ids: list[str], marker: list[str], scope: ReadFilters
 ) -> tuple[list[_NsRead], int]:
     """Each namespace's read, in `nss` order, and how many failed."""
-    gate = asyncio.Semaphore(NAMESPACE_READS)
+    got = await _each_namespace(nss, (_read_ns(org, ns, run_ids, marker, scope) for ns in nss))
+    reads = [g for g in got if g is not None]
+    return reads, len(got) - len(reads)
 
-    async def one(ns: str) -> _NsRead | None:
-        async with gate:
-            try:
-                return await _read_ns(org, ns, run_ids, marker, scope)
-            except Exception as e:  # noqa: BLE001 — one unread namespace degrades the answer
-                log.warning("decision.pr_block: %s unread: %s", log_value(ns), e)
-                return None
 
-    got = await asyncio.gather(*(one(ns) for ns in nss))
-    return [g for g in got if g is not None], sum(g is None for g in got)
+async def _places(
+    org: str,
+    repo_id: str,
+    trunk: str,
+    inp: DecisionPrBlockInput,
+    runs: list[_Run],
+    degraded: list[str],
+) -> _Places:
+    """The runs' PRs, then the changed paths known for those PRs."""
+    run_prs = await _run_prs(org, repo_id, trunk, runs, degraded)
+    return _Places(run_prs, *await _pr_paths(org, trunk, inp, run_prs, degraded))
 
 
 async def _run_prs(
-    org: str, repo_id: str, runs: list[_Run], degraded: list[str]
+    org: str, repo_id: str, trunk: str, runs: list[_Run], degraded: list[str]
 ) -> dict[str, list[tuple[int, datetime]]]:
-    """Each run's PRs in the repository in link order, by run id; {} when unread, which
-    gives every decision to the asked PR."""
+    """Each run's PRs in the repository in link order, by run id; {} when unread. With no
+    readable trunk, only the PRs a run linked itself: a trailer marker comes from the
+    repository's PR history, which the caller may not read."""
     try:
         found = await run_links.prs_of_runs(
-            org, repo_id, [(r.namespace, r.run_id) for r in runs if r.namespace]
+            org,
+            repo_id,
+            [(r.namespace, r.run_id) for r in runs if r.namespace],
+            explicit_only=not trunk,
         )
     except Exception as e:  # noqa: BLE001 — unread link order degrades the answer
         log.warning("decision.pr_block: run links unread: %s", e)
@@ -358,7 +410,7 @@ async def _assemble(
     cands: list[Candidate] = []
     seen: set[str] = set()
     for r in reads:
-        for k, d in r.rows.items():
+        for k, (d, writer) in r.at.items():
             live = [f for f in r.facts.get(k, ()) if f.live]
             if not live or k in seen:
                 continue
@@ -371,7 +423,7 @@ async def _assemble(
                     made_at=to_naive_utc(datetime.fromisoformat(d.made_at)),
                     entry=_entry(k, d),
                     files=tuple(dict.fromkeys(f for row in live for f in row.files)),
-                    privacy=pr_block_select.served_privacy(r.writers.get(k), r.facts[k]),
+                    privacy=pr_block_select.served_privacy(writer, r.facts[k]),
                     in_block=k in marker,
                 )
             )
@@ -384,10 +436,10 @@ async def _assemble(
         )
         if held is not None:
             left[k] = held
-    lines = await asyncio.gather(*(_successor_line(org, ns, s, scope) for ns, s in left.values()))
+    lines = await _successor_lines(org, left.values(), scope)
     departed = {
-        k: Departed(k, s.departure, line)
-        for (k, (_, s)), line in zip(left.items(), lines, strict=True)
+        k: Departed(k, s.departure, lines.get((ns, s.successor_key), ""))
+        for k, (ns, s) in left.items()
         if s.departure is not None
     }
     return cands, departed, {k for k in marker if k not in seen and k not in departed}
@@ -408,17 +460,29 @@ def _entry(key: str, d: DecisionRow) -> BlockEntry:
     )
 
 
-async def _successor_line(org: str, ns: str, s: KeyState, scope: ReadFilters) -> str:
-    """The line of the decision that superseded `s`'s, when the block may show it."""
-    if s.departure != "superseded" or not s.successor_key:
-        return ""
-    succ = s.successor_key
-    at, facts = await asyncio.gather(
-        decisions_at_keys(org, ns, [succ]), records.key_row_facts(org, ns, [succ], scope=scope)
+async def _successor_lines(
+    org: str, left: Iterable[tuple[str, KeyState]], scope: ReadFilters
+) -> dict[tuple[str, str], str]:
+    """The line of each decision that superseded a sent one, by (namespace, key), when the
+    block may show it. The successors are read once a namespace, so a long sent marker
+    costs no more reads."""
+    succs: dict[str, set[str]] = {}
+    for ns, s in left:
+        if s.departure == "superseded" and s.successor_key:
+            succs.setdefault(ns, set()).add(s.successor_key)
+
+    async def lines(ns: str, keys: list[str]) -> dict[tuple[str, str], str]:
+        at, facts = await _at_keys(org, ns, keys, scope)
+        return {
+            (ns, k): pr_block.clean_field(a.row.outcome, pr_block.LINE_CHARS)[0]
+            for k, a in at.items()
+            if pr_block_select.served_privacy(a.writer, facts.get(k, ())) is None
+        }
+
+    per_ns = await bounded_gather(
+        NAMESPACE_READS, (lines(ns, sorted(keys)) for ns, keys in succs.items())
     )
-    if succ not in at or pr_block_select.served_privacy(at[succ].writer, facts) is not None:
-        return ""
-    return pr_block.clean_field(at[succ].row.outcome, pr_block.LINE_CHARS)[0]
+    return {k: line for part in per_ns for k, line in part.items()}
 
 
 def _render(sel: Selection, sent: Found | None) -> tuple[pr_block.Rendered, str]:
@@ -443,14 +507,7 @@ def _preview(sel: Selection, footer: str) -> str:
     return pr_block.preview([c.entry for c in sel.shown], sel.kept_raw, footer)
 
 
-def _offer_hash(
-    cands: list[Candidate],
-    runs: list[_Run],
-    inp: DecisionPrBlockInput,
-    paths: dict[int, list[str]],
-    complete: frozenset[int],
-    run_prs: dict[str, list[tuple[int, datetime]]],
-) -> str:
+def _offer_hash(cands: list[Candidate], runs: list[_Run], pr: int, places: _Places) -> str:
     """The hash of the block a call without `body` answers from the runs every client
     sends alike, the PR's linked runs and the call's run: an offer and an apply then
     compare equal for the same decisions, whatever branch or sent block the apply read."""
@@ -460,21 +517,21 @@ def _offer_hash(
         {},
         None,
         frozenset(),
-        pr=inp.pr_number,
-        paths=paths,
-        complete=complete,
-        run_prs=run_prs,
+        pr=pr,
+        paths=places.paths,
+        complete=places.complete,
+        run_prs=places.run_prs,
         run_order=base,
     )
     return _render(sel, None)[0].hash
 
 
 async def _not_current(
-    org: str, reads: list[_NsRead], run_ids: list[str], degraded: list[str]
-) -> PrBlockNotCurrent:
+    org: str, reads: list[_NsRead], run_ids: list[str]
+) -> tuple[PrBlockNotCurrent, int]:
     """How the runs' decisions left, each key counted once, in the first namespace (read
     order) where it left: the keys the runs recorded that no active record of theirs holds
-    any more, and their current keys with no live row."""
+    any more, and their current keys with no live row; and how many namespaces failed."""
 
     async def left(r: _NsRead) -> dict[str, str]:
         departed = await records.departed_decision_keys_for_runs(
@@ -487,20 +544,16 @@ async def _not_current(
         states = await key_states(org, r.namespace, keys) if keys else {}
         return {k: s.departure for k, s in states.items() if not s.live and s.departure}
 
-    try:
-        per_ns = await asyncio.gather(*(left(r) for r in reads))
-    except Exception as e:  # noqa: BLE001 — an unread count degrades the answer
-        log.warning("decision.pr_block: departed decisions unread: %s", e)
-        degraded.append("decisions_unread:1")
-        return PrBlockNotCurrent()
+    per_ns = await _each_namespace([r.namespace for r in reads], (left(r) for r in reads))
     why: dict[str, str] = {}
     for found in per_ns:
-        for k, departure in found.items():
+        for k, departure in (found or {}).items():
             why.setdefault(k, departure)
     counts = Counter(why.values())
-    return PrBlockNotCurrent(
+    not_current = PrBlockNotCurrent(
         superseded=counts["superseded"], retired=counts["retired"], expired=counts["expired"]
     )
+    return not_current, per_ns.count(None)
 
 
 def _decision(c: Candidate) -> PrBlockDecision:

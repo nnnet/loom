@@ -141,6 +141,11 @@ def test_assign_with_a_partial_path_list() -> None:
     inside = _cand(3, minutes=20, files=("src/f50.py",))
     assert assign(inside, A, run, paths, frozenset()) == A
     assert assign(inside, A, run, paths, frozenset({A})) == A
+    # Recorded before A was linked: on the partial list the miss proves nothing and link
+    # order gives it A, the first PR linked after it; on the whole list it goes to B.
+    before = _cand(4, minutes=-5, files=("src/f120.py",))
+    assert assign(before, A, run, paths, frozenset()) == A  # rule 4
+    assert assign(before, A, run, paths, frozenset({A})) == B  # rule 3
 
 
 def test_decision_on_a_after_b_opened_stays_in_a_only() -> None:
@@ -179,7 +184,7 @@ def test_cap_and_order() -> None:
     assert _cand(0).key not in shown
     made = [c.made_at for c in sel.shown]
     assert made == sorted(made)
-    assert sel.added == tuple(shown)
+    assert [c.key for c in sel.shown if not c.in_block] == shown
 
 
 def test_sent_entries_are_never_cut() -> None:
@@ -189,7 +194,7 @@ def test_sent_entries_are_never_cut() -> None:
     cands += [_cand(20 + i, minutes=50 + i) for i in range(3)]
     sel = _select(cands, found=found)
     assert [c.key for c in sel.shown] == [c.key for c in sent_cands]
-    assert sel.more == 3 and sel.added == ()
+    assert sel.more == 3 and [c.key for c in sel.shown if not c.in_block] == []
     # A sent entry no read resolved is kept word for word, also past the room.
     gone = _sent(*sent_cands[:2])
     sel = _select([_cand(30, minutes=1)], found=gone, unresolved=set(gone.keys), room=2)

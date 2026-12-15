@@ -77,7 +77,7 @@ Render the Loom decisions block of a pull request's description: the current dec
 | `body` | `str \| None` | The sent body with the block spliced in; null when no body was sent. |
 | `changed` | `bool` | The spliced body differs from the sent one. |
 | `body_chars` | `int` | Characters of the sent body outside its block; 0 when no body was sent. |
-| `decisions` | `list[PrBlockDecision]` | The decisions the block shows, in its order. |
+| `decisions` | `list[PrBlockDecision]` | The current decisions the block shows, in its order; a sent entry kept word for word because no read resolved it is not listed. |
 | `added` | `list[PrBlockDecision]` | Shown decisions the sent block's marker does not name. |
 | `removed` | `list[PrBlockRemoved]` | Decisions the sent block's marker names that the block leaves out, with why. |
 | `more` | `int` | Readable public decisions past the 10 shown, or past the description's length. |

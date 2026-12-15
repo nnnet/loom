@@ -6209,10 +6209,15 @@ def test_pr_block_answers_an_unreadable_repository_as_unindexed(
     """`decision.pr_block` answers a caller who cannot read a repository's trunk what it
     answers for a repository Loom does not index: the decisions of the runs that linked
     themselves to the PR, in the namespaces the caller reads, and no trunk decision, shown
-    or counted. A reference that names no repository is a 404, alike for a reader of the
-    trunk and for a caller who cannot read it, to whom the indexed repository's
-    `owner/name` names none. A reader of the trunk is served its decision (the positive
-    control)."""
+    or counted. A `Loom-Run:` trailer that the repository's PR history recorded on another
+    PR moves no decision there and names no PR. A reference that names no repository is
+    a 404, alike for a reader of the trunk and for a caller who cannot read it, to whom the
+    indexed repository's `owner/name` names none. A reader of the trunk is served its
+    decision, and the trailer's PR (the positive controls)."""
+    from types import SimpleNamespace
+
+    from server.clients.github import MergedPR
+    from server.code.app import run_links
     from server.code.app.index import repo_registry
     from server.memory.api.models_decision import DecisionRecordInput
     from server.memory.app.decision import handle_decision_record
@@ -6236,6 +6241,7 @@ def test_pr_block_answers_an_unreadable_repository_as_unindexed(
             scenario=f"{scenario} {tag}",
             reasoning="Retries absorb a flaky store.",
             outcome=f"{scenario}: settled {tag}",
+            files=["src/uploads/retry.py"],
         )
         return _in_process.run(lambda: handle_decision_record(record)).memory_key
 
@@ -6249,7 +6255,10 @@ def test_pr_block_answers_an_unreadable_repository_as_unindexed(
         return run_id, decided(ns, run_id, scenario)
 
     def block(token: str, repo: str) -> httpx.Response:
-        return _post(base, token, "decision.pr_block", {**at, "repo": repo, "pr_number": 41})
+        """PR 41's block, its whole path list missing every decision's files: a decision
+        then belongs to another PR of its run, when the run has one."""
+        args = {**at, "repo": repo, "pr_number": 41, "pr_files": ["docs/uploads.md"]}
+        return _post(base, token, "decision.pr_block", args)
 
     indexed, unindexed = repo_registry.remote_for(r.name), f"github.com/acme/none-{tag}"
     run_x, key_x = linked_run(indexed, "Where uploads retry")
@@ -6263,6 +6272,24 @@ def test_pr_block_answers_an_unreadable_repository_as_unindexed(
         (key_x, ns),
     }
 
+    # PR history records run X's trailer on merged PR 40, which a reader of the trunk then
+    # reads as run X's other PR: its decisions belong there.
+    merged = datetime.now(UTC)
+    trailer = MergedPR(
+        number=40,
+        title="Retry uploads",
+        author="eve",
+        labels=[],
+        merge_commit_sha=uuid.uuid4().hex + uuid.uuid4().hex[:8],
+        merged_at=merged,
+        updated_at=merged,
+        body=f"Retries uploads.\n\nLoom-Run: {run_x}\n",
+    )
+    cfg = SimpleNamespace(org=r.org, git_remote=indexed, repo=r.name)
+    assert _in_process.run(lambda: run_links.record_trailers(cfg, [trailer])) == (1, 0)
+    moved = block(reader, r.name).json()
+    assert moved["decisions"] == [] and moved["elsewhere"] == {"count": 2, "prs": [40]}
+
     unreadable, unknown = block(stranger, indexed), block(stranger, unindexed)
     for answer, run_id, key in ((unreadable, run_x, key_x), (unknown, run_y, key_y)):
         assert answer.status_code == 200, answer.text[:300]
@@ -6270,6 +6297,8 @@ def test_pr_block_answers_an_unreadable_repository_as_unindexed(
         assert [(d["key"], d["namespace"]) for d in body["decisions"]] == [(key, ns)]
         assert body["runs"] == [run_id] and not body.get("degraded"), body
     assert trunk_key not in unreadable.text and r.code_ns not in unreadable.text
+    # `elsewhere` and `not_current` are compared whole: no PR number or count of the
+    # repository's history reaches the caller.
     varying = {"block", "hash", "offer_hash", "preview", "decisions", "added", "runs"}
     assert {k: v for k, v in unreadable.json().items() if k not in varying} == {
         k: v for k, v in unknown.json().items() if k not in varying

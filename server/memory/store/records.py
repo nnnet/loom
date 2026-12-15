@@ -200,14 +200,12 @@ WHERE org = {org:String}
   AND memory_key IN {keys:Array(String)}
 GROUP BY memory_key"""
 
-# The decision rows of the keys inside a read scope, deleted ones included: who may know
-# of each key, who wrote each row's newest version, what keeps a row from a public text
-# (its identity, scope tags and sensitivity), its files, and whether the row is live now
-# as the upstream rule reads one (`server.memory.domain.upstream.alive`: standing, its
-# stated end not passed, its expiry not passed unless the expiry demotes it, and not the
-# shell an `anonymize` expiry leaves, which keeps its status and clears its expiry).
-_DECISION_ROWS_IN_SCOPE = f"""
-SELECT memory_key, agent, user_id, session_id, actor, version, tags, sensitivity, files,
+# The tail both reads of the decision rows of keys inside a read scope share, after the
+# columns each selects: the rows, deleted ones included, and whether each is live now as
+# the upstream rule reads one (`server.memory.domain.upstream.alive`: standing, its stated
+# end not passed, its expiry not passed unless the expiry demotes it, and not the shell an
+# `anonymize` expiry leaves, which keeps its status and clears its expiry).
+_SCOPED_DECISION_ROWS = f"""
   tombstoned_at IS NULL AND {served_status_sql()}
     AND (valid_to IS NULL OR valid_to > now())
     AND (expires_at IS NULL OR expires_at > now() OR on_expire = 'demote')
@@ -218,6 +216,20 @@ WHERE org = {{org:String}}
   AND namespace = {{ns:String}}
   AND memory_key IN {{keys:Array(String)}}
   AND memory_type = {{schema:String}}/*scope*/"""
+
+# Who may know of each key, and who wrote each row's newest version.
+_DECISION_ROWS_IN_SCOPE = f"""
+SELECT memory_key, user_id, session_id, actor, version,{_SCOPED_DECISION_ROWS}"""
+
+# A slice's rows at most: a PR block reads its runs' keys (50 a run, about 550 in all) and
+# the few its sent block names, with a row for each identity that wrote one.
+KEY_ROW_FACTS_LIMIT = 2_000  # not a setting: the scale bound of one slice's read
+
+# What keeps each row from a public text (its identity, scope tags and sensitivity), and
+# the files it names.
+_KEY_ROW_FACTS = f"""
+SELECT memory_key, agent, user_id, session_id, tags, sensitivity, files,{_SCOPED_DECISION_ROWS}
+LIMIT {KEY_ROW_FACTS_LIMIT}"""
 
 # The namespaces holding an active record at one key: the candidates of a bare key's
 # namespace hint. The org prefix of the sort key, then the `record_memory_bloom` index on
@@ -624,7 +636,7 @@ async def decision_rows_in_scope(
     bound a slice at a time. A withdrawn or superseded decision stays known to whoever
     could read its row; an erased one is gone. A key with no row in scope is absent."""
     out: dict[str, list[ScopedRow]] = {}
-    for r in await _rows_in_scope(org, namespace, keys, scope, ch):
+    for r in await _rows_in_scope(_DECISION_ROWS_IN_SCOPE, org, namespace, keys, scope, ch):
         out.setdefault(str(r["memory_key"]), []).append(
             ScopedRow(
                 str(r["user_id"]),
@@ -661,11 +673,12 @@ async def key_row_facts(
             tuple(map(str, r["files"])),
             bool(r["live"]),
         )
-        for r in await _rows_in_scope(org, namespace, keys, scope, ch)
+        for r in await _rows_in_scope(_KEY_ROW_FACTS, org, namespace, keys, scope, ch)
     ]
 
 
 async def _rows_in_scope(
+    sql: str,
     org: str,
     namespace: str,
     keys: Sequence[str],
@@ -680,7 +693,7 @@ async def _rows_in_scope(
         "anon_sha": ANONYMIZED_SHA,
         "anon_reason": ANONYMIZED_REASON,
     }
-    sql = _DECISION_ROWS_IN_SCOPE.replace("/*scope*/", scope_and(scope, params))
+    sql = sql.replace("/*scope*/", scope_and(scope, params))
     return await query_all_sliced(ch or _default_client(), sql, params, "keys")
 
 

@@ -502,17 +502,20 @@ async def for_prs(org: str, repo_id: str, prs: Sequence[int]) -> list[dict[str, 
 
 
 async def prs_of_runs(
-    org: str, repo_id: str, pairs: Sequence[tuple[str, str]]
+    org: str, repo_id: str, pairs: Sequence[tuple[str, str]], *, explicit_only: bool = False
 ) -> dict[tuple[str, str], list[tuple[int, datetime]]]:
     """Each `(namespace, run_id)` pair's PRs in the repository, with when the run first
     linked each one (its marker's `recorded_at`), oldest first. A pair with no marker has
-    no entry. Unchecked, as `for_prs`: the caller passes pairs it may read."""
+    no entry. Unchecked, as `for_prs`: the caller passes pairs it may read.
+    `explicit_only` keeps the markers the run wrote itself, for a caller who may not read
+    the repository: a trailer marker comes from its PR history (`_as_recorded`)."""
     if not repo_id or not pairs:
         return {}
     rows = await store.markers_for_runs(get_client(), org, repo_id, list(dict.fromkeys(pairs)))
     linked = sorted(
         (to_naive_utc(r["recorded_at"]), int(r["pr_number"]), str(r["namespace"]), str(r["run_id"]))
         for r in rows
+        if not explicit_only or r["source"] == "explicit"
     )
     out: dict[tuple[str, str], list[tuple[int, datetime]]] = {}
     for at, pr, namespace, run_id in linked:

@@ -15,14 +15,14 @@ T = datetime(2030, 3, 1, 12, 0)
 REPO = "abc1234567"
 
 
-def _marker(namespace: str, pr: int, minutes: int) -> dict[str, Any]:
+def _marker(namespace: str, pr: int, minutes: int, source: str = "explicit") -> dict[str, Any]:
     """The marker of run r1 in `namespace` on `pr`, recorded `minutes` after T."""
     return {
         "pr_number": pr,
         "namespace": namespace,
         "run_id": "r1",
         "branch": "feat/x",
-        "source": "explicit",
+        "source": source,
         "merged_at": None,
         "recorded_at": T + timedelta(minutes=minutes),
     }
@@ -48,6 +48,16 @@ async def test_one_run_id_in_two_namespaces_is_two_runs(monkeypatch: pytest.Monk
     # A repeated pair is bound once.
     (read,) = ch.statements("FROM loom.code_run_links FINAL")
     assert read.params["pairs"] == [("a", "r1"), ("b", "r1")]
+
+
+@pytest.mark.asyncio
+async def test_explicit_only_leaves_trailer_markers_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    _ch(monkeypatch, [_marker("a", 7, 1), _marker("a", 50, 2, source="trailer")])
+    assert await run_links.prs_of_runs("o", REPO, [("a", "r1")], explicit_only=True) == {
+        ("a", "r1"): [(7, T + timedelta(minutes=1))]
+    }
+    found = await run_links.prs_of_runs("o", REPO, [("a", "r1")])
+    assert [pr for pr, _ in found[("a", "r1")]] == [7, 50]
 
 
 @pytest.mark.asyncio

@@ -123,7 +123,8 @@ class DecisionPrBlockOutput(BaseModel):
     changed: bool = False
     # Characters of the sent body outside its block; 0 when no body was sent.
     body_chars: int = 0
-    # The decisions the block shows, in its order.
+    # The current decisions the block shows, in its order; a sent entry kept word for word
+    # because no read resolved it is not listed.
     decisions: list[PrBlockDecision] = Field(default_factory=list)
     # Shown decisions the sent block's marker does not name.
     added: list[PrBlockDecision] = Field(default_factory=list)

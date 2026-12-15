@@ -74,7 +74,7 @@ class Found:
     start: int  # offset in the sent body of the start marker line
     end: int  # offset just past the closing "-->" (its newline stays outside)
     version: int
-    keys: tuple[str, ...]  # the marker's keys=
+    keys: tuple[str, ...]  # the marker's keys=, each once
     sha: str  # the marker's sha256=
     below: str  # LF text after the start line through the closing "-->"
     entries: tuple[SentEntry, ...]
@@ -231,7 +231,7 @@ def find_block(body: str) -> Found | Broken | None:
         start=_offset(body, s.start()),
         end=_offset(body, close.end()),
         version=int(m["v"]),
-        keys=tuple(k for k in m["keys"].split(",") if k),
+        keys=tuple(dict.fromkeys(k for k in m["keys"].split(",") if k)),
         sha=m["sha"],
         below=lf[s.end() + 1 : close.end()],
         entries=_entries(lf[s.end() : e.start()]),
