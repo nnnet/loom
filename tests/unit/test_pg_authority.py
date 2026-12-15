@@ -943,8 +943,10 @@ def test_the_exports_defaults_are_the_authoritys() -> None:
 def test_an_erasure_of_a_scope_postgres_cannot_store_finds_nothing_there(
     monkeypatch, bad: str
 ) -> None:
-    """A user id or namespace Postgres cannot store holds no row there: its erasure step
-    and census count zero instead of failing the saga before ClickHouse is reached."""
+    """Postgres holds no row of an org, namespace or user id it cannot store: the memory and
+    idempotency steps count zero instead of failing the saga before ClickHouse is reached,
+    and so does the census of an org or namespace. The census of such a user id still counts
+    the org's orphan curator drafts (test_pg_learnings_erasure)."""
     from server.erasure.store import steps_pg
 
     async def _never(*_a: Any, **_k: Any) -> Any:

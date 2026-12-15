@@ -1370,7 +1370,7 @@ async def pg_residue(
     if not pg.enabled():
         return {}
     census = pg_census(scope_type)
-    out = dict.fromkeys(census, 0)  # no row holds what Postgres cannot store
+    out = dict.fromkeys(census, 0)
     arg: Any
     if scope_type == "namespace":
         pred, arg = "namespace = ANY($2::text[])", _storable(scope_value)
@@ -1379,7 +1379,7 @@ async def pg_residue(
         pred, arg = "user_id = $2", scope_value
         held = not pg.unstorable(scope_value)
     if pg.unstorable(org) or (scope_type == "namespace" and not held):
-        return out
+        return out  # no row holds what Postgres cannot store
     # Its own connection, with no statement timeout: the evidence of a large erasure
     # takes as long to count back as the erasure took to write.
     # A memory the erasure removed under another identity (a user's consolidated
