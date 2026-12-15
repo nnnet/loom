@@ -358,8 +358,9 @@ indexed commit (an operator command,
 the newest such build covers the earlier ones. `code.coverage` and the Health
 tab do not show whether this step ran, and no other answer does; when unsure, run it again,
 which is harmless. After a build that reads Java HTTP client calls, run
-`loom code backfill --contract-facets` once, after the step above when both are owed,
-whether or not a cross-repository answer lists the repository under `calls_not_extracted`.
+`loom code backfill --contract-facets` once, whether or not a cross-repository answer lists
+the repository under `calls_not_extracted`, unless the step above ran after every replica
+ran that build.
 
 ## How an agent uses it
 

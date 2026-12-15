@@ -1773,10 +1773,8 @@ index does not find, so it does not show whether the run happened either. A buil
 reads Java HTTP client calls owes `--contract-facets` (below), once, whether or not the
 cross-repository leg names the repository: a repository that also holds TypeScript, Python,
 Go or IDL code is not named. That step re-reads every contract file at the watermark, every
-Java file included, and retires the client facts an older replica left at a Java path it
-deleted or renamed during the rollout. When this paragraph's step also runs on such a
-build, it already writes the Java files' client facts, so run `--contract-facets` after it:
-it reads every Java file a second time, and the retirement is its only new effect.
+Java file included. When this paragraph's step runs after every replica runs such a build,
+it already writes the Java files' client facts, and `--contract-facets` is then not needed.
 
 **Contract facts.** The [contract facts](../architecture/code-index-architecture.md#contract-facets)
 that tie a call in one repository to what another defines or publishes (HTTP client
