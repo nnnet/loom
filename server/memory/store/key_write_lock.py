@@ -100,14 +100,25 @@ class KeyWriteLocks:
         """Hold `name` across hosts while the body runs (`leases.cluster_lease`), waiting
         `wait_s` (the instance's wait by default). LeaseBusy when another holder keeps it,
         LeaseLost from the body once it is lost."""
-        return leases.cluster_lease(
-            name,
-            ttl_s=self._ttl_s,
-            wait_s=self._wait_s if wait_s is None else wait_s,
-            poll_s=self._poll_s,
-            poll_max_s=0.5,
-            ch=self._ch,
-        )
+        return leases.cluster_lease(name, **self._lease_options(wait_s))
+
+    async def take(self, name: str) -> leases.Lease:
+        """`name`'s lease, taken as `lease` takes it but not yet renewed: its holder enters
+        `Lease.renewed()` from the task that does the guarded work, so that a lost lease
+        cancels it. LeaseBusy when another holder keeps it past the wait."""
+        lease = await leases.take(name, raise_busy=True, **self._lease_options(None))
+        if lease is None:  # raise_busy raises LeaseBusy instead; this narrows the type
+            raise LeaseBusy(name)
+        return lease
+
+    def _lease_options(self, wait_s: float | None) -> dict[str, Any]:
+        return {
+            "ttl_s": self._ttl_s,
+            "wait_s": self._wait_s if wait_s is None else wait_s,
+            "poll_s": self._poll_s,
+            "poll_max_s": 0.5,
+            "ch": self._ch,
+        }
 
     async def _take(self, name: str, until: float) -> leases.Lease:
         """The key's lease once held. A Keeper that fails is a 503: a per-process lock

@@ -7427,7 +7427,7 @@ async def test_a_busy_repository_leaves_the_others_linked_and_waits_for_its_pass
             "files": ["a.py"], "status": "active", "tombstoned_at": None,
         }  # fmt: skip
 
-    async def link_each(org, cns, memories, existing, files):
+    async def link_each(org, cns, memories, existing, files, head=None):
         return [_made(code_namespace=cns, memory_id=r["mid"]) for r in memories], [], []
 
     async def none(*a, **k):

@@ -3094,10 +3094,13 @@ async def linkable_ids(ids: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
     if not keys:
         return set()
     rows = await _read(
-        "SELECT k.org, k.memory_id FROM unnest($1::text[], $2::uuid[]) AS k(org, memory_id) "
-        "WHERE EXISTS (SELECT 1 FROM loom.memory_current c WHERE c.org = k.org "
-        "AND c.memory_id = k.memory_id AND c.row->>'tombstoned_at' IS NULL "
-        "AND NOT starts_with(c.memory_key, 'obs:'))",
+        "SELECT DISTINCT k.org, k.memory_id FROM unnest($1::text[], $2::uuid[]) "
+        "AS k(org, memory_id) "
+        # each pair's heads through `memory_current_by_id`, filtered outside the probe: an
+        # EXISTS, or the filters inside it, lets the planner scan every live head instead
+        "CROSS JOIN LATERAL (SELECT c.memory_key, c.row->>'tombstoned_at' AS gone "
+        "FROM loom.memory_current c WHERE c.org = k.org AND c.memory_id = k.memory_id "
+        "OFFSET 0) c WHERE c.gone IS NULL AND NOT starts_with(c.memory_key, 'obs:')",
         [k[0] for k in keys],
         [k[1] for k in keys],
         durable=True,

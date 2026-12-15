@@ -1234,7 +1234,9 @@ def writer(listing: dict, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             content_sha256=served_content_sha256(last["value"]), files=files, **head
         )
 
-    async def link_each(org: str, cns: str, memories: list, existing: dict, files: Any) -> Any:
+    async def link_each(
+        org: str, cns: str, memories: list, existing: dict, files: Any, head: Any = None
+    ) -> Any:
         (memory,) = memories
         assert files is FILES  # the pass's reads, with the files it has parsed
         listing["steps"].append("link")

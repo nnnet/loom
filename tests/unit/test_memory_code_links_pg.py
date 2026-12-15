@@ -17,11 +17,11 @@ from typing import Any
 
 import pytest
 
-from server.core import pg
+from server.core import leases, pg
 from server.memory.app import code_link_pass, code_link_reads, code_links, event_refs
 from server.memory.store import code_links as store
 from server.memory.store import event_refs as refs_store
-from server.memory.store.key_write_lock import LeaseBusy
+from server.memory.store.key_write_lock import LeaseBusy, LeaseLost
 from server.settings import settings
 
 ORGS = [f"org{i:03}" for i in range(300)]
@@ -158,14 +158,14 @@ async def test_memory_heads_reads_every_postgres_head_of_an_id_a_deleted_one_too
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("postgres")
-async def test_link_heads_of_300_orgs_is_one_statement_each_head_kept_to_its_namespace(
+async def test_memory_heads_in_of_300_orgs_is_one_statement_each_head_kept_to_its_namespace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ch = _CH()
     heads = [_head(org, _mid(i)) for i, org in enumerate(ORGS)]
     heads.append(_head(ORGS[0], _mid(0), namespace="other"))  # the id held elsewhere too
     fake = _stores(monkeypatch, heads, ch)
-    read = await store.link_heads([(org, "n", _mid(i)) for i, org in enumerate(ORGS)])
+    read = await store.memory_heads_in([(org, "n", _mid(i)) for i, org in enumerate(ORGS)])
     assert sorted((h["org"], h["mid"]) for h in read) == [
         (org, _mid(i)) for i, org in enumerate(ORGS)
     ]
@@ -188,6 +188,13 @@ async def test_queued_and_backfill_heads_are_read_from_postgres_by_key(
     assert await store._heads(ch, [("o", "n", "a", "-", "-", "k")]) == heads  # the backfill's
     assert not any("loom.memory FINAL" in sql for sql in ch.sql)
     assert fake.transactions == 2  # every head read is durable
+
+
+def test_a_postgres_head_has_the_columns_of_the_clickhouse_head_read() -> None:
+    select = store._HEADS.split("SELECT", 1)[1].split("FROM", 1)[0]
+    columns = {c.split(" AS ")[-1].strip() for c in select.split(",")}
+    head = store._pg_head(store.pg_memory.decode_head(_head("o", _mid(1))))
+    assert set(head) == columns
 
 
 @pytest.mark.asyncio
@@ -265,37 +272,52 @@ def _memory(org: str, n: int, repo: int, value: str = "fixes #12 in a.py") -> di
 
 class _Page:
     """The code side of a page: a repository per `repo:` tag, its indexed head, its lease
-    and its links, recording what happens in what order and how many repositories link
-    at once."""
+    and its links, recording what happens in what order and how many repositories link at
+    once. A take of a `busy` lease finds it held and one of a `failing` lease fails; the
+    check under the leases takes `check_s`."""
 
     def __init__(
         self,
         monkeypatch: pytest.MonkeyPatch,
         *,
         busy: frozenset[str] = frozenset(),
+        failing: frozenset[str] = frozenset(),
         moved: frozenset[str] = frozenset(),
+        check_s: float = 0,
     ) -> None:
         self.events: list[tuple[str, str]] = []
         self.states: list[tuple[list[tuple[str, str]], bool]] = []
         self.linking = self.most = 0
         self.linked: list[str] = []
         self.moved = moved
+        events = self.events
 
-        @contextlib.asynccontextmanager
-        async def lease(name: str) -> AsyncIterator[None]:
+        class Lease:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            @contextlib.asynccontextmanager
+            async def renewed(self) -> AsyncIterator[Any]:
+                try:
+                    yield self
+                finally:
+                    events.append(("release", self.name))
+
+        async def take(name: str) -> Lease:
             if name in busy:
                 raise LeaseBusy(name)
-            self.events.append(("take", name))
-            try:
-                yield
-            finally:
-                self.events.append(("release", name))
+            if name in failing:
+                raise RuntimeError("the lease store is down")
+            events.append(("take", name))
+            return Lease(name)
 
         async def index_states(pairs: list[tuple[str, str]], keys: list[str]) -> dict:
             from server.core.ch import sequential_reads_active
 
             under_lease = sequential_reads_active()
             self.states.append((list(pairs), under_lease))
+            if under_lease:
+                await asyncio.sleep(check_s)
             moved_now = {p for p in pairs if under_lease and p[1] in self.moved}
             return {
                 p: {"git_head": {"value": "c2" if p in moved_now else "c1", "detail": ""}}
@@ -332,7 +354,7 @@ class _Page:
         def cns_for(org: str, namespace: str, tags: list[str]) -> str:
             return next((f"code-{t[5:]}" for t in tags if t.startswith("repo:")), "")
 
-        monkeypatch.setattr(code_link_pass.repository_locks, "lease", lease)
+        monkeypatch.setattr(code_link_pass.repository_locks, "take", take)
         monkeypatch.setattr(code_links.code, "index_states", index_states)
         monkeypatch.setattr(code_links.code, "mirror_gap", no_gap)
         monkeypatch.setattr(code_links.code, "code_namespaces", lambda: [])
@@ -362,18 +384,31 @@ def _pg_heads(memories: list[dict[str, Any]], **over: Any) -> list[dict[str, Any
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("postgres")
+async def _link_a_page(
+    monkeypatch: pytest.MonkeyPatch, memories: list[dict[str, Any]]
+) -> tuple[_CH, _Postgres, _Page, code_link_pass.PassResult]:
+    ch = _CH()
+    fake = _stores(monkeypatch, _pg_heads(memories), ch)
+    page = _Page(monkeypatch)
+    result = code_link_pass.PassResult()
+    await code_links.link_memories(memories, result, refused=[])
+    return ch, fake, page, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("postgres")
 async def test_a_page_of_300_orgs_sends_the_same_statements_as_a_page_of_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Fails on main: every org reads its links, refs and first writes, and inserts its
     # links and refs, each insert with its erasure read; every repository reads its head.
     monkeypatch.setattr(settings, "memory_code_links_repository_concurrency", 8)
+    one_ch, one_pg, one_page, _ = await _link_a_page(monkeypatch, [_memory(ORGS[0], 0, 0)])
     memories = [_memory(org, i, i % 50) for i, org in enumerate(ORGS)]
-    ch = _CH()
-    fake = _stores(monkeypatch, _pg_heads(memories), ch)
-    page = _Page(monkeypatch)
-    result = code_link_pass.PassResult()
-    await code_links.link_memories(memories, result, refused=[])
+    ch, fake, page, result = await _link_a_page(monkeypatch, memories)
+    assert ch.sql == one_ch.sql
+    assert fake.statements == one_pg.statements
+    assert [seq for _, seq in page.states] == [seq for _, seq in one_page.states]
     assert ch.count("INSERT loom.memory_code_links") == 1
     assert ch.count("INSERT loom.memory_event_refs") == 1
     assert ch.count("FROM loom.erasure_requests") == 2
@@ -383,7 +418,7 @@ async def test_a_page_of_300_orgs_sends_the_same_statements_as_a_page_of_one(
     assert not any("org = {org:String}" in sql or "loom.memory FINAL" in sql for sql in ch.sql)
     # the indexed heads before linking, and under the leases
     assert [(len(pairs), seq) for pairs, seq in page.states] == [(300, False), (300, True)]
-    assert len(fake.statements) == 1  # the relink's `link_heads`
+    assert len(fake.statements) == 1  # the relink's `memory_heads_in`
     assert sorted(page.linked) == sorted(m["mid"] for m in memories)
     assert 1 < page.most <= 8
     assert result.linked == 300 and result.event_refs == 300
@@ -422,6 +457,79 @@ async def test_leases_are_taken_after_linking_and_released_after_the_insert(
     assert result.linked == 1
 
 
+class _LostLease(leases.Lease):
+    """A lease whose every renewal fails: lost a few milliseconds into its block."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name, ttl_s=0.06)
+        self._renewed = time.monotonic()
+
+    async def _try_renew(self) -> bool:
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("postgres")
+async def test_a_lease_lost_before_the_insert_stops_the_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fails when each lease is entered in its take's own task: the loss cancels that
+    # finished task, and the page inserts links built at a head another holder may move.
+    memories = [_memory("o", 0, 0)]
+    ch = _CH()
+    _stores(monkeypatch, _pg_heads(memories), ch)
+    _Page(monkeypatch, check_s=5)
+
+    async def take(name: str) -> leases.Lease:
+        return _LostLease(name)
+
+    monkeypatch.setattr(code_link_pass.repository_locks, "take", take)
+    with pytest.raises(LeaseLost):
+        await code_links.link_memories(memories, code_link_pass.PassResult(), refused=[])
+    assert ch.count("INSERT loom.memory_code_links") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("postgres")
+async def test_a_take_that_fails_releases_the_leases_already_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failing = code_link_pass.lock_name("o", "code-r1")
+    memories = [_memory("o", n, n) for n in range(3)]
+    ch = _CH()
+    _stores(monkeypatch, _pg_heads(memories), ch)
+    page = _Page(monkeypatch, failing=frozenset({failing}))
+    with pytest.raises(RuntimeError, match="the lease store is down"):
+        await code_links.link_memories(memories, code_link_pass.PassResult(), refused=[])
+    taken = [name for kind, name in page.events if kind == "take"]
+    released = [name for kind, name in page.events if kind == "release"]
+    others = {code_link_pass.lock_name("o", cns) for cns in ("code-r0", "code-r2")}
+    assert set(taken) == set(released) == others and len(released) == 2
+    assert ch.count("INSERT loom.memory_code_links") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("postgres")
+async def test_a_build_that_fails_stops_the_other_builds(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Fails with a plain gather: the other builds go on reading the mirrors after the
+    # pass has failed.
+    memories = [_memory("o", n, n) for n in range(4)]
+    _stores(monkeypatch, _pg_heads(memories), _CH())
+    page = _Page(monkeypatch)
+
+    async def gap(org: str, cns: str) -> str:
+        if cns == "code-r0":
+            raise RuntimeError("the mirror read failed")
+        await asyncio.sleep(0.05)
+        return ""
+
+    monkeypatch.setattr(code_links.code, "mirror_gap", gap)
+    with pytest.raises(RuntimeError, match="the mirror read failed"):
+        await code_links.link_memories(memories, code_link_pass.PassResult(), refused=[])
+    await asyncio.sleep(0.1)
+    assert page.linked == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("postgres")
 async def test_a_memory_rewritten_while_it_was_linked_is_linked_again_at_most_twice(
@@ -442,7 +550,7 @@ async def test_a_memory_rewritten_while_it_was_linked_is_linked_again_at_most_tw
     page = _Page(monkeypatch)
     await code_links.link_memories(memories, code_link_pass.PassResult(), refused=[])
     assert sorted(page.linked) == sorted(m["mid"] for m in memories for _ in range(3))
-    assert len(fake.statements) == 2  # one `link_heads` a relink round
+    assert len(fake.statements) == 2  # one `memory_heads_in` a relink round
     assert ch.count("INSERT loom.memory_code_links") == 3
 
 

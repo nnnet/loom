@@ -644,7 +644,8 @@ async def queued_memories(
     ch: _CHClient | None = None,
 ) -> tuple[list[dict[str, Any]], list[QueuePosition], QueuePosition]:
     """(heads, positions, cutoff) of the writes queued after `after` and `lag_s` before
-    now, in queue order; heads only of memories that may name code, each with its `pos`."""
+    now, in queue order, each head with its `pos`. Only heads of memories that may name
+    code, except under Postgres, where every head comes back (`_heads`)."""
     ch = ch or _default_client()
     now = await ch.query_one(
         "SELECT toUnixTimestamp64Micro(now64(6) - toIntervalSecond({lag:UInt32})) AS t",
@@ -762,7 +763,8 @@ async def _heads(
     holding PR and issue refs (one of no repository any more loses them). The refs are
     read without FINAL: an extra head costs one extract. Under Postgres the heads are read
     there by key, every one of them: `code_links.may_name_code` filters them with the
-    links and refs it reads for linking."""
+    links and refs it reads for linking, and the refs leg drops the refs of a head of no
+    repository itself (`event_refs._plan_org`)."""
     if not idents:
         return []
     if pg.enabled():
@@ -809,7 +811,7 @@ async def memory_heads(
     )
 
 
-async def link_heads(ids: Sequence[tuple[str, str, str]]) -> list[dict[str, Any]]:
+async def memory_heads_in(ids: Sequence[tuple[str, str, str]]) -> list[dict[str, Any]]:
     """Under Postgres, `memory_heads` for (org, namespace, memory_id) triples of any number
     of orgs, in one durable read: every head of each triple's namespace that holds its
     id."""
