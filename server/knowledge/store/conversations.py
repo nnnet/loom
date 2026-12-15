@@ -845,6 +845,9 @@ def embedding_insert_settings(vector: list[float]) -> dict[str, Any]:
 # A thread metadata row that shows the titler's work: a title, or its mark that it
 # refused one (`shows_titler_work` in Python). Binds `refused` to TITLE_REFUSED.
 TITLED_ROW = "(title != '' OR JSONExtractBool(metadata, {refused:String}))"
+# Thread metadata ClickHouse reads as a JSON object (`readable_metadata` in Python). The
+# titler leaves a thread with any other alone: its refusal mark would replace it.
+READABLE_METADATA = "(JSONType(metadata) = 'Object')"
 
 
 async def untitle_emptied_threads(
@@ -1542,9 +1545,9 @@ async def titler_candidates(
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """Recent threads with at least `min_turns` live messages in namespaces that record
-    conversations, untitled, not deleted and not marked `title_refused`, most recent first;
-    none of `exclude_orgs` (orgs whose model calls are switched off, and those
-    `org_registry.work_refused` lists)."""
+    conversations, untitled, not deleted, not marked `title_refused` and with metadata
+    ClickHouse reads (`READABLE_METADATA`), most recent first; none of `exclude_orgs` (orgs
+    whose model calls are switched off, and those `org_registry.work_refused` lists)."""
     ch = ch or _default_client()
     params: dict[str, Any] = {
         "wh": window_hours,
@@ -1567,10 +1570,12 @@ async def titler_candidates(
           -- the LIMIT, they filled it every pass and older untitled
           -- threads were never reached. Nor is a thread marked
           -- title_refused: its title, or every opening turn, read as high.
+          -- Nor one whose metadata the titler leaves alone.
           AND (c.org, c.namespace, c.thread_id) NOT IN (
               SELECT org, namespace, thread_id FROM loom.conversation_threads FINAL
               WHERE tombstoned_at IS NOT NULL OR title != ''
                  OR JSONExtractBool(metadata, {{refused:String}})
+                 OR NOT {READABLE_METADATA}
           )
         GROUP BY c.org, c.namespace, c.thread_id
         HAVING n >= {{mt:UInt32}}

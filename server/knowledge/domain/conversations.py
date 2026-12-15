@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import math
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal
 
 # The `role` column's Enum8 values.
 ConversationRole = Literal["user", "assistant", "system", "tool"]
@@ -18,29 +17,40 @@ LISTED_MARGIN_CHARS = 1024  # not a setting: security bound on the sensitivity c
 THREAD_EXCERPT_CHARS = 240  # not a setting: the thread list's wire excerpt length
 
 
-def _not_json(token: str) -> NoReturn:
-    raise ValueError(f"{token} is not JSON")
-
-
-def _finite_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError(f"{token} does not fit a double")
-    return value
-
-
 def metadata_object(raw: object) -> dict[str, Any]:
-    """The metadata JSON object as a dict; `{}` when it is empty or not a JSON object.
-    ClickHouse's JSON functions, which `TITLED_ROW` uses, reject a whole document that
-    holds NaN, Infinity, a number past a double's range or a lone UTF-16 surrogate, so
-    this does too: Python's json reads them, and the request path stores such documents."""
+    """The metadata JSON object as a dict; `{}` when it is empty or not a JSON object."""
     try:
-        meta = json.loads(str(raw or "{}"), parse_constant=_not_json, parse_float=_finite_float)
-        # A lone surrogate does not encode as UTF-8.
-        json.dumps(meta, ensure_ascii=False).encode()
+        meta = json.loads(str(raw or "{}"))
     except ValueError:
         return {}
     return meta if isinstance(meta, dict) else {}
+
+
+def clickhouse_refuses(value: Any) -> bool:
+    """Whether ClickHouse's JSON functions refuse `value`: it holds NaN, an infinity (Python
+    reads a number past a double's range as one) or a lone surrogate (half of a UTF-16
+    pair). Python's json writes all three, and ClickHouse rejects the whole document that
+    holds one."""
+    try:
+        json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+    except ValueError:  # UnicodeEncodeError is one
+        return True
+    return False
+
+
+def readable_metadata(raw: object) -> dict[str, Any] | None:
+    """Stored thread metadata as a dict when ClickHouse reads it as a JSON object too
+    (`READABLE_METADATA`), else None. A write refuses metadata ClickHouse cannot read, and
+    the titler leaves such stored metadata as it is."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        meta = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(meta, dict) or clickhouse_refuses(meta):
+        return None
+    return meta
 
 
 # The thread-metadata key the titler sets when a thread's title or opening turns read
@@ -50,9 +60,10 @@ TITLE_REFUSED = "title_refused"
 
 def title_refused(raw_metadata: object) -> bool:
     """Whether the thread's metadata holds the `TITLE_REFUSED` mark, read as ClickHouse's
-    JSONExtractBool reads it in `TITLED_ROW`: JSON true, or a nonzero integer that fits
-    64 bits. The titler writes true; a caller's metadata may hold either."""
-    mark = metadata_object(raw_metadata).get(TITLE_REFUSED)
+    JSONExtractBool reads it in `TITLED_ROW`: JSON true, or a nonzero integer that fits 64
+    bits, in metadata ClickHouse reads (`readable_metadata`). The titler writes true; a
+    caller's metadata may hold either."""
+    mark = (readable_metadata(raw_metadata) or {}).get(TITLE_REFUSED)
     if isinstance(mark, bool):
         return mark
     return isinstance(mark, int) and mark != 0 and -(2**63) <= mark < 2**64
@@ -75,10 +86,10 @@ THREAD_PUBLISH_KIND = "conversation_threads.publish"
 
 
 def without_title_refused(raw_metadata: str) -> str:
-    """The thread metadata as JSON without the `TITLE_REFUSED` mark; as stored when it
-    has none."""
-    meta = metadata_object(raw_metadata)
-    if TITLE_REFUSED not in meta:
+    """The thread metadata as JSON without the `TITLE_REFUSED` mark; as stored when it has
+    none, or when ClickHouse cannot read it."""
+    meta = readable_metadata(raw_metadata)
+    if meta is None or TITLE_REFUSED not in meta:
         return raw_metadata
     del meta[TITLE_REFUSED]
     return json.dumps(meta, sort_keys=True)

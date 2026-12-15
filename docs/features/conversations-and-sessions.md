@@ -49,7 +49,11 @@ answers `stored: false, reason: "deleted"`.
 `tool`), `content`, and optionally `msg_id`, `reasoning` (the model's reasoning kept in
 its own column), `user_id`, `run_id`, `metadata` and `tokens`. The thread is created on
 the first append; `conversation.create` only attaches a `title`, `metadata` or `run_id`
-up front.
+up front. `conversation.create` and `conversation.update` refuse thread `metadata` that
+holds NaN, an infinity or a lone surrogate (half of a UTF-16 pair) with a 422 naming
+`metadata`: ClickHouse cannot read such JSON. The titler leaves a thread whose stored
+metadata ClickHouse cannot read untitled, so its `title_refused` mark never replaces the
+caller's keys.
 
 - **Idempotent on `msg_id`.** A turn whose `(thread_id, msg_id)` already landed is not
   written again (`reason: "duplicate"`), and one deleted since is not written back

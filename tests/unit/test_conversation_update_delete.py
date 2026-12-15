@@ -1,5 +1,6 @@
-"""Unit tests for conversation.update, conversation.delete's input guard and the
-embeddings tombstones of compaction (the delete itself: test_conversation_delete.py).
+"""Unit tests for conversation.update, the thread metadata it and conversation.create
+refuse, conversation.delete's input guard and the embeddings tombstones of compaction (the
+delete itself: test_conversation_delete.py).
 
 Boundaries we stub:
   - conversation_repo.fetch_thread       (live row lookup)
@@ -8,6 +9,7 @@ Boundaries we stub:
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 
@@ -170,6 +172,78 @@ async def test_update_with_no_fields_raises_400() -> None:
         )
     assert exc.value.status_code == 400
     assert exc.value.detail["code"] == "NO_FIELDS_PROVIDED"
+
+
+_KEYS = {"org": "clickhouse", "namespace": "finance", "agent": "reviewer", "thread_id": "t-1"}
+_EXISTING = {**_KEYS, "title": "", "metadata": "{}", "run_id": "-", "user_id": "-"}
+
+
+async def _write(monkeypatch: pytest.MonkeyPatch, op: str, metadata: dict[str, Any]) -> list:
+    """The thread rows `op` writes with `metadata`; every read and write is stubbed."""
+    from server.knowledge.api.models_conversations import (
+        ConversationCreateInput,
+        ConversationUpdateInput,
+    )
+    from server.knowledge.app import conversations
+    from server.knowledge.store import conversations as conversation_repo
+
+    written: list[dict[str, Any]] = []
+
+    async def fake_fetch(*a, **kw):
+        return _EXISTING
+
+    async def fake_insert(row, *, ch=None):
+        written.append(row)
+
+    monkeypatch.setattr(conversation_repo, "fetch_thread", fake_fetch)
+    monkeypatch.setattr(conversation_repo, "insert_thread", fake_insert)
+    if op == "create":
+        await conversations.handle_conversation_create(
+            ConversationCreateInput(**_KEYS, metadata=metadata)
+        )
+    else:
+        await conversations.handle_conversation_update(
+            ConversationUpdateInput(**_KEYS, metadata=metadata)
+        )
+    return written
+
+
+@pytest.mark.parametrize("op", ["create", "update"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"project": "billing", "score": float("nan"), "ticket": "T-1"},
+        {"limit": float("inf")},
+        {"nested": [{"low": float("-inf")}]},
+        {"preview": "abc\ud83d"},
+        {"\ud800": 1},
+    ],
+    ids=["nan", "infinity", "nested", "lone-surrogate", "surrogate-key"],
+)
+@pytest.mark.asyncio
+async def test_thread_metadata_clickhouse_cannot_read_is_a_422_naming_it(
+    monkeypatch: pytest.MonkeyPatch, op: str, metadata: dict[str, Any]
+) -> None:
+    """Fails while such metadata is stored: ClickHouse's JSON functions read none of it, and
+    the titler's refusal mark would replace it whole."""
+    from server.core.errors import ValidationError
+
+    with pytest.raises(ValidationError) as refused:
+        await _write(monkeypatch, op, metadata)
+    assert refused.value.status_code == 422
+    assert refused.value.extra["field"] == "metadata"
+    # The 422 body encodes as UTF-8 JSON.
+    json.dumps(refused.value.to_detail(), allow_nan=False, ensure_ascii=False).encode()
+
+
+@pytest.mark.parametrize("op", ["create", "update"])
+@pytest.mark.asyncio
+async def test_thread_metadata_clickhouse_reads_is_stored(
+    monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    metadata = {"emoji": "\U0001f600", "tiny": 1e-300, "big": 10**30, "none": None}
+    [row] = await _write(monkeypatch, op, metadata)
+    assert json.loads(row["metadata"]) == metadata
 
 
 # ============================================================

@@ -7,6 +7,7 @@ from datetime import datetime
 
 import pytest
 
+from server.knowledge.store.conversations import READABLE_METADATA
 from server.knowledge.workers.conversation_titler import ConversationTitlerConfig, run_pass
 from tests.unit._fake_credentials import OPENAI_KEY
 
@@ -179,6 +180,7 @@ async def test_the_scan_excludes_titled_and_deleted_threads_before_its_limit(
     excl = scan.index("NOT IN (")
     assert excl < scan.index("GROUP BY") < scan.index("LIMIT {lim:UInt32}")
     assert "tombstoned_at IS NOT NULL OR title != ''" in scan
+    assert f"OR NOT {READABLE_METADATA}" in scan
 
 
 @pytest.mark.asyncio
@@ -323,3 +325,29 @@ async def test_a_thread_with_fewer_opening_turns_stays_unmarked_until_a_plain_tu
     [written] = writes
     assert written["title"] == "ClickHouse engine for an event log"
     assert json.loads(written["metadata"]) == {}
+
+
+@pytest.mark.parametrize(
+    ("stored", "kept"),
+    [
+        ('{"project": "billing", "ticket": "T-1"}', {"project": "billing", "ticket": "T-1"}),
+        ('{"project": "billing", "score": NaN, "ticket": "T-1"}', None),
+        ('{"preview": "abc\\ud83d", "project": "billing"}', None),
+    ],
+    ids=["readable", "nan", "lone-surrogate"],
+)
+@pytest.mark.asyncio
+async def test_a_refusal_keeps_every_key_the_caller_wrote(
+    monkeypatch, stored: str, kept: dict | None
+) -> None:
+    """The mark joins metadata ClickHouse reads. Metadata it cannot read is left as it is,
+    and the thread untitled: the mark would replace it whole."""
+    turns = [{"role": "user", "content": f"my key is {OPENAI_KEY}"}] * 8
+    _patch(monkeypatch, StubCH([_CAND], turns, _stored_row(metadata=stored)))
+    writes = _capture(monkeypatch)
+    res = await run_pass()
+    if kept is None:
+        assert (res.refused, res.skipped_unreadable, writes) == (0, 1, [])
+    else:
+        [written] = writes
+        assert json.loads(written["metadata"]) == {**kept, "title_refused": True}

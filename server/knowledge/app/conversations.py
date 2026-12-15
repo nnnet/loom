@@ -82,6 +82,7 @@ from server.knowledge.domain.conversations import (
     EMBEDDED_EXCERPT_CHARS,
     LISTED_MARGIN_CHARS,
     THREAD_EXCERPT_CHARS,
+    clickhouse_refuses,
     metadata_object,
 )
 from server.knowledge.domain.session_reach import delete_verdict
@@ -215,6 +216,18 @@ async def removed_turns(
     )
 
 
+def _refuse_unreadable_metadata(metadata: dict[str, Any] | None) -> None:
+    """A 422 naming `metadata` when ClickHouse's JSON functions cannot read it: they read
+    the titler's refusal mark, and the mark written over such metadata would replace it.
+    Raised before anything is read or written."""
+    if clickhouse_refuses(metadata):
+        raise ValidationError(
+            "metadata holds NaN, an infinity or a lone surrogate (half of a UTF-16 pair), "
+            "which ClickHouse cannot read as JSON",
+            field="metadata",
+        )
+
+
 async def handle_conversation_create(
     input: ConversationCreateInput,
 ) -> ConversationCreateOutput:
@@ -223,6 +236,7 @@ async def handle_conversation_create(
     (ReplacingMergeTree(updated_at))."""
     from server.knowledge.store import conversations as conversation_repo
 
+    _refuse_unreadable_metadata(input.metadata)
     now = naive_utc_now()
     await conversation_repo.insert_thread(
         {
@@ -1023,6 +1037,7 @@ async def handle_conversation_update(
                 ),
             },
         )
+    _refuse_unreadable_metadata(input.metadata)
 
     existing = await conversation_repo.fetch_thread(
         input.org,

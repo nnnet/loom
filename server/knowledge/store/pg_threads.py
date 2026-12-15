@@ -1,6 +1,6 @@
 """The head of each conversation thread's metadata under the Postgres authority:
 `loom.conversation_threads` in Postgres, one row per (org, namespace, thread_id), changed
-in place (schemas/pg_migrations/051_conversation_threads.sql). A write reads nothing
+in place (schemas/pg_migrations/052_conversation_threads.sql). A write reads nothing
 first and sets only its own fields, so two writes of different fields keep both, and a
 write after the thread's erasure finds no row and changes nothing. `updated_at` is whole
 seconds and rises with every write of a head, so ClickHouse's ReplacingMergeTree(updated_at)

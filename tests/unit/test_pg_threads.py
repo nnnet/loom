@@ -17,9 +17,13 @@ from server.core import pg
 from server.core.errors import ValidationError
 from server.erasure.app import replay, saga_steps
 from server.erasure.store import census, steps_pg
-from server.knowledge.domain.conversations import TITLE_REFUSED, shows_titler_work
+from server.knowledge.domain.conversations import (
+    TITLE_REFUSED,
+    readable_metadata,
+    shows_titler_work,
+)
 from server.knowledge.store import pg_threads
-from server.knowledge.store.conversations import TITLED_ROW
+from server.knowledge.store.conversations import READABLE_METADATA, TITLED_ROW
 from tests.unit import clickhouse_local
 
 STEP = "pg_threads.delete"
@@ -140,6 +144,40 @@ def test_titled_row_in_clickhouse_reads_the_titlers_work_as_python_does() -> Non
         },
     )
     assert [r["shown"] for r in rows] == [shown for _, _, shown in _TITLER_WORK]
+
+
+# Stored thread metadata, and whether ClickHouse reads it as a JSON object. A write refuses
+# the ones it does not; the titler leaves such stored metadata alone.
+_READABLE = [
+    ("{}", True),
+    ('{"x": "\\ud83d\\ude00", "y": 1e-400, "z": 100000000000000000000000}', True),
+    ('{"x": NaN}', False),
+    ('{"x": -Infinity}', False),
+    ('{"x": [1e400]}', False),
+    ('{"x": "\\ud800"}', False),
+    ('{"\\udc00": 1}', False),
+    ("[1]", False),
+    ("", False),
+    ("not json", False),
+]
+
+
+@pytest.mark.parametrize(("metadata", "readable"), _READABLE)
+def test_readable_metadata_is_a_json_object_clickhouse_reads(metadata: str, readable: bool) -> None:
+    assert (readable_metadata(metadata) is not None) is readable
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="needs the clickhouse binary")
+def test_readable_metadata_in_clickhouse_reads_as_python_does() -> None:
+    """Fails when the two disagree: the scan would hand the titler a thread whose metadata
+    it leaves alone, or keep one from it."""
+    rows = clickhouse_local.run(
+        [],
+        f"SELECT toBool({READABLE_METADATA}) AS readable FROM "
+        "(SELECT arrayJoin({metas:Array(String)}) AS metadata)",
+        {"metas": [m for m, _ in _READABLE]},
+    )
+    assert [r["readable"] for r in rows] == [readable for _, readable in _READABLE]
 
 
 _FIELDS = {

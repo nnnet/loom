@@ -27,6 +27,7 @@ from server.core import org_registry
 from server.core.datetimes import naive_utc_now_seconds
 from server.knowledge.domain.conversations import (
     metadata_object,
+    readable_metadata,
     title_refused,
     with_title_refused,
 )
@@ -74,6 +75,8 @@ class ConversationTitlerResult:
     refused: int = 0
     skipped_titled: int = 0
     skipped_deleted: int = 0
+    # Threads whose stored metadata ClickHouse cannot read: a refusal mark would replace it.
+    skipped_unreadable: int = 0
     errors: int = 0
 
 
@@ -230,6 +233,9 @@ async def run_pass(cfg: ConversationTitlerConfig | None = None) -> ConversationT
                 ):
                     result.skipped_titled += 1
                     continue
+                if existing is not None and readable_metadata(existing.get("metadata")) is None:
+                    result.skipped_unreadable += 1
+                    continue
                 made = await _make_title(row, cfg, llm, existing)
                 if made == "titled":
                     result.titled += 1
@@ -249,6 +255,7 @@ async def run_pass(cfg: ConversationTitlerConfig | None = None) -> ConversationT
             "refused": result.refused,
             "skipped_titled": result.skipped_titled,
             "skipped_deleted": result.skipped_deleted,
+            "skipped_unreadable": result.skipped_unreadable,
             "errors": result.errors,
         }
     return result
