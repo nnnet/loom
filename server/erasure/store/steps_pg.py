@@ -1496,12 +1496,12 @@ async def pg_written_after(
         pred, arg = "user_id = $2", scope_value
         held = not pg.unstorable(scope_value)
     census = pg_census(scope_type)
+    # A candidate has no user column: a user scope counts its curator drafts below.
+    skip = set() if scope_type == "namespace" else {"loom.learning_candidates"}
     counted = [
         f"(SELECT count(*) FROM {table} WHERE org = $1 AND {pred} AND {at} > $3)"
         for table, at in _WRITE_TIMES.items()
-        if census.get(f"pg:{table}") in steps
-        # A candidate has no user column: a user scope counts its curator drafts below.
-        and (scope_type == "namespace" or table != "loom.learning_candidates")
+        if census.get(f"pg:{table}") in steps and table not in skip
     ]
     if "pg_cell_jobs.delete" in steps:
         enqueued = (

@@ -424,9 +424,9 @@ async def test_each_read_of_the_step_reaches_its_rows_through_an_index(admin: An
         sql = steps_pg._page_sql(user[1], user[2], "user_id", after=page)
         reads.append((user[0], sql, [ORG, "u3", *extra], ["text", "text", *extra_types]))
     # And the failover guard's, of the drafts proposed or decided since a time.
-    since = ["2000-01-01T00:00:00Z"], ["timestamptz"]
+    bounds = (([], []), (["2000-01-01T00:00:00Z"], ["timestamptz"]))  # every draft, or since a time
     for page, extra, extra_types in ((False, [], []), (True, ["n1", first], ["text", "uuid"])):
-        for bound, bound_types in (([], []), since):
+        for bound, bound_types in bounds:
             sql = steps_pg._drafts_page_sql(after=page, since=bool(bound))
             args, types = [ORG, *bound, *extra], ["text", *bound_types, *extra_types]
             reads.append(("learning_candidates_report_drafts", sql, args, types))
