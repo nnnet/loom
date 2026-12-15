@@ -1057,19 +1057,27 @@ async def _drop_supporters(conn: Any, org: str, user_id: str, keys: list[tuple[A
     return len(gone) + int(await conn.fetchval(_DROP_UNBACKED_RULES, org, names, ids))
 
 
-def _drafts_page_sql(*, after: bool) -> str:
-    """A page of the report drafts in key order: from the first, or after $2, $3."""
-    past = " AND (namespace, candidate_id) > ($2, $3)" if after else ""
-    return f"{_REPORT_DRAFTS}{past} ORDER BY namespace, candidate_id LIMIT {_LEARNINGS_BATCH}"
+def _drafts_page_sql(*, after: bool, since: bool) -> str:
+    """A page of the report drafts in key order, from the first or after the key bound
+    in the next two parameters; with `since`, only those proposed or decided after $2."""
+    first = 3 if since else 2
+    when = " AND greatest(proposed_at, decided_at) > $2" if since else ""
+    past = f" AND (namespace, candidate_id) > (${first}, ${first + 1})" if after else ""
+    order = f"ORDER BY namespace, candidate_id LIMIT {_LEARNINGS_BATCH}"
+    return f"{_REPORT_DRAFTS}{when}{past} {order}"
 
 
-async def _orphan_drafts(conn: Any, org: str) -> AsyncIterator[list[tuple[str, UUID]]]:
+async def _orphan_drafts(
+    conn: Any, org: str, since: datetime | None = None
+) -> AsyncIterator[list[tuple[str, UUID]]]:
     """Each page of the org's curator drafts that hold their text and answer a
     missing-knowledge report ClickHouse no longer holds (`predicates.ORPHAN_LEARNINGS`),
-    read with no transaction open."""
+    or only those proposed or decided after `since`, read with no transaction open."""
+    bound = [] if since is None else [since]
     after: list[Any] = []
     while True:
-        rows = await conn.fetch(_drafts_page_sql(after=bool(after)), org, *after)
+        sql = _drafts_page_sql(after=bool(after), since=since is not None)
+        rows = await conn.fetch(sql, org, *bound, *after)
         drafts = [
             (
                 r["namespace"],
@@ -1449,7 +1457,8 @@ async def pg_residue(
 # count by their enqueue (`jobs.NAMESPACE_ENQUEUED_AFTER`). Every other table the steps
 # delete is written with one of these, or holds nothing a writer would miss (a redaction, an
 # unconfirmed marker). Approvals keep no write time (the failover runbook in
-# docs/operations/backup-and-recovery.md).
+# docs/operations/backup-and-recovery.md). A candidate dates from its proposal or its
+# decision, whichever is later.
 _WRITE_TIMES = {
     "loom.memory_revisions": "committed_at",
     "loom.knowledge_heads": "committed_at",
@@ -1461,6 +1470,8 @@ _WRITE_TIMES = {
     "loom.suite_revisions": "written_at",
     "loom.suite_result_sets": "recorded_at",
     "loom.suite_drafts": "drafted_at",
+    "loom.learning_candidates": "greatest(proposed_at, decided_at)",
+    "loom.learning_supporters": "created_at",
 }
 
 
@@ -1473,11 +1484,12 @@ async def pg_written_after(
 ) -> int:
     """The rows of a user (`user_id`) or of namespaces (`namespace`) written after `after`
     that `steps` delete (`_WRITE_TIMES`, and the jobs enqueued since): what running them
-    again would delete that was written then."""
+    again would delete that was written then. A user's learnings step also takes the org's
+    curator drafts whose report is gone, whatever the user id, so those proposed or decided
+    since count too."""
     arg: Any
     if scope_type == "namespace":
-        names = [scope_value] if isinstance(scope_value, str) else scope_value
-        pred, arg = "namespace = ANY($2::text[])", [n for n in names if not pg.unstorable(n)]
+        pred, arg = "namespace = ANY($2::text[])", _storable(scope_value)
         held = bool(arg)
     else:
         pred, arg = "user_id = $2", scope_value
@@ -1487,16 +1499,25 @@ async def pg_written_after(
         f"(SELECT count(*) FROM {table} WHERE org = $1 AND {pred} AND {at} > $3)"
         for table, at in _WRITE_TIMES.items()
         if census.get(f"pg:{table}") in steps
+        # A candidate has no user column: a user scope counts its curator drafts below.
+        and (scope_type == "namespace" or table != "loom.learning_candidates")
     ]
     if "pg_cell_jobs.delete" in steps:
         enqueued = (
             jobs.NAMESPACE_ENQUEUED_AFTER if scope_type == "namespace" else jobs.USER_ENQUEUED_AFTER
         )
         counted.append(f"({enqueued})")
-    if pg.unstorable(org) or not held or not counted:
-        return 0  # no row holds what Postgres cannot store
-    counts = " + ".join(counted)
+    if not held:
+        counted = []  # no row holds what Postgres cannot store
+    drafts = scope_type != "namespace" and "pg_learnings.delete" in steps
+    if pg.unstorable(org) or not (counted or drafts):
+        return 0
     # Its own connection, with no statement timeout: it reads every row of the scope, as the
     # steps it stands in for would.
+    total = 0
     async with pg.dedicated(session_class="long") as conn:
-        return int(await conn.fetchval(f"SELECT {counts}", org, arg, after) or 0)
+        if counted:
+            total += int(await conn.fetchval(f"SELECT {' + '.join(counted)}", org, arg, after) or 0)
+        if drafts:
+            total += sum([len(page) async for page in _orphan_drafts(conn, org, after)])
+    return total

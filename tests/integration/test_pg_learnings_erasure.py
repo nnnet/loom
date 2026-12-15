@@ -3,7 +3,8 @@
 (LOOM_PG_DSN): a namespace's and a user's erasure leave no row the census counts, a user's
 supporter pages take their candidates' support counts down and remove the rules they
 leave unbacked, a row committed behind a page's read is counted and taken by the step's
-next run, and each read the step sends reaches its rows through an index. The drafts whose
+next run, the failover guard counts what the step would delete that was written after an
+erasure, and each read the step sends reaches its rows through an index. The drafts whose
 report is gone are checked against ClickHouse's `loom.knowledge_reports` (LOOM_CH_HOST)."""
 
 from __future__ import annotations
@@ -69,13 +70,20 @@ async def _candidate(conn: Any, org: str, ns: str, cid: int, **cols: Any) -> Non
 
 
 async def _supporter(
-    conn: Any, ns: str, cid: int, user: str, session: str, actor: str, confidence: float
+    conn: Any,
+    ns: str,
+    cid: int,
+    user: str,
+    session: str,
+    actor: str,
+    confidence: float,
+    org: str = ORG,
 ) -> None:
     await conn.execute(
         "INSERT INTO loom.learning_supporters (org, namespace, candidate_id, user_id, "
         "session_id, actor, confidence, asked, said) VALUES ($1, $2, $3, $4, $5, $6, $7, "
         "'asked', 'said')",
-        ORG,
+        org,
         ns,
         UUID(int=cid),
         user,
@@ -322,6 +330,57 @@ async def test_a_user_erasure_takes_the_drafts_whose_report_is_gone(
     ]
 
 
+async def test_the_failover_guard_counts_the_learnings_written_after_an_erasure(
+    admin: Any,
+) -> None:
+    """What the step run again would delete that was written after the erasure: in a
+    namespace scope the candidates proposed or decided since and the supporter rows created
+    since; in a user scope the user's supporter rows created since and the org's curator
+    drafts proposed or decided since whose report is gone, whatever the user id."""
+    org = unique_org("pg-learnings")
+    draft = {"source_kind": "curator_draft", "memory_type": "definition"}
+    for cid in (1, 2, 3):
+        await _candidate(admin, org, "a", cid)
+    for cid, report in ((4, "gone"), (5, "gone"), (6, "kept"), (7, "gone")):
+        await _candidate(admin, org, "b", cid, source_resource_id=f"report:{report}", **draft)
+    for user, session in (("u1", "s1"), ("u1", "s2"), ("u2", "s3")):
+        await _supporter(admin, "a", 1, user, session, "w", 0.5, org=org)
+    # Written before the erasure: candidates 1, 2, 5 and 7 and the row of s1; candidates 2
+    # and 7 decided after it.
+    await admin.execute(
+        "UPDATE loom.learning_candidates SET proposed_at = now() - interval '2 hours' "
+        "WHERE org = $1 AND candidate_id = ANY($2::uuid[])",
+        org,
+        [UUID(int=c) for c in (1, 2, 5, 7)],
+    )
+    await admin.execute(
+        "UPDATE loom.learning_candidates SET status = 'rejected', decided_at = now() "
+        "WHERE org = $1 AND candidate_id = ANY($2::uuid[])",
+        org,
+        [UUID(int=2), UUID(int=7)],
+    )
+    await admin.execute(
+        "UPDATE loom.learning_supporters SET created_at = now() - interval '2 hours' "
+        "WHERE org = $1 AND session_id = 's1'",
+        org,
+    )
+    completed = await admin.fetchval("SELECT now() - interval '1 hour'")
+    step = {"pg_learnings.delete"}
+    async with stores() as ch:
+        await ch.execute(
+            "INSERT INTO loom.knowledge_reports (org, namespace, report_id, version, kind, "
+            "state, problem, reporter, created_at) "
+            "VALUES ({org:String}, 'b', 'kept', 1, 'missing', 'open', 'p', 'r', now64(3))",
+            {"org": org},
+        )
+        assert await steps_pg.pg_written_after(org, "namespace", ["a"], completed, step) == 4
+        assert await steps_pg.pg_written_after(org, "namespace", ["b"], completed, step) == 3
+        assert await steps_pg.pg_written_after(org, "user_id", "u1", completed, step) == 1 + 2
+        assert await steps_pg.pg_written_after(org, "user_id", "u\x00", completed, step) == 2
+        other = {"pg_memory.delete"}
+        assert await steps_pg.pg_written_after(org, "user_id", "u1", completed, other) == 0
+
+
 def _plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
     nodes, stack = [], [plan]
     while stack:
@@ -333,8 +392,9 @@ def _plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
 
 async def test_each_read_of_the_step_reaches_its_rows_through_an_index(admin: Any) -> None:
     """Over 100,000 rows of each table, most in one namespace, the page reads of the
-    namespace walk, of a user's supporters and of the report drafts, first and later
-    pages, read through their index under a custom and a generic plan."""
+    namespace walk, of a user's supporters and of the report drafts (all of them, or those
+    written since a time), first and later pages, read through their index under a custom
+    and a generic plan."""
     await _seed(admin, "big", 90_000, 90_000)
     for ns in range(100):
         await _seed(admin, f"n{ns}", 100, 100)
@@ -363,11 +423,13 @@ async def test_each_read_of_the_step_reaches_its_rows_through_an_index(admin: An
     ):
         sql = steps_pg._page_sql(user[1], user[2], "user_id", after=page)
         reads.append((user[0], sql, [ORG, "u3", *extra], ["text", "text", *extra_types]))
+    # And the failover guard's, of the drafts proposed or decided since a time.
+    since = ["2000-01-01T00:00:00Z"], ["timestamptz"]
     for page, extra, extra_types in ((False, [], []), (True, ["n1", first], ["text", "uuid"])):
-        sql = steps_pg._drafts_page_sql(after=page)
-        reads.append(
-            ("learning_candidates_report_drafts", sql, [ORG, *extra], ["text", *extra_types])
-        )
+        for bound, bound_types in (([], []), since):
+            sql = steps_pg._drafts_page_sql(after=page, since=bool(bound))
+            args, types = [ORG, *bound, *extra], ["text", *bound_types, *extra_types]
+            reads.append(("learning_candidates_report_drafts", sql, args, types))
     for index, sql, args, types in reads:
         literals = ", ".join(f"'{a}'" for a in args)
         for mode in ("force_custom_plan", "force_generic_plan"):
