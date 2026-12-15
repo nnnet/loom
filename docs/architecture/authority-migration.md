@@ -39,15 +39,14 @@ loom authority migrate --abort      # undoes a pre-copy, and --apply's freeze an
 ```
 
 The mover runs under a ClickHouse user of its own and the deployment's `LOOM_PG_DSN`.
-`--abort` also deletes the marker's row, which takes `ALTER DELETE` on
-`loom.authority_copy`, and on several replicas `--precopy` and `--abort` read each of them,
-which takes `READ ON REMOTE`; each command checks what it needs before it changes anything.
-Besides what the copy reads, that user holds `ALTER USER` for the fence and its lift,
-`DROP USER` for the switch, on a cluster `CLUSTER` to run them `ON CLUSTER`,
-`SYSTEM FLUSH LOGS`, and `SELECT` on `system.users`, `system.processes` and
-`system.query_log`; `--apply` and `--abort` check `ALTER USER` and `CLUSTER` before they
-change anything. `loom instance export` and `import` are not a mover: they rewrite
-`source_class` and `actor`, and they admit through `memory.bulk_set`.
+Besides what the copy reads, that user holds `ALTER DELETE` on `loom.authority_copy`, for
+`--abort`'s delete of the marker's row; `INSERT` on `loom.storage_authority`, for
+`--apply`'s freeze and `--abort`'s thaw; `ALTER USER` for the fence and its lift, and
+`DROP USER` for the switch; on several replicas `READ ON REMOTE`, to read each of them, and
+on a cluster `CLUSTER`, to run statements `ON CLUSTER`; `SYSTEM FLUSH LOGS`; and `SELECT` on
+the `system` database, whose tables its checks read. Each command checks the grants it needs
+before it changes anything. `loom instance export` and `import` are not a mover: they
+rewrite `source_class` and `actor`, and they admit through `memory.bulk_set`.
 
 ## Preconditions
 
@@ -478,17 +477,17 @@ written since the last pass.
    refused, as a lock already. Then, in a second transaction holding `loom.authority`
    `FOR SHARE`, lock it (`ALTER USER … HOST NONE`) on every server; its grants stay. The
    record commits before the lock, so a lock that lands and then fails to answer
-   (`ON CLUSTER`'s wait, the client's deadline) is given back by `--abort` or a run again,
-   and a run after a stop keeps the lists the first run recorded. Loom's clients speak HTTP,
-   and ClickHouse authenticates every HTTP request, so from then on no new statement of the
-   old user starts, whatever is granted to it later: an admin who runs
-   `loom ch-setup --print-sql`'s grants during the move changes nothing, and `loom ch-setup`
-   itself refuses while ClickHouse records `migrating`, as it would change users and grants
-   under the lock; a pre-copy writes no record, so `loom ch-setup` still runs during one.
-   The mover checks on every replica, through `system.users`, that the user has no host
-   left, then records ClickHouse's time on the copy's row (`fenced_at`). A statement that
-   was running at the lock, or a native-protocol session opened before it, is what the wait
-   and the switch's checks cover. Then:
+   (`ON CLUSTER`'s wait, the client's deadline) is given back by `--abort`, and a run again
+   locks with the lists the first run recorded. Loom's clients speak HTTP, and ClickHouse
+   authenticates every HTTP request, so from then on no new statement of the old user
+   starts, whatever is granted to it later: an admin who runs `loom ch-setup --print-sql`'s
+   grants during the move changes nothing, and `loom ch-setup` itself refuses while
+   ClickHouse records `migrating`, as it would change users and grants under the lock; a
+   pre-copy writes no record, so `loom ch-setup` still runs during one. The mover checks on
+   every replica, through `system.users`, that the user has no host left, then records
+   ClickHouse's time on the copy's row (`fenced_at`). A statement that was running at the
+   lock, or a native-protocol session opened before it, is what the wait and the switch's
+   checks cover. Then:
    - wait out a write lease, then until no statement of the old user runs on any replica
      (`system.processes`, by `user` or `initial_user`); past a bound it refuses, naming the
      replica and the query id, and never kills one;
@@ -539,16 +538,17 @@ build an index on a full copy, or fail on a full disk, before the copy empties. 
    mover's scope rows and `memory_deliveries` (empty before the switch, its rows reference
    the revisions), each that exists (a Postgres an earlier build bound lacks the later ones,
    which hold nothing to undo), and records `aborting` in `loom.authority`, which keeps the
-   deployment's id, refusing if this Postgres holds another copy than the one it read first,
-   and reads the fence on the copy's row under the record's lock. It waits for the record's
-   lock without a bound, until no removal from the copy holds it: one that starts while it
-   waits goes ahead of it, so removals that keep overlapping hold it back. It waits at most
-   5 s for another session holding a table, such as a dump, as every erasure step, redaction
-   and org deletion waits on the record meanwhile: past that it refuses with nothing
-   changed. An erasure step, a redaction or an org deletion that meets the copy from then on
-   fails closed, saying the abort has not finished, and the erasure's step and the org
-   deletion retry: an org deletion that fails three passes in a row goes stuck, and
-   `loom org erase` runs it again once the abort has finished;
+   deployment's id, refusing, with nothing changed, if this Postgres holds another copy than
+   the one it read first, or if the copy's row records a freeze or a fence its first read
+   did not (an `--apply` beside it). It waits for the record's lock without a bound, until
+   no removal from the copy holds it: one that starts while it waits goes ahead of it, so
+   removals that keep overlapping hold it back. It waits at most 5 s for another session
+   holding a table, such as a dump, as every erasure step, redaction and org deletion waits
+   on the record meanwhile: past that it refuses with nothing changed. An erasure step, a
+   redaction or an org deletion that meets the copy from then on fails closed, saying the
+   abort has not finished, and the erasure's step and the org deletion retry: an org
+   deletion that fails three passes in a row goes stuck, and `loom org erase` runs it again
+   once the abort has finished;
 2. it deletes the copy's marker row on every replica, whether or not it read one (a pass
    that lost its lock may have written it since, and on several replicas a row short of its
    quorum is one the wait reads and an erasure, a redaction or an org deletion does not),

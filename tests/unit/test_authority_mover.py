@@ -915,8 +915,9 @@ _LOCKABLE_USER = {
 class _GrantsCH:
     """The answers to the fence's checks and the next user's: `servers` maps each host to
     what differs there from a user the fence can lock, `cluster` is the one the mover reads
-    every replica through (a Replicated database's), and `login` whether that cluster logs
-    in as Loom's user."""
+    every replica through, `login` whether that cluster logs in as Loom's user, and
+    `configured` the cluster LOOM_CH_CLUSTER names, which `system.clusters` lists as the
+    servers `listed`."""
 
     def __init__(
         self,
@@ -928,8 +929,11 @@ class _GrantsCH:
         engine: str = "Atomic",
         users: dict[str, str] | None = None,
         granted: bytes = b"1\n",
+        configured: str = "",
+        listed: tuple[str, ...] = ("h1",),
     ) -> None:
         self.servers = {"h1": {}} if servers is None else servers
+        self.configured, self.listed = configured, listed
         self.me, self.cluster, self.login, self.engine = me, cluster, login, engine
         self.granted = granted
         self.users = {"loom_app": "local_directory", "loom_next": "local_directory"}
@@ -950,9 +954,8 @@ class _GrantsCH:
 
     async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         if "FROM system.clusters" in sql:
-            # The configured cluster lists one server: the cluster is the Replicated
-            # database's.
-            return [{"host_name": "h1", "port": 9000, "shard_num": 1}]
+            assert params == {"c": self.configured}, params
+            return [{"host_name": h, "port": 9000, "shard_num": 1} for h in self.listed]
         # Each server's row of the columns this read selects, so a read left out leaves its
         # columns unread.
         assert params["u"] == "loom_app" and params["d"] == settings.ch_database, params
@@ -973,11 +976,25 @@ class _GrantsCH:
     [
         _GrantsCH(),
         _GrantsCH({"h1": {"storage": "replicated"}}),
-        # A `Shared` database with a cluster to check every replica through.
-        _GrantsCH({"h1": {}, "h2": {}}, cluster="loom", engine="Shared"),
+        # A `Shared` database whose configured cluster lists every replica.
+        _GrantsCH(
+            {"h1": {}, "h2": {}},
+            cluster="loom",
+            engine="Shared",
+            configured="loom",
+            listed=("h1", "h2"),
+        ),
+        # One whose configured cluster lists one server: the connected server is every one.
+        _GrantsCH({"h1": {"storage": "replicated"}}, engine="Shared", configured="default"),
     ],
 )
-async def test_a_user_that_cannot_change_users_can_be_locked(ch: _GrantsCH) -> None:
+async def test_a_user_that_cannot_change_users_can_be_locked(
+    monkeypatch: pytest.MonkeyPatch, ch: _GrantsCH
+) -> None:
+    """Fails when the fence's check refuses a user it can lock: on one server, on a `Shared`
+    database whose configured cluster lists every replica, or on one whose cluster lists one
+    server, which a configured cluster cannot list more of."""
+    monkeypatch.setattr(settings, "ch_cluster", ch.configured)
     await mover.check_fenceable(ch, "loom_app")
 
 
@@ -988,9 +1005,19 @@ async def test_a_user_that_cannot_change_users_can_be_locked(ch: _GrantsCH) -> N
         (_GrantsCH({"h1": {"users": 0}}), "no user loom_app on h1"),
         (_GrantsCH({"h1": {"storage": "users_xml"}}), "stored in users_xml on h1"),
         (_GrantsCH({"h1": {"storage": "ldap"}}), "stored in ldap on h1"),
-        (_GrantsCH(engine="Shared"), "`Shared` database with no cluster"),
+        (
+            _GrantsCH(engine="Shared"),
+            "^a `Shared` database whose servers no configured cluster lists lets the mover "
+            "check loom_app on the connected server alone: set LOOM_CH_CLUSTER to the cluster "
+            "that lists them, so it reads every replica$",
+        ),
         # Replicated access storage reaches the other replicas late: the check reads them.
-        (_GrantsCH({"h1": {"storage": "replicated"}}, engine="Shared"), "`Shared` database"),
+        (
+            _GrantsCH({"h1": {"storage": "replicated"}}, engine="Shared"),
+            "no configured cluster lists",
+        ),
+        # A cluster configured that `system.clusters` does not list.
+        (_GrantsCH(engine="Shared", configured="loom", listed=()), "no configured cluster lists"),
         (_GrantsCH({"h1": {"writes": 0}}), "may not insert into loom on h1"),
         (_GrantsCH({"h1": {"revoked": 1}}), "may not insert into loom on h1"),
         (_GrantsCH({"h1": {"changes": 1}}), "can change users on h1"),
@@ -1010,12 +1037,15 @@ async def test_a_user_that_cannot_change_users_can_be_locked(ch: _GrantsCH) -> N
         ),
     ],
 )
-async def test_a_user_the_lock_cannot_hold_is_refused(ch: _GrantsCH, reason: str) -> None:
+async def test_a_user_the_lock_cannot_hold_is_refused(
+    monkeypatch: pytest.MonkeyPatch, ch: _GrantsCH, reason: str
+) -> None:
     """Fails when the fence's check admits, on any server, a user that could give itself its
     hosts back (a privilege that changes users, or a role that could carry one), one ALTER
     USER cannot lock (not stored in SQL-managed storage), one that is not the deployment's
     writer, one the mover checks on the connected server alone where the others cannot be
     read, the mover's own user, or the one the cluster logs in as."""
+    monkeypatch.setattr(settings, "ch_cluster", ch.configured)
     with pytest.raises(mover.Refused, match=reason):
         await mover.check_fenceable(ch, "loom_app")
 

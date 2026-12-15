@@ -133,6 +133,7 @@ class _CH:
         self.record_unread: Exception | None = None  # what a read of the record raises
         self.record_unwritten: Exception | None = None  # what a write of it raises
         self.record_lost = False  # a write of it acknowledged and not read back
+        self.record_reread: Exception | None = None  # what a read raises once one landed
         self.hosts = dict(_NO_HOSTS)  # where Loom's user `u` may connect from
 
     async def query_one(self, sql: str, params: Any = None) -> dict[str, Any] | None:
@@ -221,6 +222,8 @@ def _deployment(
     async def ch_record_if_migrated(ch: Any, *, warn: bool = True) -> Any:
         if ch.record_unread:
             raise ch.record_unread
+        if ch.record_reread and any(str(e[-1]).startswith("record ") for e in ch.events):
+            raise ch.record_reread
         return dict(ch.record)
 
     async def write_ch_record(
@@ -924,6 +927,57 @@ async def test_an_abort_whose_record_does_not_read_back_refuses_and_finishes_aga
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", _UNANSWERED, ids=_UNANSWERED_IDS)
+async def test_an_abort_whose_thaw_is_not_read_back_refuses_and_finishes_again(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """Fails when the read of the `clickhouse` record the thaw wrote, unanswered, ends the
+    abort with the error alone or under another step's name, or drops the copy's row."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    _frozen(store)
+    ch.record_reread = error
+    with pytest.raises(
+        mover.Refused,
+        match=r"^ClickHouse refused or did not answer the read of `clickhouse` \(.+\): fix "
+        "what the error names, or wait until it answers, then run the command again$",
+    ):
+        await mover.abort(ch, _FROZEN)
+    assert store.copy == "c1" and ch.record["epoch"] == 6
+    ch.record_reread = None
+    assert await mover.abort(ch, ch.record) == mover.Aborted("c1", None, None)
+    assert store.copy is None
+
+
+@pytest.mark.asyncio
+async def test_an_abort_of_a_freeze_refuses_a_mover_that_could_not_thaw_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an abort of a copy `--apply` froze empties it with a mover user that may
+    not write ClickHouse's record: the abort would stop at the thaw with the copy gone and
+    the deployment still frozen."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    _frozen(store)
+    ch.denied = {"INSERT ON loom.storage_authority"}
+    with pytest.raises(
+        mover.Refused,
+        match=r"^the mover's ClickHouse user lacks INSERT ON loom\.storage_authority, which "
+        "--abort needs, and nothing was changed: grant what it lacks and run --abort again$",
+    ):
+        await mover.abort(ch, _FROZEN)
+    assert "BEGIN" not in _steps(events) and store.copy == "c1"
+    ch.denied = set()
+    assert await mover.abort(ch, _FROZEN) == mover.Aborted("c1", None, 6)
+
+
+@pytest.mark.asyncio
 async def test_an_abort_after_a_freeze_with_no_fence_thaws_and_lifts_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -991,6 +1045,13 @@ async def test_an_abort_thaws_a_freeze_clickhouse_does_not_read_yet(
         await mover.abort(ch, _RECORD)
     assert store.copy == "c1" and ch.record == _RECORD
     ch.record_unwritten = None
+    # A write that does not land: ClickHouse still reads the record from before the freeze,
+    # which is not the thaw's.
+    ch.record_lost = True
+    with pytest.raises(mover.Refused, match="does not read back the `clickhouse` record"):
+        await mover.abort(ch, _RECORD)
+    assert store.copy == "c1" and ch.record == _RECORD
+    ch.record_lost = False
     assert await mover.abort(ch, ch.record) == mover.Aborted("c1", None, 6)
     assert ch.record == {"authority": "clickhouse", "epoch": 6, "deployment_id": "d1"}
     assert store.copy is None
@@ -1044,9 +1105,9 @@ async def test_an_abort_of_a_fence_refuses_a_mover_that_could_not_lift_it(
     monkeypatch: pytest.MonkeyPatch, entries: tuple[Any, ...], denied: str
 ) -> None:
     """Fails when an abort of a copy `--apply` fenced empties it with a mover user that may
-    not give Loom's user its hosts back (`ALTER USER`, and on a cluster `CLUSTER` for `ON
-    CLUSTER`): the abort would stop at the lift with the copy gone, and every Loom process
-    locked out."""
+    not give Loom's user its hosts back (`ALTER USER`, and on a cluster `CLUSTER` for
+    `ON CLUSTER`): the abort would stop at the lift with the copy gone, and every Loom
+    process locked out."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     _fenced(store)

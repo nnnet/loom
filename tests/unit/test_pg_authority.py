@@ -1213,9 +1213,9 @@ async def test_a_replica_refuses_a_move_in_progress_naming_how_to_end_it(
 async def test_only_the_mover_connects_while_clickhouse_records_migrating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a CLI command connects to a deployment whose move is under way, when `loom
-    authority migrate --abort` cannot connect to undo it, or when the mover connects to a
-    deployment already switched."""
+    """Fails when a CLI command connects to a deployment whose move is under way, when
+    `loom authority migrate --abort` cannot connect to undo it, or when the mover connects
+    to a deployment already switched."""
     from server.core.pg import AuthorityMismatch
     from server.core.pg_profile import check_configured, check_migrating
 

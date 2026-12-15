@@ -438,8 +438,8 @@ def run_connected[T](
 ) -> T:
     """`asyncio.run(run(ch))` on a connected client (`connect_checked`, with the orgs the
     command writes), disconnected on every path — an open client at loop close leaks its
-    HTTP session. Ctrl-C reaches it at once (`run_interruptible`). `migrating`: for `loom
-    authority migrate`, which connects while ClickHouse records `migrating`."""
+    HTTP session. Ctrl-C reaches it at once (`run_interruptible`). `migrating`: for
+    `loom authority migrate`, which connects while ClickHouse records `migrating`."""
     from server import boot
     from server.auth.account_lifecycle import bind
     from server.core.background import register_buffer_drainer

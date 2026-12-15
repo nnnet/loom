@@ -42,6 +42,7 @@ class _RecordCH:
         self.unwritten: Exception | None = None  # what a write of it raises, if set
         self.lost = False  # a write it acknowledges and does not read back
         self.denied: set[str] = set()  # the grants the mover's user lacks
+        self.reread: Exception | None = None  # what a read raises once a write landed
 
     async def raw_bytes(self, sql: str) -> bytes:
         self.events.append(("ch", sql))
@@ -54,6 +55,8 @@ class _RecordCH:
         assert "FROM loom.storage_authority FINAL" in sql, sql
         if self.unread:
             raise self.unread
+        if self.reread and self.writes:
+            raise self.reread
         return self.record
 
     async def insert(self, table: str, rows: list[dict[str, Any]], settings: Any = None) -> None:
@@ -91,6 +94,7 @@ async def test_the_freeze_records_migrating_at_the_next_epoch_once(
     assert frozen == ch.record and store.row["frozen_epoch"] == 5
     assert events == [
         ("ch", "CHECK GRANT ALTER USER ON *.*"),
+        ("ch", "CHECK GRANT INSERT ON loom.storage_authority"),
         ("pg", "BEGIN"),
         ("pg", "held"),
         ("pg", "frozen at 5"),
@@ -101,8 +105,14 @@ async def test_the_freeze_records_migrating_at_the_next_epoch_once(
         ("ch", "write record"),
         ("pg", "COMMIT"),
     ]
+    del events[:]
     assert await mover.freeze(ch, _COPY) == frozen
     assert len(ch.writes) == 1
+    # The run again checks the grants first too.
+    assert events[:2] == [
+        ("ch", "CHECK GRANT ALTER USER ON *.*"),
+        ("ch", "CHECK GRANT INSERT ON loom.storage_authority"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -141,15 +151,20 @@ async def test_the_freeze_refuses_a_copy_no_longer_held_and_a_freeze_it_did_not_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("entries", "denied"),
-    [((), "ALTER USER ON *.*"), (_TWO_SERVERS, "CLUSTER ON *.*")],
-    ids=["alter", "cluster"],
+    [
+        ((), "ALTER USER ON *.*"),
+        (_TWO_SERVERS, "CLUSTER ON *.*"),
+        ((), "INSERT ON loom.storage_authority"),
+    ],
+    ids=["alter", "cluster", "record"],
 )
 async def test_the_freeze_refuses_a_mover_that_may_not_fence_before_it_changes_anything(
     monkeypatch: pytest.MonkeyPatch, entries: tuple[Any, ...], denied: str
 ) -> None:
     """Fails when the freeze writes before it checks that the mover may lock Loom's user and
-    give its hosts back, and on a cluster do so `ON CLUSTER`: the fence would refuse with
-    the deployment frozen."""
+    give its hosts back, and on a cluster do so `ON CLUSTER`, and write ClickHouse's record:
+    the fence would refuse with the deployment frozen, or the freeze after recording its
+    epoch on the copy's row."""
     events: list[Any] = []
     store = _FencePG(events)
     _deployment(monkeypatch, store, entries=entries)
@@ -197,7 +212,11 @@ _UNANSWERED = [
 @pytest.mark.parametrize("error", _UNANSWERED, ids=["clickhouse", "deadline"])
 @pytest.mark.parametrize(
     ("step", "what"),
-    [("unread", "the read of its authority record"), ("unwritten", "the write of `migrating`")],
+    [
+        ("unread", "the read of its authority record"),
+        ("unwritten", "the write of `migrating`"),
+        ("reread", "the read of `migrating`"),
+    ],
 )
 async def test_the_freeze_refuses_a_record_clickhouse_does_not_answer(
     monkeypatch: pytest.MonkeyPatch, step: str, what: str, error: Exception
@@ -614,9 +633,9 @@ async def test_the_fence_refuses_a_lock_a_server_does_not_take(
     ch.execute = lock_lands_then_raises  # type: ignore[method-assign]
     with pytest.raises(
         mover.Refused,
-        match=r"^a server refused or did not take `ALTER USER `u` ON CLUSTER `c` HOST NONE` "
-        r"\(.+\): fix what the error names, or wait until ClickHouse answers, then run the "
-        "command again$",
+        match=r"^ClickHouse refused or did not answer `ALTER USER `u` ON CLUSTER `c` HOST NONE` "
+        r"\(.+\): fix what the error names, or wait until it answers, then run the command "
+        "again$",
     ):
         await mover.fence(ch, _COPY, "u")
     assert ch.servers == {"a": _NONE, "b": _NONE}
@@ -634,8 +653,18 @@ async def test_the_fence_refuses_a_lock_a_server_does_not_take(
     ("setup", "reason"),
     [
         ("none", "^u may connect from no host, as the fence leaves it: give it back the host"),
-        ("misread", "^giving u its own host lists again changed them on a, b, so the fence"),
-        ("refused", "^a server refused or did not take `ALTER USER `u` ON CLUSTER `c` HOST IP"),
+        (
+            "misread",
+            "^"
+            + re.escape(
+                "giving u its own host lists again changed them on a, b, so the fence could "
+                "not give them back; ClickHouse listed them as HOST IP '10.0.0.0/8', NAME "
+                r"'a.example', REGEXP '.*\\.b\\.example', LIKE '%.c.example': set them so "
+                "that ClickHouse lists them as they were set"
+            )
+            + "$",
+        ),
+        ("refused", "^ClickHouse refused or did not answer `ALTER USER `u` ON CLUSTER `c` HOST IP"),
         ("login", "^the cluster c logs in to its servers as u, the user the fence locks"),
     ],
 )
