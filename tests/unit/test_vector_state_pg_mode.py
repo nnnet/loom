@@ -8,8 +8,9 @@ by a ClickHouse-only deployment; the memory index's state moved off ClickHouse; 
 begun before the process forgot the org that keeps its older rows, in either mode; an
 orphan sweep that drops a namespace whose method Postgres holds; a postings orphans
 turn that checks only the suspect the read of every namespace kept; an erasure that
-leaves the namespace's state in Postgres; a fill wait read on ClickHouse's table; and
-the doctor warning about a table nothing reads sequentially.
+leaves the namespace's state in Postgres; a document purge's request refused or
+written to ClickHouse's table; a fill wait read on ClickHouse's table; and the doctor
+warning about a table nothing reads sequentially.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -145,8 +147,8 @@ async def test_the_document_index_state_is_postgres_s_alone(ch: RecordingCH, db:
 
 async def test_the_memory_index_state_stays_in_clickhouse(ch: RecordingCH, db: FakePg) -> None:
     """Under the Postgres authority the memory index's state, which ClickHouse keeps in
-    both modes, sends ClickHouse's statements and no Postgres one, and so do the two
-    slots only it writes. The document index writes neither."""
+    both modes, sends ClickHouse's statements and no Postgres one, its purge request and
+    the `size` slot, which only it writes, included."""
     # The namespace holds a method, so its purge request is written.
     method = {"namespace": "a", "slot": vi.METHOD, "value": vi.HNSW}
     ch.on(index_state.sql(MEMORY_INDEX).state, [method])
@@ -162,9 +164,55 @@ async def test_the_memory_index_state_stays_in_clickhouse(ch: RecordingCH, db: F
     assert db.sent == []
     with pytest.raises(ValueError):
         await index_state.write_size(DOCUMENT_INDEX, ORG, "a", detail="{}", actor="t")
-    with pytest.raises(ValueError):
-        await index_state.request_purge(DOCUMENT_INDEX, ORG, "a", actor="t")
     assert db.sent == []
+
+
+async def test_a_document_purge_and_its_window_are_postgres_rows(
+    ch: RecordingCH, db: FakePg
+) -> None:
+    """Under the Postgres authority the document purge's requests (`request_purge`, and
+    `request_purge_within` with and without a close) write Postgres's `purge` and
+    `purge_due` rows, which the build's read returns, and a request inside an open window
+    reads it there and writes nothing. Fails with a request refused, or written to
+    ClickHouse's table, which nothing reads in this mode: the audit would never rebuild
+    the index without the purged chunks' vector copies."""
+    for ns in ("a", "b", "c"):
+        db.put(ORG, ns, vi.METHOD, vi.HNSW)
+    soon = datetime.fromtimestamp((NOW_MS + 60_000) / 1000, UTC)
+    await index_state.request_purge(DOCUMENT_INDEX, ORG, "a", actor="t")
+    await index_state.request_purge_within(DOCUMENT_INDEX, ORG, "b", actor="t")
+    await index_state.request_purge_within(DOCUMENT_INDEX, ORG, "c", actor="t", due_by=soon)
+    await index_state.request_purge_within(DOCUMENT_INDEX, ORG, "b", actor="t")
+    await index_state.request_purge(DOCUMENT_INDEX, ORG, "no-method", actor="t")
+    assert _on_state_table(ch, DOCUMENT_INDEX.state_table) == []
+    assert db.statements(pg_state.WRITE_PURGE, pg_state.WRITE_PURGE_DUE) == [
+        pg_state.WRITE_PURGE,
+        pg_state.WRITE_PURGE_DUE,
+        pg_state.WRITE_PURGE_DUE,
+    ]
+    states = {st.namespace: st for st in await index_state.build_states(DOCUMENT_INDEX)}
+    assert (states["a"].purge_age_ms, states["a"].purge_due_age_ms) == (0, None)
+    assert states["a"].purged_since_start()
+    assert states["b"].purge_due_past_ms == -vi.PURGE_WINDOW_SECONDS * 1000
+    assert states["c"].purge_due_past_ms == -60_000
+    assert states["b"].purge_pending() and not states["b"].purge_due_since_start()
+
+
+async def test_clickhouse_only_writes_a_document_purge_to_clickhouse(
+    ch: RecordingCH, clickhouse_only: None
+) -> None:
+    """With the ClickHouse authority the document purge's requests send ClickHouse's
+    statements, as before, and no Postgres call."""
+    sql = index_state.sql(DOCUMENT_INDEX)
+    ch.on(sql.state, [{"namespace": "a", "slot": vi.METHOD, "value": vi.HNSW}])
+    await index_state.request_purge(DOCUMENT_INDEX, ORG, "a", actor="t")
+    await index_state.request_purge_within(DOCUMENT_INDEX, ORG, "a", actor="t")
+    assert _on_state_table(ch, DOCUMENT_INDEX.state_table) == [
+        sql.state,
+        sql.write_purge,
+        sql.build_state,
+        sql.write_purge_due,
+    ]
 
 
 async def test_clickhouse_only_sends_its_statements_and_no_postgres_one(

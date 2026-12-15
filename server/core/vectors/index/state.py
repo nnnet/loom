@@ -44,7 +44,7 @@ document index's) is Postgres's alone: each function here sends `pg_state`'s sta
 in place of ClickHouse's, and Postgres decides each write under the held row's lock, so
 the order above holds on every cluster shape. An org's state read there holds each row's
 namespace, slot and value alone, which is all its callers read. The memory index's state
-stays in ClickHouse in both modes, and it alone writes the `purge` and `size` slots.
+stays in ClickHouse in both modes, and it alone writes the `size` slot.
 """
 
 from __future__ import annotations
@@ -834,13 +834,16 @@ async def request_purge(
     failed write raises, so the caller's delete is not answered as done."""
     if not await _has_method(spec, org, namespace):
         return
-    await _write_purge(spec, org, namespace, actor=actor, ch=ch or _default_client())
+    await _write_purge(spec, org, namespace, actor=actor, ch=ch)
 
 
 async def _write_purge(
-    spec: IndexSpec, org: str, namespace: str, *, actor: str, ch: _CHClient
+    spec: IndexSpec, org: str, namespace: str, *, actor: str, ch: _CHClient | None
 ) -> None:
-    await ch.execute(
+    if in_postgres(spec):
+        await pg_state.write_purge(org, namespace, actor=actor)
+        return
+    await (ch or _default_client()).execute(
         sql(spec).write_purge,
         params={"org": org, "ns": namespace, "detail": "{}", "actor": actor},
         settings=STATE_WRITE_SETTINGS,
@@ -867,13 +870,12 @@ async def request_purge_within(
     not read may have closed with its rebuild still owed. A failed write raises."""
     if not await _has_method(spec, org, namespace):
         return
-    client = ch or _default_client()
     try:
         with own_write_reads():
-            held = await build_state(spec, org, namespace, ch=client)
+            held = await build_state(spec, org, namespace, ch=ch)
     except Exception as e:  # noqa: BLE001 — an unread state asks for the rebuild now
         log.warning("purge window of %s/%s not read: %s", log_value(org), log_value(namespace), e)
-        await _write_purge(spec, org, namespace, actor=actor, ch=client)
+        await _write_purge(spec, org, namespace, actor=actor, ch=ch)
         return
     if due_by is None:
         if held.purge_pending():
@@ -883,7 +885,12 @@ async def request_purge_within(
         int((as_aware_utc(due_by) - utc_now()).total_seconds() * 1000)
     ):
         return
-    await client.execute(
+    if in_postgres(spec):
+        await pg_state.write_purge_due(
+            org, namespace, window_s=PURGE_WINDOW_SECONDS, due_by=due_by, actor=actor
+        )
+        return
+    await (ch or _default_client()).execute(
         sql(spec).write_purge_due,
         params={
             "org": org,

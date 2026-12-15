@@ -1032,7 +1032,7 @@ width than the configured one, a write takes no index row until an embedding reb
 declares the index for the active width.
 
 **The state table.** `chunk_vector_state` (`ReplacingMergeTree(written_at)`, sorted by
-`(org, namespace, slot)`) holds at most five rows per namespace, three for the vector
+`(org, namespace, slot)`) holds at most seven rows per namespace, five for the vector
 index and two for the [postings](#postings):
 
 | Slot          | Says                                                                                                                                                                                                | Written by                                                                                               |
@@ -1040,6 +1040,8 @@ index and two for the [postings](#postings):
 | `method`      | `brute_force` or `hnsw`                                                                                                                                                                             | `knowledge.vector_search_set`                                                                            |
 | `reset`       | the index must be built again from an empty partition, with the reason                                                                                                                              | the erasure step, a write, move or restore that an erasure overtook, the embedding rebuild's publication |
 | `build`       | what the index build did, and when its last fill statement started                                                                                                                                  | the index build (`knowledge_vector_index`)                                                               |
+| `purge`       | the index must be built again at its next audit: a writer deleted chunks whose vector copies it holds                                                                                               | the document purge, when its caller asks for the copies to go now                                        |
+| `purge_due`   | the index must be built again at the first audit after the purge window's close, `due_at`                                                                                                           | the document purge, which joins the window                                                               |
 | `terms`       | whether the namespace's postings are complete (`filling` or `complete`), with the reset it answered, the sweep's cursor, the start of its last fill statement, and its last check's time and counts | the postings fill (`knowledge_chunk_terms`)                                                              |
 | `terms_reset` | the postings must be deleted and written again                                                                                                                                                      | `loom lexical-postings-reset`; the postings fill reads it                                                |
 
@@ -1083,12 +1085,12 @@ instead, one row per slot updated in place (`server/core/vectors/index/pg_state.
 process reads or writes the ClickHouse table but the boot's copy of the rows a
 ClickHouse-only deployment left and a namespace erasure's delete. A write is one
 `INSERT … ON CONFLICT DO UPDATE`: Postgres locks the slot's row and decides the version, a
-reset's condition and the times a build row keeps on its latest committed version, and a
-version is a whole millisecond of Postgres's clock, at least one after the held row's. The
-read an org's writes and searches keep 30 s holds each row's namespace, slot and value
-alone. A state Postgres cannot answer is a state that cannot be read: no index, never a read
-of the ClickHouse table. The memory index's state, `memory_vector_state`, stays in
-ClickHouse in both modes.
+reset's condition, the times a build row keeps and a purge window's close on its latest
+committed version, and a version is a whole millisecond of Postgres's clock, at least one
+after the held row's. The read an org's writes and searches keep 30 s holds each row's
+namespace, slot and value alone. A state Postgres cannot answer is a state that cannot be
+read: no index, never a read of the ClickHouse table. The memory index's state,
+`memory_vector_state`, stays in ClickHouse in both modes.
 
 **Setting the method.** `knowledge.vector_search_set`
 (`server/knowledge/app/vector_search_option.py`) writes the `method` row, for a
@@ -1648,7 +1650,8 @@ copy follows each (`tests/unit/test_memory_vector_delete_sites.py`):
   moved later. The first audit after `due_at` builds the index again, once for every
   purge of the window, so a copy leaves at worst about 13.5 hours after its request: the
   window, an audit period and the rebuild. The document purge joins the window of
-  `chunk_vector_state` the same way.
+  `chunk_vector_state` the same way; under the Postgres authority its `purge` and
+  `purge_due` rows are Postgres's, which the build's audit reads.
 - The retention TTL of `memory_embeddings` has a twin on `memory_vectors`, with the same
   window, the same namespace overrides and no warm tier, so the graphs stay on the hot
   volume. An index row carries its source row's retention stamps. Under the Postgres

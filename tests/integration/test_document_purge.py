@@ -502,12 +502,13 @@ def test_an_indexed_documents_vector_copies_leave_at_the_windows_rebuild(ch_clie
     model = run(index_and_remove)
     assert copies(uri) > 0 and copies(kept) > 0
     assert run(lambda: _purge(org, ns)) == (1, 0, 0)
-    (due,) = ch_client.query(
-        "SELECT JSONExtractString(detail, 'due_at') FROM loom.chunk_vector_state FINAL"
-        " WHERE org = {o:String} AND namespace = {n:String} AND slot = 'purge_due'",
-        parameters={"o": org, "n": ns},
-    ).result_rows
-    closes = datetime.fromisoformat(due[0]).replace(tzinfo=UTC)
+    # in the store that holds the state: Postgres's under the Postgres authority
+    (due,) = [
+        r["detail"]["due_at"]
+        for r in run(lambda: _vector_index.state_rows(org))
+        if r["namespace"] == ns and r["slot"] == vi.PURGE_DUE
+    ]
+    closes = datetime.fromisoformat(due).replace(tzinfo=UTC)
     assert closes < datetime.now(UTC) - timedelta(minutes=50)
 
     async def audit() -> vi.IndexState:

@@ -3,13 +3,14 @@ as `pg.fetch` and `pg.execute` (`install`), and the boot copy's on a session of 
 (`Session`). It keeps what a test reads back: one row per (org, namespace, slot) with
 its detail as Postgres's jsonb holds it, and every statement sent.
 
-It decides as the statements do: a version is the later of the clock and one
-millisecond after the held row's, a reset is not written over an erasure's pending drop
-unless it carries `drop`, a layered write keeps the held row's non-empty times named in
-`keep` and stamps the clock under each key of `stamp`, and a read cuts the list a detail
-holds under its `sample` key to the first. A detail holding text Postgres cannot store
-(a NUL, a lone surrogate) is refused, as jsonb refuses `\\u0000`. Reads answer
-`later_ms` after the clock, as a read that much later would; writes use the clock.
+It decides as the statements do: a version is the later of the clock and one millisecond
+after the held row's, a reset is not written over an erasure's pending drop unless it
+carries `drop`, a layered write keeps the held row's non-empty times named in `keep` and
+stamps the clock under each key of `stamp`, a purge window's close is only ever pulled
+in, and a read cuts the list a detail holds under its `sample` key to the first. A
+detail holding text Postgres cannot store (a NUL, a lone surrogate) is refused, as jsonb
+refuses `\\u0000`. Reads answer `later_ms` after the clock, as a read that much later
+would; writes use the clock.
 """
 
 from __future__ import annotations
@@ -127,6 +128,19 @@ class FakePg:
             kept = {k: held[k] for k in keep if isinstance(held.get(k), str) and held[k]}
             stamped = {k: stamp(now) for k in stamps}
             self._write((org, ns, slot), value, {**kept, **detail, **stamped}, actor, now)
+        elif sql == s.WRITE_PURGE:
+            org, ns, actor = args
+            self._write((org, ns, vi.PURGE), "", {}, actor, now)
+        elif sql == s.WRITE_PURGE_DUE:
+            org, ns, window_s, due_by, actor = args
+            closes = [now + window_s * 1000]
+            if due_by is not None:
+                closes.append(int(due_by.timestamp() * 1000))
+            held = self.rows.get((org, ns, vi.PURGE_DUE), {}).get("detail", {})
+            held_ms = vi.stamp_ms(held.get("due_at"))
+            if held_ms is not None and held_ms > now:
+                closes.append(held_ms)
+            self._write((org, ns, vi.PURGE_DUE), "", {"due_at": stamp(min(closes))}, actor, now)
         elif sql == s.DELETE_BUILD:
             self.rows.pop((args[0], args[1], vi.BUILD), None)
         else:
@@ -159,7 +173,7 @@ class FakePg:
         self.sent.append((sql, args))
         if self.fail is not None:
             raise self.fail
-        build = (vi.METHOD, vi.RESET, vi.BUILD)
+        build = (vi.METHOD, vi.RESET, vi.BUILD, vi.PURGE, vi.PURGE_DUE)
         keys = sorted(self.rows)
         if sql == s.STATE:
             return [

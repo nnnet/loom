@@ -39,8 +39,8 @@ ROOT = Path(__file__).resolve().parents[2]
 S = index_state.sql(DOCUMENT_INDEX)
 
 # Each slot's writer, and the only modules under server/ that may call it. The purge slots'
-# Postgres statements, `write_purge` and `write_purge_due`, have names of their own, and
-# nothing calls them yet.
+# Postgres statements, `write_purge` and `write_purge_due`, have names of their own: core's
+# state module sends the document index's purge requests to them under its authority.
 SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
     # the op that sets a namespace's document method, and the memory index's selection;
     # core's state module sends the document index's to Postgres under its authority
@@ -83,7 +83,7 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/knowledge/store/document_purge.py",
             "server/memory/store/decision_purge.py",
         },
-        "write_purge": set(),
+        "write_purge": {"server/core/vectors/index/state.py"},
     },
     # the automatic purges of documents and decisions, which share a window's rebuild
     vi.PURGE_DUE: {
@@ -91,7 +91,7 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/knowledge/store/document_purge.py",
             "server/memory/store/decision_purge.py",
         },
-        "write_purge_due": set(),
+        "write_purge_due": {"server/core/vectors/index/state.py"},
     },
     # the memory index's selection
     vi.SIZE: {"write_size": {"server/memory/app/vector_index_build.py"}},
