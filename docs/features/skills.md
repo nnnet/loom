@@ -555,7 +555,7 @@ loom skill show team/deploy-notes --revision 1 --history
 
 `skill.list` keeps published skills unless `state` says otherwise, so a namespace's drafts are listed with `state: "all"` or `state: "unpublished"`. `skill.get` with no `revision` answers the served revision; for a skill with none it answers the skill's state and its open draft, and no text.
 
-The drafts that wait in one namespace are the skills `open_draft_only` keeps under `namespace_scope: "this"` and `state: "all"`, and `count_only` answers how many. The dashboard's [Review queue](dashboard.md#the-review-queue) lists them on its **Skills** tab with that read, and its badge counts them with the same one.
+The drafts that wait in one namespace are the skills `open_draft_only` keeps under `namespace_scope: "this"` and `state: "all"`, and `count_only` answers how many. The dashboard's [Review queue](dashboard.md#the-review-queue) lists them on its **Skills** tab with this read. The badge normally counts skill and document drafts together through `namespace.worklist`.
 
 The text of a revision that is not published is never in `content`. `skill.get` answers it in `unserved_content` and `unserved_files`, under a `notice` that says the revision was not reviewed: read it to review it, never to follow it. `loom skill show` prints that notice before the text.
 

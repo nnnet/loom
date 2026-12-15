@@ -4,7 +4,7 @@
 // (server/memory/app/restates.py). The flag is one-sided: the replacing row never names
 // the restater, so a resolve of the restater decides it alone.
 import { useState } from "react";
-import { boundedSignal, listAuditLog, parseAuditSubject, type AuditEntry, type ConflictRow } from "../../api";
+import { REQUEST_TIMEOUT_MS, listAuditLog, parseAuditSubject, type AuditEntry, type ConflictRow } from "../../api";
 import { useAbortableEffect } from "../../lib/hooks";
 
 export const RESTATES_EVENT = "memory.restates_flagged";
@@ -112,14 +112,17 @@ export function useRestates(org: string, namespace: string, reload: number | nul
         return;
       }
       // The first page waits for these flags. Give the read the usual deadline as well as cancellation.
-      const deadline = boundedSignal();
+      const request = new AbortController();
+      const cancel = () => request.abort();
+      signal.addEventListener("abort", cancel, { once: true });
+      const timer = setTimeout(cancel, REQUEST_TIMEOUT_MS);
       listAuditLog(
         { org, namespace },
         {
           limit: 500,
           event_type: RESTATES_EVENT,
           fields: ["ts", "subject"],
-          signal: deadline ? AbortSignal.any([signal, deadline]) : signal,
+          signal: request.signal,
         },
       )
         .then((page) => {
@@ -127,6 +130,10 @@ export function useRestates(org: string, namespace: string, reload: number | nul
         })
         .catch(() => {
           if (live()) setRestates({ scope, restates: NO_RESTATES });
+        })
+        .finally(() => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", cancel);
         });
     },
     [scope, reload],

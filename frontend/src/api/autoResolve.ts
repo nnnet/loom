@@ -1,6 +1,5 @@
 // The automatic retirements' wording and the restores read beside them, for the Review
-// queue and the Audit log. Kept out of audit.ts, which the sidebar badge pulls into the index
-// chunk.
+// queue and the Audit log.
 import type { Identity, RequestOpts } from "../api";
 import { parseChTime } from "../lib/chTime";
 import { listAuditLog, parseAuditSubject, type AutoResolveReason } from "./audit";

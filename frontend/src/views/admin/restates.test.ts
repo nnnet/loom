@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AuditEntry, ConflictRow } from "../../api";
 import { NO_RESTATES, RESTATES_EVENT, restateNoteOf, restateOf, restatesFrom, useRestates } from "./restates";
@@ -8,7 +8,7 @@ vi.mock("../../api", async (importOriginal) => {
   return { ...actual, listAuditLog: vi.fn() };
 });
 
-import { listAuditLog } from "../../api";
+import { listAuditLog, REQUEST_TIMEOUT_MS } from "../../api";
 
 // The Review queue's reading of `memory.restates_flagged` audit rows: which flag is a
 // restater's newest, and when the row is decided as a restatement (allow or contract,
@@ -225,11 +225,12 @@ describe("useRestates", () => {
     expect(result.current).toBeNull();
   });
 
-  it("releases the queue when the first audit read times out", async () => {
-    const deadline = new AbortController();
-    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  it("releases a stalled queue even when the browser lacks AbortSignal.any", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("AbortSignal", { timeout: () => new AbortController().signal });
     onTestFinished(() => {
-      timeout.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     });
     vi.mocked(listAuditLog).mockImplementation(
       (_id, opts) =>
@@ -239,10 +240,25 @@ describe("useRestates", () => {
         }),
     );
     const { result } = renderHook(() => useRestates("acme", "ops", 0));
-    await waitFor(() => expect(listAuditLog).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(listAuditLog).toHaveBeenCalledTimes(1);
     expect(result.current).toBeNull();
-    deadline.abort(new DOMException("Timed out", "TimeoutError"));
-    await waitFor(() => expect(result.current).toBe(NO_RESTATES));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    });
+    expect(result.current).toBe(NO_RESTATES);
+  });
+
+  it("cancels an unfinished read on navigation", async () => {
+    vi.mocked(listAuditLog).mockReturnValueOnce(new Promise(() => {}));
+    const { unmount } = renderHook(() => useRestates("acme", "ops", 0));
+    await waitFor(() => expect(listAuditLog).toHaveBeenCalledTimes(1));
+    const signal = vi.mocked(listAuditLog).mock.calls[0][1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    unmount();
+    expect(signal?.aborted).toBe(true);
   });
 
   it("gives NO_RESTATES when the read fails", async () => {

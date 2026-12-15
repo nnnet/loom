@@ -530,7 +530,7 @@ export interface RequestOpts {
 /** No request waits forever. A caller's own signal wins; otherwise the request aborts
  *  after 60 s so a stalled server surfaces as an error instead of a spinner that never
  *  clears. */
-const REQUEST_TIMEOUT_MS = 60_000;
+export const REQUEST_TIMEOUT_MS = 60_000;
 
 /** The bound for a call that runs a whole erasure, clear or consolidation inside it, or
  *  waits out publishers there: up to the shipped proxy's 600 s read timeout. */
