@@ -14,10 +14,12 @@ import re
 from collections.abc import Sequence
 from typing import Any, Protocol
 
+from server.core import pg
 from server.core.ch import statement_timeout
 from server.core.ch_errors import error_code
 from server.core.repo_base import _CHClient, _default_client
 from server.core.schema import preflight
+from server.core.vectors.index import pg_state
 from server.core.vectors.index.domain import (
     COUNT_NAMES,
     FILL_TIME_LIMIT_SECONDS,
@@ -240,11 +242,11 @@ EXACT_NEIGHBOURS = (
     f"AND {_INDEXABLE} AND {_LIVE} AND ({_KEY}) != {_OF_KEY} "
     f"ORDER BY distance ASC, {_KEY} LIMIT 1 BY {_KEY} LIMIT {{k:UInt32}}"
 )
-# The namespaces that hold a row of the index table and no `method` row, read from the
-# table's partition metadata.
+# The namespaces that hold a row of the index table, read from the table's partition
+# metadata, and of those the ones that hold no `method` row.
+INDEXED = "SELECT org, namespace FROM loom.chunk_vectors GROUP BY org, namespace"
 ORPHANS = (
-    "SELECT org, namespace FROM "
-    "(SELECT org, namespace FROM loom.chunk_vectors GROUP BY org, namespace) "
+    f"SELECT org, namespace FROM ({INDEXED}) "
     "WHERE (org, namespace) NOT IN (SELECT org, namespace FROM loom.chunk_vector_state FINAL "
     f"WHERE slot = '{METHOD}') ORDER BY org, namespace"
 )
@@ -623,6 +625,16 @@ async def exact_neighbours(
 
 
 async def orphans(*, ch: _CHClient | None = None) -> list[tuple[str, str]]:
-    """Every (org, namespace) that holds a row of the index table and no `method` row."""
-    rows = await (ch or _default_client()).query_all(ORPHANS)
-    return [(str(r["org"]), str(r["namespace"])) for r in rows]
+    """Every (org, namespace) that holds a row of the index table and no `method` row.
+    Under the Postgres authority the partitions are read first, then the method rows:
+    a method written before the second read keeps its namespace's partitions, as one
+    written before the joined statement does. A name Postgres cannot store holds no
+    method row there."""
+    client = ch or _default_client()
+    if not pg.enabled():
+        rows = await client.query_all(ORPHANS)
+        return [(str(r["org"]), str(r["namespace"])) for r in rows]
+    indexed = await client.query_all(INDEXED)
+    methods, _now_ms = await pg_state.read_slots((METHOD,))
+    held = {(r["org"], r["namespace"]) for r in methods}
+    return sorted(key for r in indexed if (key := (str(r["org"]), str(r["namespace"]))) not in held)

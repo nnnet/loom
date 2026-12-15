@@ -15,6 +15,8 @@ reader to a command of the server host, and a failed read that answers zeros.
 
 from __future__ import annotations
 
+import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,8 +28,10 @@ from server.knowledge.app import bm25 as knowledge_bm25
 from server.knowledge.app import inspect as ki
 from server.knowledge.domain import chunk_terms as terms
 from server.knowledge.store import chunk_terms as store
+from server.settings import settings
 from tests.unit import clickhouse_local
 from tests.unit.clickhouse_local import ddl
+from tests.unit.pg_state_fake import FakePg, stamp
 from tests.unit.test_chunk_terms_view import _chunk
 from tests.unit.test_chunk_terms_worker import (
     _a_process_a_statement,  # noqa: F401 — the fixture
@@ -489,3 +493,131 @@ async def test_the_statement_reads_one_org_and_lists_the_largest_namespace_first
     assert (one["namespace"], one["chunk_rows"], one["rankable_chunks"]) == ("small", 1, 1)
     assert await _postings(ch, "absent") == []
     assert await store.postings("nobody", None, model="m", ch=ch) == []  # type: ignore[arg-type]
+
+
+_HOUR_MS = 3_600_000
+# The columns of the report that are counts, which clickhouse-local prints as text.
+_COUNTED = ("chunk_rows", "rankable_chunks", "filled_by_last_check", "orphans_found_by_last_check")
+
+
+def _state_rows(base: int) -> list[tuple[str, str, str, str, dict[str, Any], int]]:
+    """Rows of both slots, the first written at `base`: a namespace filling after an
+    answered reset, with a check's counts, its suspects and every time; a complete one;
+    a reset asked of a namespace with no chunk; a reset under way; another org's row."""
+    h = _HOUR_MS
+    filling = {
+        "phase": terms.PHASE_SWEEP,
+        "cursor": ["guide", 0],
+        terms.SUSPECTS: [11, 12, 13],
+        terms.FILL_STARTED_AT: stamp(base + h),
+        terms.CHECKED_AT: stamp(base + 2 * h),
+        terms.SUSPECTS_AT: stamp(base + 3 * h),
+        "checked": {"missing": 4, "suspects": 2},
+        "reset": base,
+    }
+    complete = {terms.CHECKED_AT: stamp(base + 5 * h), "checked": {"missing": 0, "suspects": 0}}
+    resetting = {"phase": terms.PHASE_RESET, "reset": base + 7 * h}
+    return [
+        ("o", "n", terms.TERMS_RESET, "", {}, base),
+        ("o", "n", terms.TERMS, terms.FILLING, filling, base + 4 * h),
+        ("o", "done", terms.TERMS, terms.COMPLETE, complete, base + 5 * h),
+        ("o", "asked", terms.TERMS_RESET, "", {}, base + 6 * h),
+        ("o", "phase", terms.TERMS_RESET, "", {}, base + 7 * h),
+        ("o", "phase", terms.TERMS, terms.FILLING, resetting, base + 7 * h + 1),
+        ("other", "n", terms.TERMS, terms.COMPLETE, {}, base + 8 * h),
+    ]
+
+
+def _report(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Report rows as the driver answers them: each count a number, each time in UTC."""
+    return [
+        {
+            k: int(v)
+            if k in _COUNTED
+            else v.replace(tzinfo=UTC)
+            if isinstance(v, datetime) and v.tzinfo is None
+            else v
+            for k, v in r.items()
+        }
+        for r in rows
+    ]
+
+
+async def _reads(ch: _Kept, names: tuple[str, ...]) -> dict[str, Any]:
+    """The worker's reads and the report's, of every namespace and of each of `names`."""
+    return {
+        "states": await store.states(model="m", ch=ch),  # type: ignore[arg-type]
+        "state": [await store.state("o", n, model="m", ch=ch) for n in names],  # type: ignore[arg-type]
+        "org": _report(await _postings(ch, None)),
+        "one": [_report(await _postings(ch, n)) for n in names],
+    }
+
+
+def _agree(postgres: terms.TermsState, clickhouse: terms.TermsState) -> None:
+    """The same state, each age within what the reads took apart: the times of the
+    fixture are hours apart."""
+    assert postgres._replace(age_ms=0, ages_ms={}) == clickhouse._replace(age_ms=0, ages_ms={})
+    assert postgres.ages_ms.keys() == clickhouse.ages_ms.keys()
+    for key, age in postgres.ages_ms.items():
+        assert abs(age - clickhouse.ages_ms[key]) < 120_000, key
+    assert abs(postgres.age_ms - clickhouse.age_ms) < 120_000
+
+
+@needs_clickhouse
+async def test_the_postgres_authority_reads_what_clickhouse_s_statements_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the Postgres authority the worker's read and the report read ClickHouse's
+    counts alone and join Postgres's rows in Python. Fails when either answers another
+    namespace, value, detail, count, time or order than ClickHouse's statement over the
+    same rows, when the read of every namespace keeps more than the first suspect, or
+    when `whole` does not give the others back."""
+    ch = _db(
+        tmp_path,
+        after=(
+            _chunk("guide", "alpha beta"),
+            _chunk("guide", "gamma delta", idx=1),
+            _chunk("extra", "epsilon zeta"),
+            _chunk("a", "eta theta", namespace="done"),
+            _chunk("b", "iota kappa", namespace="done"),
+            _chunk("c", "lambda mu", namespace="small"),
+        ),
+    )
+    ch.create(ddl("chunk_supersessions"))
+    rows = _state_rows(int(time.time() * 1000) - 10 * _HOUR_MS)
+    for org, namespace, slot, value, detail, ms in rows:
+        await ch.execute(
+            "INSERT INTO loom.chunk_vector_state (org, namespace, slot, value, detail, actor, "
+            f"written_at) VALUES ('{org}', '{namespace}', '{slot}', '{value}', "
+            f"'{json.dumps(detail)}', 'test', fromUnixTimestamp64Milli({ms}))"
+        )
+    names = ("n", "done", "small", "asked", "phase", "absent")
+    monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    clickhouse = await _reads(ch, names)
+    assert [(s.org, s.namespace) for s in clickhouse["states"]] == [
+        ("o", "small"),
+        ("o", "asked"),
+        ("o", "n"),
+        ("o", "phase"),
+        ("o", "done"),
+        ("other", "n"),
+    ]
+
+    # Postgres holds the rows; a read of ClickHouse's table would find none.
+    await ch.execute("TRUNCATE TABLE loom.chunk_vector_state")
+    db = FakePg().install(monkeypatch)
+    for org, namespace, slot, value, detail, ms in rows:
+        db.put(org, namespace, slot, value, detail, written_ms=ms)
+    postgres = await _reads(ch, names)
+
+    assert postgres["org"] == clickhouse["org"]
+    assert postgres["one"] == clickhouse["one"]
+    for got, want in zip(postgres["state"], clickhouse["state"], strict=True):
+        _agree(got, want)
+    # The read of every namespace cuts the suspects to the first; `whole` reads them all.
+    assert len(postgres["states"]) == len(clickhouse["states"])
+    for got, want in zip(postgres["states"], clickhouse["states"], strict=True):
+        if want.suspects():
+            assert got.suspects() == want.suspects()[:1]
+            got = await store.whole(got)
+        _agree(got, want)

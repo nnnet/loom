@@ -12,7 +12,11 @@ group by distance, and the count of chunk rows a search compares with the namesp
 chunks before it trusts the postings. Last, it holds what a report of the postings
 reads (`knowledge.inspect`, `loom lexical-postings-status`), whose two counts are the
 ones a search compares, built from the same fragments, and the `terms_reset` row,
-which `loom lexical-postings-reset` alone writes."""
+which `loom lexical-postings-reset` alone writes.
+
+Under the Postgres authority both slots are Postgres rows (`pg_state`): a write is
+`pg_state`'s, and a read that joins the state with the chunks reads ClickHouse's counts
+alone, then the rows, and joins them here in the statement's order."""
 
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-from server.core import bm25, rmt_carry
+from server.core import bm25, pg, rmt_carry
 from server.core.ch import (
     class_timeout_s,
     late_send,
@@ -29,6 +33,7 @@ from server.core.ch import (
     statement_timeout,
 )
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
+from server.core.vectors.index import pg_state
 from server.core.vectors.index.state import STATE_WRITE_SETTINGS, age_ms_sql, write_layered_sql
 from server.core.vectors.search_settings import vector_search_settings
 from server.knowledge.domain.chunk_terms import (
@@ -39,6 +44,7 @@ from server.knowledge.domain.chunk_terms import (
     FILLING,
     NOT_ACCESS_LIST_SQL,
     PHASE_RESET,
+    SUSPECTS,
     TERM_ROWS,
     TERMS,
     TERMS_RESET,
@@ -50,9 +56,12 @@ from server.knowledge.domain.chunk_terms import (
     WITH_VECTOR_SQL,
     Cursor,
     TermsState,
+    postings_rows,
+    terms_rows,
     terms_state,
     version_id_sql,
     view_select_sql,
+    with_chunks,
 )
 from server.knowledge.domain.live_chunks import live_chunk_sql
 from server.knowledge.store import lexical
@@ -224,12 +233,15 @@ MATERIALIZE_LENGTH = (
 # then the complete ones, the largest first in each: the side of the join a namespace
 # lacks reads as empty, not NULL, whatever the server's profile says, since NULL would
 # sort those namespaces last.
+_CHUNKS = (
+    "SELECT org, toString(namespace) AS namespace, count() AS chunks FROM loom.chunks "
+    f"WHERE embedding_model = {{model:String}} AND {VIEW_FILTER_SQL}<of> "
+    "GROUP BY org, namespace"
+)
 _STATES = (
     "SELECT org, namespace, chunks, terms, terms_detail, terms_age_ms, reset, "
     + ", ".join(f"{key}_age_ms" for key in TERMS_TIMES)
-    + " FROM (SELECT org, toString(namespace) AS namespace, count() AS chunks FROM loom.chunks "
-    f"WHERE embedding_model = {{model:String}} AND {VIEW_FILTER_SQL}<of> "
-    "GROUP BY org, namespace) AS held FULL JOIN (SELECT org, namespace, "
+    + f" FROM ({_CHUNKS}) AS held FULL JOIN (SELECT org, namespace, "
     f"anyIf(value, slot = '{TERMS}') AS terms, anyIf(detail, slot = '{TERMS}') AS terms_detail, "
     f"anyIf(age_ms, slot = '{TERMS}') AS terms_age_ms, "
     f"anyIf(toUnixTimestamp64Milli(written_at), slot = '{TERMS_RESET}') AS reset, "
@@ -245,6 +257,10 @@ _STATES = (
 )
 STATES = _STATES.replace("<of>", "")
 STATE = _STATES.replace("<of>", f" AND {_NAMESPACE}")
+# The chunks half alone, which the Postgres authority joins with its rows.
+CHUNKS = _CHUNKS.replace("<of>", "")
+NAMESPACE_CHUNKS = _CHUNKS.replace("<of>", f" AND {_NAMESPACE}")
+_SLOTS = (TERMS, TERMS_RESET)
 # The namespace's `terms` row, newer than the one it holds, in the layers every state
 # row with times is written in: the start of a fill statement is the clock of the
 # replica that runs the insert.
@@ -256,21 +272,43 @@ async def states(*, model: str, ch: _CHClient | None = None) -> list[TermsState]
     write or a row of either slot: those with no `terms` row first, then those still
     filling, then the complete ones, the largest first in each. It reads the filter's
     columns of every chunk row, so it takes the limit of the sweep's reads and not the
-    read deadline."""
+    read deadline. From Postgres a `terms` row's suspects come back cut to the first
+    (`whole` reads them all)."""
+    client = ch or _default_client()
+    if pg.enabled():
+        with own_write_reads(), statement_timeout(FILL_SECONDS):
+            counts = await client.query_all(CHUNKS, params={"model": model}, settings=READ_SETTINGS)
+        held, now_ms = await pg_state.read_slots(_SLOTS, sample=SUSPECTS)
+        return [terms_state(row) for row in with_chunks(counts, terms_rows(held, now_ms))]
     with own_write_reads(), statement_timeout(FILL_SECONDS):
-        rows = await (ch or _default_client()).query_all(
-            STATES, params={"model": model}, settings=READ_SETTINGS
-        )
+        rows = await client.query_all(STATES, params={"model": model}, settings=READ_SETTINGS)
     return [terms_state(row) for row in rows]
 
 
 async def state(org: str, namespace: str, *, model: str, ch: _CHClient | None = None) -> TermsState:
-    """One namespace as `states` reads it; every value empty when it holds neither."""
-    with own_write_reads():
-        rows = await (ch or _default_client()).query_all(
-            STATE, params={"org": org, "ns": namespace, "model": model}
-        )
+    """One namespace as `states` reads it, its whole detail; every value empty when it
+    holds neither."""
+    client = ch or _default_client()
+    params = {"org": org, "ns": namespace, "model": model}
+    if pg.enabled():
+        with own_write_reads():
+            counts = await client.query_all(NAMESPACE_CHUNKS, params=params)
+        held, now_ms = await pg_state.read_slots(_SLOTS, org=org, namespace=namespace)
+        rows = with_chunks(counts, terms_rows(held, now_ms))
+    else:
+        with own_write_reads():
+            rows = await client.query_all(STATE, params=params)
     return terms_state(rows[0] if rows else {"org": org, "namespace": namespace})
+
+
+async def whole(state: TermsState) -> TermsState:
+    """`state` with the whole detail of its `terms` row: from Postgres the read of every
+    namespace cuts its suspects to the first. As it is when the row is gone."""
+    if not pg.enabled():
+        return state
+    held, now_ms = await pg_state.read_slots(_SLOTS, org=state.org, namespace=state.namespace)
+    rows = terms_rows(held, now_ms)
+    return terms_state({**rows[0], "chunks": state.chunks}) if rows else state
 
 
 async def write_terms(
@@ -287,6 +325,11 @@ async def write_terms(
     """The namespace's `terms` row, newer than the one it holds: `detail`, over the
     times of the held row named in `keep`, with ClickHouse's clock under each key of
     `stamp`."""
+    if pg.enabled():
+        await pg_state.write_terms(
+            org, namespace, value, detail=detail, keep=keep, stamp=stamp, actor=actor
+        )
+        return
     await (ch or _default_client()).execute(
         WRITE_TERMS,
         params={
@@ -650,12 +693,6 @@ def _postings_sql(scope: str, live: str, names: str = "") -> str:
     The time and counts of the last check are read from the `terms` row's `detail` as
     the worker wrote them, and the time only from a row that holds the counts: the row
     of a sweep under way or of a reset keeps the time and not the counts."""
-    rankable = (
-        f"{names}SELECT toString(namespace) AS namespace, count() AS rankable_chunks "
-        f"FROM loom.chunks WHERE {scope} AND embedding_model = {{model:String}} AND {live} "
-        f"AND {WITH_TEXT_SQL} AND {WITH_VECTOR_SQL} AND {NOT_ACCESS_LIST_SQL} GROUP BY namespace"
-    )
-    stored = f"SELECT toString(namespace) AS namespace, chunk_rows FROM ({chunk_rows_held(scope)})"
     state = (
         f"SELECT namespace, anyIf(value, slot = '{TERMS}') AS terms, "
         f"anyIf(detail, slot = '{TERMS}') AS terms_detail, "
@@ -672,10 +709,23 @@ def _postings_sql(scope: str, live: str, names: str = "") -> str:
         "JSONExtractUInt(terms_detail, 'checked', 'suspects') AS orphans_found_by_last_check, "
         f"if({_RESET_PENDING}, fromUnixTimestamp64Milli(reset, 'UTC'), NULL) "
         "AS reset_requested_at "
-        f"FROM (SELECT namespace, rankable_chunks, chunk_rows FROM ({rankable}) AS held "
-        f"FULL JOIN ({stored}) AS stored USING (namespace)) AS counted "
+        f"FROM ({_counts_sql(scope, live, names)}) AS counted "
         f"FULL JOIN ({state}) AS state USING (namespace) "
         "ORDER BY rankable_chunks DESC, namespace SETTINGS join_use_nulls = 0"
+    )
+
+
+def _counts_sql(scope: str, live: str, names: str = "") -> str:
+    """The two counts of each namespace of `scope` (`_postings_sql`)."""
+    rankable = (
+        f"{names}SELECT toString(namespace) AS namespace, count() AS rankable_chunks "
+        f"FROM loom.chunks WHERE {scope} AND embedding_model = {{model:String}} AND {live} "
+        f"AND {WITH_TEXT_SQL} AND {WITH_VECTOR_SQL} AND {NOT_ACCESS_LIST_SQL} GROUP BY namespace"
+    )
+    stored = f"SELECT toString(namespace) AS namespace, chunk_rows FROM ({chunk_rows_held(scope)})"
+    return (
+        f"SELECT namespace, rankable_chunks, chunk_rows FROM ({rankable}) AS held "
+        f"FULL JOIN ({stored}) AS stored USING (namespace)"
     )
 
 
@@ -683,6 +733,15 @@ def _postings_sql(scope: str, live: str, names: str = "") -> str:
 POSTINGS = _postings_sql(_IN_NAMESPACES, live_chunk_sql(namespaces="nss", model="model"))
 ORG_POSTINGS = _postings_sql(
     _IN_ORG, live_chunk_sql(namespace_set="namespace_set", model="model"), _ORG_NAMESPACES
+)
+# The counts alone, which the Postgres authority joins with its rows.
+_JOIN_EMPTY = " SETTINGS join_use_nulls = 0"
+COUNTS = _counts_sql(_IN_NAMESPACES, live_chunk_sql(namespaces="nss", model="model")) + _JOIN_EMPTY
+ORG_COUNTS = (
+    _counts_sql(
+        _IN_ORG, live_chunk_sql(namespace_set="namespace_set", model="model"), _ORG_NAMESPACES
+    )
+    + _JOIN_EMPTY
 )
 # The namespace's `terms_reset` row, newer than the one it holds: the worker answers a
 # reset whose version differs from the one its `terms` row names.
@@ -702,10 +761,18 @@ async def postings(
     reads."""
     client = ch or _default_client()
     params = {"org": org, "model": model}
+    if not pg.enabled():
+        if namespace is not None:
+            return await client.query_all(POSTINGS, params=params | {"nss": [namespace]})
+        with statement_timeout(FILL_SECONDS):
+            return await client.query_all(ORG_POSTINGS, params=params, settings=READ_SETTINGS)
     if namespace is not None:
-        return await client.query_all(POSTINGS, params=params | {"nss": [namespace]})
-    with statement_timeout(FILL_SECONDS):
-        return await client.query_all(ORG_POSTINGS, params=params, settings=READ_SETTINGS)
+        counts = await client.query_all(COUNTS, params=params | {"nss": [namespace]})
+    else:
+        with statement_timeout(FILL_SECONDS):
+            counts = await client.query_all(ORG_COUNTS, params=params, settings=READ_SETTINGS)
+    held, _now_ms = await pg_state.read_slots(_SLOTS, org=org, namespace=namespace)
+    return postings_rows(counts, held)
 
 
 async def request_terms_reset(
@@ -714,6 +781,9 @@ async def request_terms_reset(
     """Ask for the namespace's postings to be deleted and written again: one
     `terms_reset` row, newer than the one the namespace holds. It deletes nothing; the
     worker reads the row at its next pass."""
+    if pg.enabled():
+        await pg_state.write_terms_reset(org, namespace, actor=actor)
+        return
     await (ch or _default_client()).execute(
         WRITE_TERMS_RESET,
         params={

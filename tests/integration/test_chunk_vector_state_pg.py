@@ -7,8 +7,11 @@ condition read the held row before another writer's commit, or read a missing ke
 NULL; a layered write that loses a fill start another writer stamped; a version that is
 not newer than the held row's or not a whole millisecond; two resets that lock their rows
 in different orders and deadlock; a read whose rows or ages differ from ClickHouse's on
-the same rows; a build-slot read that walks the postings rows; and a detail holding a NUL
-or a lone surrogate that Postgres refuses or reads back changed.
+the same rows; a build-slot read that walks the postings rows; a detail holding a NUL
+or a lone surrogate that Postgres refuses or reads back changed; a boot copy of the
+ClickHouse table that copies a row twice, loses its version or its detail, or fails on a
+name Postgres cannot store; and a build whose chunk keys hold a NUL that never reaches
+`ready`.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -30,10 +33,12 @@ from server.core.vectors.index import domain as vi
 from server.core.vectors.index import pg_state
 from server.core.vectors.index import state as index_state
 from server.erasure.store import steps_memory
+from server.knowledge.app import vector_state_boot
 from server.knowledge.domain import chunk_terms as terms
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.knowledge.store import chunk_terms as terms_store
 from server.settings import settings
+from tests.integration import _vector_index
 from tests.integration._pg_database import own_database
 from tests.integration._resources import unique_org
 
@@ -71,6 +76,18 @@ async def ch() -> AsyncIterator[Any]:
         yield client
     finally:
         await client.disconnect()
+
+
+@contextlib.contextmanager
+def _clickhouse_authority() -> Iterator[None]:
+    """The ClickHouse authority for the statements inside: the state module's ClickHouse
+    side of a parity check, while `pg_state` still reaches the test's database."""
+    held = settings.storage_authority
+    settings.storage_authority = "clickhouse"
+    try:
+        yield
+    finally:
+        settings.storage_authority = held
 
 
 @contextlib.asynccontextmanager
@@ -402,9 +419,10 @@ async def test_the_reads_answer_as_clickhouses_statements_on_the_same_rows(
     ages = ("method_age_ms", "build_age_ms")
 
     started = time.monotonic()
-    ch_one = {ns: await index_state.build_state(DOCUMENT_INDEX, org, ns) for ns in names}
-    ch_org = await index_state.org_build_states(DOCUMENT_INDEX, org)
-    ch_all = [s for s in await index_state.build_states(DOCUMENT_INDEX) if s.org == org]
+    with _clickhouse_authority():
+        ch_one = {ns: await index_state.build_state(DOCUMENT_INDEX, org, ns) for ns in names}
+        ch_org = await index_state.org_build_states(DOCUMENT_INDEX, org)
+        ch_all = [s for s in await index_state.build_states(DOCUMENT_INDEX) if s.org == org]
     pg_one = {ns: await pg_state.build_state(org, ns) for ns in names}
     pg_org = await pg_state.org_build_states(org)
     pg_all = await pg_state.build_states()
@@ -422,17 +440,19 @@ async def test_the_reads_answer_as_clickhouses_statements_on_the_same_rows(
     assert pg_one["c"].reset_pending and not pg_one["d"].reset_pending
     assert pg_one["a"].names(model="m", width=3)
 
-    assert await index_state.read_pending_drops(DOCUMENT_INDEX, org) == ["c"]
+    with _clickhouse_authority():
+        assert await index_state.read_pending_drops(DOCUMENT_INDEX, org) == ["c"]
     assert await pg_state.pending_drops(org) == ["c"]
 
     started = time.monotonic()
-    waits = [
-        await index_state.read_fill_wait(DOCUMENT_INDEX, org, None),
-        await index_state.read_fill_wait(DOCUMENT_INDEX, org, ["a", "e"]),
-        await index_state.read_fill_wait(DOCUMENT_INDEX, org, ["f"]),
-        await steps_memory.chunk_terms_fill_wait_seconds(org, None),
-        await steps_memory.chunk_terms_fill_wait_seconds(org, ["t"]),
-    ]
+    with _clickhouse_authority():
+        waits = [
+            await index_state.read_fill_wait(DOCUMENT_INDEX, org, None),
+            await index_state.read_fill_wait(DOCUMENT_INDEX, org, ["a", "e"]),
+            await index_state.read_fill_wait(DOCUMENT_INDEX, org, ["f"]),
+            await steps_memory.chunk_terms_fill_wait_seconds(org, None),
+            await steps_memory.chunk_terms_fill_wait_seconds(org, ["t"]),
+        ]
     limit = vi.FILL_TIME_LIMIT_SECONDS
     pg_waits = [
         await pg_state.fill_wait_seconds(org, None, slot=vi.BUILD, limit_s=limit),
@@ -456,7 +476,8 @@ async def test_the_reads_answer_as_clickhouses_statements_on_the_same_rows(
 
     started = time.monotonic()
     model = "m"
-    ch_terms = {ns: await terms_store.state(org, ns, model=model) for ns in ("t", "u")}
+    with _clickhouse_authority():
+        ch_terms = {ns: await terms_store.state(org, ns, model=model) for ns in ("t", "u")}
     pg_rows, pg_now = await pg_state.read_slots((terms.TERMS, terms.TERMS_RESET), org=org)
     slack = int((time.monotonic() - started) * 1000) + 5
     pg_terms = {r["namespace"]: terms.terms_state(r) for r in terms.terms_rows(pg_rows, pg_now)}
@@ -497,10 +518,12 @@ async def test_a_layered_detail_is_clickhouses_merge(dsn: str, ch: Any) -> None:
             args = {"detail": json.dumps(detail), "keep": kept, "stamp": stamped, "actor": "w"}
             if slot == vi.BUILD:
                 await pg_state.write_build(org, slot, "v", **args)
-                await index_state.write_build(DOCUMENT_INDEX, org, slot, "v", **args)
+                with _clickhouse_authority():
+                    await index_state.write_build(DOCUMENT_INDEX, org, slot, "v", **args)
             else:
                 await pg_state.write_terms(org, slot, "v", **args)
-                await terms_store.write_terms(org, slot, "v", **args)
+                with _clickhouse_authority():
+                    await terms_store.write_terms(org, slot, "v", **args)
         pg_detail = (await _rows(org))[(slot, slot)]["detail"]
         held = await ch.query_one(
             "SELECT argMax(detail, written_at) AS d FROM loom.chunk_vector_state "
@@ -556,9 +579,10 @@ async def test_a_chunk_key_postgres_cannot_store_is_kept_exactly(dsn: str, ch: A
     with_nul = {"cursor": nul, "recall": {"left": [nul, "plain"], "hits": 1, "wanted": 2}}
     text = json.dumps(with_nul)
     await pg_state.write_build(org, "n", vi.BUILDING, detail=text, actor="b")
-    await index_state.write_build(DOCUMENT_INDEX, org, "n", vi.BUILDING, detail=text, actor="b")
+    with _clickhouse_authority():
+        await index_state.write_build(DOCUMENT_INDEX, org, "n", vi.BUILDING, detail=text, actor="b")
+        assert (await index_state.build_state(DOCUMENT_INDEX, org, "n")).detail == with_nul
     assert (await pg_state.build_state(org, "n")).detail == with_nul
-    assert (await index_state.build_state(DOCUMENT_INDEX, org, "n")).detail == with_nul
     rows, now = await pg_state.read_slots([terms.TERMS], org=org, namespace="a")
     assert terms.terms_state(terms.terms_rows(rows, now)[0]).cursor() == (nul, 3)
     # Written again over the encoded row, beside the times it keeps and stamps.
@@ -592,3 +616,73 @@ async def test_a_name_postgres_cannot_store_has_no_state(dsn: str) -> None:
     assert (await pg_state.build_state(org, bad)).reset == 0
     assert await pg_state.fill_wait_seconds(org, [bad], slot=vi.BUILD, limit_s=120) == 0.0
     assert await pg_state.read_state("org\x00") == []
+
+
+async def test_booting_processes_copy_the_clickhouse_state_once(dsn: str, ch: Any) -> None:
+    """Eight processes boot together on the state a ClickHouse-only deployment left: one
+    walks, each copied row holds ClickHouse's newest version to the millisecond and its
+    detail exactly, a row whose names Postgres cannot store is left out, every boot
+    returns once the copy has ended, and a later boot copies nothing."""
+    org, now = unique_org("cvs-copy"), int(time.time() * 1000)
+    nul = "doc\x00one"
+    build = {"reset": now - 4000, "cursor": [nul, 3], "rows": 2}
+    left = [
+        ("a", vi.METHOD, vi.BRUTE_FORCE, {}, now - 9000),  # an older version of the slot
+        ("a", vi.METHOD, vi.HNSW, {}, now - 5000),
+        ("a", vi.RESET, "", {"reason": "set"}, now - 4000),
+        ("a", vi.BUILD, vi.READY, build, now - 3000),
+        ("a", terms.TERMS, terms.COMPLETE, {"cursor": [nul, 7]}, now - 2000),
+        ("b\x00", vi.METHOD, vi.HNSW, {}, now - 1000),
+    ]
+    for ns, slot, value, detail, ms in left:
+        params = {"org": org, "ns": ns, "slot": slot, "value": value, "ms": ms}
+        await ch.execute(_CH_ROW, params | {"detail": json.dumps(detail)})
+
+    copied = await asyncio.gather(*(vector_state_boot.copy_at_boot(ch) for _ in range(8)))
+
+    assert len([n for n in copied if n]) == 1  # one walker; the others waited
+    held, _now_ms = await pg_state.read_slots(
+        (vi.METHOD, vi.RESET, vi.BUILD, terms.TERMS, terms.TERMS_RESET), org=org
+    )
+    assert [
+        (r["namespace"], r["slot"], r["value"], r["detail"], r["written_ms"]) for r in held
+    ] == [
+        ("a", vi.BUILD, vi.READY, build, now - 3000),
+        ("a", vi.METHOD, vi.HNSW, {}, now - 5000),
+        ("a", vi.RESET, "", {"reason": "set"}, now - 4000),
+        ("a", terms.TERMS, terms.COMPLETE, {"cursor": [nul, 7]}, now - 2000),
+    ]
+    # The copied build row still names its reset: the build does not begin again.
+    state = await pg_state.build_state(org, "a")
+    assert state.reset == build["reset"] and state.build == vi.READY
+    marker = await pg.fetchrow("SELECT ended_at FROM loom.chunk_vector_state_copy WHERE id")
+    assert marker["ended_at"] is not None
+    assert await vector_state_boot.copy_at_boot(ch) == 0
+
+
+# Chunks of one namespace whose every source_uri holds a NUL, ten to a document.
+_NUL_CHUNKS = (
+    "INSERT INTO loom.chunks (org, namespace, source_uri, chunk_idx, content, "
+    "embedding_model, embedding_dim, embedding, doc_version, agent, user_id, session_id) "
+    "SELECT {org:String}, {ns:String}, concat('doc://', char(0), toString(intDiv(number, 10))), "
+    "number % 10, concat('chunk ', toString(number)), {model:String}, {dim:UInt16}, "
+    "arrayMap(i -> toFloat32(cityHash64(number, i) % 2000) / 1000 - 1, range({dim:UInt16})), "
+    "1, 'writer', '-', '-' FROM numbers({n:UInt32})"
+)
+
+
+async def test_a_namespace_whose_chunk_keys_hold_a_nul_builds_to_ready(dsn: str, ch: Any) -> None:
+    """The build's cursor and recall sample copy chunk keys: a NUL in every one is kept
+    in Postgres, and the build reaches `ready` with every chunk in the index."""
+    org, model = unique_org("cvs-nul"), "cvs-nul-model"
+    width = await index_state.declared_width(DOCUMENT_INDEX)
+    assert width, "the index table declares no vector index"
+    params = {"org": org, "ns": "docs", "model": model, "dim": width, "n": 300}
+    await ch.execute(_NUL_CHUNKS, params)
+    await _vector_index.set_method(org, "docs")
+
+    state = await _vector_index.build_until_ready(org, "docs", model=model)
+
+    assert state.build == vi.READY and state.detail["rows"] == 300
+    held = await pg_state.build_state(org, "docs")
+    assert held.build == vi.READY and held.detail == state.detail

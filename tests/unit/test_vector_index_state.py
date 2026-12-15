@@ -40,9 +40,11 @@ S = index_state.sql(DOCUMENT_INDEX)
 
 # Each slot's writer, and the only modules under server/ that may call it.
 SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
-    # the op that sets a namespace's document method, and the memory index's selection
+    # the op that sets a namespace's document method, and the memory index's selection;
+    # core's state module sends the document index's to Postgres under its authority
     vi.METHOD: {
         "write_method": {
+            "server/core/vectors/index/state.py",
             "server/knowledge/app/vector_search_option.py",
             "server/memory/app/vector_index_build.py",
         }

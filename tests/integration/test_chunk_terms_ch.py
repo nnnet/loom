@@ -48,13 +48,12 @@ VIOLATED_CONSTRAINT = 469
 
 @pytest.fixture
 async def ch() -> AsyncIterator[CHClient]:
-    """The process's client, which the erasure steps reach on their own."""
-    from server.core.ch import get_client
+    """The process's client, which the erasure steps reach on their own; under the
+    Postgres authority the pool a step opened is closed with it."""
+    from tests.integration import _in_process
 
-    client = get_client()
-    await client.connect()
-    yield client
-    await client.disconnect()
+    async with _in_process.stores() as client:
+        yield client
 
 
 def _rows(

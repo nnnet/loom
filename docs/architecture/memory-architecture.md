@@ -2460,10 +2460,10 @@ The step also resets the index it empties
 ([the index row is written first](clickhouse.md#the-index-row-is-written-first)). For a
 user it first waits out every fill statement of the org's index builds, so a namespace
 whose build was copying the user's chunks holds their rows when the step reads which
-namespaces to drop. It then writes a `reset` row to `loom.chunk_vector_state` for each namespace before the
-drop, waits 31 s, drops the partitions and writes a second `reset`. The 31 s are for
-the searches: one that read the state before the first `reset` may still read the
-index, and none returns a chunk of the user, which `chunks.supersede` retired. The step
+namespaces to drop. It then writes a `reset` row to the index's state for each namespace
+before the drop, waits 31 s, drops the partitions and writes a second `reset`. The 31 s
+are for the searches: one that read the state before the first `reset` may still read
+the index, and none returns a chunk of the user, which `chunks.supersede` retired. The step
 does not wait for a fill again: a fill
 statement that is still running began after the erasure reached the user's chunks and
 copies none of them. The first row says the drop is

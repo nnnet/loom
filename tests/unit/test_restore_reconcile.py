@@ -113,7 +113,9 @@ def test_a_postgres_restore_runs_only_the_postgres_steps(scope_type: str, steps:
     ran = _names(replay._replayed(scope_type, "postgres"))
     # The replay answers' cache has a Postgres copy the restore brought back.
     assert ran == _names(steps) & replay.PG_STEPS
-    assert PG_ONLY_STEPS <= ran and "idempotency.delete" in ran
+    assert PG_ONLY_STEPS - {"pg_vector_state.delete"} <= ran and "idempotency.delete" in ran
+    # A namespace's vector index state: a user erasure deletes none.
+    assert ("pg_vector_state.delete" in ran) == (scope_type == "namespace")
     # Not the capture of what the removed deliveries landed: ClickHouse holds what the
     # user wrote after the erasure, which would be refused.
     assert "memory.refusals.delivered" not in ran
@@ -1032,7 +1034,7 @@ def test_a_postgres_replay_runs_only_the_postgres_steps_then_completes_its_row(
     assert status == "completed"
     # Recorded open, the steps, then completed at the time ClickHouse records.
     assert order[:2] == ["record", "bump"] and order[-1] == "complete:2026-01-02T00:00:00"
-    assert set(order[2:-1]) == replay.PG_STEPS
+    assert set(order[2:-1]) == replay.PG_STEPS & _names(USER_STEPS)
 
 
 def _clickhouse_replay(
@@ -1269,7 +1271,7 @@ def test_a_replay_skips_the_steps_the_restored_copy_shows_ran(
     monkeypatch.setattr(pg_ledger, "pg_steps", marked)
     monkeypatch.setattr(pg_ledger, "complete", complete)
     asyncio.run(replay.replay(_completed(), "postgres", _now()))
-    assert set(order) - {"bump"} == replay.PG_STEPS - {"pg_memory.delete"}
+    assert set(order) - {"bump"} == replay.PG_STEPS & _names(USER_STEPS) - {"pg_memory.delete"}
 
 
 def test_a_postgres_step_is_marked_in_the_transaction_it_commits() -> None:

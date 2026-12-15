@@ -1077,6 +1077,19 @@ could not read the state, and a chunk whose index row went in before a partition
 and whose chunk row after it. An index is whole only once those chunks have been copied
 into it.
 
+Under the Postgres authority the state is a row of Postgres's `loom.chunk_vector_state`
+instead, one row per slot updated in place (`server/core/vectors/index/pg_state.py`),
+and no process reads or writes the ClickHouse table but the boot's copy of the rows a
+ClickHouse-only deployment left and a namespace erasure's delete. A write is one
+`INSERT … ON CONFLICT DO UPDATE`: Postgres locks the slot's row and decides the version,
+a reset's condition and the times a build row keeps on its latest committed version, and
+a version is a whole millisecond of Postgres's clock, at least one after the held row's.
+The read an org's writes and searches keep 30 s holds each row's namespace, slot and
+value alone, and two misses of one org in flight together share one read. A state
+Postgres cannot answer is a state that cannot be read: no index, never a read of the
+ClickHouse table. The memory index's state, `memory_vector_state`, stays in ClickHouse
+in both modes.
+
 **Setting the method.** `knowledge.vector_search_set`
 (`server/knowledge/app/vector_search_option.py`) writes the `method` row, for a
 namespace admin. For `hnsw` it first checks that the deployment can serve the index and
@@ -1398,15 +1411,16 @@ and each org's rows once beside it, and keeps them 30 s
 (`state.verified_states`): the rows are dropped with the beat, so no
 search decides on a state older than that. The rows are read with sequential
 consistency, so a `building` row or a `reset` another replica took before the read is
-in it, which is what the 31 s wait before a drop relies on. The read is only for an org
-that has a namespace whose method is `hnsw`: any other search costs the state read a
-write already shares. The rule is one function, `IndexState.refusal`
-(`server/core/vectors/index/domain.py`): the method is `hnsw`; the `build` row says
-`ready` and names the newest reset, the request's model and the query vector's width,
-with no erasure's drop to come; and the row was written in the last ten minutes and
-after that beat. The ages grow with the time since the read, so a stamp that goes stale
-inside the cache period stops being trusted then. A state or a fleet that the search
-cannot read is no index.
+in it, which is what the 31 s wait before a drop relies on. Under the Postgres authority
+the rows and their ages are Postgres's, and a read sees every write committed before it.
+The read is only for an org that has a namespace whose method is `hnsw`: any other
+search costs the state read a write already shares. The rule is one function,
+`IndexState.refusal` (`server/core/vectors/index/domain.py`): the method is `hnsw`; the
+`build` row says `ready` and names the newest reset, the request's model and the query
+vector's width, with no erasure's drop to come; and the row was written in the last ten
+minutes and after that beat. The ages grow with the time since the read, so a stamp that
+goes stale inside the cache period stops being trusted then. A state or a fleet that the
+search cannot read is no index.
 
 **Which request reads one.** A request with a filter does not: `tags`,
 `since_seconds`, the document's date, `uri_prefix`, `session_ids`, `source_classes`,
@@ -2110,12 +2124,14 @@ org for a user, and waits what is left of 130 s since then before it deletes: th
 statement's 120 s limit, 5 s between the row's write and the statement's start, and 5 s
 for ClickHouse to stop the statement. The statement holds itself to that start: it
 carries ClickHouse's clock as the worker read it before it wrote the row, plus 5 s, and
-refuses to start later. One that would start later, sent again after a network error or
-held behind other statements, writes nothing, and the next pass fills the batch from the
-cursor. A fill
-statement that starts after `chunks.supersede` ended reads no erased chunk: its select
-skips a stamped chunk as the view does. `tests/integration/test_chunk_terms_worker_ch.py`
-runs an erasure against a fill whose rows land late.
+refuses to start later. Under the Postgres authority the row's fill start is Postgres's
+clock and the step reads its age by Postgres's clock, so each bound compares times of
+one clock, and the row is written after the read that bounds the statement. One that
+would start later, sent again after a network error or held behind other statements,
+writes nothing, and the next pass fills the batch from the cursor. A fill statement that
+starts after `chunks.supersede` ended reads no erased chunk: its select skips a stamped
+chunk as the view does. `tests/integration/test_chunk_terms_worker_ch.py` runs an
+erasure against a fill whose rows land late.
 
 Filling 300,000 chunks of one namespace, 439 MB of text, took 15 fill statements that
 wrote 65.0 million rows in 149 s and 166 CPU-seconds, the longest 11 s, with a peak of
@@ -2296,12 +2312,14 @@ bundle and older versions.
   (50 GB by default) is dropped all the same. A namespace erasure then removes the
   namespace's rows of `chunk_vector_state` with a lightweight `DELETE FROM` under
   `(org, namespace)`, tagged and waited on as the saga's other deletes are
-  (`delete_chunk_vector_state_by_namespace`): the rows leave every read at once, and a
-  method row written for the namespace afterwards is read
-  ([the index row is written first](#the-index-row-is-written-first)). The index build
-  drops partitions with the same statement, and deletes a `build` row that has no
-  `method` row beside it with a lightweight `DELETE FROM` whose predicate names the
-  slot (`delete_chunk_vector_build_row`).
+  (`delete_index_state_by_namespace`), once a count finds any: the rows leave every read
+  at once, and a method row written for the namespace afterwards is read
+  ([the index row is written first](#the-index-row-is-written-first)). Under the Postgres
+  authority the next step, `pg_vector_state.delete`, deletes the namespace's rows of
+  Postgres's table in one transaction with the step's mark. The index build drops
+  partitions with the same statement, and deletes a `build` row that has no `method` row
+  beside it, with a lightweight `DELETE FROM` whose predicate names the slot or, under
+  the Postgres authority, a delete of the row (`delete_chunk_vector_build_row`).
 
 - **`skill.delete`** removes the text an administrator asked to remove with one
   `ALTER TABLE loom.skills DELETE`, scoped to one org, namespace and name, for the rows
@@ -2756,8 +2774,10 @@ per-namespace bounds ([skill packages](skills.md#a-save)), the archive gate of a
 fetch (an archive or a newer publish another replica acknowledged decides what
 `skill.get` serves; [skill packages](skills.md#reading-team-skills)), the order of a
 namespace's vector index resets and the state read of a write an erasure overtook
-([the state table](#the-index-row-is-written-first)), the audit verifier's walk (a
-window it closes holds every row Postgres published before the pass;
+([the state table](#the-index-row-is-written-first); under the Postgres authority that
+state is Postgres's, and the boot's copy is the one sequential read of the ClickHouse
+table left), the audit verifier's walk (a window it closes holds every row Postgres
+published before the pass;
 [audit](../features/observability/audit.md#the-verifier-worker)), a knowledge delete's
 read after a restore and, under the Postgres authority, three more: the read that drops
 a knowledge head ClickHouse no longer holds, the erasure's read of the document ids it
@@ -2768,7 +2788,8 @@ exactly on Cloud and a single server. A self-hosted replicated cluster must send
 Loom process to one replica; `loom doctor`'s `replica_consistency` line warns while
 `loom.auth_attempts`, `loom.signing_keys`, `loom.tasks`, `loom.task_events`,
 `loom.document_blobs`, `loom.blob_uploads`, `loom.documents`, `loom.skills`,
-`loom.chunk_vector_state` or `loom.audit_log` has more than one.
+`loom.chunk_vector_state` (under the ClickHouse authority) or `loom.audit_log` has more
+than one.
 
 **Keeper reads.** The Keeper keys that carry state between replicas (the namespace write
 keys, graph projections and writes, claims and leases) are read through each replica's own

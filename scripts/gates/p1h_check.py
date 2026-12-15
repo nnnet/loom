@@ -23,9 +23,11 @@ vector index beside the document indexes, one named check per number.
     the build's and the merges' CPU. Recorded: (d) has no pass line.
 
 The tool is not in the image: run it from a clone at the deployed version with the
-deployment's `LOOM_*` environment. It sends SELECTs only. Each system table is read on
-every replica of LOOM_CH_CLUSTER through `clusterAllReplicas`, and every replica must
-answer; a server that does not know the cluster is read alone, and the run says so.
+deployment's `LOOM_*` environment. It sends SELECTs only; under the Postgres authority
+it reads the document index's state from Postgres, as the build does. Each system table
+is read on every replica of LOOM_CH_CLUSTER through `clusterAllReplicas`, and every
+replica must answer; a server that does not know the cluster is read alone, and the run
+says so.
 
 Exit codes: 0 every check passed or was recorded, 1 a check failed, 2 a check could not be
 measured: nothing to judge in the window, or a read failed.
@@ -57,9 +59,10 @@ from scripts.gates.cell_reads import (
     ClusterReads,
     worst,
 )
-from server.core import org_registry
+from server.core import org_registry, pg
 from server.core.ch_names import split_table
 from server.core.vectors.index import domain as vi
+from server.core.vectors.index import pg_state
 from server.core.vectors.index import state as index_state
 from server.core.vectors.index.build import MAX_PASS_SECONDS, PASS_INTERVAL_SECONDS
 from server.core.vectors.index.domain import IndexSpec, IndexState
@@ -189,6 +192,19 @@ def states_sql(spec: IndexSpec) -> str:
     erasure's reset from the same now."""
     build_states = index_state.sql(spec).build_states
     return f"SELECT *, toUnixTimestamp64Milli(now64(3)) AS now_ms FROM ({build_states})"
+
+
+def pg_states() -> tuple[list[IndexState], int]:
+    """The document index's states as the build reads them under the Postgres
+    authority, with Postgres's clock when it read them."""
+
+    async def read() -> tuple[list[IndexState], int]:
+        try:
+            return await pg_state.build_states_at()
+        finally:
+            await pg.close_pool()
+
+    return asyncio.run(read())
 
 
 STATEMENTS = (
@@ -584,6 +600,8 @@ class Cell(ClusterReads):
 
     def _states(self, spec: IndexSpec) -> tuple[list[IndexState], int]:
         def read() -> tuple[list[IndexState], int]:
+            if index_state.in_postgres(spec):
+                return pg_states()
             rows = self.rows(states_sql(spec))
             return [vi.index_state(r) for r in rows], int(rows[0]["now_ms"]) if rows else 0
 
@@ -594,7 +612,8 @@ class Cell(ClusterReads):
         return self._states(spec)[0]
 
     def read_at(self, spec: IndexSpec) -> int:
-        """ClickHouse's clock when it read `states(spec)`, in milliseconds."""
+        """The clock of the store that holds `states(spec)` when it read them, in
+        milliseconds."""
         return self._states(spec)[1]
 
     def passes(self) -> list[float]:

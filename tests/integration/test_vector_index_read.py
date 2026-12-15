@@ -9,9 +9,9 @@ differ from the scan's, a retired version, a deleted or a moved-out document ser
 from its index row, a restored document the index read leaves out, a fallback where a
 spare key should have answered, and an answer that names no method or no reason.
 
-The method row is written straight into `loom.chunk_vector_state` before the first
-write, so the server's writes carry their index rows; the build's turns run in the
-test's process.
+The method row is written through the state module, to the store that holds the state,
+before the first write, so the server's writes carry their index rows; the build's
+turns run in the test's process.
 """
 
 from __future__ import annotations

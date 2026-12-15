@@ -844,6 +844,9 @@ STEP_ONLY_TABLES: dict[str, tuple[str, ...]] = {
     "memory.refusals": (),
     # Captures again what the removed deliveries landed; erases no table.
     "memory.refusals.delivered": (),
+    # Deletes a namespace's vector index state from Postgres, which holds no memory
+    # content (`steps_pg.PG_NO_MEMORY_CONTENT`); erases no ClickHouse table.
+    "pg_vector_state.delete": (),
     # Has each worker delete the token an account row names, then deletes the confirmed
     # rows of `loom.mcp_worker_accounts`, which `pg_knowledge.delete` owns in the census.
     "worker_credentials.revoke": (),
@@ -915,6 +918,8 @@ STEP_ONLY_TABLES: dict[str, tuple[str, ...]] = {
     # `loom.chunks` key; no chunk text and no vector.
     # A namespace erasure deletes its rows after the drop, a user erasure writes its
     # reset requests there; not counted. The step's census row is `loom.chunk_vectors`.
+    # Under the Postgres authority the state is Postgres's (`pg_vector_state.delete`
+    # deletes a namespace's) and this step deletes the rows the ClickHouse table holds.
     "chunk_vectors.drop": ("loom.chunk_vector_state",),
     # The same for the memory index (and its purge and size rows: requests and counts);
     # its census row is `loom.memory_vectors`.
