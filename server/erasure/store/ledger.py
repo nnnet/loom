@@ -476,8 +476,10 @@ async def unstamped_completed(
 ) -> list[dict[str, Any]]:
     """A page of up to `limit` completed sagas with no `storage_clear_at` whose terminal row
     was written before `before` (naive UTC), of no org in `refused`, by id from past
-    `after`: what the compaction pass that started then may stamp. `completed_at` keeps
-    whole seconds, so one completed in `before`'s second waits for the next pass."""
+    `after`: what the compaction pass that started then may stamp, each with that write's
+    Unix second (`written`). A replay after a restore keeps the first run's `completed_at`
+    and deletes again, so the write's own time is read. It keeps whole seconds, so a row
+    written in `before`'s second waits for the next pass."""
     ch = ch or _default_client()
     params: dict[str, Any] = {"before": before.replace(microsecond=0), "limit": limit}
     since = ""
@@ -485,10 +487,11 @@ async def unstamped_completed(
         params["after"] = after
         since = "AND id > {after:UUID} "
     rows = await ch.query_all(
-        "SELECT id, org, scope_type, purge, census "
+        "SELECT id, org, scope_type, purge, census, "
+        "toUnixTimestamp(last_checkpoint_at) AS written "
         "FROM loom.erasure_requests FINAL "
         "WHERE status = 'completed' AND storage_clear_at IS NULL "
-        "AND completed_at < {before:DateTime} "
+        "AND last_checkpoint_at < {before:DateTime} "
         + since
         + "AND "
         + LIVE_LEDGER
@@ -502,10 +505,10 @@ async def unstamped_completed(
 async def stamp_storage_clear(
     ids: list[str], at: datetime, *, before: datetime, ch: _CHClient | None = None
 ) -> None:
-    """Record `at` as the `storage_clear_at` of the sagas `ids` that completed before
-    `before`, as `unstamped_completed` read them: a run of the saga that completed since
-    keeps its row. The row's version goes up by one, so a checkpoint a run of the saga
-    writes later, which a later clock stamps, still wins and clears it."""
+    """Record `at` as the `storage_clear_at` of the sagas `ids` whose terminal row was
+    written before `before`, as `unstamped_completed` read them: a run of the saga that
+    completed since keeps its row. The row's version goes up by one, so a checkpoint a run
+    of the saga writes later, which a later clock stamps, still wins and clears it."""
     if not ids:
         return
     ch = ch or _default_client()
@@ -514,7 +517,7 @@ async def stamp_storage_clear(
         "SELECT * REPLACE ({at:DateTime} AS storage_clear_at, version + 1 AS version) FROM ("
         "SELECT * FROM loom.erasure_requests FINAL WHERE id IN {ids:Array(UUID)} "
         "AND status = 'completed' AND storage_clear_at IS NULL "
-        "AND completed_at < {before:DateTime} AND " + LIVE_LEDGER + ")",
+        "AND last_checkpoint_at < {before:DateTime} AND " + LIVE_LEDGER + ")",
         params={
             "ids": ids,
             "at": at.replace(microsecond=0),

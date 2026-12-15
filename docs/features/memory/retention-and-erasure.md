@@ -733,10 +733,10 @@ written by a build that keeps no census. The receipt's fields:
   on disk until a merge or the compaction pass removes them (see "Deleted, never tombstoned"
   above). False on a row an older build wrote, whose saga may have tombstoned them.
 - `storage_clear_at`: when the rows the saga deleted had left every active ClickHouse part:
-  the time the first [compaction pass](#the-compaction-pass) that started after the saga
-  completed, and left masked no table the saga deletes, went through its tables. Null until
-  then, and always null where `purge` is false. Backups taken before it may still hold the
-  rows, until they expire.
+  the time a [compaction pass](#the-compaction-pass) that started after the saga completed
+  went through its tables, the first by which every table the saga deletes had been
+  rewritten since. Null until then, and always null where `purge` is false. Backups taken
+  before it may still hold the rows, until they expire.
 - The subject is the status's `org`, `scope_type` and `scope_value`; the times are its
   `completed_at`, `verified_at` and `storage_clear_at`.
 
@@ -852,22 +852,29 @@ killed is left masked for the next pass, and the pass goes on to the next table.
 into the pass it stops waiting: a table whose mask still runs is left masked, and so is each
 table it has not masked yet, which gets its mask at once, behind any mutation running there,
 to run after the pass. So a slow mask holds back no other table's rewrite past the pass. A
-pass cut before the end of its tables starts again ten minutes later from the tables still
-masked.
+mask that runs on after the pass is not a failure. A mask an earlier pass sent that still
+runs when the table's turn comes is one, and the table gets no other. A pass cut before the
+end of its tables starts again ten minutes later from the tables still masked.
 
 Once it has gone through its tables, the pass stamps `storage_clear_at` on the receipt of
-each erasure completed before it started, unless it left masked a table the erasure's saga
+each erasure completed before it started whose rows have left every table the erasure's saga
 deletes: a census table of its scope, or another table of one of its steps, such as a
-transfer bundle's parts. That receipt waits for a later pass, and so does the receipt of an
-org that takes no work (suspended on its cell). A saga an older build may have tombstoned
-(`purge` false) never gets one: its tombstones are live rows, which no rewrite removes. A
-backup taken after the stamp holds none of the saga's rows; ClickHouse deletes the parts the
-pass replaced after their `old_parts_lifetime` (8 minutes by default). The pass also removes
-the rows the retired-version purge masked.
+transfer bundle's parts. A table holds none of them once the pass rewrote it, or, for a
+table the pass left masked, once a mask created after the erasure completed has finished
+there, such as the last pass's mask that ran on after that pass. So where a table's mask
+outlasts every pass, and the table is masked again before each, the receipt waits one pass
+more. `system.mutations` keeps a table's last `finished_mutations_to_keep` (100 by default)
+finished mutations: on a table with more than that between two passes, the last pass's mask
+may be gone from it when the next pass looks, and the receipt waits for a mask still listed.
+The receipt of an org that takes no work (suspended on its cell) waits too. A saga an older
+build may have tombstoned (`purge` false) never gets one: its tombstones are live rows,
+which no rewrite removes. A backup taken after the stamp holds none of the saga's rows;
+ClickHouse deletes the parts the pass replaced after their `old_parts_lifetime` (8 minutes
+by default). The pass also removes the rows the retired-version purge masked.
 
 `loom.erasure.compaction_overdue_seconds` reports the seconds past the interval since the
-start of the last pass that left no table masked, and `LoomErasureCompactionBehind` fires
-past two hours ([alerts](../../operations/alerts.md#loomerasurecompactionbehind)).
+start of the last pass in which no table's mask failed, and `LoomErasureCompactionBehind`
+fires past two hours ([alerts](../../operations/alerts.md#loomerasurecompactionbehind)).
 
 ### Abandoned sagas
 

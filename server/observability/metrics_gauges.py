@@ -60,9 +60,10 @@ _code_mirror_bytes: dict[str, int] = {}
 _code_mirror_disk: int | None = None
 _code_mirror_lock = threading.Lock()
 
-# When a compaction pass that rewrites every masked table is due (Unix seconds), from the
-# pass's last look (`server/erasure/workers/reclaim.py`), and the monotonic time that
-# reading stops being reported.
+# When the next compaction pass is due, an interval after the start of the last one with
+# no failed mask (Unix seconds), from the pass's last look
+# (`server/erasure/workers/reclaim.py`), and the monotonic time that reading stops being
+# reported.
 _compaction_due = 0.0
 _compaction_due_until = 0.0
 
@@ -971,13 +972,13 @@ def _register_worker_gauges(meter: Any) -> None:
         unit="s",
     )
 
-    # Set by the compaction pass in the lease holder; past two hours, masked rows, erased
-    # ones among them, outlive the interval and the pass in the parts.
+    # Set by the compaction pass in the lease holder; past two hours, a table's mask keeps
+    # failing, so masked rows, erased ones among them, may outlive the pass in its parts.
     meter.create_observable_gauge(
         name="loom.erasure.compaction_overdue_seconds",
         callbacks=[_compaction_overdue],
         description="Seconds past erasure_compaction_interval_hours since the start of the "
-        "last compaction pass that rewrote every masked table; 0 while on time",
+        "last compaction pass in which no table's mask failed; 0 while on time",
         unit="s",
     )
 
@@ -1501,8 +1502,9 @@ def set_purge_lag(lag_s: float) -> None:
 
 
 def set_compaction_due(due: float, *, fresh_for: float) -> None:
-    """Record when the next compaction pass that must rewrite every masked table is due
-    (Unix seconds), reported for `fresh_for` seconds. Never raises."""
+    """Record when the next compaction pass is due, an interval after the start of the last
+    one in which no table's mask failed (Unix seconds), reported for `fresh_for` seconds.
+    Never raises."""
     global _compaction_due, _compaction_due_until
     try:
         with _worker_failure_lock:

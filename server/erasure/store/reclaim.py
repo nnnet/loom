@@ -1,5 +1,5 @@
 """The compaction pass's statements: the Loom tables with masked parts, the mutations
-still running on one, and the deleted-mask rewrite."""
+still running on one, the deleted-mask rewrite, and when the newest finished one began."""
 
 from __future__ import annotations
 
@@ -29,6 +29,13 @@ _MASKS_SQL = """
 SELECT mutation_id, is_done FROM system.mutations
 WHERE database = {db:String} AND table = {t:String} AND command LIKE '%APPLY DELETED MASK%'
 """
+# A mask of one partition rewrites that partition alone.
+_LAST_MASK_SQL = """
+SELECT toUnixTimestamp(create_time) AS created FROM system.mutations
+WHERE database = {db:String} AND table = {t:String} AND is_done
+  AND command LIKE '%APPLY DELETED MASK%' AND command NOT LIKE '%IN PARTITION%'
+ORDER BY create_time DESC LIMIT 1
+"""
 
 
 async def masked_tables(ch: Any) -> list[str]:
@@ -57,6 +64,14 @@ async def masks(ch: Any, table: str) -> dict[str, bool]:
     db, name = split_table(table)
     rows = await ch.query_all(_MASKS_SQL, {"db": db, "t": name})
     return {str(r["mutation_id"]): bool(r["is_done"]) for r in rows}
+
+
+async def last_mask_done(ch: Any, table: str) -> int:
+    """When the newest finished deleted mask of the whole of `table` that system.mutations
+    keeps was created, Unix seconds by ClickHouse's clock; 0 when it keeps none."""
+    db, name = split_table(table)
+    row = await ch.query_one(_LAST_MASK_SQL, {"db": db, "t": name})
+    return int((row or {}).get("created") or 0)
 
 
 async def apply_deleted_mask(ch: Any, table: str) -> None:

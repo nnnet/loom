@@ -2,7 +2,8 @@
 masked in their parts (a lightweight delete), and one pass rewrites those parts, so a
 count that reads masked rows (`apply_deleted_mask = 0`) finds none, and the erasure's
 receipt carries `storage_clear_at`. Rows outside the scope stay, and a pass that left a
-table the saga deletes masked does not stamp the receipt. In-process against a live
+table the saga deletes masked does not stamp the receipt until a mask of the whole table,
+created after the saga completed, has finished there. In-process against a live
 ClickHouse; skips without LOOM_CH_HOST."""
 
 from __future__ import annotations
@@ -102,3 +103,42 @@ async def test_one_pass_after_an_erasure_leaves_no_masked_row_and_stamps_the_rec
     status = await handle_erasure_status(ErasureStatusInput(erasure_id=erasure_id))
     assert status.completed_at is not None and status.storage_clear_at is not None
     assert status.storage_clear_at > status.completed_at
+
+
+async def test_a_table_left_masked_counts_once_a_later_mask_of_it_finished(
+    ch_client: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such as the last pass's mask, which ran on after that pass. A mask of one partition
+    rewrites that partition alone, so it does not count."""
+    org = unique_org("ercompact")
+    _seed(ch_client, org)
+    request, ledger_row, erasure_id, now = await begin_erasure(
+        ErasureRequestInput(org=org, scope_type="user_id", scope_value="alice", requester="it")
+    )
+    out = await run_saga(
+        input=request,
+        row=ledger_row,
+        erasure_id=erasure_id,
+        requested_at=now,
+        previously_completed=set(),
+    )
+    assert out.status == "completed", out.residue
+    # The masks below are created a second after the saga's terminal row, on one clock.
+    monkeypatch.setattr(storage_clear, "CLOCK_MARGIN_S", 0)
+    await asyncio.sleep(1.1)
+    [(partition,)] = ch_client.query(
+        "SELECT any(partition_id) FROM system.parts WHERE database = 'loom' "
+        "AND table = 'memory' AND active AND has_lightweight_delete"
+    ).result_rows
+    sync = {"mutations_sync": 2}
+    ch_client.command(
+        f"ALTER TABLE loom.memory APPLY DELETED MASK IN PARTITION ID '{partition}'", settings=sync
+    )
+    await storage_clear.stamp(naive_utc_now(), naive_utc_now(), {"loom.memory"}, ch=ch)
+    status = await handle_erasure_status(ErasureStatusInput(erasure_id=erasure_id))
+    assert status.storage_clear_at is None
+
+    ch_client.command("ALTER TABLE loom.memory APPLY DELETED MASK", settings=sync)
+    await storage_clear.stamp(naive_utc_now(), naive_utc_now(), {"loom.memory"}, ch=ch)
+    status = await handle_erasure_status(ErasureStatusInput(erasure_id=erasure_id))
+    assert status.storage_clear_at is not None

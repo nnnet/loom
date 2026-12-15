@@ -1,7 +1,7 @@
 # The lease holder's compaction pass reports the seconds past
-# erasure_compaction_interval_hours since the start of its last pass that left no table
-# masked. A pass every interval rewrites every masked part, so in both modes no masked row
-# outlives the interval and two hours.
+# erasure_compaction_interval_hours since the start of its last pass in which no table's
+# mask failed. A pass every interval sends every masked table its mask, so in both modes a
+# masked row outlives the interval only by the time its table's mask runs.
 groups:
   - name: loom-erasure
     rules:
@@ -13,5 +13,5 @@ groups:
           job: __JOB__
         annotations:
           summary: "Masked rows outlive the compaction pass"
-          description: "No compaction pass has rewritten every masked table for {{ $value | humanizeDuration }} past erasure_compaction_interval_hours, so rows a lightweight delete masked, erased ones among them, are still in their parts and in every backup taken of them."
+          description: "No compaction pass without a failed mask has run for {{ $value | humanizeDuration }} past erasure_compaction_interval_hours, so rows a lightweight delete masked, erased ones among them, may still be in a table's parts and in every backup taken of them."
           runbook_url: __RUNBOOK_URL__#loomerasurecompactionbehind

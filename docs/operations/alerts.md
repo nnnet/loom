@@ -427,27 +427,29 @@ first steps are those of LoomDocumentPurgeBehind.
 
 ## LoomErasureCompactionBehind
 
-No compaction pass has rewritten every masked table for more than two hours past
+No compaction pass without a failed mask has run for more than two hours past
 `LOOM_ERASURE_COMPACTION_INTERVAL_HOURS`, so rows a lightweight delete masked, erased ones
-among them, are still in a table's parts and in every backup taken of them, and the receipts
-of the erasures whose saga deletes from that table wait for `storage_clear_at`. The gauge
-reads the interval each time the worker looks, so a changed interval needs no change to the
-alert.
+among them, may still be in a table's parts and in every backup taken of them, and the
+receipts of the erasures whose saga deletes from that table wait for `storage_clear_at`. The
+gauge reads the interval each time the worker looks, so a changed interval needs no change
+to the alert.
 
 The `erasure_reclaim` worker runs the compaction pass on the process that holds the workers'
 lease, which alone reports the gauge ([the compaction
 pass](../features/memory/retention-and-erasure.md#the-compaction-pass)). Read its passes in
 `workers.status`:
 
-- Partial passes: the pass left a table masked, and its first failed leg names the table
+- Partial passes: a table's mask failed, and the pass's first failed leg names the table
   (`mask of <table>`). A ClickHouse error there is the mask's own, and "the mask stopped
-  before it finished" means it was killed. A `TimeoutError` means the table's mask, or a
-  mutation before it, still ran 90 minutes into the pass, or its turn came after that and
-  its mask was sent without a wait: the mask goes on after the pass. A table left this way
-  pass after pass has a mutation that does not finish: find it in `system.mutations`
-  (`is_done = 0` and its `latest_fail_reason`) and fix its cause, or kill it.
+  before it finished" means it was killed. "An earlier mask still runs on this table" means
+  a mask sent by an earlier pass, or a mutation it waits behind, has not finished in an
+  interval: find it in `system.mutations` (`is_done = 0` and its `latest_fail_reason`) and
+  fix its cause, or kill it.
 - Passes that fail or time out before the end of their tables: the error is on the pass's
   row and in the worker's log.
+
+A mask still running when the pass stops waiting, 90 minutes in, is not a failed leg: the
+mask goes on after the pass, and the next pass counts it once it has finished.
 
 ## LoomPostgresPoolSaturated
 

@@ -6,7 +6,7 @@ rule_files:
   - alerts.rules.yaml
 evaluation_interval: 1m
 tests:
-  - name: no pass rewrote every masked table for two hours past the interval, and growing
+  - name: no pass without a failed mask for two hours past the interval, and growing
     interval: 1m
     input_series:
       - series: loom_erasure_compaction_overdue_seconds{job="loom/loom.loom",instance="web-1"}
@@ -23,7 +23,7 @@ tests:
               job: loom/loom.loom
             exp_annotations:
               summary: "Masked rows outlive the compaction pass"
-              description: No compaction pass has rewritten every masked table for 3h 20m 0s past erasure_compaction_interval_hours, so rows a lightweight delete masked, erased ones among them, are still in their parts and in every backup taken of them.
+              description: No compaction pass without a failed mask has run for 3h 20m 0s past erasure_compaction_interval_hours, so rows a lightweight delete masked, erased ones among them, may still be in a table's parts and in every backup taken of them.
               runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomerasurecompactionbehind
   - name: a lease holder that lost the lease still reads the pass as overdue
     interval: 1m

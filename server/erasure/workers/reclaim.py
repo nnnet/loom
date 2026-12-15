@@ -19,19 +19,22 @@ of the pass, which goes on to the next table.
 
 90 minutes into the pass it stops waiting: a table whose mask still runs then is left
 masked, and so is each table it has not masked yet, which gets its mask at once, behind any
-mutation running there, to run after the pass (none where an earlier mask still runs). So a
-slow mask, even on a table masked again before every pass, delays no other table's rewrite
-past the pass.
+mutation running there, to run after the pass. So a slow mask, even on a table masked again
+before every pass, delays no other table's rewrite past the pass. A mask that runs on after
+the pass is not a failure; an earlier mask still running when the table's turn comes is,
+and the table gets no other.
 
 Once it has gone through the tables, the pass leaves its start as the cursor on its status
 row, so the next pass starts an interval later even when a table was left. Then it stamps
-the receipts of the erasures completed before it started whose saga deletes no table it
-left (`server/erasure/app/storage_clear.py`). A pass cut before the end of its tables
-leaves the cursor as it was, so the next look starts a pass again, which finds only the
-tables still masked. Every pass changes no row a read sees.
+the receipts of the erasures completed before it started whose rows have left every table
+their saga deletes: each table it did not leave, and each it left where a mask created
+after the erasure completed has finished, such as the last pass's
+(`server/erasure/app/storage_clear.py`). A pass cut before the end of its tables leaves the
+cursor as it was, so the next look starts a pass again, which finds only the tables still
+masked. Every pass changes no row a read sees.
 
-Each look publishes the seconds past the interval since the start of the last pass that left
-no table masked (`loom.erasure.compaction_overdue_seconds`).
+Each look publishes the seconds past the interval since the start of the last pass in which
+no table's mask failed (`loom.erasure.compaction_overdue_seconds`).
 """
 
 from __future__ import annotations
@@ -66,6 +69,10 @@ _TABLES_DEADLINE_S = 5400.0  # not a setting: inside MAX_PASS_SECONDS, which the
 _POLL_S = 5.0  # not a setting: one read of system.mutations
 
 
+class _MaskRuns(Exception):
+    """The table's mask was sent and still runs when the pass stops waiting for it."""
+
+
 async def run_pass() -> dict[str, Any]:
     from server.core.ch import get_client
 
@@ -88,16 +95,21 @@ async def run_pass() -> dict[str, Any]:
         busy = [t for t in masked if await reclaim_store.mutations_running(ch, t)]
         applied = 0
         left: set[str] = set()
+        failed = False
         for table in [t for t in masked if t not in busy] + busy:
             try:
                 if await _compact(ch, table, deadline):
                     applied += 1
+            except _MaskRuns as e:
+                log.info("erasure compaction: %s left masked: %s", table, e)
+                left.add(table)
             except Exception as e:  # noqa: BLE001 — one table must not hold back the others
                 log.warning("erasure compaction: %s left masked: %s", table, error_summary(e))
                 pass_context.note_failure(e, f"mask of {table}")
                 left.add(table)
-        # The start of the last pass that left no table masked: this one, else the last.
-        clean = cursor[1] if left and cursor is not None else now
+                failed = True
+        # The start of the last pass with no failed mask: this one, else the last.
+        clean = cursor[1] if failed and cursor is not None else now
         pass_context.set_cursor(json.dumps([now, clean]))
         _publish(clean + interval)
         ended = naive_utc_now()
@@ -121,9 +133,9 @@ async def run_pass() -> dict[str, Any]:
 
 
 def _cursor() -> tuple[int, int] | None:
-    """(when the last pass that went through its tables started, when the last one that
-    left no table masked started), Unix seconds, from the cursor they left; None before
-    the first."""
+    """(when the last pass that went through its tables started, when the last one in
+    which no table's mask failed started), Unix seconds, from the cursor they left; None
+    before the first."""
     try:
         last, clean = json.loads(pass_context.resume_cursor())
         return int(last), int(clean)
@@ -134,15 +146,15 @@ def _cursor() -> tuple[int, int] | None:
 async def _compact(ch: Any, table: str, deadline: float) -> bool:
     """Apply `table`'s deleted mask after the mutations running there, and wait for it.
     False when it needed none: dropped, or no part left masked. Past `deadline`
-    (monotonic) it waits for nothing: it sends the mask unless an earlier one still runs,
-    and raises TimeoutError."""
+    (monotonic) it waits for nothing: it sends the mask and raises _MaskRuns. An earlier
+    mask still running raises RuntimeError, and no mask is sent."""
     in_time = await _wait_out(ch, table, deadline)
     # A mutation or a merge may have rewritten the masked parts since the listing.
     if not await reclaim_store.is_masked(ch, table):
         return False
     earlier = await reclaim_store.masks(ch, table)
     if not all(earlier.values()):
-        raise TimeoutError("an earlier mask still runs on this table")
+        raise RuntimeError("an earlier mask still runs on this table")
     try:
         await reclaim_store.apply_deleted_mask(ch, table)
     except Exception as e:
@@ -151,7 +163,7 @@ async def _compact(ch: Any, table: str, deadline: float) -> bool:
             raise
         return False
     if not in_time:
-        raise TimeoutError("the pass ran out of time: the mask runs after it")
+        raise _MaskRuns("the pass ran out of time: the mask runs after it")
     await _wait_for_mask(ch, table, earlier, deadline)
     return True
 
@@ -168,8 +180,8 @@ async def _wait_out(ch: Any, table: str, deadline: float) -> bool:
 
 async def _wait_for_mask(ch: Any, table: str, earlier: dict[str, bool], deadline: float) -> None:
     """Wait until the mask sent after `earlier` was read is done. A killed mask leaves
-    system.mutations unfinished, and its parts may still hold the masked rows: that raises,
-    and so does a mask still running past `deadline`."""
+    system.mutations unfinished, and its parts may still hold the masked rows: that raises
+    RuntimeError, and a mask still running past `deadline` _MaskRuns."""
     seen = False
     while True:
         masks = await reclaim_store.masks(ch, table)
@@ -181,7 +193,7 @@ async def _wait_for_mask(ch: Any, table: str, earlier: dict[str, bool], deadline
         # A replicated table may list the mask a moment after the statement returns.
         seen = seen or bool(mine)
         if time.monotonic() > deadline:
-            raise TimeoutError("the mask still runs on this table")
+            raise _MaskRuns("the mask still runs on this table")
         pass_context.check_stop()
         await asyncio.sleep(_POLL_S)
 
