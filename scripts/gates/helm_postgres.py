@@ -165,7 +165,9 @@ def check_budget() -> None:
     the same without the reserved 2 = 9, a workers process 8 + 2 + 2 + 1 = 13, and each pod
     runs webWorkers processes (the image's most when unset, server/core/web_workers.py).
     A rollout holds the web pods plus twice the surge and the pods it may take down
-    first, at most twice the pods (`loom.pgRolloutPods`)."""
+    first, at most twice the pods (`loom.pgRolloutPods`). The workers election's session
+    is 1 for the release: its holder alone opens it, so the budget counts it once and no
+    pod's figure does."""
     # Under the ClickHouse authority no pod connects to Postgres, and none records a figure.
     for doc in deployments(*sets("workers.enabled=true")).values():
         assert not figures(doc), (doc["metadata"]["name"], figures(doc))
@@ -175,22 +177,23 @@ def check_budget() -> None:
     # The cloud overlay over the EKS one: 3 pods of 2 processes and the EKS overlay's two
     # workers pods, 92 in all. A rollout of maxSurge 1 adds 2 web pods, 44 (the new one and
     # an old one still exiting), and no workers pod (the StatefulSet stops each before
-    # starting its replacement); a hook Job adds 9 and the operator reserve 16.
+    # starting its replacement). A hook Job adds 9, the workers election 1 and the operator
+    # reserve 16.
     cloud = deployments(*CLOUD, *sets("networkPolicy.enabled=false"))
     assert annotation(cloud["loom"]) == (66, 22), annotation(cloud["loom"])
     assert cloud["loom"]["metadata"]["annotations"][PODS] == "3"
     assert annotation(cloud["loom-workers"]) == (26, 13), annotation(cloud["loom-workers"])
-    render(*budgeted(161))
+    render(*budgeted(162))
     refused(
-        "postgres.connectionBudget 160 is below 161: "
-        "web 110 through a rollout + workers 26 + jobs 9 + operator 16",
-        *budgeted(160),
+        "postgres.connectionBudget 161 is below 162: "
+        "web 110 through a rollout + workers 26 + jobs 9 + election 1 + operator 16",
+        *budgeted(161),
     )
-    # The analytics export is a second Job pod at the web values.
-    refused("is below 170", *budgeted(169, *EXPORT))
-    render(*budgeted(170, *EXPORT))
+    # The analytics export is a second Job pod at the web values; the election stays 1.
+    refused("is below 171", *budgeted(170, *EXPORT))
+    render(*budgeted(171, *EXPORT))
     # Autoscaling counts the most pods it may run.
-    refused("web 176 through a rollout + workers 26", *budgeted(161, "autoscaling.enabled=true"))
+    refused("web 176 through a rollout + workers 26", *budgeted(162, "autoscaling.enabled=true"))
     # The surge and the pods a rollout may take down first count twice and once, as
     # Kubernetes rounds them, up to every pod twice; a publish replaces every pod at once.
     # An unset value is Kubernetes' 25%: 2 of 8 pods surge, and 2 may stop first.
@@ -203,29 +206,30 @@ def check_budget() -> None:
         (("replicaCount=8", "strategy.rollingUpdate.maxSurge=null"), 12 * 22),
         (("replicaCount=8", "strategy.rollingUpdate=null"), 14 * 22),
     ):
-        steady = web + 26 + 9 + 16
+        steady = web + 26 + 9 + 1 + 16
         render(*budgeted(steady, *strategy))
         refused(f"is below {steady}: web {web} through a rollout", *budgeted(steady - 1, *strategy))
     # With a budget a new pod is available only after the grace period an old one may take
     # to exit, so the old pods still exiting are at most what the surge took down.
-    budgeted_web = deployments(*budgeted(161))["loom"]["spec"]
+    budgeted_web = deployments(*budgeted(162))["loom"]["spec"]
     grace = budgeted_web["template"]["spec"]["terminationGracePeriodSeconds"]
     assert budgeted_web["minReadySeconds"] == grace, budgeted_web.get("minReadySeconds")
     # The API refuses a Deployment whose progress deadline is not above minReadySeconds.
-    long_grace = deployments(*budgeted(161, "shutdown.drainSeconds=2000"))["loom"]["spec"]
+    long_grace = deployments(*budgeted(162, "shutdown.drainSeconds=2000"))["loom"]["spec"]
     assert long_grace["progressDeadlineSeconds"] > long_grace["minReadySeconds"], long_grace
     assert "minReadySeconds" not in cloud["loom"]["spec"]
     # A render without the cluster counts the old pods at postgres.previousConnections, each
     # beside a new one; unset, the running pods are these values.
     refused(
-        "during this rollout: the running pods' 120 + the new web pods' 66 + workers 26 + jobs 9",
-        *budgeted(183, "postgres.previousConnections=120"),
+        "during this rollout: the running pods' 120 + the new web pods' 66 + workers 26 + jobs 9 "
+        "+ election 1 + operator 16",
+        *budgeted(184, "postgres.previousConnections=120"),
     )
-    refused("is below 183 during this rollout", *budgeted(182, "postgres.previousConnections=66"))
-    render(*budgeted(183, "postgres.previousConnections=66"))
+    refused("is below 184 during this rollout", *budgeted(183, "postgres.previousConnections=66"))
+    render(*budgeted(184, "postgres.previousConnections=66"))
     # The upgrade that replaces a workers Deployment also counts that Deployment's 13.
-    refused("is below 196 during this rollout", *budgeted(195, "postgres.previousConnections=79"))
-    render(*budgeted(196, "postgres.previousConnections=79"))
+    refused("is below 197 during this rollout", *budgeted(196, "postgres.previousConnections=79"))
+    render(*budgeted(197, "postgres.previousConnections=79"))
     # Without the workers StatefulSet, one web pod runs the child at the workers sizes:
     # the Deployment counts it once, and no pod's own figure does.
     off = deployments(*CLOUD, *sets("workers.enabled=false"))
@@ -249,7 +253,7 @@ def check_budget() -> None:
         "workers.pgDedicatedMax=null",
         "workers.pgDedicatedLongMax=null",
     )
-    assert render(*budgeted(161, *unset)) == render(*budgeted(161)), "sizes unset"
+    assert render(*budgeted(162, *unset)) == render(*budgeted(162)), "sizes unset"
     # The budget's preconditions, and the names that would change what it counts.
     refused(
         "postgres.connectionBudget needs postgres.host",

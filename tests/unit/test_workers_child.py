@@ -50,8 +50,9 @@ def _stubborn(monkeypatch, tmp_path):
 
 
 class _Lease:
-    def __init__(self, remaining: float = 12.0) -> None:
+    def __init__(self, remaining: float = 12.0, token: int | None = None) -> None:
         self.remaining = remaining
+        self.token = token
         self.given_up: list[str] = []
 
     def remaining_s(self) -> float:
@@ -86,11 +87,11 @@ async def test_parent_sends_the_deadline_and_stops_the_child(monkeypatch, tmp_pa
     monkeypatch.setattr(
         child, "child_argv", lambda fd, _alive_fd: [sys.executable, "-c", _STUB, str(fd), str(out)]
     )
-    workers = child.ChildWorkers(_Lease(), retire_child=AsyncMock())
+    workers = child.ChildWorkers(_Lease(token=7), retire_child=AsyncMock())
     workers.start_all()
     await _until(lambda: out.exists() and bool(out.read_text()))
-    deadline = float(out.read_text())
-    assert 10 < deadline - time.monotonic() <= 12
+    deadline, token = out.read_text().split()
+    assert 10 < float(deadline) - time.monotonic() <= 12 and token == "7"
     assert _alive(workers)
     await workers.stop_all()
     assert workers.status()[0]["last_exit"] is not None
@@ -268,20 +269,40 @@ async def test_a_child_whose_loop_hangs_is_not_alive(monkeypatch) -> None:
 
 def test_child_lease_follows_the_pipe_and_goes_stale_on_eof() -> None:
     lease = child.ChildLease()
-    assert not lease.fresh() and not lease.held
+    assert not lease.fresh() and not lease.held and lease.token is None
     r, w = os.pipe()
     stopped = threading.Event()
     t = threading.Thread(target=child.read_deadlines, args=(r, lease, stopped.set))
     t.start()
-    os.write(w, f"{time.monotonic() + 30!r}\n".encode())
+    os.write(w, f"{time.monotonic() + 30!r} 41\n".encode())
     for _ in range(100):
         if lease.fresh():
             break
         time.sleep(0.01)
-    assert lease.fresh()
+    assert lease.fresh() and lease.token == 41
+    os.write(w, f"{time.monotonic() + 30!r} -\n".encode())  # the parent holds no term
+    for _ in range(100):
+        if lease.token is None:
+            break
+        time.sleep(0.01)
+    assert lease.token is None
     os.close(w)  # the parent died
     t.join(timeout=2)
     assert stopped.is_set() and not lease.fresh()
+
+
+def test_the_pipe_line_carries_the_held_terms_token() -> None:
+    """The parent writes `deadline token` (`-` while it holds no term: ClickHouse-only, or
+    not held), and the child keeps the last one it read."""
+    r, w = os.pipe()
+    for token, sent in ((None, "-"), (9, "9")):
+        workers = child.ChildWorkers(_Lease(token=token), retire_child=AsyncMock())
+        workers._write_fd = w
+        workers._send_deadline()
+        line = os.read(r, 4096).decode()
+        assert line.endswith(f" {sent}\n") and float(line.split()[0]) == workers._deadline
+    os.close(r)
+    os.close(w)
 
 
 def test_the_child_exits_by_itself_past_the_deadline() -> None:

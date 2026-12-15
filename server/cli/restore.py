@@ -8,7 +8,10 @@ refuses while a worker reported a pass within two workers-lease terms
 (`LOOM_SUPERVISOR_LEASE_TTL_S`, a minute by default), unless `--allow-live`. After a
 Postgres restore it also refuses when Postgres holds a write committed after an erasure it
 would run again completed, in that erasure's scope (`_later_writes`): the promoted node of a
-failover holds what the deployment wrote on it before it stopped.
+failover holds what the deployment wrote on it before it stopped. After a Postgres restore
+it empties `loom.leases`, the workers election's row included: under `--allow-live` another
+process can then take the election while its holder still runs the workers, until that
+holder's next renewal finds no row (a sixth of the TTL, then the drain).
 
 `loom restore-cleanup`: after a restore of a ClickHouse-only deployment or of a Loom Lite
 directory, end the connected-account and crawl-source authority the restored copy
@@ -62,7 +65,9 @@ def _add_reconcile_parser(sub: Any) -> None:
         action="store_true",
         help="run although a worker reported a pass within two workers-lease terms "
         "(LOOM_SUPERVISOR_LEASE_TTL_S, a minute by default); refused on a cell (LOOM_CELL), "
-        "where the org stop wait does not cover this command's publishes",
+        "where the org stop wait does not cover this command's publishes. With --restored "
+        "postgres the emptied lease rows let a second process run the workers beside the "
+        "holder until its next renewal",
     )
     p.add_argument(
         "--json",

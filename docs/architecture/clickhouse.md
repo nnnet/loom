@@ -72,13 +72,13 @@ settings (`runtime_overrides`), sign-in attempt counts (`auth_attempts`), graph-
 marks (`graph_projections`: the projections in flight and each namespace's last graph
 write, kept in Postgres instead under the Postgres authority), the write keys
 (`namespace_write_keys`: when a namespace's identity decisions last changed, and on
-ClickHouse alone its last write) and the supervisor lease are in ClickHouse too, so a new
-Loom pointed at this ClickHouse (and its Postgres, under the Postgres memory authority),
-and the document bucket while rows name objects in it, gets every feature back. On the
-filesystem: the code plane's git mirrors under `var/code_repos`, a cache of the remotes
-ClickHouse records that a host without them re-clones. The root secret
-`LOOM_JWT_SECRET`, which seals the signing keys and stored credentials, is in the env.
-Process caches and file locks are listed in
+ClickHouse alone its last write) and, under ClickHouse-only, the supervisor lease are in
+ClickHouse too, so a new Loom pointed at this ClickHouse (and its Postgres, under the
+Postgres memory authority), and the document bucket while rows name objects in it, gets
+every feature back. On the filesystem: the code plane's git mirrors under
+`var/code_repos`, a cache of the remotes ClickHouse records that a host without them
+re-clones. The root secret `LOOM_JWT_SECRET`, which seals the signing keys and stored
+credentials, is in the env. Process caches and file locks are listed in
 [system overview](system-overview.md#deployment-topology).
 
 ## Conventions every table follows
@@ -286,14 +286,15 @@ These tables stay committed:
 | `MergeTree`                                        | Append-only logs: `events`, `agent_events`, `audit_log`, `conversations`, `task_events`, `entity_edges`, traces                                                                                                                                                                   | Rows are facts about a moment.                                                        |
 | `SummingMergeTree`                                 | Counters: `entity_degree`, `memory_usage_totals`, `memory_served_daily`, `code_unit_signal`                                                                                                                                                                                       | A counter is an INSERT of a delta, never a read-modify-write.                         |
 | `AggregatingMergeTree`                             | Non-additive rollups: `memory_term_freq`, `memory_spelling_freq`, `chunk_term_freq`, `code_term_freq`, `session_term_freq`, `agent_cost_rollup_daily`, `memory_exposure_breadth_hourly`, `query_nodes`, `namespace_write_marks`, `subject_last_seen`, `loom_telemetry.sli_minute` | Partial aggregate states (a distinct count cannot be summed), finished with `-Merge`. |
-| `KeeperMap`                                        | `task_leases`, `agent_run_claims`, `oauth_signin_state` and the migration lock `loom._migration_lock` (also the `workers_supervisor` lease, and, outside the Postgres authority, the claims and the compiler-tier `scip_entry:*` keys)                                            | Linearizable compare-and-swap across processes.                                       |
+| `KeeperMap`                                        | `task_leases`, `agent_run_claims`, `oauth_signin_state` and the migration lock `loom._migration_lock` (and, outside the Postgres authority, the `workers_supervisor` lease, the claims and the compiler-tier `scip_entry:*` keys)                                                 | Linearizable compare-and-swap across processes.                                       |
 
 **One `keeper_map_path_prefix` per deployment.** The KeeperMap paths are fixed in the
 migrations (`/loom/migration_lock`, `/loom/instances`, `/loom/task_leases`,
 `/loom/agent_run_claims`, `/loom/graph_projections`, `/loom/namespace_write_keys`), and
 ClickHouse puts them under the server's `keeper_map_path_prefix`. Two deployments whose
-ClickHouse servers share a Keeper and a prefix share these keys: one workers lease, one
-migration lock and every claim between them. Give each deployment its own prefix.
+ClickHouse servers share a Keeper and a prefix share these keys: one migration lock and,
+under ClickHouse-only, one workers lease and every claim between them. Give each deployment
+its own prefix.
 
 **Why `ReplacingMergeTree` for mutable state.** `ALTER … UPDATE` rewrites whole parts
 asynchronously with no read-your-write guarantee. Lightweight `UPDATE` writes patch parts

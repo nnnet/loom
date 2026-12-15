@@ -346,15 +346,15 @@ Under the Postgres authority a cell's web pods and their Postgres connections co
 deployment](clickhouse-cloud.md#a-multi-org-deployment)). A ClickHouse-only deployment keeps
 the chart's.
 
-| Value                                                                        | Cell value        | Why                                                                                                                                      |
-| ---------------------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `webWorkers`                                                                 | `2`               | Two processes a pod, at the chart's 1-CPU request and 2-CPU limit.                                                                       |
-| `autoscaling.targetCPUUtilizationPercentage`                                 | `30`              | 30% of the pod's request over its 2 processes keeps each main thread at most 15% busy, so a get waits little behind another call's work. |
-| `autoscaling.maxReplicas`                                                    | `211`             | The processes the cell's peak needs at that share, two to a pod.                                                                         |
-| `strategy.rollingUpdate.maxSurge`                                            | `12%`             | A rollout holds 1.25 times the pods: the surge beside them, and as many old ones still exiting.                                          |
-| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax` | `2, 1, 1`         | 7 connections a web process, with the tenant reserve's 2 and the retirement proof.                                                       |
-| `postgres.connectionBudget`                                                  | `3743`            | 1.25 × 422 processes × 7 + 50 for the workers pods, a hook Job and operator commands, under a `max_connections` of 4000.                 |
-| `cache.volume`, `cache.sizeLimit`                                            | `emptyDir`, `2Gi` | A web pod clones no git mirror in a cell, so its cache needs no volume of its own.                                                       |
+| Value                                                                        | Cell value        | Why                                                                                                                                                      |
+| ---------------------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `webWorkers`                                                                 | `2`               | Two processes a pod, at the chart's 1-CPU request and 2-CPU limit.                                                                                       |
+| `autoscaling.targetCPUUtilizationPercentage`                                 | `30`              | 30% of the pod's request over its 2 processes keeps each main thread at most 15% busy, so a get waits little behind another call's work.                 |
+| `autoscaling.maxReplicas`                                                    | `211`             | The processes the cell's peak needs at that share, two to a pod.                                                                                         |
+| `strategy.rollingUpdate.maxSurge`                                            | `12%`             | A rollout holds 1.25 times the pods: the surge beside them, and as many old ones still exiting.                                                          |
+| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax` | `2, 1, 1`         | 7 connections a web process, with the tenant reserve's 2 and the retirement proof.                                                                       |
+| `postgres.connectionBudget`                                                  | `3743`            | 1.25 × 422 processes × 7 + 50 for the workers pods, a hook Job, the workers election's session and operator commands, under a `max_connections` of 4000. |
+| `cache.volume`, `cache.sizeLimit`                                            | `emptyDir`, `2Gi` | A web pod clones no git mirror in a cell, so its cache needs no volume of its own.                                                                       |
 
 One web Deployment serves every op and `/mcp`. An MCP tool call reaches the server as one
 `POST /mcp`, so a get sent through MCP runs on the same processes as a search, and the busy
@@ -373,9 +373,9 @@ A web process has one short session: a call that needs it while another call hol
 A rollout takes 9 steps of 26 pods, each a pod's startup plus the 100 s grace period, so run
 `helm upgrade --wait` with a `--timeout` of 30 minutes or more ([upgrades and
 scaling](kubernetes.md#upgrades-and-scaling)). A publish replaces every web pod at once, so
-it holds twice the pods, which the budget holds at 132 pods, 131 with the analytics export
-on. Lower `autoscaling.maxReplicas` to 131 in an upgrade of its own at a quiet hour, publish
-once the HPA has scaled down, then raise it again.
+it holds twice the pods, which the budget holds at 131 pods, with the analytics export on or
+off. Lower `autoscaling.maxReplicas` to 131 in an upgrade of its own at a quiet hour,
+publish once the HPA has scaled down, then raise it again.
 
 ## Size a hosted cell's re-embedding
 

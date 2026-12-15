@@ -500,7 +500,7 @@ def test_the_readings_carry_no_tenant() -> None:
         "dedicated",
         "overloaded_total",
     }
-    assert set(reading["dedicated"]) == {"short", "long", "proof"}
+    assert set(reading["dedicated"]) == {"short", "long", "proof", "election"}
     for counts in reading["dedicated"].values():
         assert set(counts) == {"in_use", "max", "idle_locks"}
 
@@ -527,12 +527,13 @@ def test_no_reading_names_its_process(monkeypatch) -> None:
             assert "loom.pid" not in (point.attributes or {}), name
     (most,) = gauges["loom.pg.dedicated.max"]
     caps = {point.attributes["class"]: point.value for point in most(None)}
-    assert caps == {"short": 3, "long": 2, "proof": 1}, caps
+    assert caps == {"short": 3, "long": 2, "proof": 1, "election": 1}, caps
     (idle,) = gauges["loom.pg.dedicated.idle_locks"]
     assert {point.attributes["class"]: point.value for point in idle(None)} == {
         "short": 0,
         "long": 0,
         "proof": 0,
+        "election": 0,
     }
 
 
@@ -583,8 +584,9 @@ def _calls(path: Path) -> list[str]:
 def test_every_postgres_connection_a_serving_process_opens_is_counted() -> None:
     """Outside the CLI and the router's own database, a Postgres connection opens in
     `server/core/pg.py` alone, each site with its class: the pool and its connect hook, the
-    dedicated sessions (`pg.dedicated`, `pg.lock_session`) and the retirement proof. A new
-    site needs a class here and a term in the chart's budget (`loom.pgBudget`)."""
+    dedicated sessions (`pg.dedicated`, `pg.lock_session`), the workers election's session
+    (`pg.open_election`) and the retirement proof. A new site needs a class here and a term
+    in the chart's budget (`loom.pgBudget`)."""
     sites: dict[str, list[str]] = {}
     for path in sorted((ROOT / "server").rglob("*.py")):
         rel = path.relative_to(ROOT).as_posix()
@@ -600,6 +602,7 @@ def test_every_postgres_connection_a_serving_process_opens_is_counted() -> None:
             "asyncpg.connect",  # retirement_settled: the proof slot
             "connect_dedicated",  # _session, behind pg.dedicated
             "connect_dedicated",  # lock_session: a source write's lock, on a short place
+            "connect_dedicated",  # open_election: the workers election's session
         ]
     }
 
@@ -726,7 +729,7 @@ async def test_idle_lock_sessions_hold_short_places(monkeypatch, idle_locks) -> 
     metrics_gauges._register_pg_pool_gauges(_Meter())
     (idle,) = gauges["loom.pg.dedicated.idle_locks"]
     by_class = {point.attributes["class"]: point.value for point in idle(None)}
-    assert by_class == {"short": 2, "long": 0, "proof": 0}
+    assert by_class == {"short": 2, "long": 0, "proof": 0, "election": 0}
 
 
 @pytest.mark.asyncio

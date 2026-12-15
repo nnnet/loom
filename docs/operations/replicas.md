@@ -1,10 +1,9 @@
 # Running N replicas
 
-Every Loom process is a full replica. Run as many as you need on one
-ClickHouse service behind one URL, with no sticky sessions: each one serves
-every op, verifies every token and writes to the shared service. The work that
-must happen once runs on whichever process holds the ClickHouse lease, and
-moves when that process stops:
+Every Loom process is a full replica. Run as many as you need on one ClickHouse service
+behind one URL, with no sticky sessions: each one serves every op, verifies every token and
+writes to the shared service. The work that must happen once runs on whichever process holds
+the workers lease, and moves when that process stops:
 
 | Once per deployment                       | Where it runs                                                                                              |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------- |

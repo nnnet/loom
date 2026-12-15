@@ -88,15 +88,15 @@ terms) and tags its queries `worker.<name>` in `log_comment`.
 `LOOM_BACKGROUND_WORKERS` decides whether a process starts the supervisor
 (`server/workers/leader.py`):
 
-| Value            | Behaviour                                                                                                                                                                                         |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `auto` (default) | The process of the deployment that holds the `workers_supervisor` lease (a Keeper key in `loom._migration_lock`) runs the supervisor; the others contend for it and take it over once it expires. |
-| `on`             | Always run the supervisor (a single-process container, or a dedicated workers container); under the Postgres authority, only while the cell gate lets the process serve.                          |
-| `off`            | Never run it (a pure web replica).                                                                                                                                                                |
+| Value            | Behaviour                                                                                                                                                                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `auto` (default) | The process of the deployment that holds the `workers_supervisor` lease (a Keeper key in `loom._migration_lock`, or a `loom.leases` row under the Postgres authority) runs the supervisor; the others contend for it and take it over once it expires. |
+| `on`             | Always run the supervisor (a single-process container, or a dedicated workers container); under the Postgres authority, only while the cell gate lets the process serve.                                                                               |
+| `off`            | Never run it (a pure web replica).                                                                                                                                                                                                                     |
 
-One lease for the whole deployment, so N replicas with `uvicorn --workers N`
-each run one copy of every worker between them, not one per process. A leader
-that dies leaves its key to expire after `LOOM_SUPERVISOR_LEASE_TTL_S`.
+One lease for the whole deployment, so N replicas with `uvicorn --workers N` each run one
+copy of every worker between them, not one per process. A leader that dies leaves its key or
+row to expire after `LOOM_SUPERVISOR_LEASE_TTL_S`.
 
 The shipped compose files split the two roles into containers from one image.
 `dev/docker-compose.cloud.yml` runs the `loom` service (container

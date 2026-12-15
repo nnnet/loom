@@ -1732,10 +1732,10 @@ Postgres deployment with no router has none, and its org ops answer 503
   Every write of `loom.orgs` takes `org_registry.ORGS_SEQ_LOCK`, then its `change_seq` from
   `loom.orgs_change_seq`, and commits, the writer contract of the gate's delta. A row lands
   only above the version the cell holds, and only a row written stores a new `change_seq`;
-  the cursor moves only forward within a generation. Two overlapping passes (the workers lease
-  has no fencing token) therefore never move a row back. An entry for a placement with no
-  directory row writes nothing. A created org serves on its cell within one sync interval
-  and one cell-state read.
+  the cursor moves only forward within a generation. Two overlapping writers (a pass of a
+  deposed workers term and `loom cell restore` both send this write) therefore never move a
+  row back. An entry for a placement with no directory row writes nothing. A created org
+  serves on its cell within one sync interval and one cell-state read.
 - **Configured orgs.** The configuration commit places each configured org and writes a row
   (origin `config`, `legacy_name` for a name outside the label rule or in the built-in list)
   for each of them placed on the cell that has none, so JIT sign-in and tracker writes serve

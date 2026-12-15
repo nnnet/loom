@@ -264,6 +264,7 @@ def _class_caps() -> dict[str, int]:
         "short": settings.pg_dedicated_max_sessions,
         "long": settings.pg_dedicated_long_max_sessions,
         "proof": 1,
+        "election": 1,
     }
 
 
@@ -1095,6 +1096,32 @@ async def retirement_settled(
         raise
     except Exception:  # noqa: BLE001 — inaccessible or unclosed evidence cannot certify absence.
         return False
+
+
+async def open_election(*, statement_timeout_ms: int) -> Any:
+    """The workers election's session (`server.workers.leader.RowElection`), on this
+    process's one `election` place: a term's renewals and its release run on it, so a
+    pool every request holds cannot cost the holder its lease. It stays open across the
+    term until `close_election`. PgSessionBusyError while the place is held."""
+    places = _class_places("election")
+    if not places.take():
+        raise PgSessionBusyError("the workers election's Postgres session is still open")
+    try:
+        return await connect_dedicated(statement_timeout_ms=statement_timeout_ms)
+    except BaseException:
+        places.give()
+        raise
+
+
+async def close_election(conn: Any, *, abort: bool = False) -> None:
+    """End the election's session and give its place back: at once when `abort` (a call
+    on it failed or was cut), else by a bounded close."""
+    places = _class_places("election")
+    if abort:
+        _terminate(conn)
+        places.give()
+        return
+    await _finish(_close(conn), places.give)
 
 
 def dedicated(

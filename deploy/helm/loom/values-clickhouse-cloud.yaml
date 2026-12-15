@@ -27,11 +27,11 @@ postgres:
   # At these sizes the pods open at most 3 pods × 2 web processes × 11 + the EKS overlay's
   # 2 workers pods × 13 = 92 connections. A rollout adds 2 web pods, 44 (the new one and an
   # old one still exiting), and no workers pod, since each workers pod is stopped before its
-  # replacement starts: 136. Add 9 for a hook Job and 16 for operator commands: 161. The
-  # upgrade that replaces a workers Deployment with the StatefulSet counts every new web pod
-  # beside the old ones and that Deployment's 13: 196. Set connectionBudget to what the
-  # service's max_connections leaves for Loom, and the chart refuses values that do not fit
-  # (docs/operations/postgres.md#connection-budget).
+  # replacement starts: 136. Add 9 for a hook Job, 1 for the workers election's session and
+  # 16 for operator commands: 162. The upgrade that replaces a workers Deployment with the
+  # StatefulSet counts every new web pod beside the old ones and that Deployment's 13: 197.
+  # Set connectionBudget to what the service's max_connections leaves for Loom, and the
+  # chart refuses values that do not fit (docs/operations/postgres.md#connection-budget).
   connectionBudget: ""
 
 # What the image picks for the chart's 2-CPU limit, set so the count above is stated;

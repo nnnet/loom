@@ -1,7 +1,7 @@
 """The blocking variant of `server.core.leases`, for the callers that cannot await:
 the boot migrator (`server/core/schema/migrate.py`, before the event loop and in
-`loom migrate`) and the workers supervisor's lease, stepped from a thread on its own
-short-timeout client so a hung call never stalls the serving loop.
+`loom migrate`) and, under ClickHouse-only, the workers supervisor's lease, stepped from a
+thread on its own short-timeout client so a hung call never stalls the serving loop.
 
 `KeeperLock` is one key of the KeeperMap table `loom._migration_lock` under
 `keeper_map_strict_mode = 1` (`acquire` / `held` / `outcome` / `waited_s` /
@@ -68,8 +68,9 @@ class LeaseConfig:
 
 def describe_error(e: BaseException) -> str:
     """The lock's error as `error` keeps it, which `/v1/health` shows without a token
-    (the workers lease's reason): the absent table, or `error_kind(e)`. The driver's
-    text, which can carry the server's address, is in `operator_error_text`."""
+    (the workers lease's reason under ClickHouse-only): the absent table, or
+    `error_kind(e)`. The driver's text, which can carry the server's address, is in
+    `operator_error_text`."""
     return _absent_table(e) or error_kind(e)
 
 
@@ -122,6 +123,8 @@ class KeeperLock:
     (the server refused the first statement: the caller stops)."""
 
     kind = "keeper"
+    # A KeeperMap key carries no fencing token.
+    token: int | None = None
 
     def __init__(
         self,
@@ -346,6 +349,10 @@ class KeeperLock:
             except Exception as e:  # noqa: BLE001 — the key expires by TTL
                 self.out(f"  · {self.label} lock: release failed ({operator_error_text(e)})")
             self.held = self._ever_held = False
+
+    def close(self) -> None:
+        """Close the lock's client; the lock is not used after."""
+        self.ch.close()
 
 
 def _transient(e: BaseException) -> bool:

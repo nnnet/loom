@@ -60,8 +60,10 @@ PROCESS_CONNECTIONS = 7
 TENANT_RESERVE = 2
 # The connections the budget keeps for operator commands (postgres.operatorReserve).
 OPERATOR_RESERVE = 16
+# The workers election's session, which the lease holder alone opens: one for the release.
+ELECTION = 1
 # The pods the cell administration page lowers maxReplicas to for a publish, which replaces
-# every web pod at once: the most the budget holds with the analytics export on.
+# every web pod at once: the most the budget holds, with the analytics export on or off.
 PUBLISH_PODS = 131
 EXPORT = (
     "analyticsExport.enabled=true",
@@ -330,7 +332,7 @@ def check_postgres_cell_budget(cell: PostgresCell) -> None:
     budget = cell.overlay["postgres"]["connectionBudget"]
     share = int(cell.overlay["strategy"]["rollingUpdate"]["maxSurge"].rstrip("%"))
     surge = math.ceil(share * pods / 100)
-    need = (pods + 2 * surge) * pod_figure + workers + job + OPERATOR_RESERVE
+    need = (pods + 2 * surge) * pod_figure + workers + job + ELECTION + OPERATOR_RESERVE
     assert need <= budget, (need, budget)
     render(*POSTGRES_CELL, *sets(bucket_set(), f"postgres.connectionBudget={need}"))
     refused(
@@ -346,7 +348,7 @@ def check_postgres_cell_budget(cell: PostgresCell) -> None:
     # A publish runs every pod twice over, with one hook Job, or two with the export.
     most: dict[tuple[str, ...], int] = {}
     for export, jobs in (((), job), (EXPORT, 2 * job)):
-        most[export] = (budget - workers - jobs - OPERATOR_RESERVE) // (2 * pod_figure)
+        most[export] = (budget - workers - jobs - ELECTION - OPERATOR_RESERVE) // (2 * pod_figure)
         publish = ("mustMatchChange.publish=ci", *export)
         render(
             *POSTGRES_CELL, *sets(bucket_set(), *publish, f"autoscaling.maxReplicas={most[export]}")
@@ -356,7 +358,7 @@ def check_postgres_cell_budget(cell: PostgresCell) -> None:
             *sets(*publish, f"autoscaling.maxReplicas={most[export] + 1}"),
             overlays=POSTGRES_CELL,
         )
-    assert most == {(): PUBLISH_PODS + 1, EXPORT: PUBLISH_PODS}, most
+    assert most == {(): PUBLISH_PODS, EXPORT: PUBLISH_PODS}, most
 
 
 def check_no_web_sizing(overlays: tuple[str, ...], what: str) -> None:

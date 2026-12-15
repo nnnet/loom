@@ -612,13 +612,18 @@ authority](storage-authority.md#search)).
 
 `leases (name)` holds, in Postgres mode, every lease and claim `server/core/leases.py` takes
 but `keeper_holding`'s, the provider configuration lock
-(`server/insights/store/provider_lock.py`) among them. The other keys of
-`loom._migration_lock` stay in the KeeperMap: the boot migrator's and the workers
-supervisor's (`server/core/schema/migrate_lease.py`), the storage authority's first-boot
-claim, which a replica configured for either authority contends for
-(`leases.keeper_holding`), a knowledge mirror latch proof's own key
-(`server/knowledge/store/mirror_latch.py`), and the cell probe's nonce key `cell-probe`
-([how a table moves](#how-a-table-moves)). The KeeperMap `task_leases` and
+(`server/insights/store/provider_lock.py`) among them, and the workers election
+(`RowElection` in `server/workers/leader.py`), which renews and releases on a session of its
+own. The other keys of `loom._migration_lock` stay in the KeeperMap: the boot migrator's
+(`server/core/schema/migrate_lease.py`), the storage authority's first-boot claim, which a
+replica configured for either authority contends for (`leases.keeper_holding`), a knowledge
+mirror latch proof's own key (`server/knowledge/store/mirror_latch.py`), and the cell
+probe's nonce key `cell-probe` ([how a table moves](#how-a-table-moves)); so does the
+workers supervisor's under ClickHouse-only. The election's row holds one holder at a time
+for the histories the Postgres primary keeps: under synchronous durability with an HA
+manager that keeps the synchronous set, but not across a failover that loses an acknowledged
+take, nor under `loom reconcile --restored postgres --allow-live` ([background
+workers](failure-and-recovery.md#background-workers)). The KeeperMap `task_leases` and
 `agent_run_claims` become columns and keys of the rows they guard ([merges and
 deletions](#merges-and-deletions)). Requirements:
 
