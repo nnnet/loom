@@ -874,13 +874,16 @@ test("the switches notice and line are told only where the client's wiring appli
   const loom = await fakeLoom();
   t.after(loom.close);
   const notice = /Keep the rest of a session out of Loom/;
-  // Cline runs the start and the recall, but no prompt hook that applies a switch.
-  const cline = await startSession(loom.url, dir, home, { client: "cline", shown: false });
-  assert.doesNotMatch(cline, notice);
-  assert.ok(!cline.includes(SWITCHES_LINE), cline);
+  // A hand-wired client that names itself runs the start alone, no prompt hook that applies a switch.
+  const other = await startSession(loom.url, dir, home, { client: "my-agent", shown: false });
+  assert.doesNotMatch(other, notice);
+  assert.ok(!other.includes(SWITCHES_LINE), other);
   const codex = await startSession(loom.url, dir, home, { client: "codex", shown: false });
   assert.match(codex, notice);
   assert.ok(codex.includes(`\n\n${SWITCHES_LINE}\n`), codex);
+  // Cline's prompt hook applies one too.
+  const cline = await startSession(loom.url, dir, home, { client: "cline", shown: false });
+  assert.ok(cline.includes(`\n\n${SWITCHES_LINE}\n`), cline);
   // The notice is said once per machine; the agent hears the line at every start.
   const again = await startSession(loom.url, dir, home, { shown: false });
   assert.doesNotMatch(again, notice);
@@ -3014,14 +3017,24 @@ test("Codex is told who sees its runs in the section's first line, with the vari
   assert.doesNotMatch(off, /active Loom runs/);
 });
 
-test("a client whose wiring begins no run (Cline) is not told who sees its runs, and the notice stays to show", async (t) => {
+test("a client whose wiring begins no run is not told who sees its runs, and the notice stays to show", async (t) => {
   const loom = await fakeLoom({ answers: { health: () => ({ run_presence_scope: "maintainers" }) } });
   t.after(loom.close);
   const { home, dir } = checkout(t);
-  assert.doesNotMatch(await startSession(loom.url, dir, home, { client: "cline" }), /active Loom runs/);
+  assert.doesNotMatch(await startSession(loom.url, dir, home, { client: "my-agent" }), /active Loom runs/);
   assert.match(
     await startSession(loom.url, dir, home, { client: "codex" }),
     /Tell the user once: Maintainers of x\/y see your active Loom runs on it: /,
+  );
+});
+
+test("Cline's wiring begins runs, so its start tells who sees them, with the variable that turns that off", async (t) => {
+  const loom = await fakeLoom({ answers: { health: () => ({ run_presence_scope: "maintainers" }) } });
+  t.after(loom.close);
+  const { home, dir } = checkout(t);
+  assert.match(
+    await startSession(loom.url, dir, home, { client: "cline" }),
+    /Tell the user once: Maintainers of x\/y see your active Loom runs on it: [^\n]*Turn this off with LOOM_RUN_PRESENCE=off\./,
   );
 });
 

@@ -3,9 +3,9 @@
 //
 //   node loom-cline.mjs <UserPromptSubmit|PreToolUse>   (Cline's payload on stdin)
 //
-// What each hook does, and why only PreToolUse adds context: README.md. The plugin's
-// scripts run unchanged as child processes (client name `cline`); every path prints
-// `{"cancel": false, ...}` and exits 0.
+// What each hook does, and why only PreToolUse's context reaches the model: README.md.
+// The plugin's scripts run unchanged as child processes (client name `cline`); every
+// path prints `{"cancel": false, ...}` and exits 0.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import {
   envSwitch,
   gitToplevel,
+  planeEnabled,
   promptRecallMode,
   readStdinJson,
   redactHead,
@@ -23,6 +24,7 @@ import {
 } from "../claude-code-plugin/lib/loom-client.mjs";
 import { RECALLED_TAG } from "../claude-code-plugin/lib/prompt-recall.mjs";
 import { resolveIndexedRepo } from "../claude-code-plugin/lib/repo-scope.mjs";
+import { runLedgerEnabled } from "../claude-code-plugin/lib/run-hook.mjs";
 import { readSessionState, writeSessionState } from "../claude-code-plugin/lib/tmp-state.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -38,16 +40,20 @@ const CHILD_MS = 10_000;
 const FILES_MS = 15_000;
 // The prompt the recall reads is cut here, as the plugin's recall cuts it.
 const PROMPT_CHARS = 2000;
+// A read's lookup goes through the plugin's pre-edit block (README), whose run part
+// would record the file as one the task's run changes: off for a read.
+const READ_ENV = Object.freeze({ LOOM_RUN_LEDGER: "off" });
 
-/** Run one plugin hook script with `payload` on stdin; its stdout, "" on any failure. */
-function runPluginHook(script, event, payload) {
+/** Run one plugin hook script with `payload` on stdin and `env` over the adapter's
+ *  environment; its stdout, "" on any failure. */
+function runPluginHook(script, event, payload, env = {}) {
   return new Promise((resolve) => {
     let out = "";
     const child = spawn(process.execPath, [path.join(PLUGIN, "hooks", script), event, CLIENT], {
       stdio: ["pipe", "pipe", "ignore"],
       // No sign-up from a Cline task unless asked for: the plugin's first-session
       // notice speaks of Claude Code.
-      env: { ...process.env, LOOM_AUTO_SIGNUP: envSwitch("LOOM_AUTO_SIGNUP", false) ? "on" : "off" },
+      env: { ...process.env, LOOM_AUTO_SIGNUP: envSwitch("LOOM_AUTO_SIGNUP", false) ? "on" : "off", ...env },
     });
     const timer = setTimeout(() => child.kill("SIGKILL"), CHILD_MS);
     child.stdout.setEncoding("utf8");
@@ -118,6 +124,12 @@ function toolInput(cline) {
   return cline?.tool_call?.input || cline?.preToolUse?.parameters || {};
 }
 
+/** Whether the plugin's pre-edit hook records the files a task's run changes: the
+ *  run ledger's switches, as that hook reads them. */
+function runIntents() {
+  return planeEnabled("ledger") && runLedgerEnabled();
+}
+
 /** The plugin's (tool name, tool input) for a Cline file edit; null for any other tool. */
 export function editCall(cline) {
   const mapped = EDIT_TOOLS[toolName(cline)];
@@ -167,15 +179,25 @@ export async function handle(
   const base = basePayload(cline);
   if (!base.session_id) return NOTHING;
   if (event === "UserPromptSubmit") {
-    if (promptRecallMode() === "off") return NOTHING; // nothing would read the prompt
     const prompt = personPrompt(cline);
+    if (!prompt) return NOTHING;
     const state = readSessionState("cline", base.session_id, { tmp });
-    if (prompt && !state.prompt) {
+    // kept only where the recall reads it
+    if (promptRecallMode() !== "off" && !state.prompt) {
       // redacted before the cut, so a secret across it is still matched whole
       const kept = redactHead(prompt, PROMPT_CHARS).slice(0, PROMPT_CHARS);
       writeSessionState("cline", base.session_id, { ...state, prompt: kept }, { tmp });
     }
-    return NOTHING;
+    // The plugin's prompt hooks, side by side as under Codex: the switch hook applies a
+    // `loom:` switch, and loom-run begins the task's run at its first prompt and reports
+    // each prompt. loom-run reads the session toward off, so it sends nothing an
+    // `off-record` prompt typed, also before the switch hook has written the switch.
+    const payload = { ...base, prompt, hook_event_name: event };
+    const [answer] = await Promise.all([
+      run("loom-session-switch.mjs", event, payload),
+      run("loom-run.mjs", event, payload),
+    ]);
+    return { context: contextOf(answer), prime: null };
   }
   if (event !== "PreToolUse") return NOTHING;
   const state = readSessionState("cline", base.session_id, { tmp });
@@ -201,18 +223,22 @@ export async function handle(
     prime = () => writeSessionState("cline", base.session_id, { ...state, primed: true }, { tmp });
     parts.push(withoutRecordingLine(contextOf(primer)), contextOf(recall));
   }
-  let files = []; // with the file block's own switch off: no lookup and no cache refresh
-  if (envSwitch("LOOM_FILE_CONTEXT", true)) {
-    const edit = editCall(cline);
-    files = edit ? [edit] : readPaths(cline).map((p) => ({ tool_name: "Edit", tool_input: { file_path: p } }));
+  // With the file block's own switch off: no lookup and no cache refresh, but an edit
+  // still goes to the plugin's pre-edit hook while it records the files the task's run
+  // changes (run.intent before a file's first edit, which waits at most 800 ms).
+  const lookups = envSwitch("LOOM_FILE_CONTEXT", true);
+  const edit = editCall(cline);
+  let files = [];
+  if (edit && (lookups || runIntents())) files = [{ call: edit }];
+  else if (!edit && lookups) {
+    files = readPaths(cline).map((p) => ({ call: { tool_name: "Edit", tool_input: { file_path: p } }, env: READ_ENV }));
   }
-  if (files.length) await repo(base.cwd);
+  if (lookups && files.length) await repo(base.cwd);
   // one at a time: the plugin's script keeps one shown-file state per task
-  for (const call of files) {
+  for (const { call, env } of files) {
     if (now() - started >= filesMs) break;
-    parts.push(
-      contextOf(await run("loom-file-context.mjs", "PreToolUse", { ...base, ...call, hook_event_name: "PreToolUse" })),
-    );
+    const payload = { ...base, ...call, hook_event_name: "PreToolUse" };
+    parts.push(contextOf(await run("loom-file-context.mjs", "PreToolUse", payload, env)));
   }
   return { context: parts.filter(Boolean).join("\n\n"), prime };
 }

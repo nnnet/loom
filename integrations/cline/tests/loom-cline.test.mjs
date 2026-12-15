@@ -8,8 +8,13 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { compose, durableStateDir } from "../../claude-code-plugin/lib/attention.mjs";
+import { repoIdentity } from "../../claude-code-plugin/lib/loom-client.mjs";
+import { OFF_GOAL } from "../../claude-code-plugin/lib/off-record-gate.mjs";
 import { recalledDataBlock } from "../../claude-code-plugin/lib/prompt-recall.mjs";
 import { recordingPrimerLine } from "../../claude-code-plugin/lib/recording.mjs";
+import { writeRunFlags } from "../../claude-code-plugin/lib/run-flags.mjs";
+import { presenceNotice } from "../../claude-code-plugin/lib/run-presence.mjs";
 import { readSessionState } from "../../claude-code-plugin/lib/tmp-state.mjs";
 import {
   basePayload,
@@ -40,8 +45,8 @@ const noRepo = async () => {};
 
 function fakeRun(answers) {
   const calls = [];
-  const run = async (script, event, payload) => {
-    calls.push({ script, event, payload });
+  const run = async (script, event, payload, env) => {
+    calls.push({ script, event, payload, env });
     return answers[script] || "";
   };
   return { run, calls };
@@ -120,7 +125,9 @@ test("the first tool call carries the primer and the recall for the first prompt
     { ...ROOT, userPromptSubmit: { prompt: "a later prompt" } },
     { tmp, run, repo: noRepo },
   );
-  assert.equal(calls.length, 0); // a prompt is only kept
+  // a prompt runs only the prompt hooks; the context waits for the first tool call
+  assert.deepEqual([...new Set(calls.map((c) => c.script))], ["loom-session-switch.mjs", "loom-run.mjs"]);
+  calls.length = 0;
   const first = await handlePrimed(
     "PreToolUse",
     { ...ROOT, preToolUse: { toolName: "read_files" } },
@@ -200,6 +207,79 @@ test("a file read brings the memories of its first files, before any edit", asyn
   ]);
 });
 
+test("a person's prompt runs the plugin's switch and run hooks with it; Cline's own prompts run none", async () => {
+  const tmp = tmpDir();
+  const off = JSON.stringify({
+    hookSpecificOutput: { additionalContext: "Loom: off the record from this prompt on." },
+  });
+  const { run, calls } = fakeRun({ "loom-session-switch.mjs": off, "loom-run.mjs": "" });
+  const prompt = { ...ROOT, userPromptSubmit: { prompt: "  loom: off-record fix the cache " } };
+  // the switch hook's answer is the prompt's context
+  assert.equal(await handle("UserPromptSubmit", prompt, { tmp, run }), "Loom: off the record from this prompt on.");
+  assert.deepEqual(
+    calls.map((c) => [c.script, c.event]),
+    [
+      ["loom-session-switch.mjs", "UserPromptSubmit"],
+      ["loom-run.mjs", "UserPromptSubmit"],
+    ],
+  );
+  for (const c of calls) {
+    assert.deepEqual(c.payload, {
+      session_id: "conv_1",
+      cwd: "/w",
+      prompt: "loom: off-record fix the cache",
+      hook_event_name: "UserPromptSubmit",
+    });
+  }
+  calls.length = 0;
+  const system = { ...ROOT, userPromptSubmit: { prompt: "[SYSTEM] This run is not complete" } };
+  assert.equal(await handle("UserPromptSubmit", system, { tmp, run }), "");
+  assert.deepEqual(calls, []);
+});
+
+test("an edit reaches the pre-edit hook with the file block off while the run ledger is on, and a read never records its files", async () => {
+  const tmp = tmpDir();
+  const edit = { ...ROOT, preToolUse: { toolName: "write_to_file" }, tool_call: { input: { path: "/w/new.py" } } };
+  const files = JSON.stringify([{ path: "a.py" }]);
+  const read = { ...ROOT, preToolUse: { toolName: "read_files", parameters: { files } } };
+  const lookups = async (env) => {
+    const asked = [];
+    const { run, calls } = fakeRun({});
+    const saved = { ...process.env };
+    Object.assign(process.env, env);
+    try {
+      await handlePrimed("PreToolUse", { ...ROOT, preToolUse: { toolName: "submit" } }, { tmp, run, repo: noRepo });
+      calls.length = 0;
+      for (const call of [edit, read])
+        await handle("PreToolUse", call, { tmp, run, repo: async (cwd) => asked.push(cwd) });
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+    }
+    return { calls: calls.filter((c) => c.script === "loom-file-context.mjs"), asked };
+  };
+  // The file block on: both are looked up, the read with the run part off.
+  const on = await lookups({});
+  assert.deepEqual(
+    on.calls.map((c) => [c.payload.tool_name, c.payload.tool_input, c.env]),
+    [
+      ["Write", { path: "/w/new.py" }, undefined],
+      ["Edit", { file_path: "a.py" }, { LOOM_RUN_LEDGER: "off" }],
+    ],
+  );
+  assert.deepEqual(on.asked, ["/w", "/w"]);
+  // The file block off: the edit alone, for its run part, and no cache refresh.
+  const off = await lookups({ LOOM_FILE_CONTEXT: "off" });
+  assert.deepEqual(
+    off.calls.map((c) => [c.payload.tool_name, c.env]),
+    [["Write", undefined]],
+  );
+  assert.deepEqual(off.asked, []);
+  // Both off: nothing.
+  const none = await lookups({ LOOM_FILE_CONTEXT: "off", LOOM_RUN_LEDGER: "off" });
+  assert.deepEqual(none.calls, []);
+});
+
 test("the primer finishes before any file lookup starts, and lookups run one at a time", async () => {
   const tmp = tmpDir();
   const log = [];
@@ -246,15 +326,17 @@ test("a read of two files marks both shown in the plugin's file-context state", 
 });
 
 for (const name of ["LOOM_PROMPT_RECALL", "LOOM_PROMPT_CONTEXT"]) {
-  test(`with ${name}=off the first prompt is not kept`, async () => {
+  test(`with ${name}=off the first prompt is not kept, and it still begins the run`, async () => {
     const tmp = tmpDir();
+    const { run, calls } = fakeRun({});
     process.env[name] = "off";
     try {
-      await handle("UserPromptSubmit", { ...ROOT, userPromptSubmit: { prompt: "fix the cache" } }, { tmp });
+      await handle("UserPromptSubmit", { ...ROOT, userPromptSubmit: { prompt: "fix the cache" } }, { tmp, run });
     } finally {
       delete process.env[name];
     }
     assert.equal(readSessionState("cline", ROOT.taskId, { tmp }).prompt, undefined);
+    assert.ok(calls.some((c) => c.script === "loom-run.mjs"));
   });
 }
 
@@ -460,4 +542,225 @@ test("an event script answers and exits 0 when loom-node finds no Node 18+", () 
   });
   assert.equal(r.status, 0);
   assert.deepEqual(JSON.parse(r.stdout), { cancel: false });
+});
+
+// The task's run, through the plugin's real scripts against a fake Loom: the first prompt
+// begins it, every prompt reports it, and the edit hook records what it changes.
+
+const TOKEN = [
+  Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url"),
+  Buffer.from(JSON.stringify({ org: "acme", namespaces: ["dev"], sub: "tester" })).toString("base64url"),
+  "signature",
+].join(".");
+const OFF_KEYS = new Set(["org", "namespace", "agent", "session_id", "run_id", "turn_open", "waiting", "signal_seq"]);
+
+/** A fake Loom that records every request: its health answer advertises the pre-edit
+ *  call, run.begin answers the run id asked for, and `replies[op](body)` answers an op;
+ *  any other answers 200 {}. */
+async function fakeLoom(t, replies = {}) {
+  const calls = [];
+  const srv = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const op = String(req.url).replace(/^\/v1\//, "");
+      const body = raw ? JSON.parse(raw) : {};
+      calls.push({ op, body });
+      const answer =
+        op === "health"
+          ? { status: "ok", run_intent_hook: true, run_presence_scope: "maintainers" }
+          : op === "run.begin"
+            ? { run_id: body.run_id }
+            : (replies[op]?.(body) ?? {});
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(answer));
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    srv.closeAllConnections();
+    srv.close();
+  });
+  const of = (op) => calls.filter((c) => c.op === op).map((c) => c.body);
+  return { url: `http://127.0.0.1:${srv.address().port}`, calls, of };
+}
+
+/** A checkout of acme/widgets on branch feat/x with src/a.py committed, and the home and
+ *  temp directory the hooks use. */
+function sandbox() {
+  const dir = fs.realpathSync(tmpDir());
+  const box = { home: path.join(dir, "home"), tmp: path.join(dir, "tmp"), cwd: path.join(dir, "work") };
+  for (const d of Object.values(box)) fs.mkdirSync(d);
+  const git = (...a) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...a], { cwd: box.cwd });
+  fs.mkdirSync(path.join(box.cwd, "src"));
+  fs.writeFileSync(path.join(box.cwd, "src", "a.py"), "def total():\n    return 1\n");
+  git("init", "-q");
+  git("checkout", "-q", "-b", "feat/x");
+  git("add", ".");
+  git("commit", "-qm", "c");
+  git("remote", "add", "origin", "https://github.com/acme/widgets.git");
+  return box;
+}
+
+/** Run the adapter for `event` as Cline's hook does: its parsed answer. */
+function cline(event, box, url, payload, env = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(HERE, "..", "loom-cline.mjs"), event], {
+      env: {
+        PATH: process.env.PATH,
+        HOME: box.home,
+        TMPDIR: box.tmp,
+        LOOM_BASE_URL: url,
+        LOOM_API_KEY: TOKEN,
+        ...env,
+      },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    let out = "";
+    child.stdout.on("data", (c) => (out += c));
+    const killer = setTimeout(() => child.kill("SIGKILL"), 30000); // a hang fails, not stalls
+    child.on("close", () => {
+      clearTimeout(killer);
+      resolve(JSON.parse(out));
+    });
+    child.stdin.end(JSON.stringify({ taskId: "task-1", workspaceInfo: { rootPath: box.cwd }, ...payload }));
+  });
+}
+
+const prompt = (text) => ({ userPromptSubmit: { prompt: text } });
+const editOf = (box, file = "src/a.py") => ({
+  preToolUse: { toolName: "replace_in_file" },
+  tool_call: { input: { path: path.join(box.cwd, file), diff: "x" } },
+});
+
+test("a task's first prompt begins its run with the checkout, and every prompt reports it with no turn", async (t) => {
+  const box = sandbox();
+  const loom = await fakeLoom(t);
+  assert.deepEqual(await cline("UserPromptSubmit", box, loom.url, prompt("fix the cache")), { cancel: false });
+  const [begin] = loom.of("run.begin");
+  assert.equal(begin.run_id, "cc-task-1");
+  assert.equal(begin.session_id, "task-1");
+  assert.deepEqual([begin.environment, begin.consumer], ["cline", "cline"]);
+  assert.deepEqual([begin.org, begin.namespace], ["acme", "dev"]);
+  assert.equal(begin.goal, "fix the cache");
+  assert.equal(begin.repo, "github.com/acme/widgets");
+  assert.equal(begin.branch, "feat/x");
+  assert.match(begin.head_sha, /^[0-9a-f]{40}$/);
+  // no notice told the person who sees the run yet
+  assert.equal(begin.presence, "off");
+  await cline("UserPromptSubmit", box, loom.url, prompt("now the tests"));
+  await cline("UserPromptSubmit", box, loom.url, prompt("[SYSTEM] This run is not complete"));
+  assert.equal(loom.of("run.begin").length, 1);
+  const reports = loom.of("run.progress");
+  assert.equal(reports.length, 2);
+  for (const r of reports) {
+    assert.deepEqual([r.run_id, r.last_action, r.waiting], ["cc-task-1", "prompt", ""]);
+    assert.ok(!("turn_open" in r), JSON.stringify(r)); // Cline reports no turn's end
+  }
+  assert.ok(reports[1].signal_seq > reports[0].signal_seq);
+});
+
+test("once the presence notice was shown for the repository, the run begins with presence on", async (t) => {
+  const box = sandbox();
+  const loom = await fakeLoom(t);
+  // the server's audience as a session start last read it, and its notice shown
+  writeRunFlags(loom.url, { run_presence_scope: "maintainers" }, { tmp: box.tmp });
+  const notice = presenceNotice({
+    health: { run_presence_scope: "maintainers" },
+    repo: repoIdentity("https://github.com/acme/widgets.git"),
+    indexed: true,
+    env: {},
+  });
+  compose({ notices: [notice], scopeKey: `${loom.url}|acme|dev`, durable: durableStateDir({ HOME: box.home }) });
+  await cline("UserPromptSubmit", box, loom.url, prompt("fix the cache"));
+  assert.equal(loom.of("run.begin")[0].presence, "on");
+  // turned off by the person: off for the runs that start from then on
+  await cline(
+    "UserPromptSubmit",
+    box,
+    loom.url,
+    { taskId: "task-2", ...prompt("fix it") },
+    { LOOM_RUN_PRESENCE: "off" },
+  );
+  assert.equal(loom.of("run.begin")[1].presence, "off");
+});
+
+test("a file's first edit asks run.intent in the primer's tool call and warns of the other run; a read and the second edit ask none", async (t) => {
+  const box = sandbox();
+  const other = {
+    hidden: false,
+    presence_only: false,
+    kind: "same_path",
+    direction: "",
+    path: "src/a.py",
+    run_id: "cc-7f3a2b",
+    namespace: "dev",
+    agent: "claude-code",
+    client: "claude-code",
+    actor: "human:alice",
+    branch: "feat/y",
+    last_activity_at: new Date().toISOString(),
+    own: false,
+    their_paths: ["src/a.py"],
+    summary: "",
+  };
+  const loom = await fakeLoom(t, {
+    "run.intent": () => ({ recorded: 1, run_id: "cc-task-1", overlaps: [other], cause: "", truncated: false }),
+  });
+  await cline("UserPromptSubmit", box, loom.url, prompt("fix the cache"));
+  // the task's first tool call: the primer's health check, then the edit's hook
+  const first = await cline("PreToolUse", box, loom.url, editOf(box));
+  assert.match(
+    first.contextModification,
+    /\n\nLoom: alice's claude-code run on branch feat\/y \(active just now\) is editing `src\/a\.py`\./,
+  );
+  const ops = loom.calls.map((c) => c.op);
+  assert.ok(ops.indexOf("health") < ops.indexOf("run.intent"), ops.join(" "));
+  const [intent] = loom.of("run.intent");
+  assert.deepEqual(intent.paths, ["src/a.py"]);
+  assert.deepEqual([intent.source, intent.run_id, intent.repo], ["edited", "cc-task-1", "github.com/acme/widgets"]);
+  const files = JSON.stringify([{ path: "src/b.py" }]);
+  await cline("PreToolUse", box, loom.url, { preToolUse: { toolName: "read_files", parameters: { files } } });
+  const again = await cline("PreToolUse", box, loom.url, editOf(box));
+  assert.equal(loom.of("run.intent").length, 1);
+  assert.doesNotMatch(String(again.contextModification || ""), /alice/);
+  // With the file block off, another file's first edit is still recorded.
+  await cline("PreToolUse", box, loom.url, editOf(box, "src/c.py"), { LOOM_FILE_CONTEXT: "off" });
+  assert.deepEqual(loom.of("run.intent")[1].paths, ["src/c.py"]);
+});
+
+test("an off-record prompt takes the task off the record: the run gets only its mark, and an edit asks nothing", async (t) => {
+  const box = sandbox();
+  const loom = await fakeLoom(t);
+  await cline("UserPromptSubmit", box, loom.url, prompt("loom: off-record fix the cache"));
+  const [begin] = loom.of("run.begin");
+  assert.equal(begin.goal, OFF_GOAL);
+  assert.equal(begin.user_request, "");
+  assert.equal(begin.presence, "off");
+  assert.ok(!("branch" in begin) && !("head_sha" in begin), JSON.stringify(begin));
+  assert.equal(begin.metadata.off_record, true);
+  // a later prompt reads the switch the first one applied
+  await cline("UserPromptSubmit", box, loom.url, prompt("now the tests"));
+  await cline("PreToolUse", box, loom.url, editOf(box));
+  const reports = loom.of("run.progress");
+  assert.equal(reports.length, 2);
+  for (const r of reports)
+    assert.ok(
+      Object.keys(r).every((k) => OFF_KEYS.has(k)),
+      JSON.stringify(r),
+    );
+  assert.deepEqual(loom.of("run.intent"), []);
+  assert.ok(!JSON.stringify(loom.calls).includes("fix the cache"));
+});
+
+test("with LOOM_RUN_LEDGER=off a prompt begins no run and an edit asks nothing", async (t) => {
+  const box = sandbox();
+  const loom = await fakeLoom(t);
+  const env = { LOOM_RUN_LEDGER: "off" };
+  await cline("UserPromptSubmit", box, loom.url, prompt("fix the cache"), env);
+  await cline("PreToolUse", box, loom.url, editOf(box), env);
+  assert.deepEqual(
+    loom.calls.filter((c) => c.op.startsWith("run.")),
+    [],
+  );
 });
