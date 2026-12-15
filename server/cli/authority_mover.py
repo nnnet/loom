@@ -286,6 +286,18 @@ async def _every_server(ch: Any, cluster: str, sql: str, params: dict[str, str])
     return list(await ch.query_all(f"{sql} SETTINGS {WHOLE_SETTINGS}", params))
 
 
+def _one_host_name_each(cluster: str, names: list[str]) -> None:
+    """Refuse two servers that answer under one host name. A check that folded them would
+    pass a server it never read, and the fence cannot record one host list for both."""
+    if len(set(names)) == len(names):
+        return
+    shown = ", ".join(sorted(names))
+    raise Refused(
+        f"two servers of cluster {cluster} answer under one host name ({shown}):"
+        " give each server its own"
+    )
+
+
 async def check_fenceable(ch: Any, loom_user: str) -> None:
     """Loom's ClickHouse user can be locked (`ALTER USER … HOST NONE`) on every server: a
     user ALTER USER can change, which may write memory and holds no privilege that changes a
@@ -314,7 +326,11 @@ async def check_fenceable(ch: Any, loom_user: str) -> None:
         params = {"u": loom_user, "d": ch_names.database()}
         servers: dict[str, dict[str, Any]] = {}
         for sql in _FENCEABLE:
-            for r in await _every_server(ch, cluster, sql, params):
+            rows = await _every_server(ch, cluster, sql, params)
+            # Each of the three reads, before they fold onto one row per host: two servers
+            # under one name would hide whichever row landed second.
+            _one_host_name_each(cluster, [str(r["h"]) for r in rows])
+            for r in rows:
                 servers.setdefault(str(r["h"]), {}).update(r)
     for host, row in sorted(servers.items()):
         on = f" on {host}"
@@ -2411,12 +2427,7 @@ async def _host_lists(ch: Any, cluster: str, user: str) -> dict[str, Hosts | Non
     own host name, else on the connected server."""
     with _answered(f"where {user} may connect from"):
         rows = await _every_server(ch, cluster, _USERS, {"u": user})
-    servers = sorted(str(r["h"]) for r in rows)
-    if len(set(servers)) != len(servers):
-        raise Refused(
-            f"two servers of cluster {cluster} answer under one host name ({', '.join(servers)}):"
-            " give each server its own"
-        )
+    _one_host_name_each(cluster, [str(r["h"]) for r in rows])
     return {
         str(r["h"]): {c: tuple(sorted(r[c])) for c in HOST_LISTS} if int(r["n"]) else None
         for r in rows

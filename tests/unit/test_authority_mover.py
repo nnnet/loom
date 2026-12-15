@@ -961,8 +961,10 @@ class _GrantsCH:
         assert params["u"] == "loom_app" and params["d"] == settings.ch_database, params
         assert ("clusterAllReplicas" in sql) == bool(self.cluster), sql
         columns = re.findall(r" AS (\w+)", sql)
+        # "h1#2": a second server answering under the host name "h1".
         return [
-            {"h": host} | {c: ({**_LOCKABLE_USER, **diff})[c] for c in columns if c != "h"}
+            {"h": host.split("#", 1)[0]}
+            | {c: ({**_LOCKABLE_USER, **diff})[c] for c in columns if c != "h"}
             for host, diff in self.servers.items()
         ]
 
@@ -1030,6 +1032,12 @@ async def test_a_user_that_cannot_change_users_can_be_locked(
         (_GrantsCH({"h1": {}, "h2": {"users": 0}}, cluster="loom"), "no user loom_app on h2"),
         (_GrantsCH({"h1": {}, "h2": {"changes": 1}}, cluster="loom"), "change users on h2"),
         (_GrantsCH({"h1": {}, "h2": {"storage": "ldap"}}, cluster="loom"), "ldap on h2"),
+        # Two servers under one host name: the fence refuses the same pair, so this check
+        # must too, before a freeze records `migrating`.
+        (
+            _GrantsCH({"a": {}, "a#2": {}}, cluster="c"),
+            r"two servers of cluster c answer under one host name \(a, a\)",
+        ),
         # The reads of every replica need READ ON REMOTE, checked before them.
         (
             _GrantsCH({"h1": {}, "h2": {}}, cluster="loom", granted=b"0\n"),
@@ -1044,7 +1052,8 @@ async def test_a_user_the_lock_cannot_hold_is_refused(
     hosts back (a privilege that changes users, or a role that could carry one), one ALTER
     USER cannot lock (not stored in SQL-managed storage), one that is not the deployment's
     writer, one the mover checks on the connected server alone where the others cannot be
-    read, the mover's own user, or the one the cluster logs in as."""
+    read, the mover's own user, the one the cluster logs in as, or two servers that answer
+    under one host name."""
     monkeypatch.setattr(settings, "ch_cluster", ch.configured)
     with pytest.raises(mover.Refused, match=reason):
         await mover.check_fenceable(ch, "loom_app")
