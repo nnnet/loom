@@ -898,7 +898,7 @@ and sent nothing. What the rest of a line tells:
 A `memory.set` that states no relations and is not `high`, a revision included, answers
 before its publication. Its graph work runs beside the answer and waits for that publication
 itself: the entity projection, then for a revision the close of the facts its value dropped
-and the follow of the rows it retired. A revision's graph work is recorded in flight before
+and the follow of any rows it retired. A revision's graph work is recorded in flight before
 the answer, so a walk waits for it, unless the revision only reinforces its row and so moves
 no graph. A later write of the key in another session finds it all the same: the same-key
 reads (`newest_wins` supersession, the resolver's owed mark for a key held elsewhere, the
@@ -946,11 +946,11 @@ while the row holds its value (`graph_holders`):
   `loom.memory_versions` holds no later version yet.
 - Since every close judges a pair by the rows in `loom.memory`, a `memory.set` projects its
   edges after its own publication. One that states no relations and is not `high` answers at
-  its commit, and its projection, with a revision's close and follow after it, waits for its
-  publication up to its lease (`pg_publish.own_write_published`); every other `memory.set`
-  waits for its publication before it answers. A write whose publication misses its lease,
-  `memory.bulk_set` included, projects its edges and facts all the same; until it lands, a
-  close another write starts can end an edge its value names.
+  its commit, and its projection, with a revision's close and any follow after it, waits for
+  its publication up to its lease (`pg_publish.own_write_published`); every other
+  `memory.set` waits for its publication before it answers. A write whose publication misses
+  its lease, `memory.bulk_set` included, projects its edges and facts all the same; until it
+  lands, a close another write starts can end an edge its value names.
 - The fences that join rows to their triple links read `loom.memory` once the request's
   own publication lands or its lease ends (`own_write_published`): when it does not
   land they find no row holding the value, as on a write whose publication is pending.
@@ -1720,27 +1720,26 @@ the authority still holds, a hit whose document carries another content hash tha
 head: ClickHouse's document of a lost rewrite is not served, and the key is found again
 once it is written. The reconcile changes none of these answers.
 
-A `memory.set` of a key with no live head, a
-copy of a head its writer read (`lifecycle.insert_versions_over_heads`: a tombstone, a
-status, a pin, a touch, the supersessions and cascades of any write), `memory.reject`,
-`memory.clear` and a period digest's row are done once committed, even when their
-publication is pending: the publication lanes publish them, a search serves a hit only while
-the authority's head shows its content, and a point read answers from the authority. The
-write goes on as on the ClickHouse authority, where a row once inserted stands: what it
-derived retires, its webhook is sent, and a ClickHouse follow-up that fails answers its own
-error. A by-id write is confirmed by its commit, which keeps the newer version: a row older
-than the head it was read from is overtaken. Every other write answers 503
-`PUBLICATION_PENDING`. `memory.bulk_get` (and the OKF export, which reads values through it)
-answers from the authority's heads, as `memory.get` does, and so does `erasure.export`'s
-memory section. `memory.list`, in either order, starts once ClickHouse holds every memory
-row the namespace committed, at a search's barrier (503 `PROJECTION_BEHIND` past its wait;
-an `as_of` replay too, since the history it reads holds a write only once flushed), so a
-write is listed once it answered. It serves a ClickHouse row only while it is the
-authority's live head at that version, redacted or not alike (`lifecycle.served_rows`), so a
-delete, a rewrite or a redaction ClickHouse has not published is not read back.
-`memory.definitions.disputes` waits at the same barrier, finds in ClickHouse which
-definitions share a name, and serves each from the authority's head, so it compares the text
-`memory.get` serves.
+A `memory.set` that states no relations and is not `high`, a copy of a head its writer read
+(`lifecycle.insert_versions_over_heads`: a tombstone, a status, a pin, a touch, the
+supersessions and cascades of any write), `memory.reject`, `memory.clear` and a period
+digest's row are done once committed, even when their publication is pending: the
+publication lanes publish them, a search serves a hit only while the authority's head shows
+its content, and a point read answers from the authority. The write goes on as on the
+ClickHouse authority, where a row once inserted stands: what it derived retires, its webhook
+is sent, and a ClickHouse follow-up that fails answers its own error. A by-id write is
+confirmed by its commit, which keeps the newer version: a row older than the head it was
+read from is overtaken. Every other write answers 503 `PUBLICATION_PENDING`.
+`memory.bulk_get` (and the OKF export, which reads values through it) answers from the
+authority's heads, as `memory.get` does, and so does `erasure.export`'s memory section.
+`memory.list`, in either order, starts once ClickHouse holds every memory row the namespace
+committed, at a search's barrier (503 `PROJECTION_BEHIND` past its wait; an `as_of` replay
+too, since the history it reads holds a write only once flushed), so a write is listed once
+it answered. It serves a ClickHouse row only while it is the authority's live head at that
+version, redacted or not alike (`lifecycle.served_rows`), so a delete, a rewrite or a
+redaction ClickHouse has not published is not read back. `memory.definitions.disputes` waits
+at the same barrier, finds in ClickHouse which definitions share a name, and serves each
+from the authority's head, so it compares the text `memory.get` serves.
 
 The background reads whose rows go to a model, or onto a plain derived row, keep to the
 same rule; two of them also keep ClickHouse's row while the authority's head is only a

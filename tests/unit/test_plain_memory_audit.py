@@ -250,6 +250,7 @@ async def test_receipt_failure_waits_for_supersession_before_returning(plain, mo
                 ch=object(),
                 cfg=SimpleNamespace(policy="auto_reinforce"),
                 verdict="",
+                project=True,
             ),
         )
     )

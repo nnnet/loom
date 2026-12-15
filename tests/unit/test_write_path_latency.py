@@ -23,6 +23,9 @@ from server.memory.app import update as update_mod
 from server.memory.domain.conflicts import ConflictResult
 from tests.unit.test_memory_update_conflict import _ID_A, _input, _row, wired  # noqa: F401
 
+# The real projection, before a fixture replaces it.
+_PROJECT_FAIL_OPEN = set_commit._project_set_entities_fail_open
+
 # ---- after_write -------------------------------------------------------------
 
 
@@ -133,6 +136,7 @@ async def _post_insert(
         ch=object(),
         cfg=type("Cfg", (), {"policy": "newest_wins"})(),
         verdict="clear",
+        project=True,
     )
 
 
@@ -356,8 +360,6 @@ def _revision(*, relations: bool = False, restated: bool = False) -> Any:
         source_resource_id="",
         source_class="",
     )
-    row = {"org": "o", "namespace": "n", "version": 2, "status": "active"}
-    row.update(memory_type="note", confidence=1.0, sensitivity="", source_class="")
     return set_commit._SetWrite(
         input=MemorySetInput(
             org="o",
@@ -372,7 +374,16 @@ def _revision(*, relations: bool = False, restated: bool = False) -> Any:
         existing=head,
         expires_at=None,
         new_sha="sha",
-        memory_row=row,
+        memory_row={
+            "org": "o",
+            "namespace": "n",
+            "version": 2,
+            "status": "active",
+            "memory_type": "note",
+            "confidence": 1.0,
+            "sensitivity": "",
+            "source_class": "",
+        },
         memory_id="m1",
         had_existing_row=True,
         restated=restated,
@@ -387,22 +398,25 @@ def _graph_steps(seen: dict[str, Any]) -> list[str]:
 @pytest.fixture
 def owed_delivery(post_insert, monkeypatch: pytest.MonkeyPatch):
     """Under Postgres, a commit whose delivery the lanes have not cleared until `cleared`
-    is set; the close of what a revision dropped appends "close" to the order."""
+    is set; `polled` is set once something reads whether it is still owed. The projection
+    blocks until `gate` is set, and the close of what a revision dropped appends "close"
+    to the order."""
     import time
+    from types import SimpleNamespace
 
     from server.memory.store import pg_memory
     from server.settings import settings
 
     seen, gate = post_insert
-    gate.set()
-    cleared = asyncio.Event()
+    owed = SimpleNamespace(seen=seen, gate=gate, cleared=asyncio.Event(), polled=asyncio.Event())
 
     async def _commit(*_: Any, **__: Any) -> Any:
         deadline = time.monotonic() + 5
         return pg_memory.Committed([], [], [("o", "n", 7)], [0], deadline=deadline)
 
     async def _owing(*_: Any) -> bool:
-        return not cleared.is_set()
+        owed.polled.set()
+        return not owed.cleared.is_set()
 
     async def _close(*_: Any, revised: bool, **__: Any) -> None:
         assert revised
@@ -416,49 +430,75 @@ def owed_delivery(post_insert, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(pg_memory, "owing", _owing)
     monkeypatch.setattr(set_commit, "_announce_set", _nothing)
     monkeypatch.setattr(set_commit, "project_stated_relations", _close)
-    return seen, cleared
+    return owed
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("relations", [False, True])
 async def test_under_postgres_a_revision_answers_before_its_delivery_clears(
-    owed_delivery, relations
+    owed_delivery,
 ) -> None:
     # A revision of the default shape answers at its commit. Its projection and the close of
     # what it dropped run beside the answer once its publication lands, recorded in flight
-    # first so a walk waits for them. One that states relations still waits.
-    seen, cleared = owed_delivery
-    write = asyncio.create_task(set_commit._set_plain_insert(_revision(relations=relations), None))
-    await asyncio.sleep(0.2)  # past the delivery's due time: a waiting write polls it
-    if relations:
-        assert not write.done()
-        cleared.set()
-        await asyncio.wait_for(write, timeout=1.0)
-        assert _graph_steps(seen) == ["entities", "close"]
-        return
-    assert write.done() and write.result().version == 2
-    assert _graph_steps(seen) == ["begin"] and seen["scope"] == ("o", "n")
-    cleared.set()
+    # first so a walk waits for them.
+    owed = owed_delivery
+    owed.gate.set()
+    out = await asyncio.wait_for(set_commit._set_plain_insert(_revision(), None), timeout=1.0)
+    assert out.version == 2
+    assert _graph_steps(owed.seen) == ["begin"] and owed.seen["scope"] == ("o", "n")
+    owed.cleared.set()
     await after_write.drain(timeout_s=1.0)
-    assert _graph_steps(seen) == ["begin", "entities", "close"]
-    assert seen["project_kw"]["answered_at_commit"] is True
+    assert _graph_steps(owed.seen) == ["begin", "entities", "close"]
+    assert owed.seen["project_kw"]["answered_at_commit"] is True
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_revision_with_relations_waits_for_its_delivery(
+    owed_delivery,
+) -> None:
+    # Its relations are stated over its row in `loom.memory`: it answers once its
+    # publication lands.
+    owed = owed_delivery
+    owed.gate.set()
+    write = asyncio.create_task(set_commit._set_plain_insert(_revision(relations=True), None))
+    await asyncio.wait_for(owed.polled.wait(), timeout=1.0)
+    assert not write.done()
+    owed.cleared.set()
+    await asyncio.wait_for(write, timeout=1.0)
+    assert _graph_steps(owed.seen) == ["entities", "close"]
 
 
 @pytest.mark.asyncio
 async def test_under_postgres_a_reinforcing_revision_is_not_recorded_in_flight(
-    owed_delivery,
+    owed_delivery, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The same value and columns again moves no graph: its projection and close still run
-    # beside the answer, each waiting for the publication where it reads `loom.memory`, and
-    # no walk waits for them.
-    seen, cleared = owed_delivery
+    # The same value and columns again moves no graph, so no walk waits for it. It answers
+    # with its projection still to run, and the projection reads `loom.memory` only once
+    # the publication lands.
+    from server.memory.app import edge_links
+
+    owed = owed_delivery
+    projecting = asyncio.Event()
+
+    async def _project(*_: Any, **__: Any) -> None:
+        owed.seen["published_first"] = owed.cleared.is_set()
+        owed.seen["order"].append("entities")
+        projecting.set()
+        await owed.gate.wait()
+
+    monkeypatch.setattr(set_commit, "_project_set_entities_fail_open", _PROJECT_FAIL_OPEN)
+    monkeypatch.setattr(edge_links, "project_memory_set_entities", _project)
     out = await asyncio.wait_for(
         set_commit._set_plain_insert(_revision(restated=True), None), timeout=1.0
     )
     assert out.version == 2
-    cleared.set()
+    await asyncio.wait_for(owed.polled.wait(), timeout=1.0)  # the projection waits for it
+    assert _graph_steps(owed.seen) == []
+    owed.cleared.set()
+    await asyncio.wait_for(projecting.wait(), timeout=1.0)
+    assert owed.seen["published_first"] is True
+    owed.gate.set()
     await after_write.drain(timeout_s=1.0)
-    assert _graph_steps(seen) == ["entities", "close"]
+    assert _graph_steps(owed.seen) == ["entities", "close"]
 
 
 @pytest.mark.asyncio

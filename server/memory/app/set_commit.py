@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -493,14 +493,9 @@ def _graph_beside_answer(w: _SetWrite) -> bool:
     return w.had_existing_row and _answers_at_commit(w)
 
 
-async def _revision_graph_beside(w: _SetWrite, rest: Callable[[], Awaitable[None]]) -> None:
-    """A revision that answered at its commit: its entity projection, then `rest` (the close
-    of the facts its value dropped, then the follow), in a task beside the answer, since
-    every edge close judges a pair by the rows in `loom.memory`. One that moves the graph
-    starts once its publication lands or its lease ends and is recorded in flight for every
-    process before the write answers, so a walk waits for it as for a first write's
-    projection. One that only reinforces its row moves none: no walk waits, and each step
-    waits for the publication only where it reads `loom.memory`."""
+async def _revision_graph_beside(w: _SetWrite, ch: Any) -> None:
+    """A revision that answered at its commit: its projection, relations and follow in a
+    task beside the answer, recorded in flight first unless it only reinforces its row."""
     from server.memory.app import graph_write_marks
 
     input = w.input
@@ -508,6 +503,8 @@ async def _revision_graph_beside(w: _SetWrite, rest: Callable[[], Awaitable[None
 
     async def graph() -> None:
         if moves:
+            # In flight until ClickHouse has the row: a walk after the record ends memoizes
+            # what it reads there, and the lane's insert of the row marks no graph write.
             await pg_publish.own_write_published()
         await asyncio.gather(
             *_entity_projection_tail(
@@ -518,12 +515,35 @@ async def _revision_graph_beside(w: _SetWrite, rest: Callable[[], Awaitable[None
                 answered_at_commit=True,
             )
         )
-        await rest()
+        await _relations_and_follow(w, ch)
 
     org, namespace = input.org, input.namespace
     task = after_write.schedule(graph(), name="loom-set-revision-graph", scope=(org, namespace))
     if moves:
         await graph_write_marks.track(org, namespace, task)
+
+
+async def _relations_and_follow(w: _SetWrite, ch: Any) -> None:
+    """The relations the write states (a revision's also close the facts its value
+    dropped), then the follow of the rows it retired, which sees the successor they
+    state. A plain insert retires none."""
+    input = w.input
+    await project_stated_relations(
+        w.memory_row,
+        input.value,
+        input.relations,
+        revised=w.had_existing_row,
+        op="memory.set",
+        ch=ch,
+    )
+    follow_beside_response(
+        org=input.org,
+        namespace=input.namespace,
+        pairs=w.follows,
+        op="memory.set",
+        agent=input.agent,
+        user_id=input.user_id,
+    )
 
 
 async def _audit_set_receipt(
@@ -720,19 +740,8 @@ async def _plain_graph_followups(w: _SetWrite, ch: Any) -> None:
     # beside the response.
     declared = declared_entities(input.entities) if high else None
     _note_revised_value(w)
-
-    async def stated_relations() -> None:
-        await project_stated_relations(
-            memory_row,
-            input.value,
-            input.relations,
-            revised=had_existing_row,
-            op="memory.set",
-            ch=ch,
-        )
-
     if _graph_beside_answer(w):
-        await _revision_graph_beside(w, stated_relations)
+        await _revision_graph_beside(w, ch)
         return
     if not high or declared:
         await asyncio.gather(
@@ -751,7 +760,7 @@ async def _plain_graph_followups(w: _SetWrite, ch: Any) -> None:
         await drop_undeclared_edges_beside(
             input, {memory_id: int(memory_row["version"])}, op="memory.set"
         )
-    await stated_relations()
+    await _relations_and_follow(w, ch)
 
 
 async def _set_embed(w: _SetWrite, embedder: Any = None) -> None:
@@ -1253,36 +1262,19 @@ async def _set_after_write(
     new_sha = w.new_sha
     embedder, had_existing_row = w.embedder, w.had_existing_row
 
-    async def _relations_and_follow() -> None:
-        await project_stated_relations(
-            w.memory_row,
-            input.value,
-            input.relations,
-            revised=had_existing_row,
-            op="memory.set",
-            ch=ch,
-        )
-        # After the write's own relations, so the follow sees the successor they state.
-        follow_beside_response(
-            org=input.org,
-            namespace=input.namespace,
-            pairs=w.follows,
-            op="memory.set",
-            agent=input.agent,
-            user_id=input.user_id,
-        )
-
     async def _projections() -> None:
+        beside = _graph_beside_answer(w)
         await _set_post_insert(
             w,
             ch=ch,
             cfg=_cfg,
             verdict="duplicate" if duplicate_of_id else conflict_result.verdict,
+            project=not beside,
         )
-        if _graph_beside_answer(w):
-            await _revision_graph_beside(w, _relations_and_follow)
+        if beside:
+            await _revision_graph_beside(w, ch)
         else:
-            await _relations_and_follow()
+            await _relations_and_follow(w, ch)
 
     async def _chunks() -> int:
         # Written after the row is in and never as a condition of it. A duplicate writes
@@ -1354,6 +1346,7 @@ async def _set_post_insert(
     ch: Any,
     cfg: Any,
     verdict: str,
+    project: bool,
 ) -> None:
     """What a committed point write does after its row is in.
 
@@ -1364,8 +1357,8 @@ async def _set_post_insert(
     is written beside the response instead of in it, because its canonical read + insert +
     edge inserts would be the serial tail of every set (5–6 s when inserts are slow). A
     revision (`revised`) awaits it with the tail: the close of what it dropped runs next,
-    and keeps an edge open only for a value whose edge links are in. A revision that
-    answered at its commit runs both beside the answer (`_revision_graph_beside`)."""
+    and keeps an edge open only for a value whose edge links are in. `project` False: the
+    caller projects it (`_revision_graph_beside`)."""
     from server.memory.app.key_supersession import supersede_same_key_rows
     from server.observability.otel import traced
 
@@ -1385,7 +1378,7 @@ async def _set_post_insert(
 
     _note_revised_value(w)
     tail: list[Awaitable[Any]] = [_supersession(), _receipt_for_set(w, ch, verdict)]
-    if not _graph_beside_answer(w):
+    if project:
         tail += _entity_projection_tail(
             input,
             memory_id=memory_id,

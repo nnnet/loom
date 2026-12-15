@@ -162,11 +162,51 @@ async def test_the_slice_scales_with_the_latency_multiplier(
     assert found[DEP].state == "changed" and degraded == []
 
 
-async def test_a_lagging_history_answers_unknown(store: Store, degraded: list) -> None:
-    # the Postgres head is a version the ClickHouse history does not hold yet
-    store.heads = {("a", "-", "-", "assumption/pg"): ("up", 1)}
+def _publication(monkeypatch: pytest.MonkeyPatch, published: Any) -> list[tuple]:
+    """The waits for a namespace's writes to reach ClickHouse; each runs `published`."""
+    from server.memory.app.search import pg_validation
+
+    waits: list[tuple] = []
+
+    async def admit(org: str, namespaces: list[str], owed: int, *, stamps: bool) -> bool:
+        waits.append((org, namespaces, owed, stamps))
+        published()
+        return True
+
+    monkeypatch.setattr(pg_validation, "admit", admit)
+    return waits
+
+
+async def test_a_lagging_history_is_read_again_once_published(
+    store: Store, degraded: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The Postgres head is a revision the ClickHouse history does not hold yet: the notes
+    # wait for the namespace's writes, then name it.
+    from server.memory.store import pg_memory
+
+    revised = ver("assumption/pg", "up", 6, "u3")
+    store.heads = {("a", "-", "-", "assumption/pg"): ("up", revised.version)}
+    waits = _publication(monkeypatch, lambda: store.versions.append(revised))
     found = await upstream.notes_for_rows("o", [DEP], scope=WHOLE_NAMESPACE)
-    assert found[DEP].state == "unknown"
+    assert found[DEP].state == "changed"
+    assert [c.row.content_sha256 for n in found[DEP].notes for c in n.changes] == ["u3"]
+    assert waits == [("o", [NS], pg_memory.MEMORY_ROW, False)]
+    assert store.ladder_reads == 2 and degraded == []
+
+
+async def test_a_history_lagging_past_the_wait_answers_unknown(
+    store: Store, degraded: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.memory.app.pg_admission import ProjectionBehindError
+
+    store.heads = {("a", "-", "-", "assumption/pg"): ("up", 1)}
+
+    def behind() -> None:
+        raise ProjectionBehindError("earlier writes have not reached search yet")
+
+    waits = _publication(monkeypatch, behind)
+    found = await upstream.notes_for_rows("o", [DEP], scope=WHOLE_NAMESPACE)
+    assert found[DEP].state == "unknown" and len(waits) == 1
     assert [(effect, reason) for _, effect, reason in degraded] == [
         ("upstream_unavailable", "projection_lag")
     ]

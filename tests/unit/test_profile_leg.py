@@ -276,6 +276,68 @@ def test_every_profile_write_queues_a_reembed(monkeypatch: pytest.MonkeyPatch) -
     assert seen == [("n", "ui", "-", "-", "drinks")]
 
 
+def _reembedded(monkeypatch: pytest.MonkeyPatch, ch: _CH) -> list[dict[str, Any]]:
+    """The rows `reembed_after_write` queues a stub for, after a write of `drinks`."""
+    queued: list = []
+
+    async def _queue(org: str, rows: list, **_: Any) -> int:
+        queued.extend(rows)
+        return len(rows)
+
+    monkeypatch.setattr(ps, "queue_profile_reembed", _queue)
+    asyncio.run(ps.reembed_after_write("o", ("n", "ui", "-", "-", "drinks"), ch=ch))
+    return queued
+
+
+def test_the_stub_after_a_write_holds_the_stored_section(monkeypatch: pytest.MonkeyPatch) -> None:
+    ch = _CH([_row("n", "drinks", "tea", 1)], [{"scope": "shared"}])
+    (row,) = _reembedded(monkeypatch, ch)
+    assert (row["value"], row["scope"]) == ('"tea"', "shared")
+    assert ps.PROFILE_FETCH_SQL in ch.sqls
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "stubbed"),
+    [
+        ("status", "active", True),
+        ("status", "proposed", False),
+        ("sensitivity", "high", False),
+        ("redacted_at", "2026-09-02 00:00:00", False),
+        ("memory_type", "note", False),
+    ],
+)
+def test_under_postgres_the_stub_after_a_write_holds_the_authoritys_head(
+    monkeypatch: pytest.MonkeyPatch, column: str, value: Any, stubbed: bool
+) -> None:
+    # A revision answers at its commit, before ClickHouse has its row: ClickHouse still
+    # holds the value it replaced.
+    from server.memory.store import pg_memory
+    from server.settings import settings
+
+    head = {
+        **_row("n", "drinks", "coffee", 0),
+        "memory_type": "profile",
+        "status": "active",
+        "sensitivity": "",
+        "redacted_at": None,
+        column: value,
+    }
+
+    async def _heads_by_keys(keys: list[Any], *, durable: bool) -> dict[Any, Any]:
+        # Read durably: the stub's text goes to ClickHouse.
+        assert keys == [("o", "n", "ui", "-", "-", "drinks")] and durable
+        return {keys[0]: head}
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(pg_memory, "heads_by_keys", _heads_by_keys)
+    ch = _CH([_row("n", "drinks", "tea", 1)], [{"scope": "shared"}])
+    queued = _reembedded(monkeypatch, ch)
+    assert [(r["value"], r["scope"]) for r in queued] == (
+        [('"coffee"', "shared")] if stubbed else []
+    )
+    assert ps.PROFILE_FETCH_SQL not in ch.sqls
+
+
 # ---- single-flight: one provider call per text in flight -------------------
 
 

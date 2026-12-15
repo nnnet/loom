@@ -1115,8 +1115,10 @@ with what it holds now:
 
 One hop counts: a change two links away raises nothing. An edge belongs to a key pair, so
 every writer's row at the resting key rests on it. A read that cannot check in time serves
-the memory without a note and names `upstream_unavailable` in `degraded`; past-time reads
-carry no note.
+the memory without a note and names `upstream_unavailable` in `degraded`. Under the Postgres
+memory authority, a read that finds an upstream write ClickHouse does not hold yet first
+waits for it, up to `LOOM_PG_PROJECTION_WAIT_MS`, and reads again. Past-time reads carry no
+note.
 
 Readers see the note as `upstream_changes` on `memory.get` (the changed upstream row, the
 change, when and by whom, the row that replaced it as `successor`, and `keep_call`, the call

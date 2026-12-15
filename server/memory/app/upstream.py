@@ -7,12 +7,13 @@ under the Postgres authority the heads those versions must hold, and, rarely, th
 moved rows came from or went to, the values of versions whose hashes differ and the
 successors of rows that left. Every statement reads plainly, inside a caller's sequential
 scope too: a note can show for the replica lag after a settle, where sequential statements
-would make every read that serves a row wait. The reader's read scope bounds every row
-counted or named.
+would make every read that serves a row wait. Only a namespace read again once its writes
+are published reads sequentially, to see what the wait published. The reader's read scope
+bounds every row counted or named.
 
 `notes_for_rows` never raises: a read that fails or outruns its slice (`SLICE_S` times
 `latency_budget_multiplier`), a history cut below the reference time, or a Postgres head
-the history does not hold yet answers `unknown`, never `changed`, and names
+the history still lacks after that wait answers `unknown`, never `changed`, and names
 `upstream_unavailable` in `degraded`.
 
 `edge_notes`, the worklist's read of many rows at once, reads as its caller reads and
@@ -30,7 +31,7 @@ from datetime import UTC, datetime
 from typing import Any, Final, Literal, NamedTuple, cast
 
 import server.memory.store as memory_repo
-from server.core.ch import plain_reads, statement_timeout
+from server.core.ch import plain_reads, sequential_reads, statement_timeout
 from server.core.datetimes import as_aware_utc
 from server.identity.app.request_scope import request_scope
 from server.identity.domain.read_scope import ReadFilters, row_in_read_scope
@@ -75,7 +76,7 @@ log = logging.getLogger(__name__)
 # the values whose hashes differ), about 18 ms on a local ClickHouse; a page with no
 # watched edge pays one, about 3 ms. `latency_budget_multiplier` scales it, as it scales
 # op budgets: a ClickHouse across a WAN needs more than a local round trip.
-# not a setting: the most a read waits for its notes
+# not a setting: the most one read of the notes takes
 SLICE_S: Final = 0.05
 # not a setting: the changes memory.get lists, newest first
 GET_CHANGES: Final = 10
@@ -134,12 +135,38 @@ async def notes_for_rows(
 ) -> dict[RowRef, RowNotes]:
     """Each row's notes, for the rows with a watched edge; a row with none is absent.
     Rows may span namespaces; each namespace is read for its own rows only. `with_others`
-    also counts other writers' rows at the same keys (`RowNotes.others`). Never raises."""
+    also counts other writers' rows at the same keys (`RowNotes.others`). A namespace
+    whose rows answered unknown for a Postgres head ClickHouse lacked is read again once
+    its writes are published, waited for up to LOOM_PG_PROJECTION_WAIT_MS. Never raises."""
     by_ns: dict[str, list[RowRef]] = {}
     for ref in dict.fromkeys(rows):
         by_ns.setdefault(ref.namespace, []).append(ref)
     if not by_ns:
         return {}
+    out, progress, failure = await _read_notes(org, by_ns, scope, slice_s, with_others)
+    behind = [ns for ns, p in progress.items() if p.unknown_reason == "projection_lag"]
+    if behind and not failure and await _published(org, behind):
+        again, read_again, failure = await _read_notes(
+            org, {ns: by_ns[ns] for ns in behind}, scope, slice_s, with_others, sequential=True
+        )
+        out = {ref: notes for ref, notes in out.items() if ref.namespace not in behind}
+        out.update(again)
+        progress.update(read_again)
+    _note_unknown(op, progress.values(), failure)
+    return out
+
+
+async def _read_notes(
+    org: str,
+    by_ns: Mapping[str, list[RowRef]],
+    scope: ReadFilters,
+    slice_s: float,
+    with_others: bool,
+    *,
+    sequential: bool = False,
+) -> tuple[dict[RowRef, RowNotes], dict[str, Progress], str]:
+    """One read of the notes of `by_ns`'s rows within one slice: the notes, each
+    namespace's progress, and the kind of the failure that ended the read, "" if none."""
     progress = {ns: Progress() for ns in by_ns}
     out: dict[RowRef, RowNotes] = {}
     budget = slice_s * settings.latency_budget_multiplier
@@ -151,7 +178,7 @@ async def notes_for_rows(
         out.update(found)
 
     try:
-        with plain_reads(), statement_timeout(budget):
+        with sequential_reads() if sequential else plain_reads(), statement_timeout(budget):
             async with asyncio.timeout(budget):
                 await asyncio.gather(*(one(ns, refs) for ns, refs in by_ns.items()))
     except Exception as e:  # noqa: BLE001 — an unread upstream answers unknown, never fails the read
@@ -161,10 +188,22 @@ async def notes_for_rows(
             for ref in refs:
                 if ref not in out and (keys is None or ref.memory_key in keys):
                     out[ref] = _UNKNOWN
-        _note_unknown(op, progress.values(), type(e).__name__)
-        return out
-    _note_unknown(op, progress.values())
-    return out
+        return out, progress, type(e).__name__
+    return out, progress, ""
+
+
+async def _published(org: str, namespaces: list[str]) -> bool:
+    """Whether ClickHouse came to hold every memory row `namespaces` committed, waited for
+    up to LOOM_PG_PROJECTION_WAIT_MS as `memory.list` waits (`pg_validation.admit`)."""
+    from server.memory.app.search import pg_validation
+    from server.memory.store import pg_memory
+
+    try:
+        await pg_validation.admit(org, namespaces, owed=pg_memory.MEMORY_ROW, stamps=False)
+    except Exception as e:  # noqa: BLE001 — an unpublished upstream answers unknown
+        log.debug("upstream notes: writes not published: %s", type(e).__name__)
+        return False
+    return True
 
 
 def _note_unknown(op: str, progress: Iterable[Progress], failure: str = "") -> None:
