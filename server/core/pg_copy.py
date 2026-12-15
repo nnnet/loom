@@ -10,7 +10,7 @@ boot that finds one not done walks the ClickHouse table's live rows in key order
 at a time, inserting each page with `ON CONFLICT DO NOTHING` (a row Postgres holds was
 written by the new build, so it is newer) and recording the page's last key in the same
 transaction, under the marker's row lock: a boot cut short goes on from there, and
-processes booting together share each walk. They take the pending markers with
+processes booting together share a paged walk. They take the pending markers with
 `SKIP LOCKED`, so they copy different tables at once, and wait on a locked one only once
 every pending one is locked; none returns before every marker is done. Once a walk has
 read every row, its after-copy step runs, then `done_at` is written; a step that fails is

@@ -326,7 +326,7 @@ async def test_processes_booting_together_read_the_keeper_map_by_one_stream(
     await admin.execute("CREATE TABLE copied_table (id bigint PRIMARY KEY)")
     # "a_table" sorts first, so a boot that finds it free takes it before the KeeperMap.
     copies = [
-        pg_copy.Copy("a_table", page, insert, lambda r: r["id"]),
+        pg_copy.Copy("a_table", "source_a_table", page, insert, lambda r: r["id"]),
         dataclasses.replace(claims.COPY, stream=stream, after_page=after_page),
     ]
     counts = await asyncio.gather(*(pg_copy.copy_at_boot(ch, copies) for _ in range(3)))
@@ -342,30 +342,51 @@ async def test_processes_booting_together_read_the_keeper_map_by_one_stream(
     assert {boot for name, boot in pages if name == "table"} - {walker}
 
 
+async def _a_boot_waits_on_a_lock(admin: Any) -> bool:
+    """Whether a session of the test's database waits on an advisory lock, polled for up to
+    ten seconds."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if await admin.fetchval(
+            "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+            "WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = current_database()"
+        ):
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
 async def test_a_boot_waiting_on_a_walk_that_stops_walks_it_on(
     admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The first boot stops after its second page only once the second boot waits on the
+    walk's lock; its session ends, and the second walks on from the keys Keeper holds."""
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 10)
     monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 2)
     prefix = f"test:{uuid.uuid4().hex}:"
     live = await _seed_keeper(ch, prefix, 45)
-    stopped, pages = _failing_after_page(2)
     walking = asyncio.Event()
+    waited: list[bool] = []
+    copied_first: list[int] = []
 
     async def after_page(source: Any, rows: Sequence[dict[str, Any]]) -> None:
-        walking.set()
-        assert stopped.after_page is not None
-        await stopped.after_page(source, rows)
+        if not walking.is_set():
+            walking.set()
+            await claims._forget(source, rows)
+            return
+        copied_first.append(len(await _postgres_keys(admin, prefix)))
+        waited.append(await _a_boot_waits_on_a_lock(admin))
+        raise ConnectionError("the boot stopped")
 
-    first = asyncio.ensure_future(
-        pg_copy.copy_at_boot(ch, [dataclasses.replace(stopped, after_page=after_page)])
-    )
+    stopped = dataclasses.replace(claims.COPY, after_page=after_page)
+    first = asyncio.ensure_future(pg_copy.copy_at_boot(ch, [stopped]))
     await walking.wait()  # the first boot holds the walk
-    # The second waits for the first's walk, which stops when its session ends.
-    await pg_copy.copy_at_boot(ch, [claims.COPY])
+    # Bounded, so a wait that never walks on fails rather than hangs.
+    second = await asyncio.wait_for(pg_copy.copy_at_boot(ch, [claims.COPY]), 60)
     with pytest.raises(ConnectionError):
         await first
-    assert pages == [10, 10]
+    assert waited == [True]
+    assert second == len(live) - copied_first[0]
     assert await _postgres_keys(admin, prefix) == live
     assert await _keeper_count(ch) == 0
 

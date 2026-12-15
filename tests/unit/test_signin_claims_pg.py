@@ -390,6 +390,7 @@ def test_the_keeper_map_is_copied_by_a_stream_with_no_cursor() -> None:
     with pytest.raises(ValueError, match="stream"):
         pg_copy.Copy(
             "x",
+            "x",
             None,
             pg_claims.copy_rows,
             lambda r: r,

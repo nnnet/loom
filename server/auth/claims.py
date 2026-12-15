@@ -20,7 +20,7 @@ delays only its own batch; the table's key limit is a backstop against a flood
 of unauthenticated sign-in starts, and /v1/health says when it is reached.
 
 Under the Postgres authority each key is a row of the Postgres table of that name
-(`server.auth.pg_claims`, schemas/pg_migrations/052_oauth_signin_state.sql), copied from
+(`server.auth.pg_claims`, schemas/pg_migrations/053_oauth_signin_state.sql), copied from
 the KeeperMap at the upgrade's boot. A change is one statement that answers whether it
 landed (an insert that does nothing on a key that is there, an update conditioned on the
 value read), so no read-back is needed; the auth retention worker sweeps expired keys.
