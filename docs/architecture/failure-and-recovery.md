@@ -886,7 +886,7 @@ The metrics are described in [monitoring](../operations/monitoring.md).
   2,000,000 sessions signed in, refreshed or ended within 30 days, in one KeeperMap. Past
   that, every request that needs a new key (a sign-in, a machine token request) answers 503
   until the sweep frees expired keys, while signed-in sessions keep refreshing ([sign-in
-  state](../operations/sso.md#sign-in-state-in-clickhouse-keeper)).
+  state](../operations/sso.md#in-clickhouse-keeper)).
 - **The first cell takes every created org** (`org.create`, self-service sign-up) under the
   Postgres authority with a router when it signs in through an IdP, or every later cell
   does, so there it is limited with headroom, never closed. Otherwise created orgs go to

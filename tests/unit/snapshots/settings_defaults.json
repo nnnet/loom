@@ -1133,6 +1133,7 @@
  "namespace_write_marks_flush_interval_s": 5.0,
  "native_command_drain_timeout_s": 15.0,
  "oauth_access_token_ttl_seconds": 3600,
+ "oauth_device_starts_per_window": 500000,
  "oauth_enabled": false,
  "oauth_issuer": "",
  "oauth_login_provider": "password",

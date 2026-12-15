@@ -54,6 +54,20 @@ MOVED: dict[str, dict[str, str]] = {
         "server/erasure/store/census.py:<module>": "classification",
         "server/erasure/store/org_scope.py:<module>": "classification",
     },
+    "oauth_signin_state": {
+        "server/auth/claims.py:get": "pg:server.auth.pg_claims.get",
+        "server/auth/claims.py:get_many": "pg:server.auth.pg_claims.get_many",
+        "server/auth/claims.py:_swap": "pg:server.auth.claims._pg_swap",
+        "server/auth/claims.py:_drop": "pg:server.auth.pg_claims.drop",
+        "server/auth/claims.py:sweep_keys": "ch_only",
+        "server/auth/claims.py:_delete_expired": "ch_only",
+        "server/auth/claims.py:_keeper_keys": "copy",
+        "server/auth/claims.py:_forget": "copy",
+        "server/auth/claims.py:_forget_left": "copy",
+        "server/cli/secrets.py:in_flight": "pg:server.cli.secrets._pg_in_flight",
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+    },
 }
 
 

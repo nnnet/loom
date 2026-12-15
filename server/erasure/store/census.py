@@ -1097,8 +1097,9 @@ NO_MEMORY_CONTENT: dict[str, str] = {
         "list it sent, userName, active) and the subjects a deactivation revoked; no memory."
     ),
     "loom.oauth_signin_state": (
-        "auth plane: Keeper sign-in state (codes, devices, sessions), including optional "
-        "verified sign-in email metadata; no memory content."
+        "auth plane: sign-in state (codes, devices, sessions) in Keeper, or in Postgres "
+        "under the Postgres authority, including optional verified sign-in email metadata; "
+        "no memory content."
     ),
     "loom.oauth_state": (
         "auth plane: OAuth client registrations, refresh grants with optional verified "

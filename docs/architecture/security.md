@@ -1344,29 +1344,33 @@ replay detection only covers a stolen refresh token; the owner sees and revokes 
 their list.
 
 **Each credential is spent exactly once.** What a sign-in spends or moves lives in
-`loom.oauth_signin_state`, a KeeperMap table (`server/auth/claims.py`), one key each: a
-code, a device grant, the id of each session's current refresh token, an MCP approval
-awaiting its click, and a single-use mark for each finished IdP round trip. Every change
-is a compare-and-set, a strict-mode Keeper write applied only while the key still holds
-the value the request read: spending a refresh
-token swaps its session's key from that token's generation and id. Of two requests
-presenting it one wins; the other is told to retry, and its retry finds a later generation,
-which proves the token spent: a Keeper read may lag behind but never runs ahead, so nothing
-short of a later generation is taken for a replay. A spend left unfinished for two minutes
-(its process died before saving the next token, so none was handed out) is taken over by
-the next presenter of that token, one of them by compare-and-set. The guarantee is Keeper's,
-not a lease's: no timing or replica lag can let two requests through. Codes and device
-grants are the Keeper value itself; a refresh token's grant is a `loom.oauth_state` row
-written before the token is handed out and read with sequential consistency. Each key
-carries its credential's expiry and is swept once it passes. Starting a sign-in writes
-nothing on the server, so every key is created by a credential (an authenticated callback, a
-device sign-in start, a code) or by a sign-out, and expires with it. Sign-in starts are
-limited per address (an IPv6 /64 counts as one), and the table's key limit is the backstop:
-past it new sign-ins answer 503 and `/v1/health` reports `oauth_signin_state_full` ([the
-limit per cell](../operations/sso.md#sign-in-state-in-clickhouse-keeper)). When
-Keeper fails mid-change, the change is undone before the client is told to retry, so its
-retry is not taken for a replay; a session's end is kept, since another request may already
-have acted on it. A refresh token without a family is refused, so its owner signs in again.
+`loom.oauth_signin_state`, a KeeperMap table, or a Postgres table under the Postgres
+authority (`server/auth/claims.py`), one key each: a code, a device grant, the id of each
+session's current refresh token, an MCP approval awaiting its click, and a single-use mark
+for each finished IdP round trip. Every change is a compare-and-set, a strict-mode Keeper
+write (under Postgres, one `UPDATE` conditioned on the value) applied only while the key
+still holds the value the request read: spending a refresh token swaps its session's key
+from that token's generation and id. Of two requests presenting it one wins; the other is
+told to retry, and its retry finds a later generation, which proves the token spent: a
+Keeper read may lag behind but never runs ahead, so nothing short of a later generation is
+taken for a replay. A spend left unfinished for two minutes (its process died before saving
+the next token, so none was handed out) is taken over by the next presenter of that token,
+one of them by compare-and-set. The guarantee is the store's, Keeper's or Postgres's, not a
+lease's: no timing or replica lag can let two requests through. Codes and device grants are
+the key's value itself; a refresh token's grant is a `loom.oauth_state` row written before
+the token is handed out and read with sequential consistency. Each key carries its
+credential's expiry and is swept once it passes. Starting a sign-in writes nothing on the
+server, so every key is created by a credential (an authenticated callback, a device sign-in
+start, a code) or by a sign-out, and expires with it. Sign-in starts are limited per address
+(an IPv6 /64 counts as one), and the table's key limit is the backstop: past it new sign-ins
+answer 503 and `/v1/health` reports `oauth_signin_state_full` ([the
+limit](../operations/sso.md#in-clickhouse-keeper)). Under the Postgres authority the table
+has no key limit: the device sign-in start, the one key written before anyone has vouched
+for the person, is bounded across the deployment instead, and past the bound answers 429
+([the bound](../operations/sso.md#under-the-postgres-authority)). When Keeper fails
+mid-change, the change is undone before the client is told to retry, so its retry is not
+taken for a replay; a session's end is kept, since another request may already have acted on
+it. A refresh token without a family is refused, so its owner signs in again.
 
 The OIDC-verified email is carried explicitly through resolved sign-in, consent, codes,
 device approval and refresh grants. `verified_email` is optional session metadata in the

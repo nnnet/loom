@@ -145,8 +145,11 @@ def _health_provider_fields(
             analysis_fix=analysis_fix,
             assistant_ok=assistant_ok,
             assistant_error=assistant_error,
-            oauth_signin_state_full=signin_claims.keeper_full(),
-            auth_attempts_full=tuple(attempts.full_kinds()),
+            oauth_signin_state_full=signin_claims.full(),
+            # The device starts' bound is sign-in state's: reported above.
+            auth_attempts_full=tuple(
+                k for k in attempts.full_kinds() if k != signin_claims.DEVICE_STARTS
+            ),
             stale_participants=provider_barrier.stale_participants(),
             carry_pinned=tuple(rmt_carry.pinned_overdue()),
             refused_configuration=provider_runtime.refused_configuration(),

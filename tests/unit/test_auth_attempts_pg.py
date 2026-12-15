@@ -373,4 +373,4 @@ def test_the_boot_copies_the_moved_tables(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(pg_copy, "copy_at_boot", tables)
     ch = object()
     asyncio.run(boot.copy_tables(ch))
-    assert ran == [(ch, ["auth_attempts"])]
+    assert ran == [(ch, ["auth_attempts", "oauth_signin_state"])]
