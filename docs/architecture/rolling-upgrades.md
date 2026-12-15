@@ -6117,6 +6117,7 @@ full stop covers it.
      `loom code entry-lock --tier jvm` on N writes, in `code_tier_failing` with a lag
      of -1, but its status and gauges list no JVM tier, and it neither writes nor
      forgets the record. The mixed-version gate does not check this rule.
+
 317. **The one-time steps of the first Postgres-mode boot** (`loom.mode_step_passes`,
      Postgres migration `052_mode_step_passes.sql`): under the Postgres authority, before
      a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
