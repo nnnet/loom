@@ -124,11 +124,12 @@ _SETTLE_S = 30.0
 # are taken: a statement the request sends in the background (the served-reads insert
 # of a search) starts after its answer, up to most of a second later on a busy host.
 _QUIET_S = 2.0
-# Under the Postgres authority a write reaches ClickHouse after its answer, and a search
-# whose barrier finds one of the namespace's writes still owed waits for it and reads
-# sequentially. The search case waits until Postgres owes nothing of its setup's writes, so
-# each of its requests reads as a search with nothing owed does.
-_SETTLED_READS = {"memory.search"}
+# Under the Postgres authority a write reaches ClickHouse after its answer. A read that
+# finds one of the namespace's writes still owed waits for it and sends it itself
+# (`pg_admission.wait_searchable`), the lanes' statements rather than the read's, and a
+# search then reads sequentially. Each read case waits until Postgres owes nothing of its
+# setup's writes, so each of its requests reads as one with nothing owed does.
+_SETTLED_READS = set(READS)
 _OWED = "SELECT count(*) FROM loom.memory_deliveries WHERE org = $1 AND NOT settled"
 # Under the Postgres authority a write reaches ClickHouse after its answer, and an
 # erasure's statements hold the keys of the user it finds there, so the erasure case
@@ -282,18 +283,6 @@ async def _erase_user(call: Call, ident: dict[str, str]) -> list[dict[str, Any]]
         }
         for user in _ERASED_USERS
     ]
-
-
-async def _setup_published(org: str) -> None:
-    """Wait until the publication lanes have sent every search target the setup's writes
-    owe. A read that finds one due sends it itself (`pg_admission.wait_searchable`), and
-    those are the lanes' statements, not the read's."""
-    from server.memory.store import pg_memory
-
-    deadline = time.monotonic() + _SETTLE_S
-    while (await pg_memory.barrier(org, None, pg_memory.SEARCHED)).behind:
-        assert time.monotonic() < deadline, f"{org}: the setup's writes are not published"
-        await asyncio.sleep(0.2)
 
 
 async def _erased_rows_published(ch_client: Any, org: str) -> None:
@@ -633,8 +622,6 @@ async def _sent_once(
         return dict((await post(name, body, request_id)).json())
 
     fills_caches, read = await _BODIES[op](call, ident)
-    if authority == "postgres" and op in READS:
-        await _setup_published(ident["org"])
     if authority == "postgres" and op in _SETTLED_READS:
         await _deliveries_settled(ident["org"])
     if authority == "postgres" and op == "erasure.request.user_id":
