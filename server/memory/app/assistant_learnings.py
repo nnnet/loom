@@ -89,8 +89,8 @@ async def _file_one(state: WorkflowState, key: str, fact: dict[str, Any]) -> boo
         record_drop(state.org, state.namespace, "learnings.file", "decided", item=key)
         return False
     # A promoted rule comes back restated in new words; do not file it again. Read before
-    # the Postgres filing's transaction: its fallback for a document with no head reads
-    # ClickHouse, which no transaction holding the lock waits on.
+    # the Postgres filing's transaction: for a rule whose document has no head it reads
+    # ClickHouse, and a transaction holding the org's lock must not wait on ClickHouse.
     if row is None and await learnings_repo.rule_promoted(state.org, state.namespace, agent, key):
         record_drop(state.org, state.namespace, "learnings.file", "already_promoted", item=key)
         return False
@@ -99,9 +99,9 @@ async def _file_one(state: WorkflowState, key: str, fact: dict[str, Any]) -> boo
     )
     if row is not None and not new_supporter:
         return False  # a session restating a rule it already backs writes nothing
-    asked, said = ("", "")
-    if new_supporter:
-        asked, said = await _quotes(state, key, fact, context, context_cited)
+    asked, said = (
+        await _quotes(state, key, fact, context, context_cited) if new_supporter else ("", "")
+    )
     supporter = {
         "org": state.org,
         "namespace": state.namespace,
@@ -165,7 +165,6 @@ async def _file_postgres(
     again and writes it, the supporter row and the candidate's support counters, tried
     again after a wait for the lock (an erasure's batch) or the candidate's row (another
     filing of it)."""
-    supporter = dict(supporter)
     for quote in ("asked", "said"):
         if pg.unstorable(supporter[quote]):
             supporter[quote] = ""
