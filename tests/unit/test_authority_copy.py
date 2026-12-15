@@ -244,6 +244,8 @@ def test_an_orgs_removal_reads_each_batch_in_key_order_past_the_last_one() -> No
     first = _batch("memory_revisions")
     assert "WHERE org = $1 ORDER BY org, namespace, seq LIMIT $2" in first
     assert "DELETE FROM loom.memory_revisions d USING batch b WHERE d.org = $1" in first
+    # A change joins the batch on its whole key, so it reaches only the batch's rows.
+    assert "WHERE d.org = $1 AND d.namespace = b.namespace AND d.seq = b.seq RETURNING 1" in first
     # The next batch starts past the largest key this one removed.
     last = (
         "(SELECT ARRAY[namespace::text, seq::text] FROM batch "
@@ -260,6 +262,10 @@ def test_an_orgs_removal_reads_each_batch_in_key_order_past_the_last_one() -> No
         "> ($4::text::text, $5::text::text, $6::text::text) ORDER BY" in marking
     )
     assert "UPDATE loom.authority_mover_scopes d SET fingerprint = $3, parts = ''" in marking
+    assert (
+        "WHERE d.org = $1 AND d.namespace = b.namespace AND d.source_table = b.source_table "
+        "AND d.partition_id = b.partition_id RETURNING 1" in marking
+    )
     assert "DELETE" not in marking
     first_marking = _batch("authority_mover_scopes")
     assert (

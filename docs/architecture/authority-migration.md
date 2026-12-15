@@ -204,8 +204,8 @@ a Postgres-authority erasure deletes such a head, so the copy leaves it out.
 The mover reads a scope a page at a time in sort-key order, each page after the last
 one's key spelled as nested comparisons that the primary index narrows on, and stages
 the pages in temporary tables of its transaction, so its memory is bounded by the page
-size. A document holds up to tens of MB of text, so a page of documents also stops at
-64 MB: the mover reads the keys and text lengths first, then the rows up to the last key
+size. A document holds up to tens of MB of text, so a page of documents also stops at 64
+MB: the mover reads the keys and text lengths first, then the rows up to the last key
 that fits, at least one. Each probe asks for at most twice the documents the last one
 fitted, and one more, so a scope of large documents is sized a few at a time. A length
 read under `FINAL` reads the text itself, not its size stream, so the probe reads the
@@ -313,11 +313,11 @@ rows each use a Postgres connection of their own, without the pool's statement t
 the copy's transaction stays open across the ClickHouse reads, and a statement on it
 follows each read, so it is never idle across more than one, however many pages store
 nothing. Its idle-in-transaction timeout covers one read with its retries twice over: a
-mover that stops mid-copy releases the org's lock, which removals from the copy wait
-on, within that time. Promoting a unit's verified mover rows takes the org's lock too,
-as a removal from the copy marks the same rows. An org's refusal copy holds the same
-bound and the org's lock, which the org's deletion takes to remove its refusals: a copy
-that read them before the deletion commits before the removal. The pass's reads use
+mover that stops mid-copy releases the org's lock, which removals from the copy wait on,
+within that time. Promoting a unit's verified mover rows takes the org's lock too, as a
+removal from the copy marks the same rows. An org's refusal copy holds the same bound
+and the org's lock, which the org's deletion takes to remove its refusals: a copy that
+read them before the deletion commits before the removal. The pass's reads use
 `select_sequential_consistency`, and `FINAL` folds a key's rows across partitions (a
 delete and a later write of a key put its heads in two months).
 
@@ -337,12 +337,12 @@ A document head is `pg_documents.encode_row` over the `loom.documents FINAL` row
 the version, revision, deleted flag (`superseded_at` set) and user a commit writes, and
 `committed_at` from the version's time. It records no chunks: `chunks_revision` and
 `chunks_version` stay NULL, and serving judges such a head by its revision alone
-([knowledge search](storage-authority.md#knowledge-search)). That is a lasting state,
-"a migrated head, until its next write that inserts chunks", not one a later build
-repairs. It differs from the ClickHouse authority in one way: a `knowledge.add` without
-`replace` there keeps the older revisions' chunks served until something retires them,
-and after the switch those are never served again. The runbook names this, and the
-answer check before the switch counts it as expected.
+([knowledge search](storage-authority.md#knowledge-search)). That is a lasting state, "a
+migrated head, until its next write that inserts chunks", not one a later build repairs.
+It differs from the ClickHouse authority in one way: a `knowledge.add` without `replace`
+there keeps the older revisions' chunks served until something retires them, and after
+the switch those are never served again. The runbook names this, and the answer check
+before the switch counts it as expected.
 
 A deleted head an erasure reached is left out, as a Postgres-authority erasure deletes
 the head. A ClickHouse-authority erasure deletes the scope's document rows too, but
@@ -408,8 +408,8 @@ the ClickHouse authority's answer, and each sampled key's revisions in Postgres 
 either authority), using 16 concurrent readers. For sampled document heads it compares
 the version, revision, deleted flag, user and `access_json` with `loom.documents FINAL`,
 and the chunks each head serves with those ClickHouse serves, counting an older
-revision's chunks as the expected difference. A difference stops the run before
-anything irreversible.
+revision's chunks as the expected difference. A difference stops the run before anything
+irreversible.
 
 ## `--precopy`
 
@@ -424,7 +424,8 @@ anything irreversible.
 - It records each unit's fingerprint per partition, and the active part set it was read
   at, in `loom.authority_mover_scopes`.
 
-Each pass shrinks the set of changed scopes to those written since the last pass.
+Each pass shrinks the set of changed units (scopes, and orgs for the refusals) to those
+written since the last pass.
 
 ## `--apply`
 
@@ -441,8 +442,8 @@ Each pass shrinks the set of changed scopes to those written since the last pass
    - require `system.asynchronous_inserts` to be empty on every replica;
    - sync the replicated copied tables on the server the mover reads.
 3. **Delta.** Check the mutation and erasure preconditions, then run one fingerprint pass
-   per table. Copy again and verify every scope that changed since its last
-   verification. Copy the window-only tables, then run the answer check.
+   per table. Copy again and verify every unit that changed since its last verification.
+   Copy the window-only tables, then run the answer check.
 4. **Switch.** Check the fence again with the old user's credentials. Then, in one Postgres
    transaction, write `loom.authority` as `postgres` at the epoch after the freeze, seed
    `scope_generations`, and truncate the mover's table. After that:
@@ -470,13 +471,13 @@ be read. Otherwise it:
 ## The window
 
 The window is the freeze, the fence wait, one fingerprint `GROUP BY` per table, and the
-copy of the changed scopes. The fingerprint reads no content bytes and skips partitions
+copy of the changed units. The fingerprint reads no content bytes and skips partitions
 whose part set did not change, so its cost follows the changed partitions, not the
 content. The target is 15 minutes at a billion heads, when at most 1% of scopes changed
 since the last pre-copy pass; `--apply`'s build measures it on a synthetic deployment
-before it ships. The runbook has the operator run pre-copy passes until the
-changed-scope count predicts a window inside the budget; `--status` prints that
-prediction. A full verification of every scope never runs inside the window.
+before it ships. The runbook has the operator run pre-copy passes until the changed-unit
+count predicts a window inside the budget; `--status` prints that prediction. A full
+verification of every scope never runs inside the window.
 
 ## After the move
 
