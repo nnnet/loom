@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from server.core import leases, pg
 from server.core.errors import PreconditionFailedError
 from server.core.leases import LeaseBusy, LeaseLost
-from server.core.repo_base import _CHClient, _default_client
+from server.core.repo_base import _CHClient
 from server.observability import degradations, provider_health
 
 
@@ -58,10 +58,6 @@ class KeyWriteLocks:
 
     def __len__(self) -> int:
         return len(self._local)
-
-    @property
-    def ch(self) -> _CHClient:
-        return self._ch or _default_client()
 
     @property
     def wait_s(self) -> float:

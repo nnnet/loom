@@ -41,8 +41,7 @@ async def _key_locks(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     monkeypatch.setattr(selector, "select", select)
     monkeypatch.setattr(key_write_lock, "time", clock)
     monkeypatch.setattr(leases, "time", clock)
-    fake_key_locks(monkeypatch)
-    monkeypatch.setattr(key_write_lock.key_write_locks.ch, "now", clock.monotonic)
+    monkeypatch.setattr(fake_key_locks(monkeypatch), "now", clock.monotonic)
     yield
     leaked = asyncio.all_tasks() - before - {asyncio.current_task()}
     for task in leaked:

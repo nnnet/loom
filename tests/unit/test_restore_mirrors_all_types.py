@@ -46,8 +46,7 @@ def _key_locks(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = ManualClock(t=1000.0)
     monkeypatch.setattr(kl, "time", SimpleNamespace(monotonic=clock.monotonic))
     monkeypatch.setattr(leases, "time", SimpleNamespace(monotonic=clock.monotonic))
-    fake_key_locks(monkeypatch)
-    table = kl.key_write_locks.ch
+    table = fake_key_locks(monkeypatch)
     monkeypatch.setattr(table, "now", lambda: clock.monotonic() + table.offset)
 
 
