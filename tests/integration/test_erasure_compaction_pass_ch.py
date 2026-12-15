@@ -59,8 +59,8 @@ def _seed(ch_client: Any, org: str) -> None:
 
 async def _stamp(ch: Any, left: str) -> None:
     """The stamp of a pass that left `left` masked, at the end of the pass."""
-    done = await storage_clear.masks_done([left], await reclaim_store.servers(ch), ch=ch)
-    await storage_clear.stamp(naive_utc_now(), naive_utc_now(), done, ch=ch)
+    masks = await storage_clear.newest_masks([left], await reclaim_store.cluster(ch), ch=ch)
+    await storage_clear.stamp(naive_utc_now(), naive_utc_now(), masks, ch=ch)
 
 
 def _count(ch_client: Any, table: str, org: str, user: str, *, masked: bool) -> int:
@@ -147,23 +147,21 @@ async def test_a_table_left_masked_counts_once_a_later_mask_of_it_finished(
     assert status.storage_clear_at is None
 
     ch_client.command("ALTER TABLE loom.memory APPLY DELETED MASK", settings=sync)
-    newest = await reclaim_store.last_mask_done(ch, "loom.memory", reclaim_store.Servers())
+    newest = await reclaim_store.last_mask_done(ch, "loom.memory", "")
     assert newest > 0
-    # Through clusterAllReplicas the mask is done once every server lists it done: with one
-    # server more than the cluster lists, none would list it, and it is neither.
-    known = ch_client.query(
+    # Through clusterAllReplicas, which counts the servers the cluster lists in the
+    # statement, the mask is done once every one of them lists it done.
+    listed = ch_client.query(
         "SELECT count() FROM system.clusters WHERE cluster = {c:String}",
         parameters={"c": settings.ch_cluster},
     ).result_rows[0][0]
-    if known:
-        every = reclaim_store.Servers(settings.ch_cluster, known)
-        more = reclaim_store.Servers(settings.ch_cluster, known + 1)
-        assert await reclaim_store.last_mask_done(ch, "loom.memory", every) == newest
-        assert await reclaim_store.last_mask_done(ch, "loom.memory", more) < newest
-        for servers, done in ((every, True), (more, False)):
-            masks = await reclaim_store.masks(ch, "loom.memory", servers)
-            whole = [m for m in masks.values() if m.created == newest]
-            assert whole and all(not m.running and m.done is done for m in whole)
+    if listed:
+        cluster = settings.ch_cluster
+        assert await reclaim_store.last_mask_done(ch, "loom.memory", cluster) == newest
+        masks = await reclaim_store.masks(ch, "loom.memory", cluster)
+        whole = [m for m in masks.values() if m.created == newest]
+        assert whole and all(not m.running and m.done for m in whole)
+        assert not await reclaim_store.mutations_running(ch, "loom.memory", cluster)
     await _stamp(ch, "loom.memory")
     status = await handle_erasure_status(ErasureStatusInput(erasure_id=erasure_id))
     assert status.storage_clear_at is not None

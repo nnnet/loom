@@ -440,10 +440,11 @@ pass](../features/memory/retention-and-erasure.md#the-compaction-pass)). Read it
 `workers.status`:
 
 - Partial passes: a table's mask failed, and the pass's first failed leg names the table
-  (`mask of <table>`). A ClickHouse error there is the mask's own, or a server of
-  `LOOM_CH_CLUSTER` that did not answer, and "the mask stopped before it finished" means it
-  was killed. "A mask sent before the last pass still runs on this table" means a mask, or
-  a mutation it waits behind, has not finished in an interval: find it in
+  (`mask of <table>`). A ClickHouse error there is the mask's own, or a server of the
+  cluster that still did not answer 90 minutes into the pass (a replica of the Replicated
+  database, or of `LOOM_CH_CLUSTER` elsewhere), and "the mask stopped before it finished"
+  means it was killed. "A mask sent before the last pass still runs on this table" means a
+  mask, or a mutation it waits behind, has not finished in an interval: find it in
   `system.mutations` (`is_done = 0` and its `latest_fail_reason`) and fix its cause, or
   kill it.
 - Passes that fail or time out before the end of their tables: the error is on the pass's

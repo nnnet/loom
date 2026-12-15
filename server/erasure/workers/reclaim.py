@@ -15,8 +15,10 @@ masked rows, and waits for it. The tables go in order of their masked bytes, sma
 first, and those with a mutation running at the start go last. A table with no masked part
 when its turn comes gets no statement: a mutation or a merge may have rewritten its masked
 parts since the listing. A table whose mask fails or is killed is left masked: a failed leg
-of the pass, which goes on to the next table. Where `LOOM_CH_CLUSTER` lists several servers,
-each read asks every one, and a mask has finished once every server lists it finished.
+of the pass, which goes on to the next table. On a cluster (a Replicated database's own, or
+the several servers `LOOM_CH_CLUSTER` lists) each read asks every server, and a mask has
+finished once every server lists it finished. A server that does not answer, such as one
+restarting, is asked again until the deadline below, and fails the table's leg only then.
 
 90 minutes into the pass it stops waiting: a table whose mask still runs then is left
 masked, and so is each table it has not masked yet, which gets its mask at once, behind any
@@ -49,11 +51,13 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
-from server.core.ch_errors import UNKNOWN_TABLE_CODE, error_code
+from server.core.ch_errors import UNKNOWN_TABLE_CODE, error_code, no_answer
 from server.core.datetimes import naive_utc_now
 from server.core.error_summary import error_summary
 from server.core.past_time import CLOCK_MARGIN_S
@@ -73,7 +77,8 @@ MAX_PASS_SECONDS = 7200.0  # not a setting: the alert's margin
 # Seconds into a pass after which it waits for no table, so the cursor and the receipts are
 # written before the pass is cut.
 _TABLES_DEADLINE_S = 5400.0  # not a setting: inside MAX_PASS_SECONDS, which the alert fixes
-# Seconds between two reads of a table's running mutations.
+# Seconds between two reads of a table's running mutations, or of one a server did not
+# answer.
 _POLL_S = 5.0  # not a setting: one read of system.mutations
 
 
@@ -83,10 +88,11 @@ class _MaskRuns(Exception):
 
 
 @dataclass
-class _Left:
+class _Watch:
     """What the last pass leaves its looks: its cursor time and start, each table it left
     masked mapped to the creation of its newest finished mask the last stamp counted
-    (`storage_clear.masks_done`), and whether a stamp is due because the last one failed."""
+    (`storage_clear.newest_masks`), and whether a stamp is due because the last one
+    failed."""
 
     last: int
     started: datetime
@@ -95,13 +101,13 @@ class _Left:
 
 
 # Read by each look until the next pass.
-_left: _Left | None = None
+_watch: _Watch | None = None
 
 
 async def run_pass() -> dict[str, Any]:
     from server.core.ch import get_client
 
-    global _left
+    global _watch
     ch = get_client()
     with record_pass(WORKER) as rec:
         cursor = _cursor()
@@ -111,31 +117,31 @@ async def run_pass() -> dict[str, Any]:
             last, clean = cursor
             _publish(clean + interval)
             if now - last < interval:
-                stamped = await _stamp_left(ch, last)
+                stamped = await _stamp_watched(ch, last)
                 rec.outcome = {"items_done": stamped, "last_pass_started": _iso(last)}
                 return rec.outcome
         # Taken before the listing: a saga completed before it has its masks listed.
         started = naive_utc_now()
-        servers = await reclaim_store.servers(ch)
-        masked = await reclaim_store.masked_tables(ch, servers)
+        cluster = await reclaim_store.cluster(ch)
+        masked = await reclaim_store.masked_tables(ch, cluster)
         deadline = time.monotonic() + _TABLES_DEADLINE_S
         # The tables with a mutation running go last, so a slow one holds back no other.
-        busy = [t for t in masked if await reclaim_store.mutations_running(ch, t, servers)]
+        busy = [t for t in masked if await reclaim_store.mutations_running(ch, t, cluster)]
         since = cursor[0] if cursor is not None else None
         applied = 0
-        left: set[str] = set()
+        left_tables: set[str] = set()
         failed = False
         for table in [t for t in masked if t not in busy] + busy:
             try:
-                if await _compact(ch, servers, table, deadline, since):
+                if await _compact(ch, cluster, table, deadline, since):
                     applied += 1
             except _MaskRuns as e:
                 log.info("erasure compaction: %s left masked: %s", table, e)
-                left.add(table)
+                left_tables.add(table)
             except Exception as e:  # noqa: BLE001 — one table must not hold back the others
                 log.warning("erasure compaction: %s left masked: %s", table, error_summary(e))
                 pass_context.note_failure(e, f"mask of {table}")
-                left.add(table)
+                left_tables.add(table)
                 failed = True
         # The start of the last pass with no failed mask: this one, else the last.
         clean = cursor[1] if failed and cursor is not None else now
@@ -143,11 +149,12 @@ async def run_pass() -> dict[str, Any]:
         _publish(clean + interval)
         ended = naive_utc_now()
         # Until a stamp succeeds, each look stamps again.
-        watched = _left = _Left(now, started, dict.fromkeys(left, 0))
+        watch = _Watch(now, started, dict.fromkeys(left_tables, 0))
+        _watch = watch
         try:
-            masks = await storage_clear.masks_done(left, servers, ch=ch)
+            masks = await storage_clear.newest_masks(left_tables, cluster, ch=ch)
             stamped = await storage_clear.stamp(started, ended, masks, ch=ch)
-            watched.masks, watched.due = masks, False
+            watch.masks, watch.due = masks, False
         except Exception as e:  # noqa: BLE001 — the receipts wait for a look or the next pass
             log.warning("erasure compaction: receipts not stamped: %s", error_summary(e))
             pass_context.note_failure(e, "storage clear")
@@ -158,10 +165,10 @@ async def run_pass() -> dict[str, Any]:
             started.isoformat(timespec="seconds"),
             ended.isoformat(timespec="seconds"),
             applied,
-            len(left),
+            len(left_tables),
             stamped,
         )
-        rec.outcome = {"tables": applied, "left": len(left), "stamped": stamped}
+        rec.outcome = {"tables": applied, "left": len(left_tables), "stamped": stamped}
     return rec.outcome
 
 
@@ -176,42 +183,41 @@ def _cursor() -> tuple[int, int] | None:
         return None
 
 
-async def _stamp_left(ch: Any, last: int) -> int:
+async def _stamp_watched(ch: Any, last: int) -> int:
     """At a look before the next pass: where a table the pass that started at `last` left
     masked has a mask finished since the last stamp, or the last stamp failed, stamp the
     receipts that are clear; returns how many."""
-    left = _left
-    if left is None or left.last != last or not (left.masks or left.due):
+    watch = _watch
+    if watch is None or watch.last != last or not (watch.masks or watch.due):
         return 0
     try:
-        done = await storage_clear.masks_done(left.masks, await reclaim_store.servers(ch), ch=ch)
+        cluster = await reclaim_store.cluster(ch)
+        newest = await storage_clear.newest_masks(watch.masks, cluster, ch=ch)
         # A finished mask ClickHouse no longer lists has still finished.
-        masks = {t: max(created, done[t]) for t, created in left.masks.items()}
-        if masks == left.masks and not left.due:
+        masks = {t: max(created, newest[t]) for t, created in watch.masks.items()}
+        if masks == watch.masks and not watch.due:
             return 0
-        stamped = await storage_clear.stamp(left.started, naive_utc_now(), masks, ch=ch)
+        stamped = await storage_clear.stamp(watch.started, naive_utc_now(), masks, ch=ch)
     except Exception as e:  # noqa: BLE001 — the next look tries again
         log.warning("erasure compaction: receipts not stamped: %s", error_summary(e))
         pass_context.note_failure(e, "storage clear")
         return 0
-    left.masks, left.due = masks, False
+    watch.masks, watch.due = masks, False
     return stamped
 
 
-async def _compact(
-    ch: Any, servers: reclaim_store.Servers, table: str, deadline: float, since: int | None
-) -> bool:
+async def _compact(ch: Any, cluster: str, table: str, deadline: float, since: int | None) -> bool:
     """Apply `table`'s deleted mask after the mutations running there, and wait for it.
     False when it needed none: dropped, or no part left masked. Past `deadline`
     (monotonic) it waits for nothing: it sends the mask and raises _MaskRuns. An earlier
     mask still running raises _MaskRuns, or RuntimeError when it was created before
     `since`, the start of the last pass that went through its tables, and no mask is
     sent."""
-    in_time = await _wait_out(ch, servers, table, deadline)
+    in_time = await _wait_out(ch, cluster, table, deadline)
     # A mutation or a merge may have rewritten the masked parts since the listing.
-    if not await reclaim_store.is_masked(ch, table, servers):
+    if not await _answered(partial(reclaim_store.is_masked, ch, table, cluster), deadline):
         return False
-    earlier = await reclaim_store.masks(ch, table, servers)
+    earlier = await _answered(partial(reclaim_store.masks, ch, table, cluster), deadline)
     running = [mask.created for mask in earlier.values() if mask.running]
     # A mask from the last pass, a pass cut since or an operator may still be running; one
     # sent before the last pass has not finished in an interval. ClickHouse's clock.
@@ -228,14 +234,29 @@ async def _compact(
         return False
     if not in_time:
         raise _MaskRuns("the pass ran out of time: the mask runs after it")
-    await _wait_for_mask(ch, servers, table, earlier, deadline)
+    await _wait_for_mask(ch, cluster, table, earlier, deadline)
     return True
 
 
-async def _wait_out(ch: Any, servers: reclaim_store.Servers, table: str, deadline: float) -> bool:
+async def _answered[T](read: Callable[[], Awaitable[T]], deadline: float) -> T:
+    """`read()`, sent again every _POLL_S while a server it asks does not answer, such as
+    one restarting, until `deadline` (monotonic) has passed: then its error is raised."""
+    while True:
+        try:
+            return await read()
+        except Exception as e:
+            if not no_answer(e) or time.monotonic() > deadline:
+                raise
+            log.debug("erasure compaction: no answer, asking again: %s", error_summary(e))
+        pass_context.check_stop()
+        await asyncio.sleep(_POLL_S)
+
+
+async def _wait_out(ch: Any, cluster: str, table: str, deadline: float) -> bool:
     """Wait until no mutation runs on `table`; False once `deadline` has passed."""
     while time.monotonic() <= deadline:
-        if not await reclaim_store.mutations_running(ch, table, servers):
+        running = partial(reclaim_store.mutations_running, ch, table, cluster)
+        if not await _answered(running, deadline):
             return True
         pass_context.check_stop()
         await asyncio.sleep(_POLL_S)
@@ -243,18 +264,14 @@ async def _wait_out(ch: Any, servers: reclaim_store.Servers, table: str, deadlin
 
 
 async def _wait_for_mask(
-    ch: Any,
-    servers: reclaim_store.Servers,
-    table: str,
-    earlier: dict[str, reclaim_store.Mask],
-    deadline: float,
+    ch: Any, cluster: str, table: str, earlier: dict[str, reclaim_store.Mask], deadline: float
 ) -> None:
     """Wait until the mask sent after `earlier` was read is done. A killed mask leaves
     system.mutations unfinished, and its parts may still hold the masked rows: that raises
     RuntimeError, and a mask still running past `deadline` _MaskRuns."""
     seen = False
     while True:
-        masks = await reclaim_store.masks(ch, table, servers)
+        masks = await _answered(partial(reclaim_store.masks, ch, table, cluster), deadline)
         mine = [mask.done for mutation, mask in masks.items() if mutation not in earlier]
         if any(mine):
             return

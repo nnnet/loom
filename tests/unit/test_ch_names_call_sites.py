@@ -75,11 +75,12 @@ def test_reclaim_reads_the_configured_database() -> None:
     from server.erasure.store import reclaim
 
     ch = _Capture(answer={"n": 0}, rows=[{"database": "acme-loom", "table": "memory"}])
-    one = reclaim.Servers()
-    assert asyncio.run(reclaim.masked_tables(ch, one)) == ["loom.memory"]
-    assert asyncio.run(reclaim.is_masked(ch, "loom.memory", one)) is False
-    assert asyncio.run(reclaim.mutations_running(ch, "loom.memory", one)) == 0
+    assert asyncio.run(reclaim.cluster(ch)) == ""
+    assert asyncio.run(reclaim.masked_tables(ch, "")) == ["loom.memory"]
+    assert asyncio.run(reclaim.is_masked(ch, "loom.memory", "")) is False
+    assert asyncio.run(reclaim.mutations_running(ch, "loom.memory", "")) == 0
     assert [params for _, params in ch.calls] == [
+        {"db": "acme-loom", "c": "default"},
         {"dbs": ["acme-loom", "acme_telemetry"]},
         {"db": "acme-loom", "t": "memory"},
         {"db": "acme-loom", "t": "memory"},

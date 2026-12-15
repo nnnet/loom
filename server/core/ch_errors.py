@@ -130,6 +130,23 @@ def is_connection_failure(e: BaseException) -> bool:
     return isinstance(e, BackendUnavailableError | OperationalError)
 
 
+# A server that did not answer a statement: ClickHouse's own socket timeout or network
+# error, or a server a `clusterAllReplicas` read asks that no connection try reached.
+# 209 SOCKET_TIMEOUT, 210 NETWORK_ERROR, 279 ALL_CONNECTION_TRIES_FAILED
+_NO_ANSWER_CODES = frozenset({209, 210, 279})
+
+
+def no_answer(e: BaseException) -> bool:
+    """No answer from a server, the connected one or one a read through
+    `clusterAllReplicas` asks: a wait that retries it may get one once the server is
+    back."""
+    return (
+        is_connection_failure(e)
+        or is_transient_network_error(e)
+        or error_code(e) in _NO_ANSWER_CODES
+    )
+
+
 async def clickhouse_answers() -> bool:
     """ClickHouse answers a trivial query now."""
     from server.core.ch import get_client
@@ -241,5 +258,6 @@ __all__ = [
     "is_too_many_queries",
     "is_transient_network_error",
     "is_unknown_quantized_setting",
+    "no_answer",
     "strip_quantized_setting",
 ]

@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from server.core.ch_errors import error_code, is_connection_failure, is_transient_network_error
+from server.core.ch_errors import error_code, no_answer
 from server.core.ch_names import database, qualify
 from server.core.schema.table_rebuild import table_row
 
@@ -33,9 +33,6 @@ from server.core.schema.table_rebuild import table_row
 _LOOKS = (0.0, 0.25, 0.75, 1.75)
 _GRACE = 2.0  # not a setting: as above
 _CLUSTER_DOESNT_EXIST = 701
-# A replica that did not answer: retried until the deadline. Any other error is raised.
-# 209 SOCKET_TIMEOUT, 210 NETWORK_ERROR, 279 ALL_CONNECTION_TRIES_FAILED
-_NO_ANSWER_CODES = frozenset({209, 210, 279})
 
 _MUTATIONS_SQL = (
     "SELECT mutation_id, command, is_done, latest_fail_reason, parts_to_do FROM {source} "
@@ -73,14 +70,6 @@ def is_whole(command: str, formatted: str) -> bool:
         return matches(command, formatted)
     after_head = _squeezed(formatted.split(" ", 3)[3])
     return after_head in (_squeezed(command), f"({_squeezed(command)})")
-
-
-def _no_answer(e: BaseException) -> bool:
-    return (
-        is_connection_failure(e)
-        or is_transient_network_error(e)
-        or error_code(e) in _NO_ANSWER_CODES
-    )
 
 
 @dataclass
@@ -138,7 +127,8 @@ class FileMutations:
             try:
                 return self._read_once(params, settings)
             except Exception as e:
-                if not _no_answer(e):
+                # A replica that did not answer: retried until the deadline.
+                if not no_answer(e):
                     raise
                 if time.monotonic() >= self.deadline():
                     raise MutationError(

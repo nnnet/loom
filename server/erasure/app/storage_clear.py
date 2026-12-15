@@ -42,18 +42,16 @@ from server.workers import pass_context
 _PAGE = 1000  # not a setting: bounds one statement's list of ids; the pass reads every page
 
 
-async def masks_done(
-    tables: Collection[str], servers: reclaim_store.Servers, *, ch: Any
-) -> dict[str, int]:
+async def newest_masks(tables: Collection[str], cluster: str, *, ch: Any) -> dict[str, int]:
     """Each of `tables` mapped to when its newest finished whole-table mask was created,
     Unix seconds by ClickHouse's clock (0: none listed)."""
-    return {t: await reclaim_store.last_mask_done(ch, t, servers) for t in tables}
+    return {t: await reclaim_store.last_mask_done(ch, t, cluster) for t in tables}
 
 
-async def stamp(started: datetime, ended: datetime, left: Mapping[str, int], *, ch: Any) -> int:
+async def stamp(started: datetime, ended: datetime, masks: Mapping[str, int], *, ch: Any) -> int:
     """Stamp `ended` on the receipts of the sagas completed before `started` whose rows
     have left every table their scope's saga deletes, a page at a time; returns how many.
-    `left` maps the tables the pass left masked to their `masks_done`."""
+    `masks` maps each table the pass left masked to its `newest_masks`."""
     # A receipt is an org's row: a suspended org's waits, a deleted org's is left alone.
     refused = await org_registry.work_refused()
     if refused is None:
@@ -65,7 +63,7 @@ async def stamp(started: datetime, ended: datetime, left: Mapping[str, int], *, 
             before=started, refused=refused, after=after, limit=_PAGE, ch=ch
         )
         taken = org_registry.taken(rows, refused, lambda r: str(r["org"]))
-        clear = [str(r["id"]) for r in taken if _clear(r, left)]
+        clear = [str(r["id"]) for r in taken if _clear(r, masks)]
         await erasure_ledger.stamp_storage_clear(clear, ended, before=started, ch=ch)
         stamped += len(clear)
         if len(rows) < _PAGE:
@@ -83,12 +81,13 @@ def _deleted_tables(scope_type: str) -> set[str]:
     return tables
 
 
-def _clear(row: dict[str, Any], left: Mapping[str, int]) -> bool:
+def _clear(row: dict[str, Any], masks: Mapping[str, int]) -> bool:
     """The saga deleted its rows, and each table its saga deletes that the pass left masked
-    had a finished mask created after the saga completed. A mask's creation is ClickHouse's
-    clock and a receipt's Loom's, so the mask must come a clock margin later."""
+    (a key of `masks`) had a finished mask created after the saga completed. A mask's
+    creation is ClickHouse's clock and a receipt's Loom's, so the mask must come a clock
+    margin later."""
     if may_have_tombstoned(row, completed=True):
         return False
     tables = _deleted_tables(census_scope_type(str(row["scope_type"])))
     written = int(row["written"])
-    return all(written < left[t] - CLOCK_MARGIN_S for t in tables.intersection(left))
+    return all(written < masks[t] - CLOCK_MARGIN_S for t in tables.intersection(masks))

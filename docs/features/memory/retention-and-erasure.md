@@ -855,10 +855,13 @@ mask that runs on after the pass is not a failure. Neither is an earlier mask st
 when a table's turn comes, such as one a pass cut by a restart sent, which leaves the table
 masked with no mask of its own, unless that mask was sent before the last pass started: it
 has then not finished in an interval. A pass cut before the end of its tables starts again
-ten minutes later from the tables still masked. Where `LOOM_CH_CLUSTER` lists several
-servers, as on a self-hosted replicated cluster, the pass reads every server's parts and
-mutations, a mask has finished once every server lists it finished, and a server that does
-not answer fails the read.
+ten minutes later from the tables still masked. On a cluster the pass reads every server's
+parts and mutations, and a mask has finished once every server lists it finished: on a
+self-hosted replicated cluster, every replica its Replicated database lists, whatever
+`LOOM_CH_CLUSTER` names; elsewhere, every server `LOOM_CH_CLUSTER` lists, such as ClickHouse
+Cloud's `default`. A server that does not answer, such as one restarting, is asked again
+every five seconds; one that still does not answer 90 minutes into the pass leaves its table
+masked, as a failed mask does.
 
 Once it has gone through its tables, the pass stamps `storage_clear_at` on the receipt of
 each erasure completed before it started whose rows have left every table the erasure's saga
