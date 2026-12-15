@@ -298,6 +298,30 @@ async def test_a_key_that_is_not_utf8_is_left_out_and_the_next_page_starts_past_
     assert "learnings_backfill_scopes.org/namespace skipped" in caplog.text
 
 
+async def test_other_text_that_is_not_utf8_is_stored_blank_and_counted(
+    admin: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A rationale and a quote another client wrote as bytes that are not UTF-8: Postgres
+    stores each blank, the copy's warning counts them, and a NULL column stays NULL."""
+    org, rule, draft = unique_org("lrn-boot"), uuid.uuid4(), uuid.uuid4()
+    bad_draft = _candidate(
+        org, "a", draft, source_kind="curator_draft", memory_key="definition/x", rationale=b"x\xffy"
+    )
+    await _seed(monkeypatch, [_candidate(org, "a", rule), bad_draft], [])
+    # Inserted alone: the driver sends a column as bytes when its first value is.
+    await _seed(monkeypatch, [], [_supporter(org, "a", rule, "u1", "s1", asked=b"q\xff")])
+    with caplog.at_level(logging.WARNING, logger="loom.memory.learnings_boot"):
+        await _boot()
+    candidates = {r["candidate_id"]: r for r in await _rows(admin, "learning_candidates", org)}
+    assert candidates[draft]["rationale"] == ""
+    assert candidates[draft]["seeded_from_msg_id"] is None
+    [supporter] = await _rows(admin, "learning_supporters", org)
+    assert (supporter["asked"], supporter["said"]) == ("", "said to u1")
+    assert "learning_candidates.rationale blanked" in caplog.text
+    assert "learning_supporters.asked blanked" in caplog.text
+    assert "seeded_from_msg_id" not in caplog.text
+
+
 async def test_a_copy_run_again_after_a_stop_mid_namespace_sets_the_same_counters(
     admin: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

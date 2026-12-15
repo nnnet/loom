@@ -398,11 +398,14 @@ def test_the_listing_and_every_page_read_are_sequentially_consistent() -> None:
     # One supporter row per key, the earliest by time; the page after a key starts past it.
     assert "GROUP BY candidate_id, user_id, session_id" in first[0]
     assert "argMin((asked, said), created_at)" in first[0]
-    assert "hex(user_id) AS user_hex" in first[0] and "toValidUTF8(q.1) AS asked" in first[0]
+    assert "hex(user_id) AS user_hex" in first[0]
+    # Other text that is not UTF-8 reads as a NUL, which the copy stores blank and counts.
+    assert "if(NOT isValidUTF8(q.1), '\\0', q.1) AS asked" in first[0]
     assert "{a0:UUID}" in later[0] and "user_id > unhex({a1:String})" in later[0]
     assert later[1]["a2"] == "s1"
     assert "loom.learnings_queue FINAL" in candidates[0] and "a0" not in candidates[1]
-    assert "toValidUTF8(proposed_value) AS proposed_value" in candidates[0]
+    assert "if(NOT isValidUTF8(rationale), '\\0', rationale) AS rationale" in candidates[0]
+    assert "arrayMap(s -> if(NOT isValidUTF8(s), '\\0', s), supporters)" in candidates[0]
     assert more[1]["a0"] == CID
 
 

@@ -8,7 +8,8 @@ in ClickHouse before it, which the erasure's order (ClickHouse, then Postgres) r
 
 The driver hands a String that is not UTF-8 over as the hex of its bytes. So a key column
 is read as its hex, which the next page starts past and `key_text` decodes, and every
-other text column through `toValidUTF8`."""
+other text column through `_text`, which reads such bytes as a NUL: Postgres can store
+neither, and the copy stores both blank and counts them (`pg_learnings._blanked`)."""
 
 from __future__ import annotations
 
@@ -40,6 +41,14 @@ _CANDIDATE_TEXT = (
     "source_resource_id",
     "evidence",
 )
+
+
+def _text(expr: str) -> str:
+    """`expr`, or a NUL where its bytes are not UTF-8. A NULL stays NULL: `if` takes the
+    NULL that `NOT isValidUTF8(NULL)` gives as false."""
+    return f"if(NOT isValidUTF8({expr}), '\\0', {expr})"
+
+
 _CANDIDATE_COLUMNS = ", ".join(
     [
         "candidate_id",
@@ -49,8 +58,8 @@ _CANDIDATE_COLUMNS = ", ".join(
         "proposed_at",
         "decided_at",
         "version",
-        "arrayMap(s -> toValidUTF8(s), supporters) AS supporters",
-        *(f"toValidUTF8({c}) AS {c}" for c in _CANDIDATE_TEXT),
+        f"arrayMap(s -> {_text('s')}, supporters) AS supporters",
+        *(f"{_text(c)} AS {c}" for c in _CANDIDATE_TEXT),
     ]
 )
 
@@ -111,8 +120,8 @@ async def supporters(
         rows = await ch.query_all(
             f"""
             SELECT candidate_id, hex(user_id) AS user_hex, hex(session_id) AS session_hex,
-                   t AS created_at, toValidUTF8(a) AS agent, toValidUTF8(w) AS actor,
-                   c AS confidence, toValidUTF8(q.1) AS asked, toValidUTF8(q.2) AS said
+                   t AS created_at, {_text("a")} AS agent, {_text("w")} AS actor,
+                   c AS confidence, {_text("q.1")} AS asked, {_text("q.2")} AS said
             FROM (
                 SELECT candidate_id, user_id, session_id,
                        min(created_at) AS t,
