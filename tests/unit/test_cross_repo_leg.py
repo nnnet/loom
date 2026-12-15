@@ -28,6 +28,7 @@ from server.code.app.index.ingest_parse import parse_for_ingest
 from server.code.app.symbol import graph as graph_mod
 from server.code.app.symbol.diff import _parse_unified_diff_full
 from server.code.domain import contracts
+from server.code.domain.extract.chunker import continuation_prefixes
 from server.code.domain.extract.java_routes import FUNCTIONAL_CONFIDENCE
 from server.code.domain.index.epistemic import Envelope
 from server.code.domain.index.grep_plan import GREP_FINAL_SETTINGS
@@ -707,6 +708,25 @@ async def test_a_java_method_reference_links_only_its_own_type() -> None:
     assert await _java_keys(repo, _defined(defs, "Routes.list")) == []
 
 
+async def test_a_java_target_reads_only_java_sites_and_any_other_target_only_the_others() -> None:
+    files = {
+        f"{JAVA_WEB}/UserRoutes.java": _router(USER_ROUTER),
+        f"{JAVA_WEB}/UserHandler.java": _handler("UserHandler", "get"),
+    }
+    urls = _chunk("app/urls.py", 1, ["urlpatterns = [", "    path('p/<id>', views.get),", "]"])
+    p_id = contracts.route_query_keys("GET /p/{id}")
+    repo, defs = _java_namespace(files)
+    repo.sites.append(_route("app/urls.py", 2, "GET /p/{id}"))
+    repo.chunks.append(urls)
+    user_get = _defined(defs, "UserHandler.get")
+    assert await _java_keys(repo, user_get) == U_ID
+    assert await _java_keys(repo, PY_GET) == p_id
+    # the Python line names `get` as a word, which keys no Java method
+    repo.sites = [s for s in repo.sites if not s["path"].endswith(".java")]
+    assert await _java_keys(repo, user_get) == []
+    assert not repo.called("lines_naming")
+
+
 async def test_a_java_handler_type_must_be_the_only_one_of_its_name() -> None:
     routes = [line.replace('"/u/{id}", h::get', '"/v2/users", h::list') for line in USER_ROUTER]
     files = {
@@ -745,6 +765,43 @@ async def test_a_java_handler_type_must_be_the_only_one_of_its_name() -> None:
             + [line.replace("h::get", "handler::get") for line in USER_ROUTER],
             "UserHandler.get",
             [],
+        ),
+        # a field outside the chunk, and a loop variable, a typed lambda parameter or a
+        # local of the method's body: only a parameter of the method is read, since a body's
+        # declaration may be out of scope at the reference, where the field answers
+        *(
+            (
+                [
+                    "private final OrderHandler h;",
+                    "UserRoutes(OrderHandler h) { this.h = h; }",
+                    "@Bean",
+                    "RouterFunction<ServerResponse> r(List<UserHandler> all) {",
+                    f"  {declared}",
+                    '  return route().GET("/o", h::list).build();',
+                    "}",
+                ],
+                target,
+                [],
+            )
+            for declared in (
+                "for (UserHandler h : all) log(h);",
+                "all.forEach((UserHandler h) -> log(h));",
+                "UserHandler h = all.get(0);",
+            )
+            for target in ("UserHandler.list", "OrderHandler.list")
+        ),
+        # a parameter hides the field
+        (
+            [
+                "private final OrderHandler h;",
+                "UserRoutes(OrderHandler h) { this.h = h; }",
+                "@Bean",
+                "RouterFunction<ServerResponse> r(UserHandler h) {",
+                '  return route().GET("/o", h::list).build();',
+                "}",
+            ],
+            "UserHandler.list",
+            contracts.route_query_keys("GET /o"),
         ),
         # type arguments one level deep, and two
         (
@@ -950,6 +1007,45 @@ async def test_a_java_variable_named_twice_in_its_chunk_links_nothing(lines: lis
     assert await _java_keys(repo, _defined(defs, "OrderHandler.list")) == (
         contracts.route_query_keys("GET /o")
     )
+
+
+@pytest.mark.parametrize(
+    ("written", "keys"),
+    [("h::list", []), ("UserHandler::list", contracts.route_query_keys("GET /o"))],
+)
+async def test_a_later_piece_of_a_split_java_method_reads_no_variable(
+    written: str, keys: list[str]
+) -> None:
+    """A method longer than one chunk is split at its statements, and a later piece's
+    first `{` is no parameter list: there, the loop's `UserHandler h` is out of scope at
+    the reference, which names the field. A type's own name still links."""
+    filler = [f'  log("{"x" * 80}{i}");' for i in range(80)]
+    router = [
+        "private final OrderHandler h;",
+        "@Bean",
+        "RouterFunction<ServerResponse> r(List<UserHandler> all) {",
+        *filler,
+        "  for (UserHandler h : all) {",
+        "    log(h);",
+        "  }",
+        f'  return route().GET("/o", {written}).build();',
+        "}",
+    ]
+    files = {
+        f"{JAVA_WEB}/UserRoutes.java": _router(router),
+        f"{JAVA_WEB}/UserHandler.java": _handler("UserHandler", "list"),
+        f"{JAVA_WEB}/OrderHandler.java": _handler("OrderHandler", "list"),
+    }
+    repo, defs = _java_namespace(files)
+    (site,) = repo.sites
+    (piece, *_) = [
+        c
+        for c in repo.chunks
+        if c["path"] == site["path"] and c["start_line"] <= site["line"] <= c["end_line"]
+    ]
+    assert piece["content"].startswith(continuation_prefixes())
+    assert await _java_keys(repo, _defined(defs, "UserHandler.list")) == keys
+    assert await _java_keys(repo, _defined(defs, "OrderHandler.list")) == []
 
 
 @pytest.mark.parametrize(

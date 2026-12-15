@@ -39,6 +39,7 @@ from server.code.app import groups
 from server.code.app.spans import set_code_span_attributes
 from server.code.app.symbol.diff import Hunk
 from server.code.domain import contracts
+from server.code.domain.extract.chunker import continuation_prefixes
 from server.code.domain.extract.lang_detect import detect_by_extension
 from server.code.domain.index.epistemic import (
     CAUSE_CALLS_NOT_EXTRACTED,
@@ -422,20 +423,23 @@ def _by_file(
     return out
 
 
-def _lines_to(chunks: Sequence[dict[str, Any]], line: int) -> list[str]:
+def _lines_to(chunks: Sequence[dict[str, Any]], line: int) -> tuple[list[str], bool]:
     """The lines of the smallest of one file's `chunks` covering `line` (read smallest
-    first), from its first line through `line`; [] when none maps it."""
+    first), from its first line through `line`, and whether that chunk opens its unit: a
+    later piece of a unit split for its size opens with a continuation header, and its
+    first line is inside the unit. ([], False) when none maps it."""
     for c in chunks:
         start, end = int(c["start_line"]), int(c["end_line"])
         if start <= line <= end and (lines := retained_source_lines(c)) is not None:
-            return lines[: line - start + 1]
-    return []
+            opens = not str(c["content"]).startswith(continuation_prefixes())
+            return lines[: line - start + 1], opens
+    return [], False
 
 
 def _line_at(chunks: Sequence[dict[str, Any]], line: int) -> str:
     """The text of `line` in the smallest of one file's `chunks` covering it, stripped; ''
     when none maps it."""
-    lines = _lines_to(chunks, line)
+    lines, _ = _lines_to(chunks, line)
     return lines[-1].strip() if lines else ""
 
 
@@ -463,25 +467,30 @@ def _passes(name: str, classes: Iterable[str]) -> Callable[[str], bool]:
     return lambda line: action.search(line) is not None or unquoted(line)
 
 
-def _java_passes(name: str, owners: Collection[str]) -> Callable[[str, Sequence[str]], bool]:
+def _java_passes(name: str, owners: Collection[str]) -> Callable[[str, Sequence[str], bool], bool]:
     """Whether a Java registration passes the method `name` of a type in `owners` (the
     innermost type of each `.java` target of that name whose owner names one type in the
-    namespace). Called with the site's verb (the first word of its facet name) and the
-    lines of its chunk from the chunk's first line through the site's line. The site's
-    line, string literals removed, must hold exactly one method reference and one call of
-    the verb, since another call of it may be a registration the walk gave up; the
-    reference must follow that call, as an argument of it or of the call whose argument
-    holds it; and it must name `name` with a qualifier that is an owner
-    (`UserHandler::list`) or a variable that the chunk declares with an owner's type before
-    the reference (`UserHandler h` … `h::list`) and names after a type-like word nowhere
-    else before it. A bare word, a call, `this`, a reference through a field, an undeclared
-    variable or one declared twice, and every other line pass nothing."""
+    namespace). Called with the site's verb (the first word of its facet name), the lines
+    of its chunk from the chunk's first line through the site's line, and whether that
+    chunk opens its method. The site's line, string literals removed, must hold exactly
+    one method reference and one call of the verb, since another call of it may be a
+    registration the walk gave up; the reference must follow that call, as an argument of
+    it or of the call whose argument holds it; and it must name `name` with a qualifier
+    that is an owner (`UserHandler::list`) or a parameter of the registering method
+    declared with an owner's type (`UserHandler h` … `h::list`), which the chunk names
+    after a type-like word nowhere else before the reference. The parameters are the text
+    before the first `{` of a chunk that opens its method. A declaration in the method's
+    body is not read: a loop or `catch` variable, a lambda parameter or a block's local
+    may be out of scope at the reference, where a field of another type has its name. A
+    bare word, a call, `this`, a reference through a field or a local, a variable named
+    twice, a variable in a later piece of a method split for its size, and every other
+    line pass nothing."""
     if not owners:  # an empty alternation would match a declaration of any type
-        return lambda _verb, _lines: False
+        return lambda _verb, _lines, _opens: False
     reference = re.compile(rf"(?<![\w$.])([A-Za-z_$][\w$]*)\s*::\s*{re.escape(name)}(?![\w$])")
     types = "|".join(re.escape(o) for o in sorted(owners))
 
-    def passes(verb: str, lines: Sequence[str]) -> bool:
+    def passes(verb: str, lines: Sequence[str], opens: bool) -> bool:
         line = _QUOTED.sub("", lines[-1]) if lines else ""
         calls = list(islice(re.finditer(rf"(?<![\w$]){re.escape(verb)}\s*\(", line), 2))
         ref = reference.search(line) if line.count("::") == 1 else None
@@ -495,15 +504,18 @@ def _java_passes(name: str, owners: Collection[str]) -> Callable[[str, Sequence[
         var = ref[1]
         if var in owners:
             return True
-        if var == "this":  # `this` spells no type, even beside a receiver parameter
-            return False
         before = _QUOTED.sub("", "".join(lines[:-1])) + line[: ref.start()]
+        params, brace, _ = before.partition("{")
+        # `this` spells no type, even as a receiver parameter; a later piece of a split
+        # method, or text with no `{`, shows no parameter list
+        if var == "this" or not opens or not brace:
+            return False
         declared = re.compile(
             rf"(?<![\w$.])(?:{types})(?:\s*<{_TYPE_ARG}*(?:<{_TYPE_ARG}*>{_TYPE_ARG}*)*>)?"
             rf"\s+{re.escape(var)}(?![\w$])"
         )
         named = re.compile(rf"[\w$>\]]\s+{re.escape(var)}(?![\w$])").finditer(before)
-        return declared.search(before) is not None and len(list(islice(named, 2))) == 1
+        return declared.search(params) is not None and len(list(islice(named, 2))) == 1
 
     return passes
 
@@ -612,7 +624,7 @@ async def _registered_routes(
             path, line = _at(s)
             held_chunks = files.get((path,))
             if held_chunks and (
-                java_passes(str(s["name"]).split(" ", 1)[0], _lines_to(held_chunks, line))
+                java_passes(str(s["name"]).split(" ", 1)[0], *_lines_to(held_chunks, line))
                 if path.endswith(".java")
                 else passes(_line_at(held_chunks, line))
             ):

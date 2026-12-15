@@ -356,13 +356,16 @@ The index reads Java routes with these limits:
   prefix.
 - **Handler links.** The index links a functional route to its handler only through a
   method reference of the handler's type, written `UserHandler::list` or through a
-  variable the registering method declares once with that type (`UserHandler h` …
+  parameter of the registering method declared once with that type (`UserHandler h` …
   `h::list`), as an argument of the route's call after its verb, and only when no other
   type of the repository has the handler type's simple name. It links none for a handler
-  held in a field, referenced through `this` (`this::list`), named on a later line than
-  the route's verb or wrapped in another call, and none on a line that registers two or
-  more routes or holds two or more method references. It links a handler of a library type
-  to a repository type that has the same simple name and a method of the same name.
+  held in a field or in a variable the method's body declares (a local, a loop variable,
+  a lambda parameter), referenced through `this` (`this::list`), named on a later line
+  than the route's verb or wrapped in another call, none on a line that registers two or
+  more routes or holds two or more method references, and, in a method longer than
+  `LOOM_CODE_CHUNK_MAX_CHARS` (6,000 characters by default), which the index splits into
+  chunks, none through a parameter after the first chunk. It links a handler of a library
+  type to a repository type that has the same simple name and a method of the same name.
 
 **After upgrading** to a build with a new language lane, files indexed before the lane
 existed stay text until re-read. Run

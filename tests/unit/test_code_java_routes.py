@@ -651,6 +651,17 @@ def test_spring_functional_calls_count_only_where_nothing_hides_the_dsl(
             [],
         ),
         ("return route(GET(BASE), h::u);", '  static final String BASE = "/x";\n', ["GET /x"]),
+        # a variable named like the class hides it: `Routes.BASE` reads the variable's field
+        (
+            "Paths Routes = null; return route(GET(Routes.BASE), h::u);",
+            '  static final String BASE = "/x";\n',
+            [],
+        ),
+        (
+            "return route(GET(Routes.BASE), h::u);",
+            '  static final String BASE = "/x";\n',
+            ["GET /x"],
+        ),
     ],
 )
 def test_spring_functional_nest_forms(body: str, members: str, want: list[str]) -> None:

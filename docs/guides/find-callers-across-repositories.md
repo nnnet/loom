@@ -72,9 +72,9 @@ route that `Route::resource` registers, or one in a `Route::controller` group, i
 Java annotation route is found through the method its annotation is on. A Spring
 functional route, such as `route().GET("/v1/orders", h::list)`, is found through the method
 reference after its verb when the reference spells the handler's type
-(`OrderHandler::list`, or `h` declared once as `OrderHandler h`), its line registers one
-route and holds one method reference, and no other type in the repository has that simple
-name; a `this::list` reference is not.
+(`OrderHandler::list`, or `h` declared once as the registering method's parameter
+`OrderHandler h`), its line registers one route and holds one method reference, and no
+other type in the repository has that simple name; a `this::list` reference is not.
 
 ## List the repositories a change reaches
 
