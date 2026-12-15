@@ -25,7 +25,7 @@ _SPEC.loader.exec_module(c)
 
 pb = c._ensure_scip_pb2()
 
-_JAVA = "semanticdb maven maven/com.example/demo 1.0 "  # scip-java's scheme
+_JAVA = "semanticdb maven maven/com.example/demo 1.0 "  # older scip-java releases' scheme
 _SCALA = "scip maven com.example:mini 0.1.0 "  # the SemanticDB converter's scheme
 
 # the definitions the prepass found: descriptor chain → (qualified name, kind),

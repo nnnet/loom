@@ -96,11 +96,11 @@ _JVM_VERSIONS = {
 
 def _jvm_tools(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **versions: str
-) -> list[tuple[list[str], Path]]:
-    """`subprocess.run` faked for `jvm_toolchain`, each command and its directory logged:
-    java and Maven print their versions, scip-java writes an index and the converter a
-    delta of scip-java's `greet` definition."""
-    calls: list[tuple[list[str], Path]] = []
+) -> list[tuple[list[str], Path, dict[str, str] | None]]:
+    """`subprocess.run` faked for `jvm_toolchain`, each command logged with its directory
+    and environment: java and Maven print their versions, scip-java writes an index and
+    the converter a delta of scip-java's `greet` definition."""
+    calls: list[tuple[list[str], Path, dict[str, str] | None]] = []
     printed = {**_JVM_VERSIONS, **versions}
     greet = {
         "qualified_name": "src.main.java.smoke.Hello::Hello.greet",
@@ -110,7 +110,7 @@ def _jvm_tools(
 
     def tool(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         command = list(command)
-        calls.append((command, Path(kwargs.get("cwd") or ".")))
+        calls.append((command, Path(kwargs.get("cwd") or "."), kwargs.get("env")))
         if command[0] == "scip-java":
             Path(command[command.index("--output") + 1]).write_bytes(b"index")
         elif "--dry-run" in command:
@@ -130,10 +130,17 @@ def _jvm_tools(
 def test_jvm_toolchain_indexes_the_inline_project_with_scip_java(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setenv("LOOM_CH_PASSWORD", "deployment-secret")
     calls = _jvm_tools(monkeypatch, tmp_path)
     docker_code_smoke.jvm_toolchain()
-    (index_run, project), (convert_run, work) = calls[-2:]
+    (index_run, project, env), (convert_run, work, _) = calls[-2:]
     assert project == work / "hello"
+    # The build and the Maven plugins it downloads get no deployment credentials.
+    assert env == {
+        "PATH": os.environ["PATH"],
+        "HOME": str(Path.home()),
+        "MAVEN_OPTS": f"-Dmaven.repo.local={work / 'm2'}",
+    }
     assert index_run == [
         "scip-java",
         "index",
@@ -163,7 +170,7 @@ def test_jvm_toolchain_checks_versions(
     calls = _jvm_tools(monkeypatch, tmp_path, **{tool: printed})
     with pytest.raises(AssertionError, match=expected):
         docker_code_smoke.jvm_toolchain()
-    assert all(command[0] != "scip-java" for command, _ in calls)
+    assert all(command[0] != "scip-java" for command, _, _ in calls)
 
 
 def test_failed_compose_boot_cleans_only_the_generated_project(

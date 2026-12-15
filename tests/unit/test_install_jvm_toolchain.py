@@ -2,7 +2,7 @@
 prefix, each download checked against its pinned checksum, and refuses what it cannot
 install safely: a bad argument, another OS or arch, a prefix under HOME (where the
 repository sandbox mounts no toolchain) or under the Loom checkout, or one holding files
-it did not install.
+it did not install. A run that fails leaves an existing prefix as it was and no stage.
 
 Each run reads a pins file of its own: a fake `curl` copies the asset its URL names
 from a local directory, and a fake `uname` prints the OS the test sets."""
@@ -28,9 +28,6 @@ USAGE = "usage: install-jvm-toolchain.sh [--prefix DIR] [--arch amd64|arm64] [--
 REFUSED_PREFIX = (
     "is under HOME, where the repository sandbox mounts no toolchain, or under the Loom checkout;"
 )
-
-# GNU tar and coreutils, as on every host the script installs on.
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the script runs on Linux only")
 
 _CURL = """#!/bin/sh
 # Copies the asset the URL names from $ASSETS, and logs the URL.
@@ -69,6 +66,15 @@ def _tarball(path: Path, top: str, files: dict[str, str]) -> None:
 
 def _digest(path: Path, algorithm: str) -> str:
     return hashlib.new(algorithm, path.read_bytes()).hexdigest()
+
+
+def _tree(root: Path) -> dict[str, str | bytes]:
+    """What an install left under `root`: each link's target and each file's bytes."""
+    return {
+        str(p.relative_to(root)): os.readlink(p) if p.is_symlink() else p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_symlink() or p.is_file()
+    }
 
 
 class Installer:
@@ -134,6 +140,9 @@ class Installer:
 
 @pytest.fixture
 def installer(tmp_path: Path) -> Installer:
+    # GNU tar and coreutils, as on every host the script installs on.
+    if sys.platform != "linux":
+        pytest.skip("the script runs on Linux only")
     return Installer(tmp_path)
 
 
@@ -181,12 +190,28 @@ def test_unknown_arch(installer: Installer) -> None:
     assert (done.returncode, done.stderr) == (2, "install-jvm-toolchain: no pinned JDK for s390x\n")
 
 
-def test_checksum_mismatch_exits_1(installer: Installer) -> None:
+def test_checksum_mismatch_exits_1_and_keeps_the_prefix(installer: Installer) -> None:
+    assert installer.run().returncode == 0
+    installed = _tree(installer.prefix)
     installer.write_pins(MAVEN_SHA512="0" * 128)
     done = installer.run()
     assert done.returncode == 1
     assert done.stderr == "install-jvm-toolchain: apache-maven download or checksum failed\n"
-    assert list(installer.prefix.parent.glob("jvm*")) == []  # no prefix, staged or not
+    assert _tree(installer.prefix) == installed  # the first install's files and marker
+    assert list(installer.prefix.parent.iterdir()) == [installer.prefix]  # nothing staged
+
+
+def test_failed_extraction_removes_its_stage_and_keeps_the_prefix(installer: Installer) -> None:
+    """A JDK tarball that matches its pin but is not gzip data fails `tar` once the stage
+    exists: the exit trap removes the stage, and the prefix stays as it was."""
+    assert installer.run().returncode == 0
+    installed = _tree(installer.prefix)
+    (installer.assets / "jdk-x64.tar.gz").write_bytes(b"not gzip data")
+    installer.write_pins()
+    done = installer.run()
+    assert done.returncode != 0 and "tar: " in done.stderr, done.stderr
+    assert _tree(installer.prefix) == installed
+    assert list(installer.prefix.parent.glob("jvm.new.*")) == []
 
 
 def test_installs_layout(installer: Installer) -> None:

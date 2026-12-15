@@ -184,8 +184,13 @@ def jvm_toolchain() -> None:
         (project / "pom.xml").write_text(JVM_POM)
         source.write_text(JVM_SOURCE)
         index, delta = work / "index.scip", work / "delta.json"
-        # Maven's local repository goes with the directory, not into the image user's HOME.
-        env = {**os.environ, "MAVEN_OPTS": f"-Dmaven.repo.local={work / 'm2'}"}
+        # The build and the plugins it downloads see no deployment credentials, and Maven's
+        # local repository goes with the directory, not into the image user's HOME.
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(Path.home()),
+            "MAVEN_OPTS": f"-Dmaven.repo.local={work / 'm2'}",
+        }
         build = ("--batch-mode", "--no-transfer-progress", "package", "-DskipTests")
         scip_java = ("scip-java", "index", "--build-tool=Maven", "--output", str(index))
         run(project, *scip_java, "--", *build, env=env, timeout=JVM_INDEX_TIMEOUT_S)

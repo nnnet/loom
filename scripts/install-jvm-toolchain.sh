@@ -11,8 +11,9 @@
 # --arch    the JDK build to install (default: this machine's)
 # --pins    another pins file, for assets mirrored elsewhere; its checksums still apply
 #
-# Exit 0 installed, 1 a download or checksum failed, 2 an argument, the OS, the arch or
-# the prefix refused. A failed download or checksum leaves an existing prefix as it was.
+# Exit 0 installed, 1 a download or checksum failed, 2 an argument, the pins file, the OS,
+# the arch or the prefix refused. A failed download or checksum leaves an existing prefix
+# as it was.
 set -euo pipefail
 
 usage() {
