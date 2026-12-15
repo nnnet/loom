@@ -2659,7 +2659,8 @@
    "owned_tables": [],
    "pass_callable": {
     "id": "server.auth.pg_retention_sweep:run_pass"
-   }
+   },
+   "sharded": false
   },
   {
    "behind_interval_seconds": null,
