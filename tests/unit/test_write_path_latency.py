@@ -452,15 +452,20 @@ async def test_under_postgres_a_revision_answers_before_its_delivery_clears(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("relations", "memory_type"), [(True, "note"), (False, "profile")])
+@pytest.mark.parametrize(
+    ("relations", "head_type", "row_type"),
+    [(True, "note", "note"), (False, "profile", "profile"), (False, "profile", "semantic")],
+)
 async def test_under_postgres_relations_or_a_section_make_a_revision_wait(
-    owed_delivery, relations: bool, memory_type: str
+    owed_delivery, relations: bool, head_type: str, row_type: str
 ) -> None:
     # Its relations are stated over its row in `loom.memory`, and `profile.render` reads a
-    # section from there with no barrier: it answers once its publication lands.
+    # section from there with no barrier, the one it replaces included: it answers once its
+    # publication lands.
     owed = owed_delivery
     owed.gate.set()
-    revision = _revision(relations=relations, memory_type=memory_type)
+    revision = _revision(relations=relations, memory_type=head_type)
+    revision.memory_row["memory_type"] = row_type
     write = asyncio.create_task(set_commit._set_plain_insert(revision, None))
     await asyncio.wait_for(owed.polled.wait(), timeout=1.0)
     assert not write.done()
@@ -475,7 +480,7 @@ def test_under_postgres_a_first_section_write_waits_too(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     first = _revision(memory_type="profile")
-    first.had_existing_row = False
+    first.existing, first.had_existing_row = None, False
     assert not set_commit._answers_at_commit(first)
     first.memory_row["memory_type"] = "note"
     assert set_commit._answers_at_commit(first)

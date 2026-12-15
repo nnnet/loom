@@ -479,17 +479,18 @@ async def _announce_set(w: _SetWrite) -> None:
 
 def _answers_at_commit(w: _SetWrite) -> bool:
     """Under Postgres, whether the write answers once it commits, before its publication: a
-    write that states no relations and is neither 'high' nor a profile section, a revision
-    included, whose graph work runs beside the answer and waits for that publication
-    (`pg_publish.own_write_published`, `_revision_graph_beside`). The others wait for
-    theirs, so what follows them reads their row in ClickHouse (`profile.render` and
-    loom_search's profile leg read a section there with no barrier); past their lease they
-    answer PUBLICATION_PENDING."""
+    write that states no relations, is not 'high' and neither writes nor replaces a profile
+    section, a revision included, whose graph work runs beside the answer and waits for that
+    publication (`pg_publish.own_write_published`, `_revision_graph_beside`). The others
+    wait for theirs, so what follows them reads their row in ClickHouse (`profile.render`
+    and loom_search's profile leg read sections there with no barrier, a replaced one
+    included); past their lease they answer PUBLICATION_PENDING."""
+    types = (w.memory_row.get("memory_type"), getattr(w.existing, "memory_type", None))
     return (
         pg.enabled()
         and not w.input.relations
         and w.memory_row.get("sensitivity") != "high"
-        and w.memory_row.get("memory_type") != "profile"
+        and "profile" not in types
     )
 
 
