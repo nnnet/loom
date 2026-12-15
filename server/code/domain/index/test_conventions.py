@@ -30,6 +30,7 @@ _TEST_DIR_SEGMENTS: frozenset[str] = frozenset({"tests", "test"})
 _JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 _TS_TEST_RE = re.compile(r"\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$")
 _JAVA_TEST_RE = re.compile(r"(^Test[A-Z]\w*|Tests?|IT)\.java$")
+_SCALA_TEST_RE = re.compile(r"(Spec|Suite|Tests?|IT)\.scala$")
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _MAX_NAMES = 12
 _MAX_SIBLINGS = 8
@@ -83,6 +84,9 @@ def is_test_unit_path(path: str) -> bool:
             or bool(_JAVA_TEST_RE.search(base))
             or (base.endswith("Test.kt"))
         )
+    if base.endswith(".scala"):
+        # ScalaTest's `FolioSpec.scala`, MUnit's `FolioSuite.scala`, or the test source set
+        return "test" in dirs and "src" in dirs or bool(_SCALA_TEST_RE.search(base))
     if base.endswith((".cs", ".swift")):
         # `InvoiceTests.cs`, `StoreTests.swift`, or a test project's or target's directory:
         # `Billing.Tests`, `UnitTests`, a Swift package's `Tests/NotesTests/…`, an Xcode
@@ -176,13 +180,18 @@ def sibling_test_paths(path: str) -> list[str]:
                 posixpath.join(directory, f"{stem}.spec.{e}"),
                 posixpath.join(directory, "__tests__", f"{stem}.test.{e}"),
             ]
-    elif ext in (".java", ".kt"):
+    elif ext in (".java", ".kt", ".scala"):
         if "src/main/" in p:
             head, _, tail = p.partition("src/main/")
             rel = tail.split("/", 1)[1] if "/" in tail else tail
             lang_dir = tail.split("/", 1)[0]
             rel_dir = posixpath.dirname(rel)
-            out.append(posixpath.join(head, "src/test", lang_dir, rel_dir, f"{stem}Test{ext}"))
+            # a Scala test is named a spec or a suite as often as a test
+            suffixes = ("Spec", "Test", "Suite") if ext == ".scala" else ("Test",)
+            out.extend(
+                posixpath.join(head, "src/test", lang_dir, rel_dir, f"{stem}{suffix}{ext}")
+                for suffix in suffixes
+            )
     elif ext == ".rs":
         out += [posixpath.join("tests", f"{stem}.rs"), posixpath.join(directory, f"{stem}_test.rs")]
     elif ext in (".cc", ".cpp", ".cxx", ".c", ".h", ".hpp"):

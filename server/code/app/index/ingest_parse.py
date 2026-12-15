@@ -148,7 +148,7 @@ def detect_lang(path: str, source: bytes) -> str:
         # touch.
         lang = reference_lang_for_path(path)
     if not lang:
-        # A text file no parser claims is still chunked and searchable (Scala, Dart,
+        # A text file no parser claims is still chunked and searchable (Dart, Zig,
         # `.txt`, `.conf`, …); binaries and oversized files stay out. Outside every
         # extractor stamp.
         from server.code.domain.extract.lang_text import text_lang_for_path
@@ -328,6 +328,12 @@ def _parse_kotlin(path: str, source: bytes) -> ParsedFile:
     return parse_kotlin(path, source)
 
 
+def _parse_scala(path: str, source: bytes) -> ParsedFile:
+    from server.code.domain.extract.lang_scala import parse_scala
+
+    return parse_scala(path, source)
+
+
 def _parse_swift(path: str, source: bytes) -> ParsedFile:
     from server.code.domain.extract.lang_swift import parse_swift
 
@@ -496,6 +502,7 @@ _PARSERS = {
     "kotlin": _parse_kotlin,
     "swift": _parse_swift,
     "php": _parse_php,
+    "scala": _parse_scala,
     "vue": _parse_vue,
     "svelte": _parse_svelte,
     "astro": _parse_astro,

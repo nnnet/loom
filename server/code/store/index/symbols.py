@@ -36,13 +36,15 @@ FUNCTION_KINDS: tuple[str, ...] = ("function", "method", "fixture")
 # note can tell whether there are others.
 STALE_SHOWN = 3
 STALE_SAMPLE = STALE_SHOWN + 1
-# Paths whose rows spell a member after a `.` (Java's `<scope>::Type.member`)
-_DOT_MEMBER_PATH = r"\.java$"
-# The kinds of a `.` member there, the Java lane's: the objects and columns a Java file's
-# SQL creates are named under the file's scope too (`<scope>::Analytics.events`). A SQL
-# `CREATE FUNCTION` is a `function` too, but its signature is `function <name>`, where a
-# Java method's is its parameter list, or its JVM descriptor on the compiler tier, which
-# reads no SQL
+# Paths whose rows spell a member after a `.` (Java's and Scala's `<scope>::Type.member`)
+_DOT_MEMBER_PATH = r"\.(java|scala|sc)$"
+# The kinds of a `.` member there, the JVM lanes': the objects and columns a Java file's
+# SQL creates are named under the file's scope too (`<scope>::Analytics.events`), so a
+# Scala type alias (`type`) is left out with SQL's `CREATE TYPE`; it has no callers to
+# fold. A SQL `CREATE FUNCTION` is a `function` too, but its signature is
+# `function <name>`, where a Java method's is its parameter list, a Scala method's its
+# type and parameter lists (empty for `def total: Long`), and the compiler tier's a JVM
+# descriptor
 _DOT_MEMBER_KINDS = ("class", "interface", "enum", "record", "function")
 
 
@@ -962,14 +964,14 @@ class SymbolsMixin(CodeRepoBase):
         self, org: str, ns: str, qualified_names: list[str], limit: int = 64
     ) -> list[dict[str, Any]]:
         """Direct members of container symbols: rows whose qualified name extends a
-        seed's by exactly one `::` segment, or for a Java row one `.` member (a nested
-        type `m::Outer.Inner` is a member of `m::Outer`, its method `m::Outer.Inner.run`
-        is not). A `.` member is a type or a method the Java lane or the compiler tier
-        wrote, never an object or a column of the file's SQL (`_DOT_MEMBER_KINDS`). The
-        key starts `(org, namespace, tier, qualified_name)`, and the key analysis reads no
-        bound inside `arrayExists`: `lo` and `hi` hold every seed's members (`q::…` and
-        `q.…` sort from `q` to below `q;`), so the read is one range per tier, from the
-        least seed to the greatest. Each arm tests the prefix first and the path pattern
+        seed's by exactly one `::` segment, or for a Java or Scala row one `.` member (a
+        nested type `m::Outer.Inner` is a member of `m::Outer`, its method
+        `m::Outer.Inner.run` is not). A `.` member is a type or a method a JVM lane or the
+        compiler tier wrote, never an object or a column of the file's SQL
+        (`_DOT_MEMBER_KINDS`). The key starts `(org, namespace, tier, qualified_name)`,
+        and the key analysis reads no bound inside `arrayExists`: `lo` and `hi` hold every
+        seed's members (`q::…` and `q.…` sort from `q` to below `q;`), so the read is one
+        range per tier, from the least seed to the greatest. Each arm tests the prefix first and the path pattern
         last. The pattern is bound, never interpolated (ClickHouse string literals eat
         backslashes)."""
         if not qualified_names:
@@ -987,8 +989,7 @@ class SymbolsMixin(CodeRepoBase):
                          OR (startsWith(qualified_name, concat(q, '.'))
                              AND position(substring(qualified_name, length(q) + 2), '.') = 0
                              AND has({dot_member_kinds:Array(String)}, kind)
-                             AND (kind != 'function' OR tier = 'scip'
-                                  OR startsWith(signature, '('))
+                             AND NOT (kind = 'function' AND startsWith(signature, 'function '))
                              AND match(path, {dot_member_path:String})),
                     {qns:Array(String)})
             ORDER BY qualified_name

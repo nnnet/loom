@@ -1,0 +1,399 @@
+"""Scala: classes, case classes, objects, traits, enums, type aliases, named givens with a
+body, functions, calls, constructions and the supertypes a definition lists.
+
+Chunks and edges come from `lane_units`, not the stamped chunker and edge walker, so the
+lane moves no stamp: a namespace gains its Scala rows by `loom code backfill --languages
+scala --embed`. A name is the file's dotted scope, `::`, then the enclosing definitions and
+the name joined by `.` (`src.main.scala.com.acme.Folio::Folio.blank`), the spelling of Java
+and of the JVM compiler tier, so the two tiers' rows fold. A package does not enter it. A
+case class and its companion object share one name as two symbols; a secondary
+constructor (`def this(...)`) is named after its class, as Java names a constructor; a
+package object is a class named `package`; the `def`s of an `extension` are members of the
+definition around it. Code outside every definition (a `.sc` script, a Scala 3 top-level
+statement) calls from the file's own unit.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+from typing import Any
+
+from server.code.domain.extract import bounded_parse
+from server.code.domain.extract.lane_tree import (
+    KIND_FUNCTION,
+    SITE_BARE,
+    SITE_CALL,
+    SITE_HERITAGE,
+    SITE_NEW,
+    SKIP,
+    Frame,
+    LaneWalk,
+    Skip,
+    squash,
+)
+from server.code.domain.extract.lane_units import OwnedSite, SiteRule
+from server.code.domain.extract.treesitter import ParsedFile, Symbol
+
+LANG_SCALA = "scala"
+# a `.sc` script's and a Scala 3 file's top-level code binds from the file's own unit
+TOP_LEVEL_UNIT = True
+
+KIND_CLASS = "class"  # a class, a case class, an object, a package object, a named given
+KIND_INTERFACE = "interface"  # a trait
+KIND_ENUM = "enum"
+KIND_TYPE = "type"  # a type alias or an opaque type
+
+# The receiver's type is unknown, so a method the caller's class defines under the same
+# name is as likely a target as another class's. A construction and a supertype have no
+# rule: which type their name means depends on the file's imports, which no rule reads yet
+SITE_RULES: dict[str, SiteRule] = {
+    SITE_CALL: SiteRule("calls", frozenset({KIND_FUNCTION}), caller_counts=True),
+    SITE_BARE: SiteRule("calls", frozenset({KIND_FUNCTION}), caller_counts=True),
+}
+
+# how `lane_units.span_chunks` cuts a Scala file: one chunk per bodied function, and one
+# per type that holds none (a case class, a trait of abstract members, an enum)
+CHUNK_OPTIONS: dict[str, Any] = {
+    "comment_leaders": ("//", "/*", "*"),
+    "comment_blocks": (("/*", "*/"),),
+    "header_prefixes": ("package ", "import ", "//> using", "#!"),
+    "unit_kinds": frozenset({KIND_FUNCTION}),
+    "leaf_kinds": frozenset({KIND_CLASS, KIND_INTERFACE, KIND_ENUM, KIND_TYPE}),
+}
+
+# Functions of the standard library, and the words ScalaTest's matchers and the test
+# libraries (ScalaTest, MUnit, ZIO Test, ScalaCheck) call bare or infix, that never name
+# repository code: a site only as a call on `this` or `super`. A repository function of a
+# test word (an invoke task's `def test(c)`) would otherwise collect a call from every test
+# case of the repository.
+_NOISE: frozenset[str] = frozenset(
+    (
+        "map flatMap filter filterNot foreach fold foldLeft foldRight reduce collect "
+        "collectFirst find exists forall count head headOption last lastOption tail init take "
+        "drop takeWhile dropWhile zip zipWithIndex groupBy sortBy sortWith sorted distinct "
+        "flatten toList toSeq toSet toMap toVector toArray mkString getOrElse orElse get "
+        "isEmpty nonEmpty isDefined contains size length sum max min apply unapply copy equals "
+        "hashCode toString println print printf require assert assume ensuring identity "
+        "implicitly summon locally pure traverse sequence recover recoverWith andThen compose "
+        "to until by in and or eq ne should shouldBe shouldEqual must mustBe test suite "
+        "property forAll assertTrue assertEquals describe it they behavior ignore intercept "
+        "assertThrows assertResult withClue eventually before after beforeEach afterEach "
+        "beforeAll afterAll"
+    ).split()
+)
+_OWN_RECEIVERS = frozenset({"this", "super"})
+_COMMENTS = frozenset({"comment", "block_comment"})
+# the definitions whose `name` declares a type, by kind and the keyword of its signature
+_TYPES: dict[str, tuple[str, str]] = {
+    "class_definition": (KIND_CLASS, "class"),
+    "object_definition": (KIND_CLASS, "object"),
+    "trait_definition": (KIND_INTERFACE, "trait"),
+    "enum_definition": (KIND_ENUM, "enum"),
+}
+_FUNCTIONS = frozenset({"function_definition", "function_declaration"})
+_VALUES = frozenset({"val_definition", "var_definition"})
+
+
+@functools.lru_cache(maxsize=1)
+def _parser() -> Any:
+    import tree_sitter
+    import tree_sitter_scala
+
+    return tree_sitter.Parser(tree_sitter.Language(tree_sitter_scala.language()))
+
+
+def _name(text: str) -> str:
+    """A declared or called name, backticks stripped; '' for one that holds `:` or `.`,
+    which the qualified-name parse splits on, and for a symbolic one (`+`, `<*>`, `::`),
+    which no site ever names."""
+    name = text.strip("`")
+    if ":" in name or "." in name or not any(c.isalnum() or c == "_" for c in name):
+        return ""
+    return name
+
+
+def _simple_type(node: Any) -> Any:
+    """The `type_identifier` an unqualified type names, its generic arguments dropped
+    (`Monad[F]` → `Monad`); None for a qualified type (`cats.Monad`, `Outer.Inner`), whose
+    package or owner no import settles, and for any other type."""
+    if node is not None and node.type == "generic_type":
+        node = node.child_by_field_name("type")
+    return node if node is not None and node.type == "type_identifier" else None
+
+
+def _supertypes(node: Any) -> list[Any]:
+    """The unqualified types a supertype names: each of a compound type (`A with B`)."""
+    if node.type == "compound_type":
+        parts = [node.child_by_field_name("base"), *node.children_by_field_name("extra")]
+        return [t for p in parts if p is not None and (t := _simple_type(p)) is not None]
+    t = _simple_type(node)
+    return [] if t is None else [t]
+
+
+def _code_end(node: Any) -> int:
+    """The 1-based last line of the last descendant of `node` that is no comment: a Scala 3
+    indented body ends where the next definition starts, and may hold the comment above
+    it."""
+    while node.children:
+        last = next((c for c in reversed(node.children) if c.type not in _COMMENTS), None)
+        if last is None:
+            break
+        node = last
+    return int(node.end_point[0]) + 1
+
+
+class _ScalaWalk(LaneWalk):
+    """The Scala lane's walk: a type, an object, a named given with a body and a function
+    are symbols; a call, a construction and a supertype are sites."""
+
+    COMMENT_TYPES = _COMMENTS
+    MEMBER_SEPARATOR = "."
+
+    def __init__(self, pf: ParsedFile) -> None:
+        super().__init__(pf)
+        self.nodes: list[Any] = []  # the node of each symbol, in `symbols` order
+
+    def declare(self, node: Any, name: str, kind: str, frame: Frame, **kw: Any) -> Frame:
+        self.nodes.append(node)
+        return super().declare(node, name, kind, frame, **kw)
+
+    def visit(self, node: Any, frame: Frame) -> Frame | Skip | None:
+        t = node.type
+        if t == "call_expression":
+            self._call(node, frame)
+        elif t == "infix_expression":
+            self._infix(node, frame)
+        elif t == "instance_expression":
+            self._new(node, frame)
+        elif t in _TYPES:
+            kind, word = _TYPES[t]
+            case = "case " if any(c.type == "case" for c in node.children) else ""
+            name = self._declared(node)
+            return self._type(node, name, kind, f"{case}{word} {name}", frame)
+        elif t == "package_object":
+            sig = f"package object {self._declared(node)}"
+            return self._type(node, "package", KIND_CLASS, sig, frame)
+        elif t in _FUNCTIONS:
+            return self._function(node, frame)
+        elif t == "given_definition":
+            return self._given(node, frame)
+        elif t == "type_definition":
+            name = self._declared(node)
+            if name:
+                opaque = any(c.type == "opaque_modifier" for c in node.children)
+                sig = f"{'opaque ' if opaque else ''}type {name}"
+                self.declare(node, name, KIND_TYPE, frame, signature=sig, doc=self.doc_above())
+            return SKIP
+        elif t == "parameter":
+            self._local(node.child_by_field_name("name"), frame)
+        elif t in _VALUES:
+            self._local(node.child_by_field_name("pattern"), frame)
+        elif t == "lambda_expression":
+            self._local(node.child_by_field_name("parameters"), frame)
+        elif t == "case_clause":
+            self._local(node.child_by_field_name("pattern"), frame)
+        elif t == "enumerator":
+            self._local(node.named_children[0] if node.named_children else None, frame)
+        elif t in ("import_declaration", "export_declaration") or t in _COMMENTS:
+            return SKIP
+        return None
+
+    def doc_above(self) -> str:
+        """`LaneWalk.doc_above`, or, with no comment sibling above, the trailing comment run
+        of the previous sibling's last-child chain when it ends on the line above: a
+        comment between two indented definitions parses inside the first one's body."""
+        doc = super().doc_above()
+        if doc or self._index == 0:
+            return doc
+        prev = self._siblings[self._index - 1]
+        if prev.type in self.COMMENT_TYPES:
+            return ""
+        while prev.named_children:
+            kids = prev.named_children
+            if kids[-1].type in self.COMMENT_TYPES:
+                return self.comment_run(kids, len(kids) - 1, self._node.start_point[0] - 1)
+            prev = kids[-1]
+        return ""
+
+    def clipped(self) -> list[Symbol]:
+        """The symbols, each ending at its node's last line of code (`_code_end`)."""
+        return [
+            dataclasses.replace(s, end_line=max(s.start_line, min(s.end_line, _code_end(n))))
+            for s, n in zip(self.symbols, self.nodes, strict=True)
+        ]
+
+    def _declared(self, node: Any) -> str:
+        name = node.child_by_field_name("name")
+        return _name(self.text(name)) if name is not None else ""
+
+    def _local(self, node: Any, frame: Frame) -> None:
+        """Every identifier a parameter, a pattern or a lambda's parameters bind joins the
+        locals of the function it is read in; a member is no local."""
+        if node is None or frame.owner < 0 or self.symbols[frame.owner].kind != KIND_FUNCTION:
+            return
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if n.type == "identifier":
+                frame.locals.add(self.text(n).strip("`"))
+            else:
+                stack.extend(n.named_children)
+
+    def _type(self, node: Any, name: str, kind: str, sig: str, frame: Frame) -> Frame | None:
+        """Declare a type, and a `heritage` site for each unqualified type its `extends`
+        lists; its constructor arguments read in its frame."""
+        if not name or sig.endswith(" "):
+            return None
+        inner = self.declare(node, name, kind, frame, signature=sig, doc=self.doc_above())
+        extend = node.child_by_field_name("extend")
+        for t in extend.children_by_field_name("type") if extend is not None else ():
+            if t.is_named:
+                self._heritage(t, inner)
+        return inner
+
+    def _heritage(self, node: Any, frame: Frame) -> None:
+        for target in _supertypes(node):
+            self.site(target, _name(self.text(target)), SITE_HERITAGE, frame)
+
+    def _given(self, node: Any, frame: Frame) -> Frame | Skip | None:
+        """A named given with a template body is a class of the given's name whose
+        supertype is its type; an anonymous one has no stable owner, and a given alias
+        (`given ec: T = make()`) is no symbol whose expression reads in the frame."""
+        name = self._declared(node)
+        if not name:
+            return SKIP
+        body = node.child_by_field_name("body")
+        if body is None or body.type != "with_template_body":
+            return None
+        inner = self.declare(
+            node, name, KIND_CLASS, frame, signature=f"given {name}", doc=self.doc_above()
+        )
+        returns = node.child_by_field_name("return_type")
+        if returns is not None:
+            self._heritage(returns, inner)
+        return inner
+
+    def _function(self, node: Any, frame: Frame) -> Frame | None:
+        name = self._declared(node)
+        if not name:
+            return None
+        if name == "this":  # a secondary constructor, named after its class as Java's is
+            if not frame.names:  # outside every type: only a tree with an error has one
+                return None
+            name = frame.names[-1]
+        sig = "".join(
+            self.text(c) for c in node.named_children if c.type in ("type_parameters", "parameters")
+        )
+        returns = node.child_by_field_name("return_type")
+        inner = self.declare(
+            node,
+            name,
+            KIND_FUNCTION,
+            frame,
+            signature=squash(sig),
+            has_body=node.type == "function_definition",
+            return_type=squash(self.text(returns)) if returns is not None else "",
+            doc=self.doc_above(),
+        )
+        parent = node.parent
+        if parent is not None and parent.type == "extension_definition":
+            # the extension's parameters (its receiver) are the function's own
+            for params in parent.children_by_field_name("parameters"):
+                self._local(params, inner)
+        return inner
+
+    def _call(self, node: Any, frame: Frame) -> None:
+        """The site a call names: a bare word, a member on a receiver (`a.f(x)`) or a
+        construction by its companion's `apply` (`Folio(1)`); a call of a call's result
+        (`f(a)(b)`) is the inner call's. A library name is a site only on `this` or
+        `super`."""
+        fn = node.child_by_field_name("function")
+        if fn is not None and fn.type == "generic_function":
+            fn = fn.child_by_field_name("function")
+        if fn is None:
+            return
+        own = False
+        if fn.type == "identifier":
+            target, kind = fn, SITE_BARE
+        elif fn.type == "field_expression":
+            target, kind = fn.child_by_field_name("field"), SITE_CALL
+            own = self._own(fn.child_by_field_name("value"))
+        else:
+            return
+        if target is None or target.type != "identifier":
+            return
+        name = _name(self.text(target))
+        if name in _OWN_RECEIVERS or (name in _NOISE and not own):
+            return
+        self.site(
+            target, name, SITE_NEW if kind == SITE_BARE and name[:1].isupper() else kind, frame
+        )
+
+    def _infix(self, node: Any, frame: Frame) -> None:
+        """`xs map f`: a call of an alphanumeric operator; a symbolic one (`a + b`) is none."""
+        op = node.child_by_field_name("operator")
+        if op is None or op.type != "identifier":
+            return
+        name = _name(self.text(op))
+        if name not in _NOISE or self._own(node.child_by_field_name("left")):
+            self.site(op, name, SITE_CALL, frame)
+
+    def _new(self, node: Any, frame: Frame) -> None:
+        """`new Foo(x)`, `new Foo[T]`, `new Foo with Bar { … }`: a construction of the first
+        type when it is unqualified."""
+        first = next(
+            (c for c in node.named_children if c.type not in ("arguments", "template_body")),
+            None,
+        )
+        if first is not None and first.type == "compound_type":
+            first = first.child_by_field_name("base")
+        target = _simple_type(first)
+        if target is not None:
+            self.site(target, _name(self.text(target)), SITE_NEW, frame)
+
+    def _own(self, receiver: Any) -> bool:
+        """Whether a call's receiver is `this`, `super` or `super[T]`."""
+        if receiver is not None and receiver.type == "generic_function":
+            receiver = receiver.child_by_field_name("function")
+        return (
+            receiver is not None
+            and receiver.type == "identifier"
+            and self.text(receiver) in _OWN_RECEIVERS
+        )
+
+
+def parse_scala(path: str, source: bytes) -> ParsedFile:
+    """Every type, object, named given and function of one Scala file. The tree stays on the
+    result for the sites; read node text with `node_text(node, pf.source)`, not
+    `Node.text`."""
+    pf = ParsedFile(
+        path=path, lang=LANG_SCALA, tree=bounded_parse.parse(_parser(), source), source=source
+    )
+    walk = _ScalaWalk(pf)
+    walk.run()
+    pf.symbols = walk.clipped()
+    return pf
+
+
+def reference_sites(pf: ParsedFile) -> list[OwnedSite]:
+    """(line, name, kind, symbol) of every `call`, `bare`, `new` and `heritage` site, in
+    source order, with the index in `pf.symbols` of the definition it is read in, -1 for
+    the file's top-level code: the parse's walk run again over its tree."""
+    if pf.tree is None:
+        return []
+    return _ScalaWalk(pf).run().sites
+
+
+__all__ = [
+    "CHUNK_OPTIONS",
+    "KIND_CLASS",
+    "KIND_ENUM",
+    "KIND_INTERFACE",
+    "KIND_TYPE",
+    "LANG_SCALA",
+    "SITE_RULES",
+    "TOP_LEVEL_UNIT",
+    "parse_scala",
+    "reference_sites",
+]

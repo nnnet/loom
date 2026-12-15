@@ -89,6 +89,7 @@ _LANG_WORKFLOWS: tuple[str, ...] = (
     "python",
     "ruby",
     "rust",
+    "scala",
     "shell",
     "sql",
     "swift",

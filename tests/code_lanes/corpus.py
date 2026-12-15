@@ -220,6 +220,18 @@ LANES: tuple[Lane, ...] = (
         "expands to every action, whatever `only` or `except` keep",
     ),
     Lane("prisma/", "prisma", "models, relations, an enum and attributes of the vendored schema"),
+    Lane(
+        "scala/",
+        "scala",
+        "a billing module: a case class with a companion object, a trait with an abstract "
+        "member, an enum, an opaque type, a class with a secondary constructor, a package "
+        "object, a top-level extension, calls bound within the file and across it (a Java "
+        "class's too), a test suite and a script's top-level calls bound from the file",
+        limits="a construction or a supertype binds nothing in this build; a method call binds "
+        "by its own name; a Scala 3 top-level definition is a member of its file, not of the "
+        "JVM compiler tier's synthetic object",
+        manifests=((".java", frozenset({"java"})),),
+    ),
     Lane("proto/", "proto", "a package, an import, messages, an enum, a service and its RPCs"),
     Lane(
         "thrift/",

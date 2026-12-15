@@ -1728,7 +1728,7 @@ nor `context_text` and needs no column addition.
 
 **After upgrading to a build with a new language lane**, the files of that language
 indexed before it are still text rows. `--languages LANG[,LANG]` (`csharp`, `php`,
-`kotlin`, `swift`) is repair mode over every file of those languages under the entry's
+`kotlin`, `swift`, `scala`) is repair mode over every file of those languages under the entry's
 `path_prefixes` at the tip, listed from the commit, with the edge second pass over them
 (`--no-edges-second-pass` declines it). Every re-read chunk is new, so pass `--embed`:
 without it the chunks are stubs until `--phase embed` runs. Run it once per namespace:
@@ -1769,7 +1769,13 @@ inheritance when a commit changes its file, and may write it when a commit elsew
 or removes a definition of a name the file's calls use, because the worker then derives the
 file's edges again. Until the run, `code.callers` on a Java override answers `lower_bound`
 with `dispatch_seeds_missing`; that cause also stays after it on an override whose base the
-index does not find, so it does not show whether the run happened either.
+index does not find, so it does not show whether the run happened either. A build that reads
+Scala owes this step after `--languages scala` in a repository that also holds `.java`,
+`.kt` or `.kts` files: `--languages` derives edges only for the Scala files, so a Java or
+Kotlin call or base that names a Scala definition binds only when its own file is read
+again. The re-read command `code.coverage` and the Health tab give for Scala covers the
+Scala files only. On a build that also owes this step for another reason, one run after
+`--languages scala` covers both.
 
 **Contract facts.** The [contract facts](../architecture/code-index-architecture.md#contract-facets)
 that tie a call in one repository to what another defines or publishes (HTTP client

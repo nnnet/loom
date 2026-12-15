@@ -40,10 +40,13 @@ def _parser() -> argparse.ArgumentParser:
 def test_the_flag_takes_the_lanes_this_build_parses() -> None:
     args = _parser().parse_args(["code", "backfill", "--languages", "csharp, Kotlin,csharp,"])
     assert args.languages == ("csharp", "kotlin")
+    assert _parser().parse_args(["code", "backfill", "--languages", "scala"]).languages == (
+        "scala",
+    )
     assert _parser().parse_args(["code", "backfill"]).languages == ()
 
 
-_NO_LANE = "not a lane that replaced a text reading (csharp, php, kotlin, swift)"
+_NO_LANE = "not a lane that replaced a text reading (csharp, php, kotlin, swift, scala)"
 
 
 @pytest.mark.parametrize(

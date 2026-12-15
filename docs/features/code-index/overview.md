@@ -136,37 +136,37 @@ shebangs and shell detection. "Edges" are what `code.callers` / `code.callees` w
 `code.impact` adds linked tests and co-change partners, so a language without call edges
 still gets file-level impact.
 
-| Language (extensions)                                                                  | Symbols                | Fast-tier edges                                                                                                     | Compiler tier                  |
-| -------------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| C / C++ (`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, `.hxx`, `.ipp`, `.inl`)            | yes                    | calls, includes, inherits, overrides                                                                                | `scip-clang`                   |
-| Python (`.py`, `.pyi`, `.pyw`, `.ipynb` code cells, `python` shebang)                  | yes                    | calls, imports, inherits, overrides                                                                                 | `scip-python`                  |
-| TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) | yes                    | calls (including `new`), imports, inherits, overrides                                                               | `scip-typescript`              |
-| Vue, Svelte, Astro components                                                          | yes                    | as TypeScript / JavaScript, from the script block                                                                   | —                              |
-| Angular component templates (`.component.html`)                                        | yes                    | the component as one unit                                                                                           | —                              |
-| Go (`.go`)                                                                             | yes                    | calls, inherits (interface embedding, structural implementation); SQL islands                                       | `scip-go`                      |
-| Rust (`.rs`)                                                                           | yes                    | calls, `use` imports, inherits (trait impls)                                                                        | —                              |
-| Java (`.java`)                                                                         | yes                    | calls, `import` includes (Java, Kotlin and Scala files), inherits; SQL islands; Spring, JAX-RS and Micronaut routes | `scip-java` (uploaded)         |
-| Shell (`.sh`, `.bash`, `.bats`, shebang, rc files)                                     | yes                    | calls (commands), `source` includes                                                                                 | —                              |
-| Prisma (`.prisma`)                                                                     | yes                    | model relations                                                                                                     | —                              |
-| Protocol Buffers (`.proto`), FlatBuffers (`.fbs`)                                      | yes                    | imports, type uses                                                                                                  | —                              |
-| Thrift IDL (`.thrift`)                                                                 | yes                    | includes, type uses, service `extends`                                                                              | —                              |
-| Go templates and Helm charts (`.tpl`, `.tmpl`, `.gotmpl`, templated manifests)         | yes                    | template calls                                                                                                      | —                              |
-| Terraform / HCL (`.tf`, `.tfvars`, `.hcl`), Kubernetes manifests                       | yes                    | references (`reads`)                                                                                                | —                              |
-| Jsonnet (`.jsonnet`, `.libsonnet`)                                                     | yes                    | calls, imports                                                                                                      | —                              |
-| Lua (`.lua`)                                                                           | yes                    | calls, `require` includes                                                                                           | —                              |
-| Ruby (`.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile`)                               | yes                    | calls, `require` includes, inherits (superclasses, mixins); SQL islands                                             | —                              |
-| C# (`.cs`)                                                                             | yes                    | calls (including `new`), inherits (base lists); no import edges                                                     | —                              |
-| Kotlin (`.kt`, `.kts`)                                                                 | yes                    | calls, `import` includes (Kotlin, Java and Scala files), inherits                                                   | —                              |
-| Swift (`.swift`)                                                                       | yes                    | calls, inherits (superclasses, protocols, extensions); no import edges                                              | —                              |
-| PHP (`.php`)                                                                           | yes                    | calls (including `new`), `use`/`require` includes, inherits (bases, traits)                                         | —                              |
-| GraphQL schemas (`.graphql`, `.gql`)                                                   | yes                    | type uses, inherits (`implements`)                                                                                  | —                              |
-| TLA+ (`.tla`, TLC configs), CMake (`CMakeLists.txt`, `.cmake`)                         | yes                    | includes; TLA+ operators; the CMake link graph                                                                      | —                              |
-| Markdown and docs (`.md`, `.mdc`, `.mdx`, `.rst`, `.html`, `.htm`)                     | sections (`.md` only)  | relative links, backticked names as `reads` to the code                                                             | —                              |
-| SQL (`.sql`)                                                                           | with a switch          | table references, with statement records on                                                                         | —                              |
-| Host files (Dockerfile, Makefile, Jenkinsfile, CI YAML)                                | with a switch          | invoked scripts                                                                                                     | —                              |
-| Scala (`.scala`)                                                                       | from the compiler tier | none; chunked for search and grep                                                                                   | `semanticdb-scalac` (uploaded) |
-| Other source languages (Dart, Elixir, Zig, Clojure, …)                                 | no                     | text search only: chunked for search and grep                                                                       | —                              |
-| Config, CSS and other text files                                                       | no                     | none; chunked for search and grep only                                                                              | —                              |
+| Language (extensions)                                                                  | Symbols               | Fast-tier edges                                                                                                     | Compiler tier                  |
+| -------------------------------------------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| C / C++ (`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, `.hxx`, `.ipp`, `.inl`)            | yes                   | calls, includes, inherits, overrides                                                                                | `scip-clang`                   |
+| Python (`.py`, `.pyi`, `.pyw`, `.ipynb` code cells, `python` shebang)                  | yes                   | calls, imports, inherits, overrides                                                                                 | `scip-python`                  |
+| TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) | yes                   | calls (including `new`), imports, inherits, overrides                                                               | `scip-typescript`              |
+| Vue, Svelte, Astro components                                                          | yes                   | as TypeScript / JavaScript, from the script block                                                                   | —                              |
+| Angular component templates (`.component.html`)                                        | yes                   | the component as one unit                                                                                           | —                              |
+| Go (`.go`)                                                                             | yes                   | calls, inherits (interface embedding, structural implementation); SQL islands                                       | `scip-go`                      |
+| Rust (`.rs`)                                                                           | yes                   | calls, `use` imports, inherits (trait impls)                                                                        | —                              |
+| Java (`.java`)                                                                         | yes                   | calls, `import` includes (Java, Kotlin and Scala files), inherits; SQL islands; Spring, JAX-RS and Micronaut routes | `scip-java` (uploaded)         |
+| Shell (`.sh`, `.bash`, `.bats`, shebang, rc files)                                     | yes                   | calls (commands), `source` includes                                                                                 | —                              |
+| Prisma (`.prisma`)                                                                     | yes                   | model relations                                                                                                     | —                              |
+| Protocol Buffers (`.proto`), FlatBuffers (`.fbs`)                                      | yes                   | imports, type uses                                                                                                  | —                              |
+| Thrift IDL (`.thrift`)                                                                 | yes                   | includes, type uses, service `extends`                                                                              | —                              |
+| Go templates and Helm charts (`.tpl`, `.tmpl`, `.gotmpl`, templated manifests)         | yes                   | template calls                                                                                                      | —                              |
+| Terraform / HCL (`.tf`, `.tfvars`, `.hcl`), Kubernetes manifests                       | yes                   | references (`reads`)                                                                                                | —                              |
+| Jsonnet (`.jsonnet`, `.libsonnet`)                                                     | yes                   | calls, imports                                                                                                      | —                              |
+| Lua (`.lua`)                                                                           | yes                   | calls, `require` includes                                                                                           | —                              |
+| Ruby (`.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile`)                               | yes                   | calls, `require` includes, inherits (superclasses, mixins); SQL islands                                             | —                              |
+| C# (`.cs`)                                                                             | yes                   | calls (including `new`), inherits (base lists); no import edges                                                     | —                              |
+| Kotlin (`.kt`, `.kts`)                                                                 | yes                   | calls, `import` includes (Kotlin, Java and Scala files), inherits                                                   | —                              |
+| Scala (`.scala`, `.sc`)                                                                | yes                   | calls                                                                                                               | `semanticdb-scalac` (uploaded) |
+| Swift (`.swift`)                                                                       | yes                   | calls, inherits (superclasses, protocols, extensions); no import edges                                              | —                              |
+| PHP (`.php`)                                                                           | yes                   | calls (including `new`), `use`/`require` includes, inherits (bases, traits)                                         | —                              |
+| GraphQL schemas (`.graphql`, `.gql`)                                                   | yes                   | type uses, inherits (`implements`)                                                                                  | —                              |
+| TLA+ (`.tla`, TLC configs), CMake (`CMakeLists.txt`, `.cmake`)                         | yes                   | includes; TLA+ operators; the CMake link graph                                                                      | —                              |
+| Markdown and docs (`.md`, `.mdc`, `.mdx`, `.rst`, `.html`, `.htm`)                     | sections (`.md` only) | relative links, backticked names as `reads` to the code                                                             | —                              |
+| SQL (`.sql`)                                                                           | with a switch         | table references, with statement records on                                                                         | —                              |
+| Host files (Dockerfile, Makefile, Jenkinsfile, CI YAML)                                | with a switch         | invoked scripts                                                                                                     | —                              |
+| Other source languages (Dart, Elixir, Zig, Clojure, …)                                 | no                    | text search only: chunked for search and grep                                                                       | —                              |
+| Config, CSS and other text files                                                       | no                    | none; chunked for search and grep only                                                                              | —                              |
 
 Switches (all need a `loom code backfill --paths-file` of the affected tree when turned
 on for an existing namespace):
@@ -186,7 +186,9 @@ symbol or caller does. A language read as text before this build parsed it is li
 "(not re-read yet)", and its `next_step` is the command that re-reads it. A repository's
 **Health** tab in the dashboard shows the same: a Tier column in its coverage table, the
 languages searched only as text below it, and the re-read command beside a language not
-re-read yet. Adding a language:
+re-read yet. For Scala that command re-reads the Scala files only: a repository that also
+holds `.java`, `.kt` or `.kts` files then re-reads those files too ("After upgrading",
+below). Adding a language:
 [adding language support](../../development/adding-language-support.md).
 
 A C# `using` names a namespace and a Swift `import` names a module, not a file, so
@@ -244,6 +246,20 @@ in the repository, so with an override present it is listed as a candidate site
 below), `code.callers` on a Java override answers `lower_bound` with
 `dispatch_seeds_missing`, a cause that also stays after the re-read on an override whose
 base the index does not find.
+
+Scala (`.scala`, `.sc`) definitions are named by the file's dotted path, `::`, then the
+enclosing types and the name joined by `.`: in `src/main/scala/com/acme/billing/Folio.scala`,
+the method `blank` of `object Folio` is `src.main.scala.com.acme.billing.Folio::Folio.blank`,
+and a case class and its companion object share one name as two symbols. An uploaded
+`semanticdb-scalac` run names them the same way, so the two tiers' rows fold.
+`code.coverage` lists Scala at the `fast` tier, or `compiler` while an uploaded JVM run's
+symbols for its files are live. Every `.sc` file reads as Scala: a SuperCollider file, which
+shares the extension, parses into few or no symbols and keeps its chunks of text. A Scala
+definition can make a call in another language that bound by a repository-wide name match
+ambiguous, so that call is then listed as a candidate site, not as a caller. A Java or
+Kotlin call or base that names a Scala definition binds only when its own file is re-read
+after the Scala files ("After upgrading", below;
+[code index operations](../../operations/code-index-operations.md#repairs)).
 
 A PHP `use` resolves to the file PSR-4 would load, guessed without the autoload map:
 `App\Models\Order` is `App/Models/Order.php`, `app/Models/Order.php`, `Models/Order.php`,
@@ -329,15 +345,17 @@ existed stay text until re-read. Run
 `loom code backfill --org <org> --namespace <ns> --languages <lane> --embed` once per
 namespace (an operator command,
 [code index operations](../../operations/code-index-operations.md)), for C#
-`--languages csharp`, for Kotlin `--languages kotlin`, for Swift `--languages swift` and for
-PHP `--languages php`; `code.coverage` names each language not re-read yet. After upgrading
-to a build that resolves JVM imports, reads Java inheritance or reads Java routes, re-read
-the Java and Kotlin files once per namespace with `loom code backfill --paths-file` at the
-indexed commit (an operator command,
+`--languages csharp`, for Kotlin `--languages kotlin`, for Swift `--languages swift`, for PHP
+`--languages php` and for Scala `--languages scala`; `code.coverage` names each language not
+re-read yet. After upgrading to a build that resolves JVM imports, reads Java inheritance or
+reads Java routes, re-read the Java and Kotlin files once per namespace with
+`loom code backfill --paths-file` at the indexed commit (an operator command,
 [code index operations](../../operations/code-index-operations.md#repairs)); one run after
 the newest such build covers the earlier ones. `code.coverage` and the Health
 tab do not show whether this step ran, and no other answer does; when unsure, run it again,
-which is harmless.
+which is harmless. In a repository that also holds `.java`, `.kt` or `.kts` files, re-read
+those files with the `--paths-file` step above after `--languages scala`, which re-reads the
+Scala files only: their calls and bases that name Scala definitions bind only then.
 
 ## How an agent uses it
 

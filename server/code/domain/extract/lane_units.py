@@ -18,8 +18,8 @@ grammar lanes get for free:
     when ambiguous or unknown.
 
 Outside the extractor stamp with the lane modules: neither `chunker.py` nor
-`edges_treesitter.py` changes for a new lane. That is why the Ruby, C#, Kotlin, Swift and
-PHP lanes, which have a grammar, take their chunks and edges from here too.
+`edges_treesitter.py` changes for a new lane. That is why the Ruby, C#, Kotlin, Swift, PHP
+and Scala lanes, which have a grammar, take their chunks and edges from here too.
 """
 
 from __future__ import annotations
@@ -162,7 +162,7 @@ def lane_leader(comment_leaders: Sequence[str]) -> str:
 
 # The lanes cut on their symbol spans and bound by their reference sites, by their module
 # under `server.code.domain.extract`: those without a grammar, and the grammar lanes that
-# stay out of the stamped chunker and edge walker (Ruby, C#, Kotlin, Swift, PHP)
+# stay out of the stamped chunker and edge walker (Ruby, C#, Kotlin, Swift, PHP, Scala)
 _LANE_MODULES: dict[str, str] = {
     "csharp": "lang_csharp",
     "gotemplate": "lang_gotemplate",
@@ -175,6 +175,7 @@ _LANE_MODULES: dict[str, str] = {
     "php": "lang_php",
     "proto": "lang_proto",
     "ruby": "lang_ruby",
+    "scala": "lang_scala",
     "swift": "lang_swift",
     "thrift": "lang_thrift",
 }

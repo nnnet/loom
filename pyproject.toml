@@ -159,11 +159,12 @@ code = [
   "tree-sitter-go>=0.23",
   "tree-sitter-java>=0.23",
   "tree-sitter-ruby>=0.23",
-  # C#, Kotlin, Swift and PHP (lane parsers outside the extractor stamp)
+  # C#, Kotlin, Swift, PHP and Scala (lane parsers outside the extractor stamp)
   "tree-sitter-c-sharp>=0.24",
   "tree-sitter-kotlin>=1.1",
   "tree-sitter-swift>=0.7",
   "tree-sitter-php>=0.25",
+  "tree-sitter-scala>=0.26.15",
 ]
 # scripts/scip_harness only (protobuf parse of scip-clang and SemanticDB output). Never a
 # server dep — the server ingests the normalized JSON delta.

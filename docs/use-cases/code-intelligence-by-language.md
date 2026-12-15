@@ -90,18 +90,25 @@ to the main file. Swift gets calls and inheritance from superclasses, protocols 
 extensions, with no import edges: an `import` names a module. A Swift extension is a symbol
 of its own whose members read as the extended type's. Both have the fast tier only.
 
+## Scala
+
+Scala (`.scala`, `.sc`) gets calls, with members named as its compiler tier names them
+(`Type.member`). Its compiler tier is an uploaded `semanticdb-scalac` run.
+
 ## Files indexed before an upgrade
 
-C#, PHP, Kotlin and Swift files indexed before the server's build parsed them stay text
-until an operator re-reads them with
+C#, PHP, Kotlin, Swift and Scala files indexed before the server's build parsed them stay
+text until an operator re-reads them with
 `loom code backfill --org <org> --namespace <ns> --languages csharp --embed` (or `php`,
-`kotlin`, `swift`); `code.coverage` lists each such language as "(not re-read yet)" with
-that command ([language support](../features/code-index/overview.md#language-support)).
+`kotlin`, `swift`, `scala`); `code.coverage` lists each such language as "(not re-read yet)"
+with that command ([language support](../features/code-index/overview.md#language-support)).
 Java and Kotlin files indexed before a build that resolves JVM imports, reads Java
 inheritance or reads Java routes keep what an earlier build read from them until an
 operator re-reads them with `loom code backfill --paths-file`
 ([code index operations](../operations/code-index-operations.md#repairs)); `code.coverage`
-does not show this step.
+does not show this step. The Scala command re-reads the Scala files only: a repository that
+also holds `.java`, `.kt` or `.kts` files re-reads those after it with
+`loom code backfill --paths-file`.
 
 ## SQL and migrations
 

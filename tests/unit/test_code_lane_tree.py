@@ -15,6 +15,7 @@ from server.code.domain.extract.lane_tree import (
     MAX_ROUTE_NAME,
     MAX_ROUTE_STEPS,
     MAX_SIGNATURE,
+    LaneWalk,
     RouteFacets,
     route_join,
     squash,
@@ -99,6 +100,23 @@ def test_declare_builds_file_scoped_double_colon_names() -> None:
         "src/C.cs", f"class C {{ void M({params}) {{ }} }}\n".encode()
     ).symbols
     assert method.signature == squash(f"({params})")[:MAX_SIGNATURE]
+
+
+def test_member_separator_joins_the_enclosing_names() -> None:
+    from server.code.domain.extract import lang_csharp
+
+    assert LaneWalk.MEMBER_SEPARATOR == "::"
+    src = b"class Ledger { class Entry { void Post() { } } }\n"
+    pf = parse_csharp("src/Ledger.cs", src)
+
+    class _DotWalk(lang_csharp._CsWalk):
+        MEMBER_SEPARATOR = "."
+
+    assert [s.qualified_name for s in _DotWalk(pf).run().symbols] == [
+        "src.Ledger::Ledger",
+        "src.Ledger::Ledger.Entry",
+        "src.Ledger::Ledger.Entry.Post",
+    ]
 
 
 def test_bare_site_named_after_a_parameter_or_local_is_dropped() -> None:

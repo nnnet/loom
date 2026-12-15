@@ -114,11 +114,16 @@ NON_EXTRACTOR_MODULES: dict[str, str] = {
         "inheritance clauses — a lane module outside the stamp like lang_csharp.py; rows "
         "arrive by `loom code backfill --languages swift --embed`"
     ),
+    "lang_scala.py": (
+        "Scala types, objects, traits, functions, call sites, constructions and supertypes — "
+        "a lane module outside the stamp like lang_kotlin.py; rows arrive by `loom code "
+        "backfill --languages scala --embed`"
+    ),
     "lane_tree.py": (
         "the iterative walk the grammar lanes outside the stamp share (lang_csharp.py, "
-        "lang_kotlin.py, lang_swift.py, lang_php.py): declarations, reference sites and "
-        "include specifiers, and the route facet collector of cs_routes.py, php_routes.py and "
-        "java_routes.py; its rows arrive with its lanes' backfills"
+        "lang_kotlin.py, lang_swift.py, lang_php.py, lang_scala.py): declarations, reference "
+        "sites and include specifiers, and the route facet collector of cs_routes.py, "
+        "php_routes.py and java_routes.py; its rows arrive with its lanes' backfills"
     ),
     "cs_routes.py": (
         "ASP.NET Core attribute routes and minimal-API registrations as `http_route` facets "

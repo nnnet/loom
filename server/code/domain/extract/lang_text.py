@@ -1,7 +1,7 @@
 """A text file with no parser is still indexed.
 
-A file whose language the ingest does not recognise — Scala, Zig, Dart,
-Elixir sources; `.txt`, `.cfg`, `.conf`, `.properties` — would otherwise be
+A file whose language the ingest does not recognise — Zig, Dart, Elixir
+sources; `.txt`, `.cfg`, `.conf`, `.properties` — would otherwise be
 invisible to `code.grep` and `code.search` although the tree holds it. Such
 a file is chunked line-wise without symbols, the way config and doc files
 are: searchable, greppable, citable; no symbols, no edges, nothing the
@@ -26,8 +26,6 @@ TEXT_MAX_BYTES = 512 * 1024
 # has it in `LANE_EXTENSIONS`, so `code.coverage` names its old text rows and
 # `loom code backfill --languages` re-reads them.
 TEXT_SOURCE_LANGUAGES: dict[str, str] = {
-    ".scala": "Scala",
-    ".sc": "Scala",
     ".zig": "Zig",
     ".dart": "Dart",
     ".ex": "Elixir",
@@ -91,6 +89,8 @@ LANE_EXTENSIONS: dict[str, tuple[str, str]] = {
     ".kt": ("kotlin", "Kotlin"),
     ".kts": ("kotlin", "Kotlin"),
     ".swift": ("swift", "Swift"),
+    ".scala": ("scala", "Scala"),
+    ".sc": ("scala", "Scala"),
 }
 
 # Text that is no programming language: schemas, documents, configuration, data.

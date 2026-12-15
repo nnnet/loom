@@ -875,6 +875,7 @@ SAMPLES: dict[str, tuple[str, str, str]] = {
     "kotlin": ("a.kt", "", "kotlin"),
     "swift": ("a.swift", "", "swift"),
     "php": ("a.php", "<?php\n", "php"),
+    "scala": ("a.scala", "", "scala"),
     "vue": ("a.vue", "", "javascript"),
     "svelte": ("a.svelte", "", "javascript"),
     "astro": ("a.astro", "", "typescript"),

@@ -52,10 +52,10 @@ async def _widen_dispatch(
 
 
 # Paths whose parser rows spell a member after a `.` (`<scope>::Outer.Inner.run`)
-_DOT_MEMBER_SUFFIXES = (".java",)
+_DOT_MEMBER_SUFFIXES = (".java", ".scala", ".sc")
 # The JVM paths, whose classes may inherit from each other's: a base method is read under
 # both member spellings
-_JVM_SUFFIXES = (".java", ".kt", ".kts")
+_JVM_SUFFIXES = (".java", ".kt", ".kts", ".scala", ".sc")
 # The kinds of a method seed's enclosing type the hierarchy walk starts from
 _DISPATCH_CLASS_KINDS = ("class", "struct", "enum", "type_extension", "record")
 
@@ -146,6 +146,8 @@ _PARTIAL_RELATIONSHIP_SUFFIXES = (
     ".cs",
     ".swift",
     ".php",
+    ".scala",
+    ".sc",
 )
 
 

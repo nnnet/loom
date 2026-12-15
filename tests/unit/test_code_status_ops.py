@@ -696,9 +696,10 @@ async def test_coverage_lists_text_languages_by_display_name(
 async def test_a_text_language_a_jvm_upload_read_is_at_tier_compiler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Scala files are text rows in code_files; a JVM-tier upload gives them compiler
-    # symbols, which join to the text row. Scala is then read by a compiler tier, the
-    # text row itself is not, and a language no upload read stays text search only
+    # Scala files indexed before the Scala lane are text rows in code_files; a JVM-tier
+    # upload gives them compiler symbols, which join to the text row. Scala is then read by
+    # a compiler tier, the text row itself is not, and the fast tier has not re-read it yet;
+    # a language no upload read stays text search only
     out = await _coverage_with(
         monkeypatch,
         files=_files("java", "text"),
@@ -713,7 +714,7 @@ async def test_a_text_language_a_jvm_upload_read_is_at_tier_compiler(
     tiers = {row.lang: row.tier for row in out.languages}
     assert (tiers["java"], tiers["text"]) == ("compiler", "text_search_only")
     assert [(t.name, t.tier) for t in out.text_languages] == [
-        ("Scala", "compiler"),
+        ("Scala (not re-read yet)", "compiler"),
         ("Dart", "text_search_only"),
     ]
 
@@ -727,13 +728,15 @@ async def test_a_lane_language_s_text_rows_are_named_not_re_read_yet_once_it_par
         {"ext": ".kt", "files": 3},
         {"ext": ".kts", "files": 1},
         {"ext": ".swift", "files": 3},
-        {"ext": ".scala", "files": 2},
+        {"ext": ".scala", "files": 1},
+        {"ext": ".sc", "files": 1},
+        {"ext": ".dart", "files": 2},
     ]
-    # this build reads C#, Kotlin and Swift: their text rows predate the lanes, and the
-    # step re-reads them; it has no Scala lane, so the Scala files are a text-only language
-    # like any other
+    # this build reads C#, Kotlin, Swift and Scala: their text rows predate the lanes, and
+    # the step re-reads them; it has no Dart lane, so the Dart files are a text-only
+    # language like any other
     out = await _coverage_with(monkeypatch, text_exts=text_exts)
-    csharp, kotlin, swift, scala = out.text_languages
+    csharp, kotlin, swift, dart, scala = out.text_languages
     assert (csharp.name, csharp.extensions, csharp.files) == ("C# (not re-read yet)", [".cs"], 7)
     assert csharp.next_step == (
         "loom code backfill --org clickhouse --namespace code-clickhouse --languages csharp --embed"
@@ -746,7 +749,13 @@ async def test_a_lane_language_s_text_rows_are_named_not_re_read_yet_once_it_par
     assert kotlin.next_step.endswith("--languages kotlin --embed")
     assert (swift.name, swift.files) == ("Swift (not re-read yet)", 3)
     assert swift.next_step.endswith("--languages swift --embed")
-    assert (scala.name, scala.files, scala.next_step) == ("Scala", 2, "")
+    assert (scala.name, scala.extensions, scala.files) == (
+        "Scala (not re-read yet)",
+        [".scala", ".sc"],
+        2,
+    )
+    assert scala.next_step.endswith("--languages scala --embed")
+    assert (dart.name, dart.files, dart.next_step) == ("Dart", 2, "")
 
 
 @pytest.mark.asyncio

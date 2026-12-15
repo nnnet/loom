@@ -114,6 +114,8 @@ def test_query_naming_a_file_skips_the_prior() -> None:
         ("what is in docs/en/sql.md", True),
         ("what does build.gradle.kts apply", True),
         ("where does app/Models/Order.php save", True),
+        ("what does billing/Folio.scala define", True),
+        ("run scripts/report.sc", True),
         ("how does the query cache work", False),
         ("WriteBufferFromS3 upload", False),
         ("the s3 reader", False),
@@ -267,10 +269,10 @@ def test_a_reranker_or_the_structural_table_reads_a_kind_word_anywhere_in_a_repo
 
 
 def test_line_windows_keep_their_place_among_the_functions_of_other_files() -> None:
-    # a namespace of a language with no parser: forty Scala line windows that match the
+    # a namespace of a language with no parser: forty Dart line windows that match the
     # report, and three tooling functions that barely do
     table = _FUNCTIONS_FIRST
-    windows = [_u(f"app/src/main/scala/ui/Screen{i}.scala", "other", 0.030) for i in range(40)]
+    windows = [_u(f"lib/ui/screen{i}.dart", "other", 0.030) for i in range(40)]
     tools = [
         _u("scripts/release.sh", "function", 0.004, "publish"),
         _u("scripts/bump_version.py", "function", 0.004, "bump"),
@@ -289,7 +291,7 @@ def test_line_windows_keep_their_place_among_the_functions_of_other_files() -> N
     "paths",
     [
         ("schemas/migrations/0042_cache_version.sql", "deploy/values.yaml", "docs/cache.md"),
-        ("app/Cache.scala", "lib/cache.dart", "src/cache.zig", "lib/cache.ex", "bin/cache.pl"),
+        ("lib/cache.dart", "src/cache.zig", "lib/cache.ex", "bin/cache.pl", "app/Cache.hs"),
         ("web/cache.css", "notes/cache.txt", "LICENSE", "pyproject.toml", "docs/index.rst"),
         # a file of HCL values has no block; a CMake target outline is not moved
         ("envs/prod.tfvars", "envs/dev.auto.tfvars", "cmake/flags.cmake", "CMakeLists.txt"),
@@ -315,7 +317,7 @@ def test_a_pool_of_units_that_keep_the_table_score_is_ranked_by_the_table(
 def test_only_the_other_kinds_of_a_parsed_file_are_moved_behind_the_functions() -> None:
     table = _FUNCTIONS_FIRST
     page = [
-        _u("app/ui/Screen.scala", "other", 0.040),
+        _u("lib/ui/screen.dart", "other", 0.040),
         _u("server/cache/__init__.py", "other", 0.038),
         _u("server/cache/read.py", "function", 0.030, "read::lookup"),
         _u("deploy/values.yaml", "other", 0.020),
@@ -325,13 +327,13 @@ def test_only_the_other_kinds_of_a_parsed_file_are_moved_behind_the_functions() 
     ]
     out, explain = _apply_kind_prior(page, _REPORT, table)
     assert explain == "kind_prior=functions_first:moved"
-    # the Scala window, the YAML window and the Markdown section at the table's score,
+    # the Dart window, the YAML window and the Markdown section at the table's score,
     # among the functions; the module-level chunk and the outline of the Python files
     # behind both functions, the best of them level with the lowest. The YAML window
     # scored below that module-level chunk and is served ahead of it
     scale = 0.010 / (0.038 * table["other"])
     assert [(u.path, u.kind) for u in out] == [
-        ("app/ui/Screen.scala", "other"),
+        ("lib/ui/screen.dart", "other"),
         ("server/cache/read.py", "function"),
         ("deploy/values.yaml", "other"),
         ("server/cache/evict.py", "function"),

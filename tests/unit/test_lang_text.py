@@ -28,7 +28,7 @@ def _intel_on(monkeypatch):
 
 def test_code_without_a_parser_and_plain_text_are_kept_as_text() -> None:
     for path, src in {
-        "core/B.scala": b"object B",
+        "lib/b.dart": b"void main() {}",
         "lib/a.ex": b"defmodule A do\nend",
         "src/z.zig": b"pub fn main() void {}",
         "bin/x.pl": b"print 1;",
@@ -69,10 +69,18 @@ def test_a_lane_extension_names_its_lane_whatever_the_case() -> None:
         "php",
         "kotlin",
         "swift",
+        "scala",
     }
     assert lane_for_path("src/Billing/Invoice.CS") == "csharp"
     assert lane_for_path("build.gradle.kts") == "kotlin"
     assert lane_for_path("lib/cache.ex") == lane_for_path("Makefile") == ""
+
+
+def test_scala_is_a_lane_not_text() -> None:
+    assert not {".scala", ".sc"} & set(TEXT_SOURCE_LANGUAGES)
+    assert LANE_EXTENSIONS[".scala"] == LANE_EXTENSIONS[".sc"] == ("scala", "Scala")
+    assert text_lang_for_path("core/B.scala", b"object B") == ""
+    assert text_lang_for_path("scripts/report.sc", b"println(1)") == ""
 
 
 def test_thrift_goes_to_its_lane_not_to_text() -> None:

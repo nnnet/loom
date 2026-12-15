@@ -157,6 +157,10 @@
   "rust/langfuse/ai-gateway/src/capture/mod.rs | includes | file": 2,
   "rust/langfuse/ai-gateway/src/capture/sse.rs | calls | function": 1,
   "rust/synthetic/src/lib.rs | inherits | trait": 1,
+  "scala/billing/scripts/report.sc | calls | function": 1,
+  "scala/billing/src/main/scala/com/acme/billing/Billing.scala | calls | function": 1,
+  "scala/billing/src/main/scala/com/acme/billing/Folio.scala | calls | function": 1,
+  "scala/billing/src/test/scala/com/acme/billing/FolioSpec.scala | calls | function": 1,
   "shell/bats-core/test/cat-formatter.bats | includes | file": 1,
   "shell/clickhouse/00092_obfuscator.sh | includes | file": 1,
   "shell/nvm/test/fast/Unit tests/Running 'nvm install --save' works as expected' | calls | function": 1,
@@ -1785,6 +1789,59 @@
     "macro": 1,
     "struct": 1,
     "trait": 1
+   }
+  },
+  "scala/billing/scripts/report.sc": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {}
+  },
+  "scala/billing/src/main/java/com/acme/billing/legacy/Daybook.java": {
+   "facets": {},
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 1
+   }
+  },
+  "scala/billing/src/main/scala/com/acme/billing/Billing.scala": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {
+    "class": 1,
+    "enum": 1,
+    "function": 5,
+    "interface": 1,
+    "type": 1
+   }
+  },
+  "scala/billing/src/main/scala/com/acme/billing/Folio.scala": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {
+    "class": 3,
+    "function": 4
+   }
+  },
+  "scala/billing/src/main/scala/com/acme/billing/package.scala": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {
+    "class": 1,
+    "function": 1
+   }
+  },
+  "scala/billing/src/test/scala/com/acme/billing/FolioSpec.scala": {
+   "facets": {},
+   "includes": [],
+   "lang": "scala",
+   "symbols": {
+    "class": 1
    }
   },
   "shell/bats-core/test/cat-formatter.bats": {

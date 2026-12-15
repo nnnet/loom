@@ -52,6 +52,7 @@ LANG_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "csharp": (".cs",),
     "swift": (".swift",),
     "php": (".php",),
+    "scala": (".scala", ".sc"),
     "sql": (".sql",),
     "sh": (".sh", ".bash", ".zsh"),
     "md": (".md", ".markdown"),

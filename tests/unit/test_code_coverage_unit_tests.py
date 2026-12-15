@@ -41,6 +41,10 @@ ORG, NS = "clickhouse", "code-go-repo"
         "core/TestFoo.java",
         "core/FooIT.java",
         "app/src/test/kotlin/FooTest.kt",
+        "app/src/test/scala/com/x/Helpers.scala",
+        "core/FolioSpec.scala",
+        "core/FolioSuite.scala",
+        "core/FolioIT.scala",
         "tests/Ledger.Tests/InvoiceTests.cs",
         "src/Billing/InvoiceTest.cs",
         "test/UnitTests/Helpers.cs",
@@ -79,6 +83,8 @@ def test_is_test_unit_path_positive(path: str) -> None:
         "src/Core/Settings.cpp",
         "tests/queries/0_stateless/02994_x.reference",
         "src/main/java/com/x/Foo.java",
+        "src/main/scala/com/x/Folio.scala",
+        "scripts/report.sc",
         "src/Billing/Invoice.cs",
         "src/Contest.cs",
         "tests/Helpers.cs",
@@ -117,6 +123,11 @@ def test_sibling_test_paths_by_language() -> None:
     assert len(ts) <= 8
     assert tcv.sibling_test_paths("svc/src/main/java/com/x/Foo.java") == [
         "svc/src/test/java/com/x/FooTest.java"
+    ]
+    assert tcv.sibling_test_paths("svc/src/main/scala/com/x/Foo.scala") == [
+        "svc/src/test/scala/com/x/FooSpec.scala",
+        "svc/src/test/scala/com/x/FooTest.scala",
+        "svc/src/test/scala/com/x/FooSuite.scala",
     ]
     assert "tests/parser.rs" in tcv.sibling_test_paths("src/parser.rs")
     assert "src/Access/tests/gtest_QuotaCache.cpp" in tcv.sibling_test_paths(

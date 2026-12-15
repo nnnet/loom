@@ -8,7 +8,8 @@ the walk is deterministic, so each site's owner index lines up with `pf.symbols`
 Qualified names are file-scoped, `<dotted file scope>::<Type>[::<Nested>]::<member>`, with
 `::` as the only separator: the shape `members_of` and the dispatch hierarchy walk read, and
 two files that declare one namespace and class keep apart in `code_symbols`, whose sort key
-holds no path.
+holds no path. A lane whose language spells members after a `.` (Scala, as Java and the JVM
+compiler tier do) sets `MEMBER_SEPARATOR`: `<dotted file scope>::<Type>.<Nested>.<member>`.
 
 The route modules of these lanes (`cs_routes`, `php_routes`) collect a file's `http_route`
 facets in a `RouteFacets` and read call and attribute arguments with `arguments`.
@@ -66,6 +67,8 @@ class LaneWalk:
     named, so a lane that does not know them descends into them like any other node."""
 
     COMMENT_TYPES: frozenset[str] = frozenset({"comment"})
+    # what joins the enclosing definitions' names and the name after the file scope's `::`
+    MEMBER_SEPARATOR = "::"
 
     def __init__(self, pf: ParsedFile) -> None:
         self.pf, self.source = pf, pf.source
@@ -126,7 +129,7 @@ class LaneWalk:
         names = (*frame.names, name)
         self.symbols.append(
             Symbol(
-                qualified_name=f"{self.scope}::{'::'.join(names)}",
+                qualified_name=f"{self.scope}::{self.MEMBER_SEPARATOR.join(names)}",
                 name=name,
                 kind=kind,
                 signature=signature[:MAX_SIGNATURE],
@@ -161,11 +164,14 @@ class LaneWalk:
         line is not in it. Read from the sibling list: a node's own `prev_named_sibling`
         walks its parent's children from the first. A node that is the only child of a
         wrapper starting where it starts reads the run above the wrapper."""
+        return self.comment_run(self._siblings, self._index - 1, self._node.start_point[0] - 1)
+
+    def comment_run(self, siblings: Sequence[Any], j: int, expect: int) -> str:
+        """The run of comments among `siblings` that ends with the one at index `j` on the
+        0-based line `expect`, read as `doc_above` reads it."""
         parts: list[str] = []
-        expect = self._node.start_point[0] - 1
-        j = self._index - 1
         while j >= 0:
-            sib = self._siblings[j]
+            sib = siblings[j]
             if sib.type not in self.COMMENT_TYPES or sib.end_point[0] != expect:
                 break
             # code before it on its line, an opening brace included, makes it a trailing

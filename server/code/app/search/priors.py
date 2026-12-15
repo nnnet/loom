@@ -438,7 +438,7 @@ _STRUCTURAL_KIND_TOKENS: dict[str, str] = {
 
 _FILE_MENTION_RE = re.compile(
     r"(?:^|[\s\"'`(])((?:[\w./-]*/)?[\w.-]+\."
-    r"(?:h|hpp|cpp|cc|cxx|inl|ipp|py|sql|sh|go|rs|ts|tsx|js|java|kt|kts|cs|swift|php|md|xml|yaml|yml))"
+    r"(?:h|hpp|cpp|cc|cxx|inl|ipp|py|sql|sh|go|rs|ts|tsx|js|java|kt|kts|scala|sc|cs|swift|php|md|xml|yaml|yml))"
     r"(?::\d+)?(?=$|[\s\"'`),;:?!])",
     re.I,
 )

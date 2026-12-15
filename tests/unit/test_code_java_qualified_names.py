@@ -312,6 +312,22 @@ FROZEN: dict[str, list[tuple[str, str, str, int, int]]] = {
             22,
         ),
     ],
+    "scala/billing/src/main/java/com/acme/billing/legacy/Daybook.java": [
+        (
+            "scala.billing.src.main.java.com.acme.billing.legacy.Daybook::Daybook",
+            "class",
+            "class Daybook",
+            3,
+            5,
+        ),
+        (
+            "scala.billing.src.main.java.com.acme.billing.legacy.Daybook::Daybook.recordEntry",
+            "function",
+            "(String id, int pence)",
+            4,
+            4,
+        ),
+    ],
 }
 
 

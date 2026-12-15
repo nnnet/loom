@@ -265,6 +265,8 @@ LANG_BY_EXTENSION: dict[str, str] = {
     ".kts": "kotlin",
     ".swift": "swift",
     ".php": "php",
+    ".scala": "scala",
+    ".sc": "scala",
     ".prisma": "prisma",
     ".vue": "vue",  # Parsed as its script's typescript / javascript
     ".svelte": "svelte",
@@ -314,8 +316,8 @@ _RUBY_BASENAMES: frozenset[str] = frozenset({"gemfile", "rakefile"})
 def detect_by_extension(path: str) -> str:
     """The language of a path by its extension for the languages the
     lane parsers read (TypeScript / JavaScript, Rust, Prisma, Go, Java, Ruby, C#,
-    Kotlin, Swift, PHP, protobuf, Go templates) and the two chunk-only ones (CSS, MDX as a
-    doc); '' when none applies."""
+    Kotlin, Swift, PHP, Scala, protobuf, Go templates) and the two chunk-only ones (CSS, MDX
+    as a doc); '' when none applies."""
     lower = path.lower()
     base = lower.rsplit("/", 1)[-1]
     if base in _CONFIG_BASENAMES:

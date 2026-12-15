@@ -35,6 +35,7 @@ bats test, a Jinja template, a platform-suffixed Go file), so don't reformat or
 | csharp/ | synthetic: a ledger with an abstract base, an interface, a record, an ASP.NET Core controller and top-level statements | — |
 | swift/ | synthetic: a notes package with a protocol, a struct and its conforming extension, a store subclass, a `main.swift` and an XCTest case | — |
 | php/ | synthetic: a shop with a base model, a trait, a controller, routes, helpers a bootstrap script requires and a template | — |
+| scala/ | synthetic: a billing module with case classes, a companion, a trait, an enum, an opaque type, a package object, an extension, a Java daybook, a spec and a script | — |
 | ruby/ | synthetic: a ledger gem with a mixin, a subclass, singleton methods, requires, a rake task and ActiveRecord SQL | — |
 | rust/synthetic/ | synthetic: a trait and its impl, a declarative macro, an async function | — |
 | sql/views/ | synthetic: a ClickHouse table, a materialized view into its rollup, a view and a CTE | — |
