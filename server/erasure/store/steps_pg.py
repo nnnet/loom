@@ -991,18 +991,20 @@ async def delete_pg_tasks_by_user(org: str, spellings: Sequence[str]) -> int:
 
 
 # The task events the send pass has not sent (server/tasks/store/pg_task_outbox.py), a
-# namespace's found through outbox_inbox's org prefix. A row goes once no send of it can
-# still land: never claimed, parked, or its lease ended the insert bound ago, as a claim
-# takes it. A row a pass holds is waited for and the delete runs again, so the step keeps
-# nothing between its statements: one cut off runs again and still waits for each send.
+# namespace's found through outbox_inbox's org prefix. A send of a row starts before its
+# lease's end, or before the fence parking kept (`_SENDS_UNTIL`, NULL for a row never
+# claimed), and lands within the insert bound. A row goes once that is past; the step
+# waits out the latest time left and deletes again, so it keeps nothing between its
+# statements, and one cut off runs again and still waits for each send.
+_SENDS_UNTIL = "GREATEST(NULLIF(lease_until, 'infinity'), fenced_until)"
 _DELETE_UNSENT = (
     "WITH gone AS (DELETE FROM loom.task_outbox WHERE org = $1 AND namespace = ANY($2::text[]) "
-    "AND (lease_until IS NULL OR lease_until = 'infinity' "
-    "OR lease_until <= now() - make_interval(secs => $3)) RETURNING 1) SELECT count(*) FROM gone"
+    f"AND COALESCE({_SENDS_UNTIL}, '-infinity') <= now() - make_interval(secs => $3) "
+    "RETURNING 1) SELECT count(*) FROM gone"
 )
-_SENDING = (
-    "SELECT extract(epoch FROM max(lease_until) - now()) FROM loom.task_outbox "
-    "WHERE org = $1 AND namespace = ANY($2::text[])"
+_LEFT = (
+    f"SELECT count(*) AS n, extract(epoch FROM max({_SENDS_UNTIL}) - now()) AS left_s "
+    "FROM loom.task_outbox WHERE org = $1 AND namespace = ANY($2::text[])"
 )
 # Waits for rows a pass holds before the step fails and the saga runs it again: a pass that
 # takes them again after each wait is one whose sends ClickHouse does not answer.
@@ -1013,29 +1015,24 @@ async def delete_pg_task_outbox_by_namespace(org: str, namespace: str | Sequence
     """The namespaces' task events not yet sent, each once no send of it can land, before
     the ClickHouse step deletes the events that landed. `pg_tasks.delete` ran first, so no
     transition of their tasks commits another."""
-    names = sorted(
-        {
-            n
-            for n in ([namespace] if isinstance(namespace, str) else namespace)
-            if not pg.unstorable(n)
-        }
-    )
-    if pg.unstorable(org) or not names:
+    names = _storable_names(org, namespace)
+    if not names:
         return 0
     removed = 0
     for waits in range(_OUTBOX_WAITS + 1):
         async with pg.transaction() as conn:
             await pg.bound_lock_waits(conn)
             removed += int(await conn.fetchval(_DELETE_UNSENT, org, names, pg.insert_bound_s()))
-            left_s = await conn.fetchval(_SENDING, org, names)
-            if left_s is None:
+            left = await conn.fetchrow(_LEFT, org, names)
+            if not left["n"]:
                 await _mark_step(conn, org)
-        if left_s is None:
+        if not left["n"]:
             return removed
         if waits == _OUTBOX_WAITS:
             break
-        # A send of a held row starts by its lease's end and lands within the bound.
-        await pg.wait_out([float(left_s)])
+        # A send of a row left starts before that time and lands within the bound. A row
+        # left with no send committed after the delete's snapshot; the next delete takes it.
+        await pg.wait_out([] if left["left_s"] is None else [float(left["left_s"])])
     raise RuntimeError("the task event send pass still holds this namespace's events; retry")
 
 

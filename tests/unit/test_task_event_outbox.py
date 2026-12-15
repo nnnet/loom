@@ -1,17 +1,19 @@
 """The task-event outbox under the Postgres authority (server/tasks/store/pg_task_outbox.py,
-schemas/pg_migrations/053_task_outbox.sql), its send worker
+schemas/pg_migrations/054_task_outbox.sql), its send worker
 (server/tasks/workers/task_event_send.py), its erasure step and the reads that consult
 it (`repo.events_since`, `repo.task_history`), on fakes: a row round-trips an event
 whole, a claim takes only rows no earlier send can land, a round is one insert under the
 claim's lease whose rows are deleted guarded by that claim, a refusal is narrowed to its
-row and parks it at the attempt limit, a send ClickHouse did not answer ends the pass and
-holds off the next claim, a cursor page stops before its scope's bound, read first, and
-the erasure step deletes what nobody can send and waits out the rest. ClickHouse-only
-reads send nothing to Postgres. CH-free and Postgres-free.
+row and parks it at the attempt limit with its fence, a send ClickHouse did not answer or
+the pass's deadline cut off ends the pass and holds off the next claim, a cursor page
+stops before its scope's bound, read first, and the erasure step deletes what nobody can
+send and waits out the rest. ClickHouse-only reads send nothing to Postgres. CH-free and
+Postgres-free.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
@@ -32,9 +34,9 @@ from server.tasks.store.pg_task_outbox import Claimed
 from server.tasks.workers import task_event_send
 from tests.unit.ch_fake import RecordingCH, server_error
 
-MIGRATION = Path(__file__).parents[2] / "schemas/pg_migrations/053_task_outbox.sql"
+MIGRATION = Path(__file__).parents[2] / "schemas/pg_migrations/054_task_outbox.sql"
 ORG = "acme"
-TS = datetime(2030, 1, 2, 3, 4, 5, 678901, tzinfo=UTC)
+TS = datetime(2030, 1, 2, 3, 4, 5, 678000, tzinfo=UTC)
 LEASE_END = datetime(2030, 1, 2, 3, 5, tzinfo=UTC)
 
 
@@ -97,6 +99,8 @@ def test_the_table_leads_its_keys_with_org_and_keeps_the_claim_walk_on_seq() -> 
     assert "PRIMARY KEY (org, seq)" in ddl
     assert re.search(r"CREATE INDEX IF NOT EXISTS outbox_seq\s+ON loom.task_outbox \(seq\)", ddl)
     assert "lease_until timestamptz," in ddl and "lease_until timestamptz NOT" not in ddl
+    # A parked row always keeps the time its last send started by.
+    assert "CHECK (lease_until <> 'infinity' OR fenced_until IS NOT NULL)" in ddl
     for index in ("(org, inbox, seq)", "(org, from_subject, seq)", "(org, task_id, seq)"):
         assert index in ddl
 
@@ -112,6 +116,12 @@ def test_an_event_round_trips_whole_with_the_defaults_task_events_fills() -> Non
     assert (row["user_id"], row["session_id"], row["source_class"]) == ("-", "-", "")
     for column in set(event) - {"note", "reason", "task_id"}:
         assert row[column] == event[column], column  # type: ignore[literal-required]
+
+
+def test_an_event_reads_with_the_milliseconds_task_events_keeps() -> None:
+    stamped = TS.replace(microsecond=678901)  # a seq's microseconds
+    row = pg_task_outbox.decode(pg_task_outbox.encode(_event(7, ts=stamped)))
+    assert row["ts"] == TS
 
 
 async def test_the_events_are_inserted_in_the_writers_transaction() -> None:
@@ -153,9 +163,12 @@ async def test_a_claim_takes_rows_no_earlier_send_can_land_past_its_floor(
     assert [(c.org, c.seq) for c in claims] == [("a", 3), ("c", 5), ("b", 9)]
     [(sql, args)] = fake.sent
     assert "t.seq > $4" in sql and "ORDER BY t.seq LIMIT $2 FOR UPDATE SKIP LOCKED" in sql
-    # test_task_outbox_model's claimable rule: never claimed, or the lease ended the
-    # insert bound ago.
-    assert "(t.lease_until IS NULL OR t.lease_until <= now() - make_interval(secs => $5))" in sql
+    # test_task_outbox_model's claimable rule: never claimed, or the lease or a retried
+    # row's fence ended the insert bound ago; a parked row's lease is 'infinity'.
+    assert (
+        "COALESCE(GREATEST(t.lease_until, t.fenced_until), '-infinity') "
+        "<= now() - make_interval(secs => $5)"
+    ) in sql
     assert org_registry.pg_refused_sql("t.org", 1) in sql
     assert args == (["gone"], 5000, 30.0, 2, 80.0)
 
@@ -176,6 +189,8 @@ async def test_a_delete_and_a_refusal_match_the_claims_lease(
     assert delete_args == ([ORG, ORG], [1, 2], [LEASE_END, LEASE_END])
     assert "AND lease_until = $3" in refusal and "'infinity'" in refusal
     assert "attempts + 1 >= $5" in refusal
+    # Parking keeps when its send started by: before now and by the lease's end.
+    assert "fenced_until = CASE WHEN attempts + 1 >= $5 THEN LEAST(lease_until, now())" in refusal
     assert refusal_args[:3] == (ORG, 3, LEASE_END) and refusal_args[4] == 10
     assert "27" in refusal_args[3] and "parse" not in refusal_args[3]
 
@@ -207,6 +222,16 @@ async def test_a_page_end_is_the_scopes_oldest_unsent_or_the_lag_behind_postgres
     assert one_args == (ORG, 5, "work") and both_args == (ORG, 5, "work", "alice")
 
 
+async def test_a_page_end_past_bigints_range_probes_at_its_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _Pg(monkeypatch)
+    fake.rows = [{"oldest": None, "now_us": 1_900_000_000_000_000}]
+    await pg_task_outbox.page_end(ORG, inbox="work", from_subject=None, since=2**64, lag_s=2)
+    [(_, args)] = fake.sent
+    assert args == (ORG, 2**63 - 1, "work")
+
+
 async def test_a_page_end_needs_a_scope_and_one_postgres_cannot_store_holds_no_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -233,7 +258,7 @@ async def test_the_backlog_counts_waiting_and_parked_and_ages_the_oldest_waiting
 ) -> None:
     fake = _Pg(monkeypatch)
     fake.rows = [{"pending": 6, "parked": 1, "oldest": 12.5}]
-    reading = await pg_task_outbox.backlog(5)
+    reading = await pg_task_outbox.backlog(5, ["held"])
     assert (reading.pending, reading.parked, reading.oldest_age_s, reading.capped) == (
         5,
         1,
@@ -241,18 +266,12 @@ async def test_the_backlog_counts_waiting_and_parked_and_ages_the_oldest_waiting
         True,
     )
     [(sql, args)] = fake.sent
-    assert sql.count("lease_until IS DISTINCT FROM 'infinity'") == 2 and args == (6,)
+    assert sql.count("lease_until IS DISTINCT FROM 'infinity'") == 2 and args == (6, ["held"])
+    # The oldest leaves out what no claim takes: a suspended, deleting or deleted org's.
+    assert org_registry.pg_refused_sql("t.org", 2) in sql
 
 
 # ---------------------------------------------------------------- the send worker
-
-
-class _Clock:
-    def __init__(self) -> None:
-        self.now = time.monotonic()
-
-    def __call__(self) -> float:
-        return self.now
 
 
 class _CH:
@@ -263,11 +282,14 @@ class _CH:
         self.inserts: list[tuple[list[int], dict[str, Any], bool]] = []
         self.refuse: set[int] = set()
         self.down: BaseException | None = None
+        self.hangs = False
 
     async def insert(self, table: str, rows: list[dict[str, Any]], *, settings: Any) -> None:
         assert table == "loom.task_events"
         seqs = [int(r["seq"]) for r in rows]
         self.inserts.append((seqs, settings, rmt_carry.sent_under_lease()))
+        if self.hangs:
+            await asyncio.Event().wait()
         if self.down is not None:
             raise self.down
         if self.refuse & set(seqs):
@@ -281,6 +303,7 @@ class _Outbox:
     def __init__(self, rows: dict[int, str]) -> None:
         self.rows = rows
         self.claims: list[tuple[list[str], int]] = []
+        self.reads: list[list[str]] = []
         self.deleted: list[int] = []
         self.refusals: list[int] = []
         self.parks: set[int] = set()
@@ -299,7 +322,8 @@ class _Outbox:
         self.refusals.append(c.seq)
         return c.seq in self.parks
 
-    async def backlog(self, cap: int) -> pg_pipeline.Backlog:
+    async def backlog(self, cap: int, refused: list[str]) -> pg_pipeline.Backlog:
+        self.reads.append(list(refused))
         return pg_pipeline.Backlog(len(self.rows), 0, None)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> _Outbox:
@@ -309,12 +333,12 @@ class _Outbox:
 
 
 @pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
-    c = _Clock()
-    monkeypatch.setattr(task_event_send, "_clock", c)
-    monkeypatch.setattr(task_event_send, "_walk", task_event_send._Walk())
+def walk(monkeypatch: pytest.MonkeyPatch) -> task_event_send._Walk:
+    """The worker's walk, fresh; a test moves its times to the moment a lease passed."""
+    w = task_event_send._Walk()
+    monkeypatch.setattr(task_event_send, "_walk", w)
     monkeypatch.setattr(pg, "insert_bound_s", lambda: 80.0)
-    return c
+    return w
 
 
 def _refusing(monkeypatch: pytest.MonkeyPatch, refused: list[str] | None) -> None:
@@ -325,7 +349,7 @@ def _refusing(monkeypatch: pytest.MonkeyPatch, refused: list[str] | None) -> Non
 
 
 async def test_a_round_sends_every_orgs_rows_in_one_insert_under_the_claims_lease(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
 ) -> None:
     outbox = _Outbox({1: "a", 2: "b", 3: "c", 4: "gone"}).install(monkeypatch)
     _refusing(monkeypatch, ["gone"])
@@ -341,7 +365,7 @@ async def test_a_round_sends_every_orgs_rows_in_one_insert_under_the_claims_leas
 
 
 async def test_a_round_leaves_the_rows_of_an_org_suspended_since_its_claim(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
 ) -> None:
     outbox = _Outbox({1: "a", 2: "b"}).install(monkeypatch)
     _refusing(monkeypatch, [])
@@ -354,16 +378,16 @@ async def test_a_round_leaves_the_rows_of_an_org_suspended_since_its_claim(
 
 
 async def test_a_shut_cell_gate_claims_nothing(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
 ) -> None:
     outbox = _Outbox({1: "a"}).install(monkeypatch)
     _refusing(monkeypatch, None)
     await task_event_send.send_once(task_event_send.SendResult(), ch=_CH())
-    assert outbox.claims == []
+    assert outbox.claims == [] and outbox.reads == [[]]  # the backlog is still read
 
 
 async def test_a_refusal_is_narrowed_to_its_row_and_parks_it_at_the_limit(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk, caplog: pytest.LogCaptureFixture
 ) -> None:
     outbox = _Outbox({s: ORG for s in range(1, 6)}).install(monkeypatch)
     outbox.parks = {4}
@@ -382,32 +406,51 @@ async def test_a_refusal_is_narrowed_to_its_row_and_parks_it_at_the_limit(
 
 
 async def test_a_send_clickhouse_did_not_answer_ends_the_pass_and_holds_off_the_next_claim(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
 ) -> None:
     outbox = _Outbox({1: ORG, 2: ORG}).install(monkeypatch)
     _refusing(monkeypatch, [])
     ch = _CH()
     ch.down = TimeoutError()
+    before = time.monotonic()
     with pytest.raises(TimeoutError):
         await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
     assert len(ch.inserts) == 1 and outbox.deleted == [] and outbox.refusals == []
-    # The rows stay leased; no claim until they are claimable again.
+    # The rows stay leased: no claim until a lease and the insert bound have passed.
+    assert walk.resume_at >= before + 30 + 80
     outbox.rows[3] = ORG
-    clock.now += 30 + 80 - 1
     await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
     assert len(outbox.claims) == 1
-    clock.now += 2
+    walk.resume_at = time.monotonic()
     ch.down = None
     await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
     assert len(outbox.claims) == 2 and outbox.claims[1][1] == 0 and outbox.deleted == [3]
 
 
+async def test_a_send_the_pass_deadline_cuts_off_holds_off_the_next_claim(
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
+) -> None:
+    outbox = _Outbox({1: ORG, 2: ORG}).install(monkeypatch)
+    _refusing(monkeypatch, [])
+    ch = _CH()
+    ch.hangs = True  # accepts the insert and never answers
+    before = time.monotonic()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):  # the supervisor's pass deadline
+            await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
+    assert walk.resume_at >= before + 30 + 80
+    outbox.rows[3] = ORG
+    await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
+    assert len(outbox.claims) == 1 and len(ch.inserts) == 1
+
+
 async def test_a_lease_that_ends_before_the_send_refuses_no_row(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
 ) -> None:
     outbox = _Outbox({1: ORG}).install(monkeypatch)
     _refusing(monkeypatch, [])
-    clock.now -= 60  # the claim started a lease ago
+    # The claim's statement outlasted its lease.
+    monkeypatch.setattr(pg_lease, "lease_deadline", lambda lease_s, started: started)
     ch = _CH()
     with pytest.raises(pg_lease.PublicationPending):
         await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
@@ -415,7 +458,7 @@ async def test_a_lease_that_ends_before_the_send_refuses_no_row(
 
 
 async def test_the_claim_walks_from_below_its_last_seq_and_from_the_head_once_a_lease(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
 ) -> None:
     lag_us = LAG_SECONDS * 1_000_000
     first = 10 * lag_us
@@ -423,28 +466,31 @@ async def test_the_claim_walks_from_below_its_last_seq_and_from_the_head_once_a_
     _refusing(monkeypatch, [])
     ch = _CH()
     await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
+    assert walk.rescan_at > time.monotonic() + 29  # a lease from the first claim
     await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
-    clock.now += 30
+    walk.rescan_at = time.monotonic()
     await task_event_send.send_once(task_event_send.SendResult(), ch=ch)
     assert [after for _, after in outbox.claims] == [0, first - lag_us, 0]
 
 
-async def test_the_backlog_is_read_once_a_lease_and_a_failed_read_sends_on(
-    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+async def test_the_backlog_is_read_once_a_lease_without_the_refused_orgs_and_sends_on(
+    monkeypatch: pytest.MonkeyPatch, walk: task_event_send._Walk
 ) -> None:
     outbox = _Outbox({}).install(monkeypatch)
-    _refusing(monkeypatch, [])
-    reads: list[float] = []
+    _refusing(monkeypatch, ["held"])
+    reads: list[list[str]] = []
 
-    async def backlog(cap: int) -> Any:
-        reads.append(clock.now)
+    async def backlog(cap: int, refused: list[str]) -> Any:
+        reads.append(refused)
         raise pg.PostgresUnavailableError("down")
 
     monkeypatch.setattr(pg_task_outbox, "backlog", backlog)
-    for step in (0, 10, 25):
-        clock.now += step
-        await task_event_send.send_once(task_event_send.SendResult(), ch=_CH())
-    assert len(reads) == 2 and len(outbox.claims) == 3
+    await task_event_send.send_once(task_event_send.SendResult(), ch=_CH())
+    assert walk.read_at > time.monotonic() + 29
+    await task_event_send.send_once(task_event_send.SendResult(), ch=_CH())
+    walk.read_at = time.monotonic()
+    await task_event_send.send_once(task_event_send.SendResult(), ch=_CH())
+    assert reads == [["held"], ["held"]] and len(outbox.claims) == 3
 
 
 # ---------------------------------------------------------------- the reads
@@ -464,10 +510,12 @@ async def test_a_cursor_page_stops_before_its_bound_read_first(
     ch = RecordingCH()
     order: list[str] = []
     rows = [_event(3), _event(3), _event(4)]  # seq 3 sent twice
-    ch.on(
-        "FROM loom.task_events",
-        lambda sql, params: order.append("page") or [r for r in rows if r["seq"] > params["since"]],
-    )
+
+    def serve_page(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        order.append("page")
+        return [r for r in rows if r["seq"] > params["since"]]
+
+    ch.on("FROM loom.task_events", serve_page)
 
     async def page_end(org: str, **kw: Any) -> int:
         order.append("bound")
@@ -523,55 +571,40 @@ async def test_history_serves_an_unsent_event_once(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(pg_task_outbox, "history", history)
     ch = RecordingCH()
-    ch.on(
-        "FROM loom.task_events",
-        lambda sql, params: (
-            order.append("clickhouse")
-            or [_event(2, task_id=task, event="created"), _event(5, task_id=task)]
-        ),
-    )
+
+    def landed(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        order.append("clickhouse")
+        return [_event(2, task_id=task, event="created"), _event(5, task_id=task)]
+
+    ch.on("FROM loom.task_events", landed)
     got = await repo.task_history(ORG, task, limit=3, ch=ch)
     assert [r["seq"] for r in got] == [2, 5, 7]
     assert order == ["outbox", "clickhouse"]  # one deleted after the first read landed
-
-
-async def test_a_heartbeats_event_is_an_unawaited_insert_whose_failure_is_logged(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    sent: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
-
-    class _Refusing:
-        async def insert(self, table: str, rows: list[dict[str, Any]], *, settings: Any) -> None:
-            sent.append((rows, settings))
-            raise server_error("Too many parts", code=252)
-
-    await repo.send_heartbeat_event(_event(9, note="x\ud800"), ch=_Refusing())  # type: ignore[arg-type]
-    [(rows, settings)] = sent
-    assert settings["async_insert"] == 1 and settings["wait_for_async_insert"] == 0
-    assert rows[0]["note"] == "x?"
-    assert "heartbeat's event was not sent" in caplog.text and "seq=9" in caplog.text
 
 
 # ---------------------------------------------------------------- the erasure step
 
 
 class _ErasureConn:
-    """An outbox of `free` rows nobody can send and of rows a pass holds (`held`: the
-    seconds left on each lease); a wait lets `freed` of the held ones go."""
+    """An outbox of `free` rows nobody can send and of rows a send may still land
+    (`held`: the seconds left on each lease or fence); a wait lets `freed` of the held ones
+    go. `late` rows commit after the first delete read, with no send."""
 
-    def __init__(self, free: int, held: list[float], freed: int = 0) -> None:
-        self.free, self.held, self.freed = free, held, freed
+    def __init__(self, free: int, held: list[float], freed: int = 0, late: int = 0) -> None:
+        self.free, self.held, self.freed, self.late = free, held, freed, late
 
     async def execute(self, sql: str, *args: Any) -> str:
         return "SET"
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
-        if sql == steps_pg._DELETE_UNSENT:
-            assert args == (ORG, ["team"], 80.0)
-            gone, self.free = self.free, 0
-            return gone
-        assert sql == steps_pg._SENDING and args == (ORG, ["team"])
-        return max(self.held) if self.held else None
+        assert sql == steps_pg._DELETE_UNSENT and args == (ORG, ["team"], 80.0)
+        gone, self.free = self.free, 0
+        return gone
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        assert sql == steps_pg._LEFT and args == (ORG, ["team"])
+        self.free, self.late = self.free + self.late, 0
+        return {"n": self.free + len(self.held), "left_s": max(self.held, default=None)}
 
     def waited(self) -> None:
         self.free += self.freed
@@ -604,11 +637,26 @@ async def _erase(monkeypatch: pytest.MonkeyPatch, conn: _ErasureConn) -> tuple[A
         return e, order
 
 
+def test_the_erasure_step_waits_for_a_parked_rows_send_and_never_for_infinity() -> None:
+    # A parked row's lease is 'infinity': its fence is what a send of it started before.
+    sends_until = "GREATEST(NULLIF(lease_until, 'infinity'), fenced_until)"
+    assert f"COALESCE({sends_until}, '-infinity') <= now()" in steps_pg._DELETE_UNSENT
+    assert f"max({sends_until}) - now()" in steps_pg._LEFT
+    assert "lease_until = 'infinity'" not in steps_pg._DELETE_UNSENT
+
+
 async def test_the_erasure_step_deletes_rows_nobody_can_send_and_marks_itself(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     removed, order = await _erase(monkeypatch, _ErasureConn(4, []))
     assert removed == 4 and order == ["mark", "commit"]
+
+
+async def test_the_erasure_step_marks_itself_only_once_no_row_is_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    removed, order = await _erase(monkeypatch, _ErasureConn(1, [], late=1))
+    assert removed == 2 and order == ["commit", "wait []", "mark", "commit"]
 
 
 async def test_the_erasure_step_waits_out_a_held_row_and_deletes_it_after(

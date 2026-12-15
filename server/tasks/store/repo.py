@@ -29,8 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
-from server.core import ch_writes, org_registry, pg
-from server.core.error_summary import error_summary
+from server.core import org_registry, pg
 from server.core.grant_sql import LIVE_GRANT
 from server.core.repo_base import _CHClient, _default_client
 from server.identity.domain.read_scope import ReadFilters, scope_where
@@ -635,26 +634,6 @@ async def insert_event(row: TaskEventRow, *, ch: _CHClient | None = None) -> Non
     await ch.insert("loom.task_events", [dict(row)], settings=settings)
 
 
-async def send_heartbeat_event(row: TaskEventRow, *, ch: _CHClient | None = None) -> None:
-    """Under the Postgres authority, a heartbeat's event, after the commit that renewed
-    the lease: an async insert on the background window that ClickHouse answers once it
-    has queued the row. It has no outbox row, since the next heartbeat or the lease's
-    end supersedes it, so one a refusing ClickHouse loses is logged, not raised."""
-    ch = ch or _default_client()
-    settings = {**ch_writes.async_insert_settings(background=True), "wait_for_async_insert": 0}
-    try:
-        await ch.insert("loom.task_events", [ch_writes.encodable_row(dict(row))], settings=settings)
-    except Exception as e:  # noqa: BLE001 — the lease is renewed; its event may be lost
-        log.warning(
-            "a task heartbeat's event was not sent (%s): org=%s inbox=%s task=%s seq=%d",
-            error_summary(e),
-            row["org"],
-            row["inbox"],
-            row["task_id"],
-            int(row["seq"]),
-        )
-
-
 def _first_copies(rows: list[TaskEventRow]) -> list[TaskEventRow]:
     """`rows` without a second copy of an event, by (task_id, seq): under the Postgres
     authority a send whose rows landed before its pass could delete them is sent again."""
@@ -734,12 +713,13 @@ async def task_history(
         sql += " SETTINGS select_sequential_consistency = 1"
     # Under the Postgres authority, the events the send pass has not sent, read before
     # ClickHouse's: one deleted after this read landed before its delete.
-    unsent = await pg_task_outbox.history(org, task_id, limit=limit) if pg.enabled() else []
+    under_pg = pg.enabled()
+    unsent = await pg_task_outbox.history(org, task_id, limit=limit) if under_pg else []
     rows = cast(
         "list[TaskEventRow]",
         await ch.query_all(sql, params={"org": org, "tid": task_id, "limit": int(limit)}),
     )
-    if pg.enabled():
+    if under_pg:
         rows = _first_copies(sorted([*rows, *unsent], key=lambda r: int(r["seq"])))
     return _first_created_only(rows)[: int(limit)]
 

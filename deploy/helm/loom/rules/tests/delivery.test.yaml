@@ -88,8 +88,8 @@ tests:
               severity: high
               job: loom/loom.loom
             exp_annotations:
-              summary: The oldest task event not yet in ClickHouse is older than its target
-              description: "Task event cursors of its inbox and poster (webhooks, task.updates, task.watch) wait for it: the task_event_send worker does not run, or ClickHouse does not answer it."
+              summary: The oldest task event not yet in ClickHouse is older than its target, or no process reads the task outbox
+              description: "Task event cursors (webhooks, task.updates, task.watch) wait for the oldest event of their inbox or poster: ClickHouse does not answer the task_event_send worker, or the worker does not run or cannot read the outbox."
               runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtaskeventsbehind
   - name: the oldest task event waits out one failed send
     interval: 1m
@@ -102,6 +102,33 @@ tests:
       - eval_time: 15m
         alertname: LoomTaskEventsBehind
         exp_alerts: []
+  - name: the task outbox not read while the other sources are
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x40
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="memory",state="pending"}
+        values: "0x40"
+      - series: loom_pg_backlog_ratio{job="loom/loom.loom",instance="web-1",source="task_outbox",state="pending"}
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomTaskEventsBehind
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: LoomTaskEventsBehind
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              source: task_outbox
+            exp_annotations:
+              summary: The oldest task event not yet in ClickHouse is older than its target, or no process reads the task outbox
+              description: "Task event cursors (webhooks, task.updates, task.watch) wait for the oldest event of their inbox or poster: ClickHouse does not answer the task_event_send worker, or the worker does not run or cannot read the outbox."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtaskeventsbehind
   - name: a parked delivery
     interval: 1m
     input_series:

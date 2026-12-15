@@ -1,10 +1,10 @@
 """The task-event outbox's statements against Postgres, on a database of the test's own
-(LOOM_PG_DSN; server/tasks/store/pg_task_outbox.py, migration 053_task_outbox.sql): an
+(LOOM_PG_DSN; server/tasks/store/pg_task_outbox.py, migration 054_task_outbox.sql): an
 event comes back from a claim whole, a claim takes a row again only once no earlier send
 of it can land, a delete and a refusal change nothing a later claim holds, a parked row
-holds no cursor, a scope's bound and a task's history probe read one index entry beside
-10,000 waiting rows, a claim of 5,000 rows is HOT, and the erasure step and an org's
-deletion leave no row."""
+holds no cursor and keeps its send's fence, which a retry and an erasure wait out, a
+scope's bound and a task's history probe read one index entry beside 10,000 waiting rows,
+a claim of 5,000 rows is HOT, and the erasure step and an org's deletion leave no row."""
 
 from __future__ import annotations
 
@@ -75,10 +75,11 @@ async def _claim(**over: Any) -> list[pg_task_outbox.Claimed]:
 
 
 async def _age(seconds: float) -> None:
-    """Move every lease `seconds` into the past."""
+    """Move every lease and fence `seconds` into the past."""
     await pg.execute(
-        "UPDATE loom.task_outbox SET lease_until = lease_until - make_interval(secs => $1) "
-        "WHERE lease_until < 'infinity'",
+        "UPDATE loom.task_outbox SET lease_until = CASE WHEN lease_until < 'infinity' "
+        "THEN lease_until - make_interval(secs => $1) ELSE lease_until END, "
+        "fenced_until = fenced_until - make_interval(secs => $1)",
         float(seconds),
     )
 
@@ -95,6 +96,7 @@ async def test_an_event_comes_back_from_its_claim_whole(dsn: str) -> None:
     )
     expected = {**event, "task_id": str(event["task_id"])}
     expected |= {"user_id": "-", "session_id": "-", "source_class": ""}
+    expected["ts"] = event["ts"].replace(microsecond=678000)  # task_events keeps ms
     assert dict(claim.row) == expected
 
 
@@ -138,17 +140,20 @@ async def test_a_row_refused_to_the_limit_is_parked_and_holds_no_cursor(dsn: str
             await _insert(_event(20, task_id=uuid.UUID(int=10)))
             await _age(30 + BOUND)
     row = await pg.fetchrow(
-        "SELECT lease_until = 'infinity' AS parked, attempts, last_error FROM loom.task_outbox"
+        "SELECT lease_until = 'infinity' AS parked, attempts, last_error, "
+        "now() - fenced_until AS fenced FROM loom.task_outbox"
     )
     assert (row["parked"], row["attempts"], row["last_error"]) == (True, 3, "ValueError")
-    await _age(10 * BOUND)
-    assert await _claim() == []
+    # The send it counted started before the refusal: the fence is the refusal's now.
+    assert row["fenced"].total_seconds() >= 0
     end = await pg_task_outbox.page_end(ORG, inbox="work", from_subject=None, since=0, lag_s=3)
     assert end is not None and end > 10_000  # the lag's end, not the parked row's seq
-    # The history still serves it; the retry statement makes it claimable at once.
     [unsent] = await pg_task_outbox.history(ORG, str(uuid.UUID(int=10)), limit=5)
-    assert unsent["seq"] == 10
+    assert unsent["seq"] == 10  # the history still serves it
+    # The retry statement makes it claimable once its parked send can no longer land.
     await pg.execute("UPDATE loom.task_outbox SET attempts = 0, lease_until = NULL WHERE seq = 10")
+    assert await _claim() == []
+    await _age(BOUND)
     assert [c.seq for c in await _claim()] == [10]
 
 
@@ -238,18 +243,30 @@ async def test_the_erasure_step_and_an_orgs_deletion_leave_no_row(
         await _age(30 + BOUND)  # the held rows' sends can no longer land
 
     monkeypatch.setattr(pg, "wait_out", wait_out)
-    await _insert(*(_event(s) for s in range(1, 6)))
-    await _insert(_event(6, namespace="other"), _event(7, org="stays"))
-    await _claim(limit=2)  # a pass holds 1 and 2
-    await pg.execute("UPDATE loom.task_outbox SET lease_until = 'infinity' WHERE seq = 3")
+    # A row parked just now: the send it counted may still land, so its fence is waited
+    # out, never its lease's 'infinity'.
+    await _insert(*(_event(s) for s in range(1, 4)))
+    [parked] = await _claim(limit=1)
+    assert await pg_task_outbox.count_refusal(parked, ValueError("bad row"), max_attempts=1)
+    assert await steps_pg.delete_pg_task_outbox_by_namespace(ORG, "team") == 3
+    assert len(waits) == 1 and -5 < waits[0][0] <= 0
+    # A held row is waited out; a row parked a bound ago and one never claimed are not.
+    await _insert(*(_event(s) for s in range(4, 7)))
+    await _insert(_event(7, namespace="other"), _event(8, org="stays"))
+    assert [c.seq for c in await _claim(limit=1)] == [4]
+    await pg.execute(
+        "UPDATE loom.task_outbox SET lease_until = 'infinity', "
+        "fenced_until = now() - make_interval(secs => $1) WHERE seq = 5",
+        BOUND + 1,
+    )
     census = await steps_pg.pg_residue(ORG, "namespace", ["team"])
-    assert census["pg:loom.task_outbox"] == 5
-    assert await steps_pg.delete_pg_task_outbox_by_namespace(ORG, "team") == 5
-    assert len(waits) == 1 and 0 < waits[0][0] <= 30
+    assert census["pg:loom.task_outbox"] == 3
+    assert await steps_pg.delete_pg_task_outbox_by_namespace(ORG, "team") == 3
+    assert len(waits) == 2 and 0 < waits[1][0] <= 30
     assert (await steps_pg.pg_residue(ORG, "namespace", ["team"]))["pg:loom.task_outbox"] == 0
     # The org's deletion waits out the lease of a row a pass holds, as a delivery's.
-    await _insert(_event(8, namespace="other"))
-    assert [c.seq for c in await _claim(limit=1)] == [6]
+    await _insert(_event(9, namespace="other"))
+    assert [c.seq for c in await _claim(limit=1)] == [7]
     [batch] = [b for b in org_scope.PG_ORG_BATCHES if b.table == "loom.task_outbox"]
     after, lefts = None, []
     while True:

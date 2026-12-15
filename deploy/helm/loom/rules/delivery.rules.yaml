@@ -24,15 +24,25 @@ groups:
           summary: "The oldest pending memory delivery is older than its target"
           description: "The delivery worker is not keeping up with the writes, or ClickHouse refuses them."
           runbook_url: __RUNBOOK_URL__#loomdeliverybehind
+      # Only the task_event_send worker reads the task outbox, so the absence branch
+      # covers a worker that does not run, while the other sources' readings go on. It
+      # waits like LoomBacklogNotRead's.
       - alert: LoomTaskEventsBehind
-        expr: max(loom_pg_oldest_pending_age_s_seconds{job="__JOB__",source="task_outbox"}) > __TASK_EVENTS_OLDEST_PENDING_SECONDS__
+        expr: |
+          max(loom_pg_oldest_pending_age_s_seconds{job="__JOB__",source="task_outbox"}) > __TASK_EVENTS_OLDEST_PENDING_SECONDS__
+          or
+          (
+            absent_over_time(loom_pg_backlog_ratio{job="__JOB__",source="task_outbox"}[__BACKLOG_NOT_READ_SECONDS__s])
+            and on () count(present_over_time(loom_process_open_fds_ratio{job="__JOB__"}[__BACKLOG_NOT_READ_SECONDS__s]))
+            and on () count(loom_process_open_fds_ratio{job="__JOB__"} offset __STARTUP_SECONDS__s)
+          )
         for: 5m
         labels:
           severity: high
           job: __JOB__
         annotations:
-          summary: "The oldest task event not yet in ClickHouse is older than its target"
-          description: "Task event cursors of its inbox and poster (webhooks, task.updates, task.watch) wait for it: the task_event_send worker does not run, or ClickHouse does not answer it."
+          summary: "The oldest task event not yet in ClickHouse is older than its target, or no process reads the task outbox"
+          description: "Task event cursors (webhooks, task.updates, task.watch) wait for the oldest event of their inbox or poster: ClickHouse does not answer the task_event_send worker, or the worker does not run or cannot read the outbox."
           runbook_url: __RUNBOOK_URL__#loomtaskeventsbehind
       - alert: LoomDeliveryParked
         expr: max(loom_pg_backlog_ratio{job="__JOB__",state="parked"}) > 0

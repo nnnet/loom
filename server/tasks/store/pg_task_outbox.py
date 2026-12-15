@@ -1,5 +1,5 @@
 """Under the Postgres authority, the task events not yet in ClickHouse's `loom.task_events`:
-`loom.task_outbox` (Postgres migration 053_task_outbox.sql). The commit that writes a
+`loom.task_outbox` (Postgres migration 054_task_outbox.sql). The commit that writes a
 task's transition inserts its event's row (`insert`), and the `task_event_send` worker
 (server/tasks/workers/task_event_send.py) claims rows under a lease (`claim`), sends them
 in one insert under that lease, deletes the rows it sent, guarded by its claim
@@ -10,7 +10,11 @@ A row is claimed only once no send of an earlier claim can still land: never cla
 (`lease_until` NULL), or its lease ended the insert bound ago. So two sends of one row
 never overlap, and a pass's delete removes no row whose earlier send an erasure must
 still wait out. A row refused LOOM_PG_DELIVERY_MAX_ATTEMPTS times is parked
-(`lease_until` 'infinity'): no pass sends it and no cursor waits for it.
+(`lease_until` 'infinity'): no pass sends it and no cursor waits for it. The send that
+parked it may still land, since a dropped connection counts as a refusal when ClickHouse
+answers the probe after it. So parking keeps the time that send started by
+(`fenced_until`): an erasure waits it out, and a row an operator retries is claimed only
+once that time is the insert bound ago.
 
 A cursor page of a scope stops before the oldest event of that scope not yet sent
 (`page_end`), read before the page, so an event sent and deleted between the two reads
@@ -37,6 +41,7 @@ from server.tasks.store.rows import TaskEventRow
 # The columns task_events fills from its DDL defaults when a writer sets none: every row
 # of one insert carries the same columns.
 _DEFAULTS = {"user_id": "-", "session_id": "-", "source_class": ""}
+_MAX_SEQ = 2**63 - 1
 
 
 @dataclass(frozen=True)
@@ -64,7 +69,9 @@ def decode(text: str) -> TaskEventRow:
     """A stored row as task_events takes it: what UTF-8 cannot encode (a lone surrogate)
     becomes `?` (`encodable_row`), so one such event refuses no insert it shares."""
     row = {**_DEFAULTS, **json.loads(text)}
-    row["ts"] = datetime.fromisoformat(row["ts"])
+    # task_events keeps milliseconds: an event reads the same before and after it lands.
+    ts = datetime.fromisoformat(row["ts"])
+    row["ts"] = ts.replace(microsecond=ts.microsecond // 1000 * 1000)
     return cast(TaskEventRow, encodable_row(row))
 
 
@@ -89,13 +96,15 @@ async def insert(conn: Any, events: Sequence[TaskEventRow]) -> None:
 
 async def claim(refused: Sequence[str], *, limit: int, lease_s: float, after: int) -> list[Claimed]:
     """Lease up to `limit` rows past seq `after` of the orgs `refused` leaves out, oldest
-    seq first, for `lease_s` seconds: a row never claimed, or one whose lease ended the
-    insert bound ago. The claim is an UPDATE, so every row it returns is on the
-    synchronous standbys before it is sent; it changes no indexed column."""
+    seq first, for `lease_s` seconds: a row never claimed, or one whose lease ended, or
+    whose parked send started (a retried row), the insert bound ago. The claim is an
+    UPDATE, so every row it returns is on the synchronous standbys before it is sent; it
+    changes no indexed column."""
     rows = await pg.fetch(
         "UPDATE loom.task_outbox o SET lease_until = clock_timestamp() + make_interval(secs => $3) "
         "FROM (SELECT t.org, t.seq FROM loom.task_outbox t WHERE t.seq > $4 "
-        "AND (t.lease_until IS NULL OR t.lease_until <= now() - make_interval(secs => $5)) "
+        "AND COALESCE(GREATEST(t.lease_until, t.fenced_until), '-infinity') "
+        "<= now() - make_interval(secs => $5) "
         f"AND {org_registry.pg_refused_sql('t.org', 1)} "
         "ORDER BY t.seq LIMIT $2 FOR UPDATE SKIP LOCKED) c "
         "WHERE o.org = c.org AND o.seq = c.seq "
@@ -140,6 +149,10 @@ async def count_refusal(c: Claimed, error: BaseException, *, max_attempts: int) 
     which the next claim tries it again. True when it is parked."""
     parked = await pg.fetchval(
         "UPDATE loom.task_outbox SET attempts = attempts + 1, last_error = $4, "
+        # The send started before now and by the lease's end, so the insert bound past
+        # the earlier of the two covers it.
+        "fenced_until = CASE WHEN attempts + 1 >= $5 THEN LEAST(lease_until, now()) "
+        "ELSE fenced_until END, "
         "lease_until = CASE WHEN attempts + 1 >= $5 THEN 'infinity' ELSE lease_until END "
         "WHERE org = $1 AND seq = $2 AND lease_until = $3 RETURNING lease_until = 'infinity'",
         c.org,
@@ -160,7 +173,8 @@ async def page_end(
     (the stamp-age check, `pg_tasks.writing`), so it is in the outbox or in ClickHouse.
     A parked row holds no cursor. None for a scope Postgres cannot store, which no row
     holds."""
-    args: list[Any] = [org, int(since)]
+    # A cursor past bigint's range is past every seq.
+    args: list[Any] = [org, min(int(since), _MAX_SEQ)]
     scopes = []
     if inbox:
         args.append(inbox)
@@ -203,16 +217,19 @@ async def history(org: str, task_id: str, *, limit: int) -> list[TaskEventRow]:
     return [decode(r["row"]) for r in rows]
 
 
-async def backlog(cap: int) -> pg_pipeline.Backlog:
+async def backlog(cap: int, refused: Sequence[str]) -> pg_pipeline.Backlog:
     """The outbox for the pipeline gauges: rows waiting to be sent (up to `cap`), parked
-    ones, and the age of the oldest waiting event, from its seq's microseconds."""
+    ones, and the age of the oldest waiting event, from its seq's microseconds, leaving
+    out the `refused` orgs and deleted ones, which no claim takes."""
     row = await pg.fetchrow(
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM loom.task_outbox "
         "  WHERE lease_until IS DISTINCT FROM 'infinity' LIMIT $1) p) AS pending, "
         "(SELECT count(*) FROM (SELECT 1 FROM loom.task_outbox "
         "  WHERE lease_until = 'infinity' LIMIT $1) k) AS parked, "
-        "(SELECT extract(epoch FROM clock_timestamp()) - min(seq) / 1000000.0 "
-        "  FROM loom.task_outbox WHERE lease_until IS DISTINCT FROM 'infinity') AS oldest",
+        "(SELECT extract(epoch FROM clock_timestamp()) - min(t.seq) / 1000000.0 "
+        "  FROM loom.task_outbox t WHERE t.lease_until IS DISTINCT FROM 'infinity' "
+        f"  AND {org_registry.pg_refused_sql('t.org', 2)}) AS oldest",
         cap + 1,  # one past the cap says the count stopped
+        list(refused),
     )
     return pg_pipeline.backlog_from(row, cap)

@@ -4,34 +4,44 @@ server/tasks/workers/task_event_send.py, the erasure step `pg_task_outbox.delete
 cursor read `repo.events_since`).
 
 The mechanism modelled, each step one statement, atomic as the stores run it. Two events
-of one task, seq 1 and 2, each committed with its outbox row by its own writer, in either
-order. Send passes, two at once at most (a workers-lease handover), each run one round: a
-claim that leases every row no send can still land (never claimed, or its lease ended
-BOUND ticks ago) under a lease of its own, a send of the claimed rows that starts by the
-lease's deadline and lands within BOUND ticks of its start, or fails, and a delete of the
-claimed rows guarded by the lease it took. A pass may die at any step and leave its rows
-leased; a send in flight lands or fails on its own. A lease lasts LEASE ticks.
+of one task, seq 1 and 2, each committed with its outbox row by its own writer, in
+either order. Send passes, two at once at most (a workers-lease handover), each run one
+round: a claim that leases every row no send can still land (never claimed, or its lease
+ended BOUND ticks ago) under a lease of its own, a send of the claimed rows that starts
+by the lease's deadline and lands within BOUND ticks of its start, or fails, and a
+delete of the claimed rows guarded by the lease it took. A pass may die at any step and
+leave its rows leased; a send in flight lands or fails on its own. A lease lasts LEASE
+ticks. A pass whose send is in flight may read ClickHouse's answer as a refusal (a
+dropped connection ClickHouse answers the probe after) and park its rows, guarded by its
+claim, while the send can still land: a parked row keeps the tick its send started by
+(`fenced_until`), and no pass claims it. An operator may retry a parked row
+(`lease_until` NULL), which a claim takes once its fence is BOUND ticks past. A refusal
+below the attempt limit keeps the claim's lease, as a pass that dies does.
 
-A namespace erasure deletes the outbox rows nobody can still send, the claimable ones, as
-often as it likes, and once no row of its namespace is left deletes the events in
-ClickHouse. No writer commits after it starts: `pg_tasks.delete` ran before it. It keeps
-nothing between its statements, so its death, which runs it again from its start,
-changes nothing. A cursor reads its scope's bound, the oldest outbox row past its
-position, in a statement that also reads the clock; then the ClickHouse page past its
-position, below the bound and below the first event not yet committed when the bound was
-read (an event whose seq is the cursor lag behind that clock committed before it: the
-stamp-age check, test_task_stamp_model), and moves to the last event it served.
+A namespace erasure deletes the outbox rows nobody can still send (never claimed, or
+their lease or fence BOUND ticks past), as often as it likes, and once no row of its
+namespace is left deletes the events in ClickHouse. No writer commits after it starts:
+`pg_tasks.delete` ran before it. It keeps nothing between its statements, so its death,
+which runs it again from its start, changes nothing. A cursor reads its scope's bound,
+the oldest outbox row past its position, in a statement that also reads the clock; then
+the ClickHouse page past its position, below the bound and below the first event not yet
+committed when the bound was read (an event whose seq is the cursor lag behind that
+clock committed before it: the stamp-age check, test_task_stamp_model), and moves to the
+last event it served.
 
 Guarantees: no event lands after the erasure's ClickHouse delete (LATE); a cursor never
-passes an event it did not serve (SKIPPED); a committed event is in ClickHouse or in the
-outbox (LOST). Variants that must fail: a pass that sends rows it did not claim
-(`send_unclaimed`), a send that starts after its claim's deadline (`late_send`), an
-erasure that deletes leased rows and does not wait them out (`no_wait`), one that deletes
-them first and waits after, a wait its death loses (`delete_first`), a pass delete that
-is not guarded by its claim, which removes rows another pass holds (`unguarded_delete`),
-a claim that takes a row as soon as its lease ends, while the earlier claim's send may
-still land, whose delete then removes the row an erasure would wait on
-(`reclaim_early`), and a cursor that reads its page before its bound (`page_first`).
+passes an event it did not serve (SKIPPED), a parked one excepted, which holds no cursor
+by design; a committed event is in ClickHouse or in the outbox (LOST). Variants that
+must fail: a pass that sends rows it did not claim (`send_unclaimed`), a send that
+starts after its claim's deadline (`late_send`), an erasure that deletes leased rows and
+does not wait them out (`no_wait`), one that deletes them first and waits after, a wait
+its death loses (`delete_first`), a pass delete that is not guarded by its claim, which
+removes rows another pass holds (`unguarded_delete`), a claim that takes a row as soon
+as its lease ends, while the earlier claim's send may still land, whose delete then
+removes the row an erasure would wait on (`reclaim_early`), parking that keeps no fence,
+which an erasure deletes at once (`park_unfenced`), a claim that takes a retried row
+before its fence is BOUND ticks past (`claim_unfenced`), and a cursor that reads its
+page before its bound (`page_first`).
 
 Runs under `python3 -I tests/unit/test_task_outbox_model.py` as well as under pytest.
 """
@@ -47,6 +57,7 @@ MAX_CLOCK = 5
 PASSES = 2
 PASS_DEATHS = 1
 ERASURE_DEATHS = 1
+PARKED = 1_000  # lease_until 'infinity'
 
 LATE = "an event landed after the erasure's ClickHouse delete"
 SKIPPED = "a cursor passed an event it never served"
@@ -60,14 +71,17 @@ BROKEN = {
     "delete_first": LATE,
     "unguarded_delete": LATE,
     "reclaim_early": LATE,
+    "park_unfenced": LATE,
+    "claim_unfenced": LATE,
     "page_first": SKIPPED,
 }
 
 
 class Row(NamedTuple):
     seq: int
-    lease: int | None  # lease_until; None: never claimed
+    lease: int | None  # lease_until; None: never claimed or retried; PARKED
     token: int  # the claim that leased it; 0 for none
+    fence: int | None = None  # fenced_until: parking's, a send starts before it
 
 
 class Pass(NamedTuple):
@@ -92,6 +106,7 @@ class State(NamedTuple):
     passes: tuple[Pass, ...]
     started: int
     deaths: int
+    parked: frozenset[int]  # seqs ever parked
     erasure: str  # off, none, deleting, done
     erasure_wait: int  # `delete_first`: the clock its wait ends at
     erasure_deaths: int
@@ -110,12 +125,31 @@ def _moved(passes: tuple[Pass, ...], p: Pass) -> tuple[Pass, ...]:
     return tuple(p if q.token == p.token else q for q in passes)
 
 
+def _done_sending(r: Row, clock: int) -> bool:
+    """No send of the row can still land: never claimed, or its lease or its fence, the
+    time every send of it started before, ended BOUND ago."""
+    ends = [t for t in (r.lease, r.fence) if t is not None and t != PARKED]
+    return not ends or max(ends) + BOUND <= clock
+
+
 def _claimable(r: Row, clock: int, variant: str | None) -> bool:
-    """Never claimed, or its lease ended BOUND ago, so no send of an earlier claim can
-    still land; `reclaim_early` takes it as soon as its lease ends."""
-    if r.lease is None:
-        return True
-    return r.lease <= clock if variant == "reclaim_early" else r.lease + BOUND <= clock
+    """Not parked, and no send of an earlier claim can still land; `reclaim_early` takes
+    a row as soon as its lease ends, `claim_unfenced` a retried one at once."""
+    if r.lease == PARKED:
+        return False
+    if variant == "reclaim_early":
+        return r.lease is None or r.lease <= clock
+    if variant == "claim_unfenced":
+        return r.lease is None or r.lease + BOUND <= clock
+    return _done_sending(r, clock)
+
+
+def _park(r: Row, clock: int, variant: str | None) -> Row:
+    """`r` parked by its claim at `clock`. The send started at or before this tick and
+    before the lease's end: the fence is the first tick past both."""
+    assert r.lease is not None
+    fence = None if variant == "park_unfenced" else min(r.lease, clock + 1)
+    return Row(r.seq, PARKED, r.token, fence)
 
 
 def _clock_step(s: State) -> list[State]:
@@ -171,6 +205,13 @@ def _pass_steps(s: State, variant: str | None) -> list[tuple[State, str | None]]
             else:
                 claimed = p._replace(pc="send", rows=rows, deadline=s.clock + LEASE - 1)
                 out.append((s._replace(outbox=outbox, passes=_moved(s.passes, claimed)), None))
+        elif p.pc == "sending":
+            # The answer reads as a refusal while the send may still land.
+            held = [r for r in s.outbox if (r.seq, r.token) in p.rows]
+            outbox = tuple(_park(r, s.clock, variant) if r in held else r for r in s.outbox)
+            parked = s.parked | {r.seq for r in held}
+            moved = s._replace(outbox=outbox, parked=parked, passes=_without(s.passes, p.token))
+            out.append((moved, None))
         elif p.pc == "send" and (s.clock <= p.deadline or variant == "late_send"):
             send = Send(tuple(seq for seq, _ in p.rows), s.clock, p.token)
             out.append(
@@ -195,6 +236,11 @@ def _pass_steps(s: State, variant: str | None) -> list[tuple[State, str | None]]
         late = LATE if s.erasure == "done" else None
         out.append((s._replace(ch=s.ch | set(x.seqs), sends=rest, passes=landed), late))
         out.append((s._replace(sends=rest, passes=_without(s.passes, x.owner)), None))
+    for r in s.outbox:
+        if r.lease == PARKED:
+            # An operator's retry: claimable again, its fence kept.
+            retried = tuple(Row(r.seq, None, 0, r.fence) if q == r else q for q in s.outbox)
+            out.append((s._replace(outbox=retried), None))
     return out
 
 
@@ -205,12 +251,11 @@ def _erasure_steps(s: State, variant: str | None) -> list[State]:
     if variant in ("no_wait", "delete_first"):
         gone = s.outbox
     else:
-        # Never claimed, parked (not modelled), or its lease ended BOUND ago: no send of it
-        # can still land.
-        gone = tuple(r for r in s.outbox if _claimable(r, s.clock, None))
+        gone = tuple(r for r in s.outbox if _done_sending(r, s.clock))
     wait = s.erasure_wait
     if variant == "delete_first":
-        wait = max([wait, *(r.lease + BOUND for r in gone if r.lease is not None)])
+        ends = (t for r in gone for t in (r.lease, r.fence) if t is not None and t != PARKED)
+        wait = max([wait, *(t + BOUND for t in ends)])
     out.append(
         s._replace(
             erasure="deleting",
@@ -243,8 +288,8 @@ def _cursor_steps(s: State, variant: str | None) -> list[State]:
             page=(),
         )
 
-    # The scope's bound: its oldest outbox row past the cursor.
-    oldest = min((r.seq for r in s.outbox if r.seq > s.since), default=None)
+    # The scope's bound: its oldest outbox row past the cursor, not parked.
+    oldest = min((r.seq for r in s.outbox if r.seq > s.since and r.lease != PARKED), default=None)
     if variant == "page_first":
         if s.cursor == "page":
             page = tuple(e for e in sorted(s.ch) if s.since < e < lag)
@@ -259,7 +304,7 @@ def _cursor_steps(s: State, variant: str | None) -> list[State]:
 
 def _broken(s: State) -> set[str]:
     out = set()
-    if any(e <= s.since and e not in s.served for e in EVENTS):
+    if any(e <= s.since and e not in s.served and e not in s.parked for e in EVENTS):
         out.add(SKIPPED)
     held = {r.seq for r in s.outbox}
     if s.erasure == "off" and any(e not in s.ch and e not in held for e in s.committed):
@@ -277,6 +322,7 @@ def _start(erasure: bool, cursor: bool, variant: str | None) -> State:
         passes=(),
         started=0,
         deaths=0,
+        parked=frozenset(),
         erasure="none" if erasure else "off",
         erasure_wait=0,
         erasure_deaths=0,

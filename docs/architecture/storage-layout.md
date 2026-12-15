@@ -439,10 +439,10 @@ that backfill is recorded, redaction also matches the `revisions` jsonb.
 **Other heads.** The other heads with a projection (`agent_runs`, `operator_edges`) are
 republished by a `publish` job their commit inserts; a task transition owes its
 `task_events` row through `task_outbox` instead (task events, below). `agent_runs`'
-projection keeps today's nanosecond
-version, strictly increasing per head, so rows written before the flip never outrank a
-later commit and the readers that compare `version` with the clock (`idle_session_runs`
-and `idle_client_runs` in `server/tasks/store/runs.py`) keep working.
+projection keeps today's nanosecond version, strictly increasing per head, so rows written
+before the flip never outrank a later commit and the readers that compare `version` with the
+clock (`idle_session_runs` and `idle_client_runs` in `server/tasks/store/runs.py`) keep
+working.
 
 `pg_delivery` itself claims `publish` jobs under the delivery fencing
 (`server/core/pg_lease.py`), so each cell has one publication path per journal.
@@ -480,24 +480,26 @@ its system of record. After a Postgres restore a newer projection row is kept, s
 and reported, never deleted. After a ClickHouse restore `loom reconcile` names each
 source to ingest again ([backup and recovery](../operations/backup-and-recovery.md)).
 
-**Task events.** Under the Postgres authority a task's event reaches `task_events`
-through `task_outbox` (`server/tasks/store/pg_task_outbox.py`): the commit that writes
-the transition inserts the event's row, and the always-on `task_event_send` worker claims
-rows of every org under a lease, sends a round in one guarded, synchronous insert under
-that lease and deletes the rows it sent while its claim holds them. A row is claimed
-again only once no send of an earlier claim can land: its lease ended the insert bound
-ago. A namespace's erasure deletes the rows no send can land, waits out the leases of
-the others and deletes them after, so no event lands after its ClickHouse delete
-(`tests/unit/test_task_outbox_model.py`). An event is identified by `(task_id, seq)`: `seq` comes from
-`loom.task_stamp()`, unique and within 100 ms of Postgres's clock, so `seq` stays a
-microsecond stamp (rolling-upgrades rule 4), no `event_id` column is added, and readers
+**Task events.** Under the Postgres authority a task's event reaches `task_events` through
+`task_outbox` (`server/tasks/store/pg_task_outbox.py`): the commit that writes the
+transition inserts the event's row, and the always-on `task_event_send` worker claims rows
+of every org under a lease, sends a round in one guarded, synchronous insert under that
+lease and deletes the rows it sent while its claim holds them. A row is claimed again only
+once no send of an earlier claim can land: its lease ended the insert bound ago. A row
+ClickHouse refused `LOOM_PG_DELIVERY_MAX_ATTEMPTS` times is parked and keeps the time its
+last send started by (`fenced_until`), since that send may still land. A namespace's erasure
+deletes the rows no send can land, waits out the leases and fences of the others and deletes
+them after, so no event lands after its ClickHouse delete
+(`tests/unit/test_task_outbox_model.py`). An event is identified by `(task_id, seq)`: `seq`
+comes from `loom.task_stamp()`, unique and within 100 ms of Postgres's clock, so `seq` stays
+a microsecond stamp (rolling-upgrades rule 4), no `event_id` column is added, and readers
 drop a second copy, which a send whose delete failed leaves. A cursor page of a scope (an
-inbox or a poster) stops before the scope's oldest event not sent and before the cursor
-lag behind Postgres's clock, both read before the page, so a cursor passes no event
-before it lands, but one whose commit became visible more than the lag after its stamp
-(each counted as a late commit) and one ClickHouse refused until it was parked. A task's
-events need not land in the order its transitions committed: readers order by `seq`. A
-heartbeat's event has no outbox row; it is an unawaited async insert after its commit.
+inbox or a poster) stops before the scope's oldest event not sent and before the cursor lag
+behind Postgres's clock, both read before the page, so a cursor passes no event before it
+lands, but one whose commit became visible more than the lag after its stamp (each counted
+as a late commit) and one ClickHouse refused until it was parked. A task's events need not
+land in the order its transitions committed: readers order by `seq`. A heartbeat's event has
+no outbox row; it is an unawaited async insert after its commit.
 
 **Mirrors.** The `namespaces` and `org_retention` mirrors, a `code_repos` mirror without
 credentials and the `sql_access` mirror, in the cell's ClickHouse, serve the ClickHouse

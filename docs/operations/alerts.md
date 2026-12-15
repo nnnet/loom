@@ -494,14 +494,17 @@ worker's status.
 ## LoomTaskEventsBehind
 
 The oldest task event not yet in ClickHouse has been older than
-`taskEventsOldestPendingSeconds` for 5 minutes. Under the Postgres authority a task event
-cursor (a webhook, `task.updates`, `task.watch`) stops before its inbox's or poster's
-oldest event not sent, so those cursors stop until it lands: the `task_event_send` worker
-does not run, or ClickHouse does not answer its inserts.
+`taskEventsOldestPendingSeconds` for 5 minutes, or no process has read the task outbox for
+`backlogNotReadSeconds` while the release exports its telemetry. Under the Postgres
+authority a task event cursor (a webhook, `task.updates`, `task.watch`) stops before its
+inbox's or poster's oldest event not sent, so those cursors stop until it lands: ClickHouse
+does not answer the `task_event_send` worker's inserts, or the worker does not run or cannot
+read the outbox. Only that worker reads it, so the alert has a `source` label when no
+reading came.
 
-First step: the `task_event_send` worker's status and log, then ClickHouse reachability.
-`postgres.backlog.task_outbox` in `GET /v1/health?include=postgres` counts the events
-waiting.
+First step: the `task_event_send` worker's status and log (its `backlog not read` warning),
+then ClickHouse reachability. In `GET /v1/health?include=postgres`,
+`postgres.backlog.task_outbox` counts the events waiting.
 
 ## LoomDeliveryParked
 

@@ -290,7 +290,7 @@ def register(meter: Any) -> None:
         "search waits for) from its commit, knowledge's from its source's latest commit, "
         "each among the first LOOM_PG_BACKLOG_COUNT_CAP by lease; the audit outbox's in "
         "seconds past due, over every row past due; the task outbox's from its event's "
-        "seq, over every event not parked",
+        "seq, over every event not parked of an org that takes work",
         unit="s",
     )
     meter.create_observable_gauge(

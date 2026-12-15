@@ -527,8 +527,10 @@ code. This statement retries one:
 UPDATE loom.task_outbox SET attempts = 0, lease_until = NULL WHERE …
 ```
 
-A retried event lands below the cursors that passed it: `task.history` serves it, and
-those cursors do not.
+The row keeps `fenced_until`, the time its last send started by, since that send may still
+land: the worker claims the row once the insert bound has passed since then, and an erasure
+waits for it. A retried event lands below the cursors that passed it: `task.history` serves
+it, and those cursors do not.
 
 ## Vacuum and wraparound
 

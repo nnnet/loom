@@ -10,9 +10,10 @@ attempt starts by the lease's deadline, so it lands within the insert bound of t
 lease's end, which an erasure waits out. It then deletes the rows it sent, while its claim
 still holds them. What ClickHouse refuses for the rows is sent again in halves, so a row
 it refuses holds back no other; a row refused alone counts an attempt and stays leased,
-parked at LOOM_PG_DELIVERY_MAX_ATTEMPTS. An insert ClickHouse did not answer ends the
-pass and leaves the rest leased, and no claim is made until they are claimable again: a
-refusing ClickHouse costs one leased batch a lease, not one a pass.
+parked at LOOM_PG_DELIVERY_MAX_ATTEMPTS. An insert ClickHouse did not answer, or one
+the pass's deadline cut off, ends the pass and leaves the rest leased, and no claim is
+made until they are claimable again: a refusing or hung ClickHouse costs one leased
+batch a lease, not one a pass.
 
 The claim walks seq from a floor, the cursor lag below the last seq it claimed, so it
 does not walk the entries of rows sent and deleted before, which stay in the index until
@@ -23,6 +24,7 @@ row an org's suspension left leased, one the claim skipped while an erasure held
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import logging
 import time
@@ -46,9 +48,6 @@ log = logging.getLogger(__name__)
 # the insert and the delete are sized for.
 ROUND_ROWS = 5000
 _LAG_US = LAG_SECONDS * 1_000_000
-
-# Seam for the tests.
-_clock = time.monotonic
 
 
 @dataclass
@@ -78,7 +77,7 @@ class SendResult:
     left: int = 0
 
     def outcome(self) -> dict[str, int]:
-        return dict(self.__dict__)
+        return dataclasses.asdict(self)
 
 
 @dataclass
@@ -108,21 +107,19 @@ async def send_once(result: SendResult, *, ch: Any = None) -> None:
     from server.workers.registry import pass_deadline_seconds
 
     lease_s = float(settings.task_event_send_lease_seconds)
-    start = _clock()
+    start = time.monotonic()
+    refused = await org_registry.work_refused()
     if start >= _walk.read_at:
         _walk.read_at = start + lease_s
-        await _read_backlog()
-    if start < _walk.resume_at:
-        return
-    refused = await org_registry.work_refused()
-    if refused is None:  # a shut cell gate: nothing may be taken
+        await _read_backlog(refused or [])
+    if start < _walk.resume_at or refused is None:  # None: a shut cell gate
         return
     ch = ch or get_client()
     until = start + pass_deadline_seconds("task_event_send") / 2
-    while _clock() < until and not pass_context.stop_requested():
-        if _clock() >= _walk.rescan_at:
-            _walk.floor, _walk.rescan_at = 0, _clock() + lease_s
-        started = _clock()
+    while time.monotonic() < until and not pass_context.stop_requested():
+        started = time.monotonic()
+        if started >= _walk.rescan_at:
+            _walk.floor, _walk.rescan_at = 0, started + lease_s
         claims = await pg_task_outbox.claim(
             refused, limit=ROUND_ROWS, lease_s=lease_s, after=_walk.floor
         )
@@ -137,9 +134,11 @@ async def send_once(result: SendResult, *, ch: Any = None) -> None:
         done = _Round()
         try:
             await _send(ch, taken, pg_lease.lease_deadline(lease_s, started), done)
-        except Exception:
-            # The rest stays leased: claimable again once no send of it can land.
-            _walk.floor, _walk.resume_at = 0, _clock() + lease_s + pg.insert_bound_s()
+        except BaseException:
+            # Unanswered, or cut off by the pass's deadline while ClickHouse hangs: the
+            # rest stays leased, claimable again once no send of it can land.
+            _walk.floor = 0
+            _walk.resume_at = time.monotonic() + lease_s + pg.insert_bound_s()
             raise
         finally:
             await _settle(done, result)
@@ -208,9 +207,9 @@ async def _unanswered(e: BaseException) -> bool:
     return await ch_errors.refused_nothing(e, probe=True)
 
 
-async def _read_backlog() -> None:
+async def _read_backlog(refused: list[str]) -> None:
     try:
-        reading = await pg_task_outbox.backlog(settings.pg_backlog_count_cap)
+        reading = await pg_task_outbox.backlog(settings.pg_backlog_count_cap, refused)
     except Exception as e:  # noqa: BLE001 — the sends must not wait on a gauge
         log.warning("task_event_send: backlog not read: %s", error_summary(e))
         return
