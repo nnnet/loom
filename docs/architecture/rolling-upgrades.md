@@ -5866,7 +5866,7 @@ full stop covers it.
      `tests/integration/test_mode_steps_pg.py` check the steps and the gate; the
      mixed-version gate does not check this rule.
 
-295. **Run id claims in Postgres** (`loom.run_claims`, Postgres migration
+305. **Run id claims in Postgres** (`loom.run_claims`, Postgres migration
      `052_run_claims.sql`; the one-time step `run_claims_copied`): under the Postgres
      authority, a `run.begin` that supplies its run id claims it with one
      `INSERT … ON CONFLICT` into `loom.run_claims`, which returns the holder, and deletes
