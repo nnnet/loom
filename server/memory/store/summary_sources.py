@@ -22,17 +22,17 @@ from server.settings import settings
 
 _INSERT_SETTINGS = {"async_insert": 0, "wait_for_async_insert": 1}
 
-# Under Postgres a digest's insert goes through a row of `loom.summary_deliveries`,
-# committed before the insert is sent and deleted once it has landed. The statement that
-# adds one also deletes the namespace's rows past their lease and the insert bound ($5): a
-# send that failed leaves its row, which bounds nothing by then. A row another send holds is
-# skipped.
+# Under Postgres a digest's insert goes through rows of `loom.summary_deliveries`, one per
+# user of the send ($6), committed before the insert is sent and deleted once it has landed.
+# The statement that adds them also deletes the namespace's rows past their lease and the
+# insert bound ($5): a send that failed leaves its rows, which bound nothing by then. A row
+# another send holds is skipped.
 _OPEN_DELIVERY = (
     "WITH stale AS (DELETE FROM loom.summary_deliveries WHERE ctid IN ("
     "SELECT ctid FROM loom.summary_deliveries WHERE org = $1 AND namespace = $2 "
     "AND lease_until < now() - make_interval(secs => $5) FOR UPDATE SKIP LOCKED)) "
-    "INSERT INTO loom.summary_deliveries (org, namespace, token, lease_until) "
-    "VALUES ($1, $2, $3, now() + make_interval(secs => $4))"
+    "INSERT INTO loom.summary_deliveries (org, namespace, user_id, token, lease_until) "
+    "SELECT $1, $2, u, $3, now() + make_interval(secs => $4) FROM unnest($6::text[]) AS u"
 )
 _CLOSE_DELIVERY = (
     "DELETE FROM loom.summary_deliveries WHERE org = $1 AND namespace = $2 AND token = $3"
@@ -231,10 +231,14 @@ async def insert_verified_summaries(ch: _CHClient, rows: list[dict[str, Any]]) -
     groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         groups[(str(row["org"]), str(row["namespace"]))].append(row)
-    send = _send_delivered if pg.enabled() else _send_fenced
     written = 0
     for (org, namespace), batch in groups.items():
-        written += await send(ch, batch, org=org, namespace=namespace, generations=generations)
+        if pg.enabled():
+            written += await _send_delivered(
+                ch, batch, org=org, namespace=namespace, generations=generations
+            )
+        else:
+            written += await _send_fenced(ch, batch, org=org, namespace=namespace)
     return written
 
 
@@ -245,12 +249,7 @@ def _policy_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def _send_fenced(
-    ch: _CHClient,
-    batch: list[dict[str, Any]],
-    *,
-    org: str,
-    namespace: str,
-    generations: Mapping[tuple[str, str], int],
+    ch: _CHClient, batch: list[dict[str, Any]], *, org: str, namespace: str
 ) -> int:
     """With ClickHouse alone: the checks and the insert under one stripe of each scope's
     refusal fence, which an erasure's drain waits for."""
@@ -282,15 +281,15 @@ async def _send_delivered(
     generations: Mapping[tuple[str, str], int],
 ) -> int:
     """Under Postgres: the transaction that takes the scope's refusal locks and checks the
-    sources, the refusals and the open erasures commits a delivery row, and the insert
-    follows under that row's lease. An erasure's `pg_memory.delete` either finds the row,
-    and waits out its lease before `memory.refusals.delivered` reads the digests, or runs
-    first, and this check then meets its open ledger row. No fence."""
+    sources, the refusals and the open erasures commits a delivery row per user of the send,
+    and the insert follows under their lease. An erasure's `pg_memory.delete` either finds
+    its scope's rows, and waits out their lease before `memory.refusals.delivered` reads the
+    digests, or runs first, and this check then meets its open ledger row. No fence."""
     from server.memory.store import refusals
 
     durable = await _source_heads(ch, batch, org=org, namespace=namespace, durable=True)
     token = uuid4()
-    # Before the transaction, so the deadline comes before the row's `lease_until`.
+    # Before the transaction, so the deadline comes before the rows' `lease_until`.
     started = time.monotonic()
     async with pg.transaction() as conn:
         await refusals.lock_postgres(conn, [_policy_row(r) for r in batch])
@@ -317,10 +316,14 @@ async def _send_delivered(
             token,
             settings.pg_request_lease_seconds,
             pg.insert_bound_s(),
+            sorted({str(r.get("user_id") or "-") for r in admitted}),
         )
     deadline = pg_lease.lease_deadline(settings.pg_request_lease_seconds, started)
-    # One block, so the namespace's write stamp and the row's delete commit together.
+    # One block, so the namespace's write stamp and the rows' delete commit together. It
+    # sits idle while the insert runs, which may outlast the pool's idle limit.
     async with pg.transaction() as conn:
+        idle_ms = pg.idle_across_ch_ms(writes=1)
+        await conn.execute(f"SET LOCAL idle_in_transaction_session_timeout = {idle_ms}")
         if time.monotonic() >= deadline:
             raise BackendUnavailableError(
                 "the digest's checks outlasted its delivery lease; nothing was sent"

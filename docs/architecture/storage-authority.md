@@ -860,12 +860,12 @@ logged with the stage and the cause that left it. The runs are in
 A verified session digest (`server/memory/store/summary_sources.py`) is no revision, so no
 memory delivery owes it. Its writer's transaction takes the refusal locks, rereads the
 digest's sources, checks the refusals and the open erasures, and commits a row of
-`loom.summary_deliveries` whose lease is `pg_request_lease_seconds`. The insert follows
-under that lease, in a block whose commit raises the namespace's write stamp and deletes the
-row. It takes no fence. A send that fails leaves its row, and the namespace's next digest
-deletes it once its lease and the insert bound have passed. An erasure's `pg_memory.delete`
-waits out the leases of its scope's rows before `memory.refusals.delivered` reads the
-digests ([erasure](#erasure)).
+`loom.summary_deliveries` for each user of the send, whose lease is
+`pg_request_lease_seconds`. The insert follows under that lease, in a block whose commit
+raises the namespace's write stamp and deletes the rows. It takes no fence. A send that
+fails leaves its rows, and the namespace's next digest deletes them once their lease and the
+insert bound have passed. An erasure's `pg_memory.delete` waits out the leases of its
+scope's rows before `memory.refusals.delivered` reads the digests ([erasure](#erasure)).
 
 The server logs one warning for each memory write or deletion that these fences refused,
 `lease_writes: admission refused: kind=<kind> fence=<id> waited_s=<s> side=publish` for a
@@ -1682,8 +1682,8 @@ carried table or not), and it runs for at most the write limit (the ClickHouse w
 timeout, or 60 s when it is 0). What the wait covers is what the authority publishes:
 the memory rows, search documents, audit rows, decision records and old vectors' retirements
 its deliveries owe, and the session digests sent through `loom.summary_deliveries`, whose
-latest lease in the scope each page reads under its locks (a user page reads the
-organization's, as those rows name no user). A write's own ClickHouse copies of search rows
+latest lease in the scope (the user's rows, or the namespaces') each page reads under the
+lock a digest's checking transaction shares. A write's own ClickHouse copies of search rows
 after its publish (a delete's or expiry's vector retirement, a fence, a lift, a status or
 expiry mirror) and what is derived from it (the graph projection, conflict judging, the
 background workers) are writes like any other: one racing an erasure of its scope is the

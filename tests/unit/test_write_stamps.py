@@ -529,7 +529,7 @@ async def test_a_session_summary_marks_on_its_sends_connection(
     row = {**KEYED["loom.session_summaries"], "summary_text": "s", "key_facts": []}
     assert await summary_sources.insert_verified_summaries(ch, [row]) == 1
     assert _kinds(log) == ["BEGIN", "lock", "COMMIT", "BEGIN", "insert", "mark", "COMMIT"]
-    sends = [sql for kind, sql in log if kind == "sql"]
+    sends = [sql for kind, sql in log if kind == "sql" and "summary_deliveries" in sql]
     assert sends == [summary_sources._OPEN_DELIVERY, summary_sources._CLOSE_DELIVERY]
 
 

@@ -3004,17 +3004,18 @@ full stop covers it.
 153. **An erasure captures what its removed deliveries landed** (Postgres authority; no
      migration, no setting and no gate): N's saga runs a step after `pg_memory.delete`,
      `memory.refusals.delivered`, the one capture of the scope's `loom.memory_versions` and
-     `loom.memory_embeddings` rows (rule 317). It reads them once that step has waited out
-     the leases of the deliveries it removed, so a memory row or search document that a
-     delivery of either build lands during the saga is captured before the ClickHouse steps
-     remove it. A ClickHouse-authority saga does not run it. Nor does a replay after a
-     restore: after a Postgres restore ClickHouse holds what was written after the erasure,
-     and a replay after a ClickHouse restore runs no `pg_memory.delete`, so no wait has late
-     landings to capture, and the refusals the first run recorded are in Postgres, which
-     that restore leaves alone. A resumed saga that runs `pg_memory.delete` again (a census
-     found its rows) runs `memory.refusals.delivered` again too. An open erasure requeued
-     after a Postgres restore runs both captures again: the restore can undo refusal rows
-     they recorded while ClickHouse's checkpoint still lists them, and the scope's intake is
+     `loom.memory_embeddings` rows (rule 317) and its `loom.session_summaries` rows (rule
+     320). It reads them once that step has waited out the leases of the deliveries it
+     removed, so a memory row or search document that a delivery of either build lands
+     during the saga is captured before the ClickHouse steps remove it. A
+     ClickHouse-authority saga does not run it. Nor does a replay after a restore: after a
+     Postgres restore ClickHouse holds what was written after the erasure, and a replay
+     after a ClickHouse restore runs no `pg_memory.delete`, so no wait has late landings to
+     capture, and the refusals the first run recorded are in Postgres, which that restore
+     leaves alone. A resumed saga that runs `pg_memory.delete` again (a census found its
+     rows) runs `memory.refusals.delivered` again too. An open erasure requeued after a
+     Postgres restore runs both captures again: the restore can undo refusal rows they
+     recorded while ClickHouse's checkpoint still lists them, and the scope's intake is
      still blocked, so the rerun refuses no later write. The rerun reads only what
      ClickHouse still holds, so a refusal the restore undid is lost once the saga has run
      the ClickHouse steps after the captures (`memory_versions.delete` among them), and so
@@ -3025,12 +3026,12 @@ full stop covers it.
      out, and one N resumes after N-1's `pg_memory.delete` runs it, past that step's wait.
      Rule 317 drops the `memory_refusal/` fence from a delivery's own send.
      `tests/unit/test_pg_authority.py` checks the step's place,
-     `tests/unit/test_memory_refusals.py` that it reads only those two tables, takes no
-     drain and tags its statements apart, `tests/unit/test_restore_reconcile.py` that a
+     `tests/unit/test_memory_refusals.py` that it reads only those tables, takes no drain
+     and tags its statements apart, `tests/unit/test_restore_reconcile.py` that a
      Postgres-restore replay leaves it out, that a resume rerunning `pg_memory.delete` runs
      it again and that a Postgres-restore requeue reruns both captures, and
-     `tests/integration/test_pg_authority.py` a memory row and a search document that land
-     after the refusal step.
+     `tests/integration/test_pg_authority.py` a memory row, a search document and a session
+     digest that land after the refusal step.
 
 154. **A session ended in its key** (`family:<id>` in `loom.oauth_signin_state`, no
      migration and no gate). `jwt_leeway_seconds` now accepts at most 300, so a
@@ -6198,24 +6199,28 @@ full stop covers it.
      `draft: null`. The stored draft row is one N-1 reads, and nothing new is stored.
      The mixed-version gate does not check this rule.
 
-295. **A verified digest's send takes no refusal fence** (Postgres authority; migration
+320. **A verified digest's send takes no refusal fence** (Postgres authority; migration
      `051_summary_deliveries.sql`, no setting and no gate): the transaction that checks a
      verified session digest's sources, refusals and open erasures commits a row of
-     `loom.summary_deliveries`, and the insert follows under that row's lease with no
-     `memory_refusal/` stripe. `pg_memory.delete` waits out the leases of its scope's rows,
-     and `memory.refusals.delivered` (rule 153) is the one capture of
-     `loom.session_summaries`, which `memory.refusals` no longer reads. A 1.4 process fences
-     its digests, and its refusal step reads `loom.session_summaries` before any wait, so
-     its saga would miss a digest N sends after that read. N is the first release after 1.4,
-     whose upgrade is a full stop, so no N-1 process serves beside it. Shared promotion and
-     retirement keep their fence until `shared` has a Postgres head, and `memory.refusals`
-     keeps its drain for them and the other fenced senders. Under the ClickHouse authority a
-     digest keeps its fence and the first capture reads `loom.session_summaries`. A rollback
-     is the full stop's restore: N-1 never reads the new table.
-     `tests/unit/test_summary_deliveries.py` checks the digest's send, the erasure page's
-     wait and the ClickHouse-only fence, `tests/unit/test_memory_refusals.py` the captures,
-     and `tests/integration/test_pg_authority.py` a digest send held inside its insert while
-     the refusal step runs; the mixed-version gate does not check this rule.
+     `loom.summary_deliveries` for each user of the send, and the insert follows under their
+     lease with no `memory_refusal/` stripe. `pg_memory.delete` waits out the leases of its
+     scope's rows, and `memory.refusals.delivered` (rule 153) is the one capture of
+     `loom.session_summaries`, which `memory.refusals` no longer reads. A replay after a
+     ClickHouse restore runs `memory.refusals` but not `memory.refusals.delivered`, so it no
+     longer captures digests; the refusals the first run recorded from them are in Postgres,
+     which that restore leaves alone (rule 153). A 1.4 process fences its digests, and its
+     refusal step reads `loom.session_summaries` before any wait, so its saga would miss a
+     digest N sends after that read. N is the first release after 1.4, whose upgrade is a
+     full stop, so no N-1 process serves beside it. Shared promotion and retirement keep
+     their fence until `shared` has a Postgres head, and `memory.refusals` keeps its drain
+     for them and the other fenced senders. Under the ClickHouse authority a digest keeps
+     its fence and the first capture reads `loom.session_summaries`. A rollback is the full
+     stop's restore: N-1 never reads the new table. `tests/unit/test_summary_deliveries.py`
+     checks the digest's send, the erasure page's read under its locks and the
+     ClickHouse-only fence, `tests/unit/test_memory_refusals.py` the captures, and
+     `tests/integration/test_pg_authority.py` a digest send held inside its insert while the
+     refusal step runs and the next send's cleanup of a failed send's row; the mixed-version
+     gate does not check this rule.
 
 ## What checks them
 

@@ -69,8 +69,8 @@ namespace, user id) has 32 admission stripes and a gate. A publisher takes one s
 each scope its rows are in, any stripe that is free, and none while a deletion holds the
 scope's gate; its row count does not change what it takes. Under Postgres a delivery's send
 takes none: its delivery lease bounds it, and the erasure waits that lease out. A verified
-session digest's send takes none either: the transaction that checks it commits a delivery
-row of its own, whose lease the erasure waits out before it captures the digests. A deletion
+session digest's send takes none either: the transaction that checks it commits delivery
+rows of its own, whose lease the erasure waits out before capturing the digests. A deletion
 takes the gate of each scope it covers, then every stripe of it, in one order shared by all
 deletions, holding what it has while it waits for the rest: a successful delete covers its
 user's scope, or its namespace's when the user id is `'-'`, the default shared across

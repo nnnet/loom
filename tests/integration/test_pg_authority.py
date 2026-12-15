@@ -9656,27 +9656,16 @@ async def test_a_refusal_step_does_not_wait_for_a_delivery_send_and_the_next_cap
     assert returned.json()["detail"]["reason"] == "forgotten"
 
 
-@pytest.mark.usefixtures("process_ch")
-async def test_a_refusal_step_does_not_wait_for_a_digest_send_and_the_next_capture_records_it(
-    call: Any, pg_conn: Any, org: str, ch_client: Any
-) -> None:
-    """A verified session digest of the user's memories, held inside its insert, does not
-    hold up the refusal step: its checks committed a delivery row, and it takes no fence for
-    the step's drain to wait out. The digest lands after the step, `pg_memory.delete` waits
-    out its row's lease, and `memory.refusals.delivered` pages it beside the user's memory
-    rows and search documents: its text and each of its two facts. Its text is refused."""
-    from server.core import pg
-    from server.core.ch import get_client
-    from server.erasure.app.saga_steps import USER_STEPS, authority_steps
-    from server.memory.store import build_session_summary_row, summary_sources
+async def _quoted_digest(call: Any, pg_conn: Any, org: str, ns: str, user: str) -> Any:
+    """A verified session digest of two published memories of the user, quoting each."""
+    from server.memory.store import build_session_summary_row
 
-    ns, user = f"pg-{uuid.uuid4().hex[:8]}", f"u-{uuid.uuid4().hex[:8]}"
     facts = [f"a fact a digest quotes {uuid.uuid4().hex}" for _ in range(2)]
     for n, fact in enumerate(facts):
         made = await call("memory.set", _set(ns, f"k{n}", fact, user_id=user, classify=False))
         assert made.status_code == 200, made.text
     await _published(pg_conn, org)
-    digest = build_session_summary_row(
+    return build_session_summary_row(
         org=org,
         namespace=ns,
         agent="a",
@@ -9689,6 +9678,27 @@ async def test_a_refusal_step_does_not_wait_for_a_digest_send_and_the_next_captu
         key_facts=facts,
         derived_from=["k0", "k1"],
     )
+
+
+@pytest.mark.usefixtures("process_ch")
+async def test_a_refusal_step_does_not_wait_for_a_digest_send_and_the_next_capture_records_it(
+    call: Any, pg_conn: Any, org: str, ch_client: Any
+) -> None:
+    """A verified session digest of the user's memories, held inside its insert, does not
+    hold up the refusal step: its checks committed a delivery row, and it takes no fence for
+    the step's drain to wait out. While it is held, the user's erasure pages read its lease
+    and another user's do not. Once it has landed, `memory.refusals.delivered` pages it
+    beside the user's memory rows and search documents: its text and each of its two facts.
+    Its text is refused."""
+    from server.core import pg
+    from server.core.ch import get_client
+    from server.erasure.app.saga_steps import USER_STEPS, authority_steps
+    from server.erasure.store import steps_pg
+    from server.memory.store import summary_sources
+    from server.settings import settings
+
+    ns, user = f"pg-{uuid.uuid4().hex[:8]}", f"u-{uuid.uuid4().hex[:8]}"
+    digest = await _quoted_digest(call, pg_conn, org, ns, user)
     held = _HeldInsert(get_client(), "loom.session_summaries")
     steps = dict(authority_steps(USER_STEPS))
     sending = asyncio.create_task(summary_sources.insert_verified_summaries(held, [digest]))
@@ -9702,6 +9712,9 @@ async def test_a_refusal_step_does_not_wait_for_a_digest_send_and_the_next_captu
             )
             == 1
         )
+        [left_s] = await steps_pg._summary_sends(pg_conn, org, [], user)
+        assert 0 < left_s <= settings.pg_request_lease_seconds
+        assert await steps_pg._summary_sends(pg_conn, org, [], "someone-else") == []
         # Well inside the write limit a drain waits on a held fence.
         await asyncio.wait_for(steps["memory.refusals"](org, user), timeout=20)
         assert not sending.done()
@@ -9732,6 +9745,38 @@ async def test_a_refusal_step_does_not_wait_for_a_digest_send_and_the_next_captu
     )
     assert returned.status_code == 422, returned.text
     assert returned.json()["detail"]["reason"] == "forgotten"
+
+
+@pytest.mark.usefixtures("process_ch")
+async def test_a_digest_send_deletes_its_namespaces_delivery_rows_that_bound_nothing(
+    call: Any, pg_conn: Any, org: str
+) -> None:
+    """A digest send that failed leaves its delivery row. The namespace's next send deletes
+    the rows whose lease and insert bound have passed, and keeps one still inside its lease
+    and another namespace's."""
+    from server.core import pg
+    from server.core.ch import get_client
+    from server.memory.store import summary_sources
+
+    ns, other, user = f"pg-{uuid.uuid4().hex[:8]}", f"pg-{uuid.uuid4().hex[:8]}", "u"
+    digest = await _quoted_digest(call, pg_conn, org, ns, user)
+    expired, live, elsewhere = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    await pg_conn.executemany(
+        "INSERT INTO loom.summary_deliveries (org, namespace, user_id, token, lease_until) "
+        "VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+        [
+            (org, ns, user, expired, -86400.0),
+            (org, ns, user, live, 3600.0),
+            (org, other, user, elsewhere, -86400.0),
+        ],
+    )
+    try:
+        assert await summary_sources.insert_verified_summaries(get_client(), [digest]) == 1
+        left = await pg_conn.fetch("SELECT token FROM loom.summary_deliveries WHERE org = $1", org)
+        assert {r["token"] for r in left} == {live, elsewhere}
+    finally:
+        await pg_conn.execute("DELETE FROM loom.summary_deliveries WHERE org = $1", org)
+        await pg.close_pool()
 
 
 async def test_a_member_deleted_in_postgres_ahead_of_clickhouse_skips_the_cluster(

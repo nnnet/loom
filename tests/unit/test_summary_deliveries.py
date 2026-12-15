@@ -57,7 +57,10 @@ class _Conn:
 
     async def execute(self, sql: str, *args: Any) -> str:
         kind = {summary_sources._OPEN_DELIVERY: "open", summary_sources._CLOSE_DELIVERY: "close"}
-        self.log.append((kind.get(sql, "sql"), args))
+        if sql.startswith("SET LOCAL idle_in_transaction_session_timeout"):
+            self.log.append(("idle", int(sql.rsplit(" ", 1)[1])))
+        else:
+            self.log.append((kind.get(sql, "sql"), args))
         return "OK"
 
 
@@ -150,9 +153,11 @@ async def test_a_digest_commits_its_delivery_with_its_checks_and_then_sends_unfe
     log: list[tuple[str, Any]], fences: list[Any]
 ) -> None:
     """The transaction that locks the scope and checks the refusals and the open erasures
-    commits the digest's delivery row; the insert follows under that delivery's lease, and
-    the row is deleted once the insert has landed. No refusal fence is taken."""
-    assert await summary_sources.insert_verified_summaries(_CH(log), [ROW]) == 1
+    commits a delivery row for each user of the digests; the insert follows under their
+    lease, in a block allowed to sit idle as long as the insert may run, and the rows are
+    deleted once the insert has landed. No refusal fence is taken."""
+    rows = [{**ROW, "user_id": "v"}, ROW, {**ROW, "session_id": "t"}]
+    assert await summary_sources.insert_verified_summaries(_CH(log), rows) == 3
     assert fences == []
     assert _kinds(log) == [
         "BEGIN",
@@ -161,13 +166,20 @@ async def test_a_digest_commits_its_delivery_with_its_checks_and_then_sends_unfe
         "open",
         "COMMIT",
         "BEGIN",
+        "idle",
         "insert",
         "close",
         "COMMIT",
     ]
+    assert _args(log, "idle") == pg.idle_across_ch_ms(writes=1)
     assert _args(log, "insert") == ("loom.session_summaries", True)
-    org, namespace, token, lease_s, bound_s = _args(log, "open")
-    assert (org, namespace, lease_s) == ("o", "n", settings.pg_request_lease_seconds)
+    org, namespace, token, lease_s, bound_s, users = _args(log, "open")
+    assert (org, namespace, lease_s, users) == (
+        "o",
+        "n",
+        settings.pg_request_lease_seconds,
+        ["u", "v"],
+    )
     assert isinstance(token, uuid.UUID) and bound_s == pg.insert_bound_s()
     assert _args(log, "close") == ("o", "n", token)
 
@@ -195,7 +207,7 @@ async def test_a_failed_send_leaves_its_delivery_until_its_lease_and_the_insert_
     log: list[tuple[str, Any]], fences: list[Any]
 ) -> None:
     """An insert with no answer may still land, so its delivery row stays for an erasure to
-    wait out; the namespace's next send deletes it once it bounds nothing."""
+    wait out."""
     unanswered = BackendUnavailableError("ClickHouse did not answer", outcome_unknown=True)
     with pytest.raises(BackendUnavailableError):
         await summary_sources.insert_verified_summaries(_CH(log, unanswered), [ROW])
@@ -207,10 +219,10 @@ async def test_a_failed_send_leaves_its_delivery_until_its_lease_and_the_insert_
         "open",
         "COMMIT",
         "BEGIN",
+        "idle",
         "insert",
         "ROLLBACK",
     ]
-    assert "lease_until < now() - make_interval(secs => $5)" in summary_sources._OPEN_DELIVERY
 
 
 @pytest.mark.usefixtures("postgres", "admitted")
@@ -289,18 +301,18 @@ async def test_an_erasure_page_waits_out_the_digest_sends_of_its_scope(
     user_id: str | None,
     left_s: float | None,
 ) -> None:
-    """Under the page's locks, which a digest's checking transaction shares, the page reads
-    the latest lease of the digest sends in flight in its scope and adds it to the leases
-    the step waits out. A namespace's page reads its namespaces' rows; a user's page reads
-    the org's, since the rows name no user."""
+    """The page reads the latest lease of the digest sends in flight in its scope and adds
+    it to the leases the step waits out. A namespace's page reads its namespaces' rows once
+    it holds their locks, and a user's page the user's rows once it holds the user's erasure
+    lock: the lock a digest's checking transaction shares."""
     memory_id = uuid.uuid4()
 
     class _Policy:
         async def lock_erasure(self, *_a: Any) -> None:
-            log.append(("locked", None))
+            log.append(("erasure-lock", None))
 
         async def lock_namespaces(self, *_a: Any) -> None:
-            log.append(("locked", None))
+            log.append(("namespace-lock", None))
 
     async def candidates(*_a: Any) -> tuple[list[Any], bool]:
         return [(("n", memory_id), 1)], True
@@ -316,7 +328,10 @@ async def test_an_erasure_page_waits_out_the_digest_sends_of_its_scope(
     _, leases, _ = await steps_pg._erase_page(_PageConn(log, left_s), "o", ["n"], user_id, 100)
     assert leases == [2.0] + ([12.5] if left_s is not None else [])
     sql, args = _args(log, "sends")
-    assert args == (("o",) if user_id else ("o", ["n"]))
-    assert ("namespace = ANY" in sql) == (user_id is None)
+    if user_id is None:
+        assert args == ("o", ["n"]) and "namespace = ANY($2::text[])" in sql
+    else:
+        assert args == ("o", "u") and sql.endswith("user_id = $2")
     kinds = _kinds(log)
-    assert kinds.index("sends") > kinds.index("locked")
+    held = "namespace-lock" if user_id is None else "erasure-lock"
+    assert kinds.index("sends") > kinds.index(held)
