@@ -51,6 +51,7 @@ class TypeScope:
     # string_constants(decl): every field name, None if not a String constant
     constants: dict[str, Any]
     inherits: bool  # it has a `superclass`, `super_interfaces` or `extends_interfaces` child
+    extends: bool  # it has a `superclass` child
     outer: TypeScope | None  # the enclosing type's scope; None for a top-level type
 
 
@@ -61,6 +62,7 @@ def type_scope(decl: Any, source: bytes, outer: TypeScope | None) -> TypeScope:
         name=node_text(name, source) if name is not None else "",
         constants=string_constants(decl, source),
         inherits=any(c.type in _HERITAGE_NODES for c in decl.children),
+        extends=any(c.type == "superclass" for c in decl.children),
         outer=outer,
     )
 

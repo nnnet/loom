@@ -855,7 +855,7 @@ async def test_a_java_handler_type_must_be_the_only_one_of_its_name() -> None:
             )
             for target in ("UserHandler.first", "UserHandler.second")
         ),
-        # a reference that is no handler, and one wrapped in another call
+        # a reference that is no handler, after the verb call or before it
         (
             [
                 "@Bean",
@@ -866,6 +866,28 @@ async def test_a_java_handler_type_must_be_the_only_one_of_its_name() -> None:
             "Auth.check",
             [],
         ),
+        (
+            [
+                "@Bean",
+                "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                '  return route().filter(Auth::check).GET("/u", req -> ok().build()).build();',
+                "}",
+            ],
+            "Auth.check",
+            [],
+        ),
+        # a second call of the verb whose registration the walk gave up: it left no site
+        (
+            [
+                "@Bean",
+                "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                '  return route().GET(Paths.USERS, h::list).GET("/health", req -> ok().build()).build();',
+                "}",
+            ],
+            "UserHandler.list",
+            [],
+        ),
+        # a reference wrapped in another call
         (
             [
                 "@Bean",

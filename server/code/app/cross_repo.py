@@ -90,7 +90,7 @@ _QUOTED = re.compile(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\\n]|\\
 # A character of a Java type argument list one level deep: no run of it crosses a bracket,
 # a brace, a parenthesis, `;` or `=`, so a declaration search reads each run once
 _TYPE_ARG = r"[^;{}()=<>]"
-# The kinds a type is stored under in every lane and tier
+# The type kinds the one-type check counts: how the Java and Kotlin lanes store a type
 _TYPE_KINDS = frozenset({"class", "interface", "enum", "record"})
 
 CALLEES_REFUSAL = (
@@ -468,9 +468,10 @@ def _java_passes(name: str, owners: Collection[str]) -> Callable[[str, Sequence[
     innermost type of each `.java` target of that name whose owner names one type in the
     namespace). Called with the site's verb (the first word of its facet name) and the
     lines of its chunk from the chunk's first line through the site's line. The site's
-    line, string literals removed, must hold exactly one method reference; the reference
-    must follow the line's first call of the verb, as an argument of that call or of the
-    call whose argument holds it; and it must name `name` with a qualifier that is an owner
+    line, string literals removed, must hold exactly one method reference and one call of
+    the verb, since another call of it may be a registration the walk gave up; the
+    reference must follow that call, as an argument of it or of the call whose argument
+    holds it; and it must name `name` with a qualifier that is an owner
     (`UserHandler::list`) or a variable that the chunk declares with an owner's type before
     the reference (`UserHandler h` … `h::list`) and names after a type-like word nowhere
     else before it. A bare word, a call, `this`, a reference through a field, an undeclared
@@ -482,9 +483,14 @@ def _java_passes(name: str, owners: Collection[str]) -> Callable[[str, Sequence[
 
     def passes(verb: str, lines: Sequence[str]) -> bool:
         line = _QUOTED.sub("", lines[-1]) if lines else ""
-        call = re.search(rf"(?<![\w$]){re.escape(verb)}\s*\(", line)
+        calls = list(islice(re.finditer(rf"(?<![\w$]){re.escape(verb)}\s*\(", line), 2))
         ref = reference.search(line) if line.count("::") == 1 else None
-        if call is None or ref is None or not _an_argument(line[call.end() : ref.start()]):
+        if (
+            len(calls) != 1
+            or ref is None
+            or ref.start() < calls[0].end()
+            or not _an_argument(line[calls[0].end() : ref.start()])
+        ):
             return False
         var = ref[1]
         if var in owners:

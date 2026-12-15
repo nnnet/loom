@@ -272,7 +272,8 @@ def symbol_and_owner(row: Mapping[str, Any]) -> tuple[str, str]:
     parts = str(row.get("qualified_name") or "").split("::")
     if str(row.get("path") or "").endswith(".java"):
         chain = parts[-1].split(".") if len(parts) > 1 else [""]
-        return str(row.get("name") or "") or chain[-1], chain[-2] if len(chain) > 1 else ""
+        owner = chain[-2] if len(chain) > 1 else ""
+        return str(row.get("name") or "") or chain[-1], owner
     name = str(row.get("name") or "") or parts[-1]
     member = len(parts) > 2 or (str(row.get("kind") or "") == "method" and len(parts) > 1)
     return name, parts[-2] if member else ""

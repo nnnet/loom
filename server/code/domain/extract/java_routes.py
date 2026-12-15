@@ -28,12 +28,11 @@ facets, read only where the reading is unambiguous.
   method's `value`, `uri` or `uris` (else `/`), its query and fragment expansions dropped.
 - **Spring functional routes.** Spring serves a `RouterFunction` as a bean, at the prefix it
   is composed into, so only a value built in the one `return` of a root is read: a `@Bean`
-  method returning a `RouterFunction`, its name declared once, in a `@Configuration` or
-  `@Component` class that neither extends a class or implements an interface nor sits in
-  one that does. From that
-  `return` the walk follows only the DSL's own calls (`route`, `nest`, `andRoute`, a
-  builder's `GET` …), `nest(path(…))` and `.path(…)` prefixes, and builder lambdas; a value
-  that leaves the expression (a local, a field, a helper's argument, another method's
+  method returning a `RouterFunction`, its name declared once, in a class annotated with one
+  of `_SPRING_CONFIGURATIONS` that extends no other class and sits in no class that does.
+  From that `return` the walk follows only the DSL's own calls (`route`, `nest`, `andRoute`,
+  a builder's `GET` …), `nest(path(…))` and `.path(…)` prefixes, and builder lambdas; a
+  value that leaves the expression (a local, a field, a helper's argument, another method's
   result) gives nothing, and no call of a method is followed, because Java picks the method
   a call runs by its arguments. A verb counts only as a route's own predicate. A bare DSL
   call counts only under its static import with nothing in the file that can hide it, a
@@ -310,7 +309,7 @@ class _JavaRoutes:
             read: list[_Controller] = []
             if node.type == "class_declaration" and _concrete(node):
                 read = self._controllers(node, scope)
-                if SPRING_FUNCTIONAL in self.imported and not _inherits(scope):
+                if SPRING_FUNCTIONAL in self.imported and not _extends(scope):
                     self.roots += [(m, scope) for m in _roots(node, self.source)]
             stack.extend((kid, scope, read) for kid in reversed(body_members(node)))
 
@@ -455,12 +454,14 @@ def _concrete(decl: Any) -> bool:
     )
 
 
-def _inherits(scope: TypeScope | None) -> bool:
-    """Whether a type or one enclosing it extends a class or implements an interface: a
-    member inherited from another file (a method, a member type, a `@Bean` method) can hide
-    a static import or a DSL class's name, or share a root's bean name."""
+def _extends(scope: TypeScope | None) -> bool:
+    """Whether a type or one enclosing it extends a class: a member the superclass declares
+    in another file (a method, a member type, a `@Bean` method) can hide a static import or
+    a DSL class's name, or share a root's bean name. A default method or a member type of an
+    implemented interface can too and is not checked, a stated limit: `WebFluxConfigurer`
+    and `WebMvcConfigurer`, which configuration classes often implement, declare none."""
     while scope is not None:
-        if scope.inherits:
+        if scope.extends:
             return True
         scope = scope.outer
     return False
@@ -553,8 +554,8 @@ class _Dsl:
     import. So a bare call counts under the static import of its name when no method of the
     file has the name and no single import of another class ends with it; a qualified call
     when the file imports the class by name or the call writes its package, and the file
-    declares nothing of the class's name. The walk reads no class that inherits a member or
-    sits in one that does (`_inherits`)."""
+    declares nothing of the class's name. The walk reads no class that extends a class or
+    sits in one that does (`_extends`)."""
 
     def __init__(self, pf: ParsedFile, imports: list[str]) -> None:
         self.source = pf.source

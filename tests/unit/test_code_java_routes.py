@@ -23,7 +23,7 @@ from server.code.app.index.ingest_parse import _facets_ride_symbols, parse_for_i
 from server.code.domain import contracts
 from server.code.domain.extract import java_annotations, lane_tree
 from server.code.domain.extract.java_routes import (
-    _EXPRESSION_TYPES,
+    _NOT_OWN,
     _SPRING_PLAIN_CLASS_ANNOTATIONS,
     FUNCTIONAL_CONFIDENCE,
     may_have_routes,
@@ -538,10 +538,13 @@ def test_spring_functional_routes() -> None:
             ),
             [],
         ),
-        # an interface may declare a default `route`, which hides the static import: a class
-        # that implements one, or sits in one that does, holds no root
-        (_config(_bean(GET_U), heritage="implements RouteHelpers "), []),
-        (_config(_inner(_bean(GET_U)), head="", heritage="implements RouteHelpers "), []),
+        # a default `route` of an implemented interface would hide the static import and is
+        # not checked, a stated limit: `WebFluxConfigurer` and `WebMvcConfigurer` declare none
+        (_config(_bean(GET_U), heritage="implements WebFluxConfigurer "), ["GET /u"]),
+        (
+            _config(_inner(_bean(GET_U)), head="", heritage="implements WebFluxConfigurer "),
+            ["GET /u"],
+        ),
         # a single-static import of another class shadows the on-demand Spring one
         (
             _config(
@@ -982,6 +985,17 @@ def test_spring_functional_routes_follow_no_inherited_overload() -> None:
             ),
             ["GET /a"],
         ),
+        # ... and a local class's, record's, interface's or enum's
+        (
+            _bean(
+                f'class L {{ {ROUTER} x() {{ return route(GET("/x"), h::x); }} }} '
+                f'record Q() {{ {ROUTER} y() {{ return route(GET("/y"), h::y); }} }} '
+                f'interface I {{ default {ROUTER} z() {{ return route(GET("/z"), h::z); }} }} '
+                f'enum E {{ A; {ROUTER} w() {{ return route(GET("/w"), h::w); }} }} '
+                'return route(GET("/a"), h::a);'
+            ),
+            ["GET /a"],
+        ),
     ],
 )
 def test_spring_functional_reads_only_what_flows_into_a_return(
@@ -1098,11 +1112,13 @@ def test_spring_functional_routes_need_the_whole_walk() -> None:
 
 
 def test_the_return_scan_skips_only_names_of_the_grammar() -> None:
-    """`_EXPRESSION_TYPES` spells node types tree-sitter-java has: a misspelt one would be
-    entered, at a cost in steps only, and the list would not say what it skips."""
+    """`_NOT_OWN` (`_EXPRESSION_TYPES` and the type bodies) spells node types
+    tree-sitter-java has: a misspelt expression would be entered, at a cost in steps only, a
+    misspelt type body would let a nested method's `return` count, and the list would not
+    say what it skips."""
     import tree_sitter
     import tree_sitter_java
 
     language = tree_sitter.Language(tree_sitter_java.language())
-    missing = [t for t in _EXPRESSION_TYPES if language.id_for_node_kind(t, True) is None]
-    assert not missing and "switch_expression" not in _EXPRESSION_TYPES
+    missing = [t for t in _NOT_OWN if language.id_for_node_kind(t, True) is None]
+    assert not missing and "switch_expression" not in _NOT_OWN

@@ -316,32 +316,31 @@ The index reads Java routes with these limits:
 - **Functional routes.** The index reads a functional route only in the one `return`
   statement of a `@Bean` method that returns a `RouterFunction` and whose name its class
   declares once, in a class annotated `@Configuration`, `@Component`,
-  `@SpringBootApplication`, `@SpringBootConfiguration` or `@AutoConfiguration` that neither
-  extends a class nor implements an interface, and sits in no class that does: a member it
-  inherits from another file can hide the DSL's names or share the method's bean name. It
-  reads none from a `@Bean` method with two `return` statements,
-  wherever they sit, or from a `() -> { … }` lambda in it with two. It reads none from a
-  router value held in a variable or a field, passed to a helper method or to a method or
-  function of another class, built in another method of the same class, or built outside a
-  method: Spring serves such a value under whatever prefix it is later composed into, and
-  Java picks the method a call runs, inherited ones included, by its arguments. So a
-  builder kept in a variable (`var b = route(); b.GET(…); return b.build();`), a variable
-  added at the root (`route().add(users)`), a route wrapped by a helper
-  (`secured(route(…))`) and routes built in a helper of the same class
-  (`route(GET("/a"), …).and(userRoutes())` gives `GET /a` only) give none. Under a `nest`
-  it reads routes only when the predicate is one `path(…)` or a combination of `accept`,
-  `contentType`, `headers`, `method`, `queryParam` and `all`, and it reads a verb only as a
-  route's own predicate, never as a `nest` predicate or a predicate held in a variable. It
-  counts a bare `route`, `nest`, `path` or `GET` only under its static import
-  (`import static …RouterFunctions.*`, `…RequestPredicates.*`), and only when no method of
-  the file has that name and no single `import static` of another class imports that name.
-  It counts a qualified call (`RouterFunctions.route(…)`) only when the file imports
-  `RouterFunctions` or `RequestPredicates` by name (`import …server.RequestPredicates;`) or
-  the call writes the package, and the file declares nothing of that name: under only
-  `import …server.*`, a class of that name in the file's own package would take
-  precedence. It reads no functional route from a file too large for
-  its step bound: more than about 1,500 registrations written as chains, or about 500
-  inside builder lambdas.
+  `@SpringBootApplication`, `@SpringBootConfiguration` or `@AutoConfiguration` that
+  extends no other class and sits in no class that does: a member a superclass declares in
+  another file can hide the DSL's names or share the method's bean name. It reads none
+  from a `@Bean` method with two `return` statements, wherever they sit, or from a
+  `() -> { … }` lambda in it with two. It reads none from a router value held in a
+  variable or a field, passed to a helper method or to a method or function of another
+  class, built in another method of the same class, or built outside a method: Spring
+  serves such a value under whatever prefix it is later composed into, and Java picks the
+  method a call runs, inherited ones included, by its arguments. So a builder kept in a
+  variable (`var b = route(); b.GET(…); return b.build();`), a variable added at the root
+  (`route().add(users)`), a route wrapped by a helper (`secured(route(…))`) and routes
+  built in a helper of the same class (`route(GET("/a"), …).and(userRoutes())` gives
+  `GET /a` only) give none. Under a `nest` it reads routes only when the predicate is one
+  `path(…)` or a combination of `accept`, `contentType`, `headers`, `method`, `queryParam`
+  and `all`, and it reads a verb only as a route's own predicate, never as a `nest`
+  predicate or a predicate held in a variable. It counts a bare `route`, `nest`, `path` or
+  `GET` only under its static import (`import static …RouterFunctions.*`,
+  `…RequestPredicates.*`), and only when no method of the file has that name and no single
+  `import static` of another class imports that name. It counts a qualified call
+  (`RouterFunctions.route(…)`) only when the file imports `RouterFunctions` or
+  `RequestPredicates` by name (`import …server.RequestPredicates;`) or the call writes the
+  package, and the file declares nothing of that name: under only `import …server.*`, a
+  class of that name in the file's own package would take precedence. It reads no
+  functional route from a file too large for its step bound: more than about 1,500
+  registrations written as chains, or about 500 inside builder lambdas.
 - **Files the parser does not fully read.** The index reads no route from a Java file
   holding syntax its parser does not read, such as an `import module` declaration, a
   statement before `super(…)`, or a template's `${…}` placeholders or `<#…>` directives: in

@@ -516,8 +516,9 @@ def _route_facets(pf: ParsedFile) -> list[Any]:
 
 
 def _java_route_facets(pf: ParsedFile) -> list[Any]:
-    """The Spring, JAX-RS and Micronaut routes a Java file serves, as `http_route` facets at
-    the mapping annotation's line."""
+    """The Spring, JAX-RS and Micronaut routes a Java file serves, as `http_route` facets: an
+    annotation route at its mapping annotation's line, a functional route at its verb's
+    line."""
     from server.code.domain.extract.java_routes import route_facets
 
     try:
