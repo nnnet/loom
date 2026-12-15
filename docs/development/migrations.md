@@ -269,7 +269,7 @@ refused before the ledger changes. This is not a general escape from
 transactional migrations.
 
 An online index is retired by a later file of this form alone, which drops it
-concurrently (`053_drop_memory_current_newest_live.sql`):
+concurrently (`054_drop_memory_current_newest_live.sql`):
 
 ```sql
 -- loom:drop-online-index loom.memory_current_newest_live

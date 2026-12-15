@@ -457,7 +457,7 @@ stays, and the floor stays empty.
 The stage is UNLOGGED: no WAL and no standby copy, so it is empty after a crash or a
 failover, and a lane sends a stub for each document it lost ([delivery](#delivery)). It
 holds each vector as ClickHouse stores it (BFloat16, little-endian), and the document's
-conflict resolver mark (`052_memory_vector_stage_conflict_mark.sql`). A redaction's row
+conflict resolver mark (`053_memory_vector_stage_conflict_mark.sql`). A redaction's row
 records the redacted version and its identity.
 
 An erasure page deletes the journal, stage and redaction rows of its memories in its
@@ -1228,7 +1228,7 @@ ClickHouse retrieves and ranks; Postgres says what is current
   or `harm` credit, which moves only the boost, lands the next time the row's totals move.
 - **No index on `row`.** No index of `memory_current` reads `row`, so a write that changes
   only `row` and the typed columns no index keys is a heap-only update.
-  `053_drop_memory_current_newest_live.sql` drops the index `021` built on the live heads'
+  `054_drop_memory_current_newest_live.sql` drops the index `021` built on the live heads'
   `updated_at` ([migrations](../development/migrations.md#postgres-migrations)); a head read
   that planned through it plans through `memory_current_by_key`, a namespace page of live
   heads through the primary key, the memories recount through a scan of the org's heads.
