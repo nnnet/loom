@@ -224,7 +224,7 @@ async def _wait_for_older_snapshots(conn: Any) -> None:
         if waited % 30 == 0:
             log.warning(
                 "the boot's seal of the rows stored plain waits for %s to end before it "
-                "rewrites their tables: each can still see the rows as they were stored",
+                "rewrites their tables: each keeps the rows as they were stored",
                 ", ".join(holders),
             )
         await asyncio.sleep(1)

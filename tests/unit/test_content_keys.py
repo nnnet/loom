@@ -101,6 +101,9 @@ def test_a_row_without_its_key_under_another_or_stored_plain_is_refused() -> Non
     for key in (KEY, None):
         with pytest.raises(RuntimeError, match="a row stored plain was read; the boot seal"):
             open_row(ROW, key)
+        # nor a document's list fields, sealed apart from its text
+        with pytest.raises(RuntimeError, match="a row stored plain was read; the boot seal"):
+            sealed_documents.open_listed({"title": "t", sealed_documents.LISTED: None}, key)
 
 
 # A test of whether a stored value is sealed: Python's membership test on the ciphertext's
@@ -141,7 +144,7 @@ _PLAIN_GENERATED_READS = {
     ),
     (
         "server/knowledge/store/source_documents.py",
-        """fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in (*plain, SEALED))""",
+        """fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in (*plain, LISTED))""",
     ),
     (
         "server/memory/domain/sealed_memory.py",
@@ -191,14 +194,15 @@ def test_the_ratchet_finds_each_spelling_of_what_it_forbids() -> None:
 def test_no_reader_asks_whether_a_row_is_sealed() -> None:
     """Every writer seals and the boot seals the rows stored plain, so readers know one form.
     The boot's walk (`content_keys._plain_rows`) alone tells a plain row from a sealed one,
-    and `seal.ciphertext` alone refuses one, for every reader."""
+    and `seal.ciphertext`, which takes the field it reads, alone refuses one, for every
+    reader."""
     found = [
         str(path.relative_to(ROOT))
         for path in (ROOT / "server").rglob("*.py")
         for line in path.read_text().splitlines()
         if _SEALED_TEST.search(line)
     ]
-    assert sorted(found) == ["server/core/content_keys.py", "server/core/seal.py"], found
+    assert found == ["server/core/content_keys.py"], found
 
 
 def test_no_statement_reads_a_sealed_field() -> None:

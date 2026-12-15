@@ -51,11 +51,11 @@ def seal_fields(row: Mapping[str, Any], fields: tuple[str, ...], key: bytes) -> 
     return out
 
 
-def ciphertext(stored: Any) -> str:
-    """The ciphertext of a stored sealed value. A value stored plain fails, whatever its
-    JSON type, or a projection of one that selected a missing `enc` as null: the boot seals
-    every one before anything serves."""
-    sealed = stored.get(SEALED) if isinstance(stored, Mapping) else None
+def ciphertext(stored: Any, field: str = SEALED) -> str:
+    """The ciphertext a stored sealed value holds in `field`. A value stored plain fails,
+    whatever its JSON type, or a projection of one that selected a missing `field` as null:
+    the boot seals every one before anything serves."""
+    sealed = stored.get(field) if isinstance(stored, Mapping) else None
     if not isinstance(sealed, str):
         raise RuntimeError("a row stored plain was read; the boot seal did not run")
     return sealed

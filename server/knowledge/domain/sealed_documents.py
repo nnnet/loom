@@ -21,6 +21,7 @@ from uuid import UUID
 
 from server.core.seal import (
     SealedTable,
+    ciphertext,
     name_key_id,
     name_key_id_sql,
     open_fields,
@@ -57,8 +58,8 @@ def key_sql(alias: str) -> str:
 
 
 def text_bytes(content: Any) -> int:
-    """The size of a stored row's `content` as Postgres's `octet_length` gives it: its
-    UTF-8 bytes, or those of the JSON text of its base64 form."""
+    """The size of a stored row's `content` as Postgres's `octet_length` gives it: its UTF-8
+    bytes, or those of the JSON text of its base64 form."""
     if content is None:
         return 0
     return len((content if isinstance(content, str) else json.dumps(content)).encode())
@@ -96,11 +97,13 @@ def open_document(row: Mapping[str, Any], key: bytes | None) -> dict[str, Any]:
 
 def open_listed(row: Mapping[str, Any], key: bytes | None) -> dict[str, Any]:
     """A row of list fields with its `LISTED` opened in place with `key`, its source's
-    content key, `content_preview` among them."""
+    content key, `content_preview` among them. A plain row, or one read without its key,
+    fails."""
+    listed = ciphertext(row, LISTED)
     if key is None:
         raise RuntimeError("a sealed row was read without its content key")
-    out = dict(row)
-    return {**out, **unseal(out.pop(LISTED), key)}
+    out = {c: v for c, v in row.items() if c != LISTED}
+    return {**out, **unseal(listed, key)}
 
 
 # The key `k` of a source `p` (namespace, uri) of org $1 that no head or owed delivery

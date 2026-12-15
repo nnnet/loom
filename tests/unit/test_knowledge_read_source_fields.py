@@ -10,10 +10,11 @@ from typing import Any
 
 import pytest
 
+from server.core.seal import SEALED
 from server.knowledge.api.models_knowledge import KnowledgeListInput
 from server.knowledge.app import document_reads, source_listing
 from server.knowledge.domain import source_fields
-from server.knowledge.domain.sealed_documents import seal_document
+from server.knowledge.domain.sealed_documents import CONTENT_BYTES, seal_document
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store import source_documents
 from tests.unit.ch_fake import RecordingCH
@@ -194,13 +195,18 @@ async def test_a_mirrored_copy_lists_its_link_and_date_under_both_authorities(
     assert "JSONExtractString(metadata, 'source_modified_at') AS source_modified_at" in selected
 
     monkeypatch.setattr(source_documents.pg, "enabled", lambda: True)
-    stored = {"title": "Plan", "metadata": json.dumps({"team": "db", **held})}
+    stored = {"title": "Plan", "description": "", "metadata": json.dumps({"team": "db", **held})}
     key = bytes(32)
-    fetch = AsyncMock(return_value={"row": seal_document(stored, key), "content_key": key})
+    # The statement reads the plain fields and the preview sealed apart, not the text.
+    listed = {
+        k: v for k, v in seal_document(stored, key).items() if k not in (SEALED, CONTENT_BYTES)
+    }
+    fetch = AsyncMock(return_value={"row": listed, "content_key": key})
     monkeypatch.setattr(source_documents.pg, "fetchrow", fetch)
     from_pg = await source_documents.list_projection("acme", "acl-1", "gdrive:file#1", 3, 1)
     assert from_pg == {
         "title": "Plan",
+        "description": "",
         "content_preview": "",
         **held,
         "source_name": "",
