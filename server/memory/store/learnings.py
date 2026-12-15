@@ -5,14 +5,9 @@ collapsed on (org, namespace, candidate_id); a review writes a newer
 version. learnings_supporters holds one append-only row per (candidate,
 user, session) behind an `assistant_turn` rule, with that user's quotes.
 
-Under the Postgres authority the queue lives in Postgres alone (`pg_learnings`), and the
-ClickHouse tables keep only what a ClickHouse-only build left. Every function here is
-mode-safe on purpose: under that authority it answers from Postgres whoever calls it, a
-seeding test or tool as well as a request, so none writes ClickHouse's queue there. The
-three with no Postgres arm say they are ClickHouse-only: `insert_supporter`, whose row
-Postgres writes only with its candidate's counters, and the two rollup helpers
-`pg_learnings.quality_counts` replaces. An operation only the Postgres authority has
-(a decision's compare-and-set, the rollup's counts) is called in `pg_learnings`.
+Under the Postgres authority the queue lives in Postgres alone (`pg_learnings`). Every
+function here but three answers from Postgres under that authority, whoever calls it;
+`insert_supporter` and the two rollup helpers are ClickHouse-only and say so.
 """
 
 from __future__ import annotations
@@ -84,8 +79,8 @@ async def list_by_status(
 
 async def private_candidate_namespaces(where: str, params: dict[str, Any]) -> list[str]:
     """Namespaces holding private drafts inside an already authorized rollup scope.
-    ClickHouse-only: under the Postgres authority `quality_counts` answers which
-    namespaces hold a private candidate."""
+    ClickHouse-only: under the Postgres authority `pg_learnings.quality_counts` answers
+    which namespaces hold a private candidate."""
     rows = await _default_client().query_all(
         f"""SELECT DISTINCT namespace FROM loom.learnings_queue FINAL
         WHERE {where} AND source_kind IN {{private_kinds:Array(String)}}""",
@@ -244,7 +239,8 @@ async def quality_by_namespace(
     where: str, params: dict[str, Any], private_namespaces: list[str] | None
 ) -> list[dict[str, Any]]:
     """Counts within the authorized scope, excluding private drafts before aggregation.
-    ClickHouse-only: under the Postgres authority the rollup reads `quality_counts`."""
+    ClickHouse-only: under the Postgres authority the rollup reads
+    `pg_learnings.quality_counts`."""
     params = dict(params)
     if private_namespaces is not None:
         where += """ AND (source_kind NOT IN {private_kinds:Array(String)}

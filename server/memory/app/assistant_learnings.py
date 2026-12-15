@@ -76,44 +76,53 @@ async def _file_one(state: WorkflowState, key: str, fact: dict[str, Any]) -> boo
     if await _blacklisted(state, key, value, "rule not filed"):
         return False
     cid = assistant_rules.candidate_id(state.org, state.namespace, agent, key, value)
-    if pg.enabled():
-        return await _file_postgres(state, key, value, cid, fact, context, context_cited)
+    actor = writer_actor()  # the request's token, or in a replay the enqueuer stamped on it
+    # A name Postgres cannot store (a NUL, a lone surrogate) drops the rule there.
+    if pg.enabled() and pg.unstorable(
+        (state.org, state.namespace, key, agent, state.user_id, state.session_id, actor)
+    ):
+        record_drop(state.org, state.namespace, "learnings.file", "unstorable", item=key)
+        return False
     row = await learnings_repo.find_candidate(state.org, state.namespace, cid)
     if row is not None and row["status"] != "pending":
         # Decided: support no longer changes anything.
         record_drop(state.org, state.namespace, "learnings.file", "decided", item=key)
         return False
-    # A promoted rule comes back restated in new words; do not file it again.
+    # A promoted rule comes back restated in new words; do not file it again. Read before
+    # the Postgres filing's transaction: its fallback for a document with no head reads
+    # ClickHouse, which no transaction holding the lock waits on.
     if row is None and await learnings_repo.rule_promoted(state.org, state.namespace, agent, key):
         record_drop(state.org, state.namespace, "learnings.file", "already_promoted", item=key)
         return False
     new_supporter = not await learnings_repo.supporter_exists(
         state.org, state.namespace, cid, state.user_id, state.session_id
     )
+    if row is not None and not new_supporter:
+        return False  # a session restating a rule it already backs writes nothing
+    asked, said = ("", "")
     if new_supporter:
         asked, said = await _quotes(state, key, fact, context, context_cited)
-        await learnings_repo.insert_supporter(
-            {
-                "org": state.org,
-                "namespace": state.namespace,
-                "agent": agent,
-                "candidate_id": cid,
-                "user_id": state.user_id,
-                "session_id": state.session_id,
-                # The request's token, or in a replay the enqueuer stamped on it.
-                "actor": writer_actor(),
-                "confidence": judged_confidence(judge_verdict(fact)),
-                "asked": asked,
-                "said": said,
-                "created_at": naive_utc_now(),
-            }
-        )
-    wrote = row is None or new_supporter
-    if wrote:
-        # Rewritten at version 1 so an erasure racing this filing cannot orphan the
-        # supporter; any review's newer version outranks it.
-        await learnings_repo.insert_row(_candidate(state, key, value, cid, row))
-    return wrote
+    supporter = {
+        "org": state.org,
+        "namespace": state.namespace,
+        "agent": agent,
+        "candidate_id": cid,
+        "user_id": state.user_id,
+        "session_id": state.session_id,
+        "actor": actor,
+        "confidence": judged_confidence(judge_verdict(fact)),
+        "asked": asked,
+        "said": said,
+        "created_at": naive_utc_now(),
+    }
+    if pg.enabled():
+        return await _file_postgres(state, key, value, cid, supporter)
+    if new_supporter:
+        await learnings_repo.insert_supporter(supporter)
+    # Rewritten at version 1 so an erasure racing this filing cannot orphan the
+    # supporter; any review's newer version outranks it.
+    await learnings_repo.insert_row(_candidate(state, key, value, cid, row))
+    return True
 
 
 def _candidate(
@@ -149,56 +158,17 @@ def _candidate(
 
 
 async def _file_postgres(
-    state: WorkflowState,
-    key: str,
-    value: str,
-    cid: str,
-    fact: dict[str, Any],
-    context: list[dict[str, Any]],
-    cited: list[int],
+    state: WorkflowState, key: str, value: str, cid: str, supporter: dict[str, Any]
 ) -> bool:
-    """`_file_one` under the Postgres authority. A name Postgres cannot store drops the
-    rule, and a quote it cannot store is stored blank. The candidate, the promoted rule
-    and the session's supporter row are read as a ClickHouse-only filing reads them, and
-    the quotes are checked only for a new supporter. Then one transaction under the org's
-    definition lock reads the candidate again and writes it, the supporter row and the
-    candidate's support counters, tried again after a wait for the lock (an erasure's
-    batch) or the candidate's row (another filing of it)."""
-    agent = state.rule_agent
-    actor = writer_actor()  # the request's token, or in a replay the enqueuer stamped on it
-    if pg.unstorable(
-        (state.org, state.namespace, key, agent, state.user_id, state.session_id, actor)
-    ):
-        record_drop(state.org, state.namespace, "learnings.file", "unstorable", item=key)
-        return False
-    found = await learnings_repo.find_candidate(state.org, state.namespace, cid)
-    if found is not None and found["status"] != "pending":
-        record_drop(state.org, state.namespace, "learnings.file", "decided", item=key)
-        return False
-    # Read before the transaction: its fallback for a document with no head reads
-    # ClickHouse, which no transaction holding the lock waits on.
-    if found is None and await learnings_repo.rule_promoted(state.org, state.namespace, agent, key):
-        record_drop(state.org, state.namespace, "learnings.file", "already_promoted", item=key)
-        return False
-    backed = await learnings_repo.supporter_exists(
-        state.org, state.namespace, cid, state.user_id, state.session_id
-    )
-    if found is not None and backed:
-        return False  # a session restating a rule it already backs writes nothing
-    asked, said = ("", "") if backed else await _quotes(state, key, fact, context, cited)
-    supporter = {
-        "org": state.org,
-        "namespace": state.namespace,
-        "agent": agent,
-        "candidate_id": cid,
-        "user_id": state.user_id,
-        "session_id": state.session_id,
-        "actor": actor,
-        "confidence": judged_confidence(judge_verdict(fact)),
-        "asked": "" if pg.unstorable(asked) else asked,
-        "said": "" if pg.unstorable(said) else said,
-        "created_at": naive_utc_now(),
-    }
+    """`_file_one`'s write under the Postgres authority. A quote Postgres cannot store is
+    stored blank. One transaction under the org's definition lock reads the candidate
+    again and writes it, the supporter row and the candidate's support counters, tried
+    again after a wait for the lock (an erasure's batch) or the candidate's row (another
+    filing of it)."""
+    supporter = dict(supporter)
+    for quote in ("asked", "said"):
+        if pg.unstorable(supporter[quote]):
+            supporter[quote] = ""
 
     async def attempt() -> str:
         async with pg_learnings.locked(state.org) as conn:

@@ -476,9 +476,9 @@ async def _decide(
 ) -> None:
     """`_record` under the Postgres authority: the decision columns over the version the
     review read, never the text. A row an erasure deleted since answers 404, one that
-    changed (blanked, scrubbed, decided by another review) is refused; neither wrote
-    anything, nor did a wait for the lock past its bound, so the writer fence is let go
-    at once. Only the commit, whose answer can be lost, leaves it to expire."""
+    changed (blanked, scrubbed, decided by another review) is refused. The writer fence
+    is let go at once unless the update may have committed (`pg.may_have_committed`), in
+    which case it is left to expire."""
     read = int(row.get("version") or 0)
     if uncertain is not None:
         uncertain(True)
@@ -494,9 +494,8 @@ async def _decide(
             reason=reason,
             version=version_over(read),
         )
-    except pg_learnings.LearningsBusy:
-        # The lock wait aborted the transaction before its write.
-        if uncertain is not None:
+    except BaseException as e:
+        if uncertain is not None and not pg.may_have_committed(e):
             uncertain(False)
         raise
     if uncertain is not None:

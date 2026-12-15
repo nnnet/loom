@@ -540,6 +540,36 @@ async def test_a_decision_that_waited_past_the_lock_bound_lets_the_fence_go(
     assert ("LET GO", (f"definition.writer/{ORG}/{NS}", "uncertain=False")) in _leases(review)
 
 
+def _cancelled(in_commit: bool) -> asyncio.CancelledError:
+    e = asyncio.CancelledError()
+    if in_commit:
+        pg.mark_commit_in_flight(e)
+    return e
+
+
+@pytest.mark.parametrize(
+    ("error", "may_have_committed"),
+    [
+        (pg.PgPoolBusyError("pool busy"), False),
+        (pg.PostgresUnavailableError("down"), False),
+        (_cancelled(in_commit=False), False),
+        (pg.PostgresUnavailableError("commit lost", outcome_unknown=True), True),
+        (_cancelled(in_commit=True), True),
+    ],
+)
+async def test_a_failed_decision_leaves_the_fence_uncertain_only_when_it_may_have_committed(
+    monkeypatch: pytest.MonkeyPatch,
+    review: _DB,
+    error: BaseException,
+    may_have_committed: bool,
+) -> None:
+    monkeypatch.setattr(pg_learnings, "decide", AsyncMock(side_effect=error))
+    with pytest.raises(type(error)):
+        await _reject()
+    fence = f"definition.writer/{ORG}/{NS}"
+    assert ("LET GO", (fence, f"uncertain={may_have_committed}")) in _leases(review)
+
+
 @pytest.mark.parametrize("field", ["reason", "approver", "decided_by"])
 async def test_an_unstorable_reason_or_name_is_refused_before_anything_is_read(
     monkeypatch: pytest.MonkeyPatch, review: _DB, field: str

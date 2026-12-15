@@ -1,7 +1,7 @@
 """The learnings queue under the Postgres authority, which keeps it in Postgres alone:
 `loom.learning_candidates`, one row per candidate at its latest version, and
 `loom.learning_supporters`, one row per (candidate, user, session) that backed an
-assistant rule (schemas/pg_migrations/050_learnings.sql).
+assistant rule (schemas/pg_migrations/052_learnings.sql).
 
 Every write is one transaction that holds the org's definition lock shared (`locked`):
 writers never wait for each other, only for one batch of the erasure step
