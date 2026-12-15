@@ -19,16 +19,17 @@ The table is KeeperMap, one key per process that the leader sweeps an hour after
 it stops beating, except the newest key of each schema version, kept for good so
 `read_below` can tell when an older build last ran.
 
-Under the Postgres authority each beat also upserts the process's row of the Postgres
-table `loom.cell_heartbeats` (its `LOOM_CELL`, tenancy mode, fingerprint and the keys beside
-it, `cell_row`), the values the `loom cell` commands (prepare, attach, update) compare across
-a cell's live processes (docs/architecture/cells.md), and the leader deletes the rows an
-hour past their last beat. The upsert is pooled and commits after the local flush, so a
-stalled synchronous standby holds no beat; the next beat rewrites a row a failover lost.
-Under the ClickHouse authority no cell can run and no process writes one. A workers child,
-which writes no instance row, runs only that cell heartbeat in its own loop
-(`start_cell_heartbeat`, with `LOOM_CELL` set): the commands pick heartbeats by instance
-row, so none reads the child's yet.
+Under the Postgres authority each beat also upserts the process's row of the Postgres table
+`loom.cell_heartbeats` (its `LOOM_CELL`, tenancy mode, fingerprint and the keys beside it,
+`cell_row`), the values the `loom cell` commands (prepare, attach, update) compare across a
+cell's live processes (docs/architecture/cells.md), and the leader deletes the rows an hour
+past their last beat. The upsert is pooled and commits after the local flush, so a stalled
+synchronous standby holds no beat; the next beat rewrites a row a failover lost. It runs in
+a task the beat starts, so a wait for a pooled connection holds no instance row, and a beat
+starts none while the last one still waits. Under the ClickHouse authority no cell can run
+and no process writes one. A workers child, which writes no instance row, runs only that
+cell heartbeat in its own loop (`start_cell_heartbeat`, with `LOOM_CELL` set): the commands
+pick heartbeats by instance row, so none reads the child's yet.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ from server.core import (
     pg,
     readiness,
 )
+from server.core.background import create_deferred_task, detached_task
 from server.core.ch import heartbeat_slot, query_tag, set_query_tag
 from server.core.election_fence import Term
 from server.settings import settings
@@ -112,6 +114,8 @@ _pruned_at = -math.inf  # monotonic counts from boot: a fresh host prunes at onc
 _live: tuple[float, list[dict[str, Any]]] | None = None
 _live_seq = 0
 _live_cached_seq = 0
+# This process's cell upsert still in flight, if any (`_send_cell_beat`).
+_cell_beating: asyncio.Task[None] | None = None
 
 
 def _this_process() -> tuple[int, str, datetime]:
@@ -255,14 +259,29 @@ async def cell_beat() -> None:
         await conn.execute(_UPSERT_CELL, *_cell_values())
 
 
+async def _logged_cell_beat() -> None:
+    try:
+        await cell_beat()
+    except Exception as e:  # noqa: BLE001 — the next beat rewrites the row
+        log.warning("cell heartbeat failed: %s: %s", type(e).__name__, e)
+
+
+def _send_cell_beat() -> None:
+    """Start this beat's cell upsert in a task of its own, unless the last one still waits,
+    so a wait for a pooled connection holds no instance row: that row stops counting as live
+    three intervals after its last beat (`live_window_s`)."""
+    global _cell_beating
+    if _cell_beating is None or _cell_beating.done():
+        # Detached, not deferred: `drain_task_sets` would find a deferred one pending
+        # whenever the pool is slow.
+        _cell_beating = detached_task(_logged_cell_beat(), name="loom-cell-heartbeat")
+
+
 async def _cell_loop() -> None:
     set_query_tag(QUERY_TAG)
     while True:
         await asyncio.sleep(float(settings.instance_heartbeat_seconds))
-        try:
-            await cell_beat()
-        except Exception as error:  # noqa: BLE001 — the next tick retries a missed observation.
-            log.warning("cell heartbeat failed: %s: %s", type(error).__name__, error)
+        await _logged_cell_beat()
 
 
 async def start_cell_heartbeat() -> asyncio.Task[None]:
@@ -420,8 +439,12 @@ async def _prune(ch: Any, term: Term) -> None:
         )
     except Exception as e:  # noqa: BLE001 — a later sweep retries
         log.warning("instance row sweep failed: %s", e)
-    if not pg.enabled():
-        return
+    if pg.enabled():
+        # In a task of its own, as the reader sweep: a pool wait holds no beat.
+        create_deferred_task(_sweep_cell_rows(term), name="cell-heartbeat-sweep")
+
+
+async def _sweep_cell_rows(term: Term) -> None:
     try:
         with election_fence.bound(term):
             await pg.execute(_SWEEP_CELL_ROWS, PRUNE_AFTER_S, *election_fence.fence_args())
@@ -430,12 +453,12 @@ async def _prune(ch: Any, term: Term) -> None:
 
 
 async def tick(ch: Any, *, term: Term | None) -> None:
-    """One beat: write the row, and under the Postgres authority the cell row, read the
-    live ones, read what `on_beat` reads (the workers lease), compare this process with
-    the published configuration and, on the leader, publish this one when the deployment
-    has moved to it and sweep old keys. `term` is the workers election's term when this
-    process leads (`leader.leading_term()`, read once at the beat's start), else None: the
-    leader's sweeps run in it, so a beat that outlives its term writes nothing to
+    """One beat: write the row, read the live ones, read what `on_beat` reads (the workers
+    lease), start the cell row's upsert under the Postgres authority, compare this process
+    with the published configuration and, on the leader, publish this one when the
+    deployment has moved to it and sweep old keys. `term` is the workers election's term
+    when this process leads (`leader.leading_term()`, read once at the beat's start), else
+    None: the leader's sweeps run in it, so a beat that outlives its term writes nothing to
     Postgres. Never raises."""
     live: list[dict[str, Any]] | None = None
     try:
@@ -452,10 +475,7 @@ async def tick(ch: Any, *, term: Term | None) -> None:
     # Only the `loom cell` commands read the cell row, and a cell needs the Postgres
     # authority: a ClickHouse-only process writes none.
     if pg.enabled():
-        try:
-            await cell_beat()
-        except Exception as e:  # noqa: BLE001 — a missed cell beat must not stop the loop
-            log.warning("cell heartbeat failed: %s: %s", type(e).__name__, e)
+        _send_cell_beat()
     await deployment_config.check(ch)
     if term is None:
         return
@@ -532,8 +552,9 @@ async def stop(ch: Any) -> None:
 
 
 def _reset_for_tests() -> None:
-    global _live, _live_seq, _live_cached_seq, _pruned_at, _on_beat
+    global _live, _live_seq, _live_cached_seq, _pruned_at, _on_beat, _cell_beating
     _live = None
+    _cell_beating = None
     _live_seq = 0
     _live_cached_seq = 0
     _pruned_at = -math.inf

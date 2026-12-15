@@ -8,7 +8,7 @@ import secrets
 
 import pytest
 
-from server.core import instances
+from server.core import election_fence, instances, pg
 from server.core.ch import get_client
 
 pytestmark = pytest.mark.destructive
@@ -34,7 +34,9 @@ async def test_the_leader_keeps_the_newest_beat_of_each_schema_version(
                 params={"id": instance_id, "v": version, "h": hours},
             )
         monkeypatch.setattr(instances, "_pruned_at", -math.inf)
-        await instances._prune(c)
+        # The instance rows' sweep alone: under Postgres the cell rows' runs in a task.
+        monkeypatch.setattr(pg, "enabled", lambda: False)
+        await instances._prune(c, election_fence.UNFENCED)
         kept = await c.query_all(
             "SELECT instance_id FROM loom.instances WHERE has({ids:Array(String)}, instance_id)",
             params={"ids": list(rows)},

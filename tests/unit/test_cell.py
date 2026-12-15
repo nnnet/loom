@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, call
 from uuid import UUID
@@ -638,6 +638,12 @@ def _transactions(sent: Callable[[str], None]) -> Any:
     return transaction
 
 
+async def _with_its_tasks(beat: Awaitable[None]) -> None:
+    """`beat`, then the Postgres tasks it started."""
+    await beat
+    await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
+
 @pytest.mark.parametrize("in_a_cell", [True, False], ids=["in-a-cell", "outside-a-cell-reads-none"])
 def test_the_workers_child_reads_its_cell_rows_only_in_a_cell(
     monkeypatch: pytest.MonkeyPatch, in_a_cell: bool
@@ -752,7 +758,7 @@ def test_a_failed_instance_beat_still_writes_the_cell_beat(monkeypatch: pytest.M
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(instances.deployment_config, "check", _nothing)
     monkeypatch.setattr(pg, "transaction", _transactions(written.append))
-    asyncio.run(instances.tick(_CH(), term=None))
+    asyncio.run(_with_its_tasks(instances.tick(_CH(), term=None)))
     assert written == [instances.org_registry.LOCAL_COMMIT, instances._UPSERT_CELL]
 
 
@@ -779,7 +785,7 @@ def test_a_failed_sweep_leaves_the_other_tables_sweep_to_run(
     monkeypatch.setattr(pg, "execute", _execute)
     monkeypatch.setattr(instances, "_pruned_at", float("-inf"))
     # each failure is logged by its own sweep
-    asyncio.run(instances._prune(_CH(), election_fence.UNFENCED))
+    asyncio.run(_with_its_tasks(instances._prune(_CH(), election_fence.UNFENCED)))
     assert swept == ["loom.instances", "loom.cell_heartbeats"]
 
 

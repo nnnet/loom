@@ -67,19 +67,23 @@ class _Ch:
 class _Postgres:
     """The Postgres authority: a beat's transactions land their upserts in `rows`, and the
     pooled statements outside a transaction (the leader's sweep) are recorded in `pooled`.
-    With `fail_beat` set every transaction is refused, as a pool no connection frees."""
+    With `fail_beat` set every transaction is refused, as a pool whose connections stay held
+    refuses one; with `held` set every statement waits for it."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
         self.transactions: list[list[str]] = []
         self.pooled: list[tuple[Any, ...]] = []
         self.fail_beat = False
+        self.held: asyncio.Event | None = None
         monkeypatch.setattr(settings, "storage_authority", "postgres")
 
         @contextlib.asynccontextmanager
         async def transaction() -> AsyncIterator[Any]:
             if self.fail_beat:
-                raise TimeoutError("every pooled connection is held")
+                raise pg.PgPoolBusyError("every pooled connection is in use")
+            if self.held is not None:
+                await self.held.wait()
             sent: list[str] = []
             self.transactions.append(sent)
 
@@ -98,11 +102,23 @@ class _Postgres:
             yield SimpleNamespace(execute=execute)
 
         async def pooled(sql: str, *args: Any) -> str:
+            if self.held is not None:
+                await self.held.wait()
             self.pooled.append((sql, *args))
             return "DELETE 0"
 
         monkeypatch.setattr(pg, "transaction", transaction)
         monkeypatch.setattr(pg, "execute", pooled)
+
+
+def _beat(ch: Any, term: election_fence.Term | None = None) -> None:
+    """One beat, then the Postgres tasks it started (the cell upsert, the leader's sweep)."""
+
+    async def run() -> None:
+        await instances.tick(ch, term=term)
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
+    asyncio.run(run())
 
 
 @pytest.fixture(autouse=True)
@@ -134,7 +150,7 @@ def test_a_postgres_beat_upserts_its_cell_row_committed_locally(
     holds no beat, and outside ClickHouse's heartbeat slot."""
     postgres = _Postgres(monkeypatch)
     ch = _Ch()
-    asyncio.run(instances.tick(ch, term=None))
+    _beat(ch)
     assert postgres.transactions == [[org_registry.LOCAL_COMMIT, instances._UPSERT_CELL]]
     row = instances.cell_row()
     assert postgres.rows[instances.instance_id()] == {
@@ -153,11 +169,11 @@ def test_the_next_beat_carries_a_changed_mode_and_the_first_cell_state_read(
     monkeypatch.setattr(instances.cell, "reported_mode", lambda: mode[0])
     monkeypatch.setattr(instances.cell, "marked", lambda: marked[0])
     ch = _Ch()
-    asyncio.run(instances.tick(ch, term=None))
+    _beat(ch)
     row = postgres.rows[instances.instance_id()]
     assert (row["tenancy_mode"], row["fingerprint"]["marked"]) == ("recording", None)
     mode[0], marked[0] = "enforced", True
-    asyncio.run(instances.tick(ch, term=None))
+    _beat(ch)
     row = postgres.rows[instances.instance_id()]
     assert (row["tenancy_mode"], row["fingerprint"]["marked"]) == ("enforced", True)
 
@@ -181,11 +197,11 @@ def test_a_failed_cell_beat_leaves_the_rest_of_the_beat_to_run(
     monkeypatch.setattr(dc, "publish", publish)
     monkeypatch.setattr(instances.org_registry, "sweep_readers", lambda _t: ran.append("readers"))
     ch = _Ch()
-    asyncio.run(instances.tick(ch, term=_LEADING))
+    _beat(ch, _LEADING)
     assert ran == ["check", "publish", "readers"] and postgres.rows == {}
     assert [sql for sql, *_ in postgres.pooled] == [instances._SWEEP_CELL_ROWS]
     postgres.fail_beat = False
-    asyncio.run(instances.tick(ch, term=None))
+    _beat(ch)
     assert instances.instance_id() in postgres.rows
 
 
@@ -194,9 +210,31 @@ def test_the_leader_sweeps_old_cell_rows_in_postgres_in_its_term(
 ) -> None:
     postgres = _Postgres(monkeypatch)
     ch = _Ch()
-    asyncio.run(instances.tick(ch, term=election_fence.Term(7)))
+    _beat(ch, election_fence.Term(7))
     assert postgres.pooled == [(instances._SWEEP_CELL_ROWS, instances.PRUNE_AFTER_S, False, 7)]
     assert [sql.split()[2] for sql in ch.executed] == ["loom.instances"]
+
+
+def test_a_cell_upsert_waiting_for_the_pool_holds_no_instance_beat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `tick` awaits the upsert or the leader's sweep: with request work holding
+    the pool, each instance row would go out an acquire wait late and could leave the live
+    window. While one upsert waits, the next beat starts none."""
+    postgres = _Postgres(monkeypatch)
+    ch = _Ch()
+
+    async def run() -> None:
+        postgres.held = asyncio.Event()
+        await asyncio.wait_for(instances.tick(ch, term=election_fence.Term(7)), timeout=1)
+        await asyncio.wait_for(instances.tick(ch, term=None), timeout=1)
+        assert list(ch.rows) == [instances.instance_id()] and postgres.transactions == []
+        postgres.held.set()
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
+    asyncio.run(run())
+    assert postgres.transactions == [[org_registry.LOCAL_COMMIT, instances._UPSERT_CELL]]
+    assert [sql for sql, *_ in postgres.pooled] == [instances._SWEEP_CELL_ROWS]
 
 
 def test_a_clickhouse_only_beat_sends_no_cell_statement(

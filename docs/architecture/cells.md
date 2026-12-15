@@ -953,41 +953,42 @@ each with one org, and placement already bounds them. The cell's own row in `loo
 holds an accepted fingerprint, `current`, and during a change a second, `next`. These rows
 and the cell heartbeat (the cell's Postgres table `loom.cell_heartbeats`) hold no memory
 content and are classified so for erasure. The heartbeat is a row keyed by the process's
-`instance_id`. Under the Postgres authority a server upserts it in the same beat as its
-`loom.instances` row, on its pool and committed after the local flush, so a stalled
-synchronous standby holds no beat and the next beat rewrites a row a failover lost; the
-workers leader deletes rows an hour past their last beat. A ClickHouse-only process writes
-none, since no cell runs there. A workers child writes only the cell heartbeat, the same
-upsert. With `LOOM_CELL` set, the child writes its first cell heartbeat after reading its
-cell state and before starting supervised work, then refreshes it every
-`LOOM_INSTANCE_HEARTBEAT_SECONDS`: a failed first write refuses boot, a missed later write
-is logged and retried on the next interval, and the loop stops before guarded retirement.
-The `loom cell` commands read only the heartbeats of processes with a `loom.instances` row,
-so no current command sees a workers child's row yet. The heartbeat records the `LOOM_CELL`
-it runs with, the state its last read makes, its fingerprint and [the keys beside
-it](#the-heartbeats-keys). A process matches a value when every field both know is equal, a
-field the value lacks counting as equal only at its default, so builds N and N+1 with the
-same configuration match one row. With `LOOM_CELL` set, while its cell's own row, `first`
-row or mode row is unread, the state rows are in a `partial` state (the `first` row's rule,
-above), the cell's own row is absent or matched by neither value, or the `first` row names
-another cell, every request it receives but its health probes and the probe route answers
-503 `AuthUnavailable`: bearer requests (the first check in `verify_token`, before the
-end-user issuer branch), SCIM, and every route that signs in, mints, refreshes or exchanges
-a token, signup, the OAuth and device endpoints and the sign-in callback included. It also
-reports itself unready, and it stands aside from the workers as a drifted process does: it
-stops its passes, gives up the lease and names no lease in its instance row, in every
-`LOOM_BACKGROUND_WORKERS` mode (`on` included: with no lease to keep, a cell's `on` process
-runs the lease loop, which starts and stops the supervisor on the gate within
-`LOOM_TENANCY_MODE_CACHE_S` and one loop period), and its instance row does not count it as
-serving, so an older build beside it keeps the workers running. A failed read keeps the last
-rows for at most `LOOM_JWT_REVOCATION_MAX_STALE_SECONDS`, as the signing keyring and the
-revocation snapshot do; past it the process is gated until a read lands. The mode (below)
-has the same bound. A cell configured to accept another cell's issuer, a host it was not
-attached with or an org pattern it was not granted therefore serves nothing with it,
-wherever the request reaches it. Its heartbeat reports the fingerprint, the router refuses a
-placement call whose fields match neither value of the directory's row, and `loom doctor`
-names a mismatch, a cell whose OIDC client another cell shares, and a cell with SCIM off
-beside cells with it on.
+`instance_id`. Under the Postgres authority each beat of a server's `loom.instances` row
+starts the heartbeat's upsert in a task of its own, on its pool and committed after the
+local flush: a wait for a pooled connection holds no instance row, a beat starts none while
+the last one still waits, a stalled synchronous standby holds no beat, and the next beat
+rewrites a row a failover lost. The workers leader deletes rows an hour past their last
+beat, also in a task of its own. A ClickHouse-only process writes none, since no cell runs
+there. A workers child writes only the cell heartbeat, the same upsert. With `LOOM_CELL`
+set, the child writes its first cell heartbeat after reading its cell state and before
+starting supervised work, then refreshes it every `LOOM_INSTANCE_HEARTBEAT_SECONDS`: a
+failed first write refuses boot, a missed later write is logged and retried on the next
+interval, and the loop stops before guarded retirement. The `loom cell` commands read only
+the heartbeats of processes with a `loom.instances` row, so no current command sees a
+workers child's row yet. The heartbeat records the `LOOM_CELL` it runs with, the state its
+last read makes, its fingerprint and [the keys beside it](#the-heartbeats-keys). A process
+matches a value when every field both know is equal, a field the value lacks counting as
+equal only at its default, so builds N and N+1 with the same configuration match one row.
+With `LOOM_CELL` set, while its cell's own row, `first` row or mode row is unread, the state
+rows are in a `partial` state (the `first` row's rule, above), the cell's own row is absent
+or matched by neither value, or the `first` row names another cell, every request it
+receives but its health probes and the probe route answers 503 `AuthUnavailable`: bearer
+requests (the first check in `verify_token`, before the end-user issuer branch), SCIM, and
+every route that signs in, mints, refreshes or exchanges a token, signup, the OAuth and
+device endpoints and the sign-in callback included. It also reports itself unready, and it
+stands aside from the workers as a drifted process does: it stops its passes, gives up the
+lease and names no lease in its instance row, in every `LOOM_BACKGROUND_WORKERS` mode (`on`
+included: with no lease to keep, a cell's `on` process runs the lease loop, which starts and
+stops the supervisor on the gate within `LOOM_TENANCY_MODE_CACHE_S` and one loop period),
+and its instance row does not count it as serving, so an older build beside it keeps the
+workers running. A failed read keeps the last rows for at most
+`LOOM_JWT_REVOCATION_MAX_STALE_SECONDS`, as the signing keyring and the revocation snapshot
+do; past it the process is gated until a read lands. The mode (below) has the same bound. A
+cell configured to accept another cell's issuer, a host it was not attached with or an org
+pattern it was not granted therefore serves nothing with it, wherever the request reaches
+it. Its heartbeat reports the fingerprint, the router refuses a placement call whose fields
+match neither value of the directory's row, and `loom doctor` names a mismatch, a cell whose
+OIDC client another cell shares, and a cell with SCIM off beside cells with it on.
 
 `loom cell prepare` checks every live process's deployment, bucket and prefix against the
 cell's configuration. A live process without a readable heartbeat row always refuses.
@@ -2349,7 +2350,8 @@ Then, in order (the step numbers are the ones the rest of this page uses):
   keeps a stopped row (`instances.PRUNE_AFTER_S`), refusing any process that ran with
   `LOOM_CELL` unset or another cell during it, or with no cell row and is no longer live
   at the last read (stopped, killed or swept: a process under the ClickHouse authority
-  writes no cell row);
+  writes no cell row, and one whose `LOOM_PG_DSN` is not this cell's Postgres writes it
+  elsewhere);
   every live server process reporting `enforced` after its next mode refresh
   (`LOOM_TENANCY_MODE_CACHE_S`), one still reporting `recording` at the end of the floor
   refusing; `loom.cell_self` equal to the directory's fingerprints; one `keys_fp` equal to
