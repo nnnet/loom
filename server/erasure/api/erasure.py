@@ -213,11 +213,10 @@ class ErasureStatusOutput(BaseModel):
     verified_at: datetime | None = None
     # Complete census counts including zeros, or `None` when unavailable or withheld.
     census: dict[str, int] | None = None
-    # When the rows the saga deleted had left every active ClickHouse part (UTC): the time a
-    # compaction pass that started after the saga completed went through its tables, the
-    # first by which every table the saga deletes had been rewritten since. Backups taken
-    # before it may still hold them. `None` until then, when withheld, and always where
-    # `purge` is false.
+    # When the rows the saga deleted had left every active ClickHouse part (UTC): the first
+    # time the compaction pass found every table the saga deletes rewritten since the saga
+    # completed. Backups taken before it may still hold them. `None` until then, when
+    # withheld, and always where `purge` is false.
     storage_clear_at: datetime | None = None
     # Whether the saga deleted its scope's rows: true for every saga this build runs; false
     # for one an older build may have tombstoned (`loom erasure-re-verify --purge`).

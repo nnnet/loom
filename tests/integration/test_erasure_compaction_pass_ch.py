@@ -20,7 +20,9 @@ from server.erasure.api.erasure import ErasureRequestInput, ErasureStatusInput
 from server.erasure.app import storage_clear
 from server.erasure.app.handlers import handle_erasure_status
 from server.erasure.app.saga import begin_erasure, run_saga
+from server.erasure.store import reclaim as reclaim_store
 from server.erasure.workers import reclaim
+from server.settings import settings
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -53,6 +55,12 @@ def _seed(ch_client: Any, org: str) -> None:
         [org, "ns2", "bob", "bob", "memory.search", ["bob-diet"]],
     ]
     ch_client.insert("loom.memory_exposures", exposures, column_names=_EXPOSURE_COLS)
+
+
+async def _stamp(ch: Any, left: str) -> None:
+    """The stamp of a pass that left `left` masked, at the end of the pass."""
+    done = await storage_clear.masks_done([left], await reclaim_store.servers(ch), ch=ch)
+    await storage_clear.stamp(naive_utc_now(), naive_utc_now(), done, ch=ch)
 
 
 def _count(ch_client: Any, table: str, org: str, user: str, *, masked: bool) -> int:
@@ -91,7 +99,7 @@ async def test_one_pass_after_an_erasure_leaves_no_masked_row_and_stamps_the_rec
     # A pass that left loom.memory masked does not stamp the saga, nor does one that left
     # the transfer bundles' parts, which the saga's step deletes outside the census.
     for left in ("loom.memory", "loom.instance_transfer_parts"):
-        await storage_clear.stamp(naive_utc_now(), naive_utc_now(), {left}, ch=ch)
+        await _stamp(ch, left)
         status = await handle_erasure_status(ErasureStatusInput(erasure_id=erasure_id))
         assert status.storage_clear_at is None, left
 
@@ -134,11 +142,28 @@ async def test_a_table_left_masked_counts_once_a_later_mask_of_it_finished(
     ch_client.command(
         f"ALTER TABLE loom.memory APPLY DELETED MASK IN PARTITION ID '{partition}'", settings=sync
     )
-    await storage_clear.stamp(naive_utc_now(), naive_utc_now(), {"loom.memory"}, ch=ch)
+    await _stamp(ch, "loom.memory")
     status = await handle_erasure_status(ErasureStatusInput(erasure_id=erasure_id))
     assert status.storage_clear_at is None
 
     ch_client.command("ALTER TABLE loom.memory APPLY DELETED MASK", settings=sync)
-    await storage_clear.stamp(naive_utc_now(), naive_utc_now(), {"loom.memory"}, ch=ch)
+    newest = await reclaim_store.last_mask_done(ch, "loom.memory", reclaim_store.Servers())
+    assert newest > 0
+    # Through clusterAllReplicas the mask is done once every server lists it done: with one
+    # server more than the cluster lists, none would list it, and it is neither.
+    known = ch_client.query(
+        "SELECT count() FROM system.clusters WHERE cluster = {c:String}",
+        parameters={"c": settings.ch_cluster},
+    ).result_rows[0][0]
+    if known:
+        every = reclaim_store.Servers(settings.ch_cluster, known)
+        more = reclaim_store.Servers(settings.ch_cluster, known + 1)
+        assert await reclaim_store.last_mask_done(ch, "loom.memory", every) == newest
+        assert await reclaim_store.last_mask_done(ch, "loom.memory", more) < newest
+        for servers, done in ((every, True), (more, False)):
+            masks = await reclaim_store.masks(ch, "loom.memory", servers)
+            whole = [m for m in masks.values() if m.created == newest]
+            assert whole and all(not m.running and m.done is done for m in whole)
+    await _stamp(ch, "loom.memory")
     status = await handle_erasure_status(ErasureStatusInput(erasure_id=erasure_id))
     assert status.storage_clear_at is not None

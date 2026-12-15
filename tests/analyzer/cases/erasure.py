@@ -264,13 +264,15 @@ async def _census_and_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     await erasure_ledger.mirror_mark(ORG, _ID, ch=ch)
     await erasure_ledger.promote_mirror_mark(ORG, _ID, ch=ch)
     # The compaction pass: its listing, a table's masked parts and mutations, its mask, the
-    # newest finished one, and the receipts it reads by page and stamps.
-    await reclaim.masked_tables(ch)
-    await reclaim.is_masked(ch, "loom.memory")
-    await reclaim.mutations_running(ch, "loom.memory")
-    await reclaim.masks(ch, "loom.memory")
+    # newest finished one, on one server and on every server of a cluster, and the receipts
+    # it reads by page and stamps.
+    for servers in (reclaim.Servers(), reclaim.Servers("default", 3)):
+        await reclaim.masked_tables(ch, servers)
+        await reclaim.is_masked(ch, "loom.memory", servers)
+        await reclaim.mutations_running(ch, "loom.memory", servers)
+        await reclaim.masks(ch, "loom.memory", servers)
+        await reclaim.last_mask_done(ch, "loom.memory", servers)
     await reclaim.apply_deleted_mask(ch, "loom.memory")
-    await reclaim.last_mask_done(ch, "loom.memory")
     for after in (None, _ID):
         await erasure_ledger.unstamped_completed(
             before=cut, refused=["held"], after=after, limit=1000, ch=ch

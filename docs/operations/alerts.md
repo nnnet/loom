@@ -440,16 +440,18 @@ pass](../features/memory/retention-and-erasure.md#the-compaction-pass)). Read it
 `workers.status`:
 
 - Partial passes: a table's mask failed, and the pass's first failed leg names the table
-  (`mask of <table>`). A ClickHouse error there is the mask's own, and "the mask stopped
-  before it finished" means it was killed. "An earlier mask still runs on this table" means
-  a mask sent by an earlier pass, or a mutation it waits behind, has not finished in an
-  interval: find it in `system.mutations` (`is_done = 0` and its `latest_fail_reason`) and
-  fix its cause, or kill it.
+  (`mask of <table>`). A ClickHouse error there is the mask's own, or a server of
+  `LOOM_CH_CLUSTER` that did not answer, and "the mask stopped before it finished" means it
+  was killed. "A mask sent before the last pass still runs on this table" means a mask, or
+  a mutation it waits behind, has not finished in an interval: find it in
+  `system.mutations` (`is_done = 0` and its `latest_fail_reason`) and fix its cause, or
+  kill it.
 - Passes that fail or time out before the end of their tables: the error is on the pass's
   row and in the worker's log.
 
-A mask still running when the pass stops waiting, 90 minutes in, is not a failed leg: the
-mask goes on after the pass, and the next pass counts it once it has finished.
+A mask still running when the pass stops waiting, 90 minutes in, is not a failed leg, and
+neither is a younger mask still running when a table's turn comes: the mask goes on after
+the pass, and the worker stamps the receipts it clears once it has finished.
 
 ## LoomPostgresPoolSaturated
 

@@ -33,10 +33,10 @@ _APPLY = "ALTER TABLE {} APPLY DELETED MASK SETTINGS mutations_sync = 0"
 
 
 class _CH:
-    """system.parts lists `masked`, the fewest masked bytes (`sizes`, else 0) first;
-    system.mutations answers each table's `running` counts in turn, then 0, and lists each
-    mask, running for the table's `mask_polls` reads, then done, with the wall clock's
-    time it was sent. A mask clears its table."""
+    """One server. system.parts lists `masked`, the fewest masked bytes (`sizes`, else 0)
+    first; system.mutations answers each table's `running` counts in turn, then 0, and lists
+    each mask, running for the table's `mask_polls` reads, then done, with the wall clock's
+    time it was sent (`created`). A mask clears its table."""
 
     def __init__(
         self,
@@ -56,8 +56,17 @@ class _CH:
     async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
         if "FROM system.mutations" in sql:
             assert "APPLY DELETED MASK" in sql and params is not None
-            masks = self.masks.get(f"loom.{params['t']}", {})
-            rows = [{"mutation_id": m, "is_done": int(left == 0)} for m, left in masks.items()]
+            table = f"loom.{params['t']}"
+            masks = self.masks.get(table, {})
+            rows = [
+                {
+                    "mutation_id": m,
+                    "running": int(left > 0),
+                    "done": int(left == 0),
+                    "created": self.created.get((table, m), 0),
+                }
+                for m, left in masks.items()
+            ]
             for m in masks:
                 masks[m] = max(0, masks[m] - 1)
             return rows
@@ -66,6 +75,8 @@ class _CH:
         return [{"database": "loom", "table": t.removeprefix("loom.")} for t in listed]
 
     async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any]:
+        if "FROM system.clusters" in sql:
+            return {"n": 1}
         table = f"loom.{params['t']}"
         if "FROM system.parts" in sql:
             self.ops.append(("masked", f"{table}={table in self.masked}"))
@@ -89,6 +100,12 @@ class _CH:
         mask = f"mutation_{len(masks) + 1}.txt"
         masks[mask] = self.mask_polls.get(table, 0)
         self.created[(table, mask)] = int(reclaim.time.time())
+
+
+@pytest.fixture(autouse=True)
+def _no_tables_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts in a process that has run no pass."""
+    monkeypatch.setattr(reclaim, "_left", None)
 
 
 @pytest.fixture
@@ -283,6 +300,99 @@ def test_a_table_masked_again_whose_mask_outlasts_every_pass_holds_receipts_one_
         assert [ids for ids, _, _ in seams.stamped] == [[f"e{n}"] for n in range(i)], i
 
 
+class _Outlasting(_CH):
+    """Each mask outlasts the pass that sends it."""
+
+    def __init__(self, clock: ManualClock, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.clock = clock
+
+    async def execute(self, sql: str, params: Any = None, **_: Any) -> None:
+        self.clock.advance(reclaim._TABLES_DEADLINE_S + 1)
+        await super().execute(sql, params)
+
+
+def _walled(monkeypatch: pytest.MonkeyPatch) -> tuple[ManualClock, list[int]]:
+    """A monotonic clock and a wall clock (`_NOW` until moved) the pass reads."""
+    clock = ManualClock()
+    wall = [_NOW]
+
+    async def no_wait(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(reclaim.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(reclaim.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(reclaim.time, "time", lambda: float(wall[0]))
+    monkeypatch.setattr(reclaim, "naive_utc_now", lambda: _naive(wall[0]))
+    return clock, wall
+
+
+def test_a_look_stamps_the_receipts_a_mask_that_ran_on_clears_once_it_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """system.mutations keeps a table's last finished_mutations_to_keep finished mutations,
+    and loom.chunk_terms gets more than that in an interval, so the next pass may find the
+    pass's mask gone. A look stamps once it finds the mask finished, at its own time, and a
+    finished mask ClickHouse drops stays counted. A process that ran no pass, or a look
+    after another pass, stamps nothing."""
+    clock, wall = _walled(monkeypatch)
+    seams = _Stamp(monkeypatch)
+    seams.receipts = [_receipt("e1", "namespace", written=_NOW - 3600)]
+    ch = _Outlasting(clock, {"loom.chunk_terms"}, mask_polls={"loom.chunk_terms": 100})
+    outcome, ctx = _run(ch, monkeypatch)
+    assert outcome == {"tables": 0, "left": 1, "stamped": 0} and ctx.count == 0
+    cursor = ctx.cursor
+    wall[0] += 600  # the mask still runs
+    assert _run(ch, monkeypatch, cursor=cursor)[0]["items_done"] == 0
+    ch.masks["loom.chunk_terms"]["mutation_1.txt"] = 0  # it has finished
+    wall[0] += 600
+    held = reclaim._left
+    monkeypatch.setattr(reclaim, "_left", None)
+    assert _run(ch, monkeypatch, cursor=cursor)[0]["items_done"] == 0
+    monkeypatch.setattr(reclaim, "_left", held)
+    assert _run(ch, monkeypatch, cursor=_cursor(_NOW + 5))[0]["items_done"] == 0
+    assert seams.pages == [None]  # the pass's stamp alone read the receipts
+    outcome, ctx = _run(ch, monkeypatch, cursor=cursor)
+    assert outcome == {"items_done": 1, "last_pass_started": reclaim._iso(_NOW)}
+    assert ctx.count == 0 and ctx.cursor == ""
+    assert seams.stamped == [(["e1"], _naive(wall[0]), _naive(_NOW))]
+    del ch.masks["loom.chunk_terms"]["mutation_1.txt"]
+    wall[0] += 600
+    assert _run(ch, monkeypatch, cursor=cursor)[0]["items_done"] == 0
+    assert seams.pages == [None, None]
+
+
+@pytest.mark.parametrize("masked", [{"loom.chunk_terms"}, set()])
+def test_a_look_stamps_again_after_the_pass_failed_to(
+    monkeypatch: pytest.MonkeyPatch, masked: set[str]
+) -> None:
+    """Whether the pass left a table or none. Once a stamp succeeded, a look with no mask
+    finished since stamps nothing."""
+    clock, wall = _walled(monkeypatch)
+    calls: list[dict[str, int]] = []
+
+    async def stamp(started: datetime, ended: datetime, left: Any, *, ch: Any) -> int:
+        calls.append(dict(left))
+        if len(calls) == 1:
+            raise RuntimeError("the org registry is unreadable")
+        return 3
+
+    monkeypatch.setattr(reclaim.storage_clear, "stamp", stamp)
+    # the mask finishes as the pass stops waiting for it
+    ch = _Outlasting(clock, masked, mask_polls={"loom.chunk_terms": 1})
+    outcome, ctx = _run(ch, monkeypatch)
+    assert outcome == {"tables": 0, "left": len(masked), "stamped": 0} and ctx.count == 1
+    cursor = ctx.cursor
+    done = []
+    for _ in range(2):
+        wall[0] += 600
+        outcome, ctx = _run(ch, monkeypatch, cursor=cursor)
+        done.append(outcome["items_done"])
+        assert ctx.count == 0
+    assert done == [3, 0]
+    assert calls == [dict.fromkeys(masked, _NOW)] * 2
+
+
 def test_a_pass_starts_an_interval_after_the_last_one_started(
     monkeypatch: pytest.MonkeyPatch, stamps: list[Any]
 ) -> None:
@@ -341,13 +451,21 @@ def test_a_failing_mask_leaves_its_table_and_the_pass_goes_on(
     assert ctx.cursor == _cursor(_NOW, _NOW - _DAY)
 
 
-@pytest.mark.parametrize("earlier_mask", [False, True])
+@pytest.mark.parametrize(
+    "earlier_mask",
+    [
+        None,  # a purge's mutation
+        _NOW - _DAY - 120,  # a mask sent before the last pass started
+        _NOW - _DAY + 600,  # the last pass's mask
+        _NOW - 3600,  # the mask of a pass a restart cut, or an operator's
+    ],
+)
 def test_a_mutation_that_never_finishes_is_left_at_the_deadline(
-    monkeypatch: pytest.MonkeyPatch, stamps: list[Any], earlier_mask: bool
+    monkeypatch: pytest.MonkeyPatch, stamps: list[Any], earlier_mask: int | None
 ) -> None:
     """The table gets its mask behind the mutation, to run after the pass, which is not a
-    failure; a mutation that is an earlier pass's mask still running is one, and the table
-    gets no other."""
+    failure. A mutation that is an earlier mask leaves the table with no other, a failure
+    only where the mask was sent before the last pass started: it has run an interval."""
     clock = ManualClock()
 
     async def poll(seconds: float) -> None:
@@ -356,15 +474,17 @@ def test_a_mutation_that_never_finishes_is_left_at_the_deadline(
     monkeypatch.setattr(reclaim.asyncio, "sleep", poll)
     monkeypatch.setattr(reclaim.time, "monotonic", clock.monotonic)
     ch = _CH({"loom.chunks", "loom.memory"}, running={"loom.chunks": [1] * 100})
-    if earlier_mask:
+    if earlier_mask is not None:
         ch.masks["loom.chunks"] = {"mutation_1.txt": 100}
+        ch.created[("loom.chunks", "mutation_1.txt")] = earlier_mask
     outcome, ctx = _run(ch, monkeypatch, cursor=_cursor(_NOW - _DAY))
     applied = [table for op, table in ch.ops if op == "apply"]
-    assert applied == (["loom.memory"] if earlier_mask else ["loom.memory", "loom.chunks"])
+    assert applied == (["loom.memory", "loom.chunks"] if earlier_mask is None else ["loom.memory"])
     assert outcome["left"] == 1 and stamps[0][2] == {"loom.chunks"}
-    assert ctx.count == int(earlier_mask)
+    failed = earlier_mask == _NOW - _DAY - 120
+    assert ctx.count == int(failed)
     # a failed mask keeps the gauge counting from the last pass with none
-    assert ctx.cursor == _cursor(_NOW, _NOW - _DAY if earlier_mask else _NOW)
+    assert ctx.cursor == _cursor(_NOW, _NOW - _DAY if failed else _NOW)
 
 
 def test_a_table_reached_after_the_deadline_gets_its_mask_without_a_wait(
@@ -411,6 +531,47 @@ def test_a_mask_killed_before_it_finished_leaves_its_table(
     assert ("apply", "loom.memory") in ch.ops
     assert outcome == {"tables": 0, "left": 1, "stamped": 0}
     assert stamps[0][2] == {"loom.memory"} and ctx.count == 1
+
+
+class _TwoServers(_CH):
+    """Two servers, of which only one lists some finished masks: `once` maps (table, mask
+    id) to how many reads the other server still does not list it."""
+
+    def __init__(self, *args: Any, once: dict[tuple[str, str], int], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.once = once
+
+    async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
+        rows = await super().query_all(sql, params)
+        if "FROM system.mutations" in sql and params is not None:
+            for row in rows:
+                key = (f"loom.{params['t']}", row["mutation_id"])
+                if row["done"] and self.once.get(key, 0) > 0:
+                    self.once[key] -= 1
+                    row["done"] = 0
+        return rows
+
+
+def test_a_mask_one_server_lists_finished_and_another_does_not_list_neither_runs_nor_is_done(
+    monkeypatch: pytest.MonkeyPatch, stamps: list[Any]
+) -> None:
+    """The pass waits until the other server lists its mask finished too; an old finished
+    mask the other server has dropped holds back no mask and fails no leg."""
+    sleeps: list[float] = []
+
+    async def poll(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(reclaim.asyncio, "sleep", poll)
+    once = {("loom.chunks", "mutation_1.txt"): 100, ("loom.memory", "mutation_1.txt"): 2}
+    ch = _TwoServers({"loom.chunks", "loom.memory"}, once=once)
+    ch.masks["loom.chunks"] = {"mutation_1.txt": 0}
+    ch.created[("loom.chunks", "mutation_1.txt")] = _NOW - 2 * _DAY
+    outcome, ctx = _run(ch, monkeypatch, cursor=_cursor(_NOW - _DAY))
+    assert [table for op, table in ch.ops if op == "apply"] == ["loom.chunks", "loom.memory"]
+    assert outcome == {"tables": 2, "left": 0, "stamped": 0} and ctx.count == 0
+    # two reads before the other server listed loom.memory's mask finished
+    assert sleeps == [reclaim._POLL_S] * 2 and once[("loom.memory", "mutation_1.txt")] == 0
 
 
 def test_a_stamp_that_fails_is_a_failed_leg_after_the_cursor(
@@ -551,19 +712,8 @@ class _Stamp:
     def run(self, left: set[str], masks: dict[str, int] | None = None) -> int:
         """One stamp after a pass that left `left`; `masks` is when the newest finished
         mask of a table was created."""
-        ch = _Masks(masks or {})
-        return asyncio.run(storage_clear.stamp(_STARTED, _ENDED, left, ch=ch))
-
-
-class _Masks:
-    """system.mutations' newest finished mask of each table, as Unix seconds."""
-
-    def __init__(self, created: dict[str, int]) -> None:
-        self.created = created
-
-    async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any]:
-        assert "FROM system.mutations" in sql and "create_time" in sql
-        return {"created": self.created.get(f"loom.{params['t']}", 0)}
+        done = {t: (masks or {}).get(t, 0) for t in left}
+        return asyncio.run(storage_clear.stamp(_STARTED, _ENDED, done, ch=None))
 
 
 def test_a_receipt_waits_while_the_pass_left_a_table_of_its_scope(
@@ -689,24 +839,78 @@ class _SQL:
         self.sent.append((" ".join(sql.split()), params))
 
 
+class _One:
+    def __init__(self, n: int = 0) -> None:
+        self.n = n
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.sent.append((" ".join(sql.split()), params))
+        return {"n": self.n}
+
+    async def query_all(self, sql: str, params: dict[str, Any]) -> list[Any]:
+        self.sent.append((" ".join(sql.split()), params))
+        return []
+
+
 def test_the_newest_finished_mask_is_one_of_the_whole_table() -> None:
     """A mask of one partition rewrites that partition alone. A killed mask leaves
     system.mutations, and a running one is not done."""
-
-    class _One:
-        def __init__(self) -> None:
-            self.sent: list[tuple[str, dict[str, Any]]] = []
-
-        async def query_one(self, sql: str, params: dict[str, Any]) -> None:
-            self.sent.append((" ".join(sql.split()), params))
-
     ch = _One()
-    assert asyncio.run(reclaim_store.last_mask_done(ch, "loom.memory")) == 0
+    one = reclaim_store.Servers()
+    assert asyncio.run(reclaim_store.last_mask_done(ch, "loom.memory", one)) == 0
     [(sql, params)] = ch.sent
-    assert sql.startswith("SELECT toUnixTimestamp(create_time) AS created FROM system.mutations")
-    assert "AND is_done AND command LIKE '%APPLY DELETED MASK%' AND " in sql
-    assert "command NOT LIKE '%IN PARTITION%' ORDER BY create_time DESC LIMIT 1" in sql
-    assert params["t"] == "memory"
+    assert sql.startswith(
+        "SELECT toUnixTimestamp(min(create_time)) AS created FROM system.mutations WHERE "
+    )
+    assert "AND command LIKE '%APPLY DELETED MASK%' AND command NOT LIKE '%IN PARTITION%' " in sql
+    assert sql.endswith(
+        "GROUP BY mutation_id HAVING min(is_done) = 1 AND count() = {n:UInt32} "
+        "ORDER BY created DESC LIMIT 1"
+    )
+    assert params == {"db": "loom", "t": "memory", "n": 1}
+
+
+def test_on_a_cluster_a_mask_is_done_once_every_server_lists_it_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A self-hosted ReplicatedMergeTree replica's parts and mutations are its own: each
+    read asks every server `LOOM_CH_CLUSTER` lists, and one that does not answer fails it.
+    A server lists a mutation once, so a mask is done where all of them list it done, and
+    runs where one lists it unfinished. One server, chDB or no cluster read the connected
+    server alone, and chDB or no cluster with no statement."""
+    monkeypatch.setattr(settings, "storage", "clickhouse")
+    monkeypatch.setattr(settings, "ch_cluster", "default")
+    listing = _One(n=3)
+    servers = asyncio.run(reclaim_store.servers(listing))
+    assert servers == reclaim_store.Servers("default", 3)
+    assert listing.sent == [
+        ("SELECT count() AS n FROM system.clusters WHERE cluster = {c:String}", {"c": "default"})
+    ]
+    alone = [(1, "clickhouse", "default"), (3, "chdb", "default"), (3, "clickhouse", "")]
+    for n, storage, name in alone:
+        monkeypatch.setattr(settings, "storage", storage)
+        monkeypatch.setattr(settings, "ch_cluster", name)
+        one = _One(n=n)
+        assert asyncio.run(reclaim_store.servers(one)) == reclaim_store.Servers()
+        assert len(one.sent) == int(storage == "clickhouse" and bool(name))
+    ch = _One()
+    asyncio.run(reclaim_store.masked_tables(ch, servers))
+    asyncio.run(reclaim_store.is_masked(ch, "loom.memory", servers))
+    asyncio.run(reclaim_store.mutations_running(ch, "loom.memory", servers))
+    asyncio.run(reclaim_store.masks(ch, "loom.memory", servers))
+    asyncio.run(reclaim_store.last_mask_done(ch, "loom.memory", servers))
+    for sql, params in ch.sent:
+        assert " FROM clusterAllReplicas({c:String}, system." in sql
+        assert sql.endswith(" SETTINGS skip_unavailable_shards = 0") and params["c"] == "default"
+    (masks, masks_params), (last, last_params) = ch.sent[3:]
+    assert masks.startswith(
+        "SELECT mutation_id, min(is_done) = 0 AS running, "
+        "(min(is_done) = 1 AND count() = {n:UInt32}) AS done, "
+    )
+    assert masks.endswith(" GROUP BY mutation_id SETTINGS skip_unavailable_shards = 0")
+    assert " GROUP BY mutation_id HAVING min(is_done) = 1 AND count() = {n:UInt32} " in last
+    assert masks_params["n"] == last_params["n"] == 3
 
 
 def test_the_stamp_writes_a_version_above_the_row_it_read() -> None:

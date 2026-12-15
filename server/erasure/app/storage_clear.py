@@ -8,8 +8,8 @@ part, and in every backup of it, until the part is rewritten. The compaction pas
 rewrites each one's masked parts. Once it has gone through them, no active part holds a row
 a saga completed before its start deleted, except in a table it left masked. A table left
 masked holds none of a saga's rows either once a deleted mask created after the saga
-completed has finished there, such as the last pass's mask that ran on after that pass. So
-each saga completed before the start gets the time the pass went through its tables as its
+completed has finished there, such as the pass's own mask that ran on after it, which the
+worker looks for until the next pass. So each saga completed before the start gets its
 `storage_clear_at` when every table its scope's saga deletes is clear that way: a census
 table of the scope, or a table of one of its steps the census leaves out
 (`STEP_ONLY_TABLES`, such as a transfer bundle's parts). Otherwise it waits for a later
@@ -42,16 +42,22 @@ from server.workers import pass_context
 _PAGE = 1000  # not a setting: bounds one statement's list of ids; the pass reads every page
 
 
-async def stamp(started: datetime, ended: datetime, left: Collection[str], *, ch: Any) -> int:
+async def masks_done(
+    tables: Collection[str], servers: reclaim_store.Servers, *, ch: Any
+) -> dict[str, int]:
+    """Each of `tables` mapped to when its newest finished whole-table mask was created,
+    Unix seconds by ClickHouse's clock (0: none listed)."""
+    return {t: await reclaim_store.last_mask_done(ch, t, servers) for t in tables}
+
+
+async def stamp(started: datetime, ended: datetime, left: Mapping[str, int], *, ch: Any) -> int:
     """Stamp `ended` on the receipts of the sagas completed before `started` whose rows
     have left every table their scope's saga deletes, a page at a time; returns how many.
-    `left` names the tables the pass left masked."""
+    `left` maps the tables the pass left masked to their `masks_done`."""
     # A receipt is an org's row: a suspended org's waits, a deleted org's is left alone.
     refused = await org_registry.work_refused()
     if refused is None:
         return 0
-    # A mask's creation is ClickHouse's clock, a receipt's Loom's; with none, none is clear.
-    cleared = {t: await reclaim_store.last_mask_done(ch, t) - CLOCK_MARGIN_S for t in left}
     stamped = 0
     after: str | None = None
     while True:
@@ -59,7 +65,7 @@ async def stamp(started: datetime, ended: datetime, left: Collection[str], *, ch
             before=started, refused=refused, after=after, limit=_PAGE, ch=ch
         )
         taken = org_registry.taken(rows, refused, lambda r: str(r["org"]))
-        clear = [str(r["id"]) for r in taken if _clear(r, cleared)]
+        clear = [str(r["id"]) for r in taken if _clear(r, left)]
         await erasure_ledger.stamp_storage_clear(clear, ended, before=started, ch=ch)
         stamped += len(clear)
         if len(rows) < _PAGE:
@@ -77,11 +83,12 @@ def _deleted_tables(scope_type: str) -> set[str]:
     return tables
 
 
-def _clear(row: dict[str, Any], cleared: Mapping[str, int]) -> bool:
+def _clear(row: dict[str, Any], left: Mapping[str, int]) -> bool:
     """The saga deleted its rows, and each table its saga deletes that the pass left masked
-    had a finished mask created after the saga completed. `cleared` maps those tables to the
-    Unix second before which a saga's rows are gone from them."""
+    had a finished mask created after the saga completed. A mask's creation is ClickHouse's
+    clock and a receipt's Loom's, so the mask must come a clock margin later."""
     if may_have_tombstoned(row, completed=True):
         return False
     tables = _deleted_tables(census_scope_type(str(row["scope_type"])))
-    return all(int(row["written"]) < cleared[t] for t in tables.intersection(cleared))
+    written = int(row["written"])
+    return all(written < left[t] - CLOCK_MARGIN_S for t in tables.intersection(left))
