@@ -107,10 +107,13 @@ const AUTO_MEMORY = {
   "claude-code": " Claude Code auto memory is not paused.",
   codex: " Codex memories are not paused.",
 };
-// Whether T-OFF says the agent's Loom tools are held: Claude Code runs the tool
-// hold, Codex only once the person trusts it, and the generic wiring has none.
+// Whether T-OFF says the agent's Loom tools are held: Claude Code and Cline run
+// the tool hold, Codex only once the person trusts it, and the generic wiring
+// has none. Cline can only cancel a held call, which ends the agent's turn.
 const TOOLS_HELD = {
   "claude-code": " Nothing more from this session is kept, recall is paused and Loom tools are held.",
+  cline:
+    " Nothing more from this session is kept, recall is paused and Loom tools are held; a held call ends the agent's turn.",
   codex:
     " Nothing more from this session is kept and recall is paused; Loom tools are held once Codex trusts the plugin's loom-tool-hold hook (/hooks).",
 };
@@ -664,7 +667,8 @@ const CLEARED = { turn: "", at_ms: 0 };
  * whatever could be written, as the hooks beside a Codex writer read it.
  * Without a switch, a pending no-recall is bound to this prompt or cleared,
  * and an off session's agent line is A-OFF on every host but Claude Code,
- * the one whose hold surely runs: Codex runs it only once the person trusts it.
+ * the one whose hold surely runs and lets the agent go on: Codex runs it only
+ * once the person trusts it, and under Cline a held call ends the agent's turn.
  */
 export function applyPromptSwitch(
   payload,

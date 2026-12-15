@@ -169,13 +169,16 @@ them. Lines such as `loom: recall …`, `loom: now recall …`, `loom: ok record
 refused line, and the importer reads it the same way. A host cannot rewrite a prompt, so the
 agent still sees a refused line wherever it is not blocked: always in Codex, which cannot
 block a prompt, and in Claude Code when more lines follow. A `loom:` line that names no
-switch passes through. Claude Code's launcher (`hooks/loom-record.mjs`) and the Codex and
-generic prompt hook (`hooks/loom-session-switch.mjs`) call `applyPromptSwitch`, which writes
-the record and returns one line for the person and one for the agent. An `off-record` that
-neither the record nor an offhold file can hold leaves the session on, so the hooks of the
-prompt's later events, such as its tool calls, would read it on: the prompt is not run.
-Claude Code blocks it, and Codex tells the agent not to carry out the prompt and to reply
-with Loom's line alone.
+switch passes through. Claude Code's launcher (`hooks/loom-record.mjs`), the Codex and
+generic prompt hook (`hooks/loom-session-switch.mjs`) and Cline's prompt hook
+(`integrations/cline/loom-cline.mjs`) call `applyPromptSwitch`, which writes the record and
+returns one line for the person and one for the agent. An `off-record` that neither the
+record nor an offhold file can hold leaves the session on, so the hooks of the prompt's
+later events, such as its tool calls, would read it on: the prompt is not run. Claude Code
+blocks it, and Codex tells the agent not to carry out the prompt and to reply with Loom's
+line alone. Cline shows the model nothing its prompt hook answers, so its hook keeps the
+answer for the next tool call: that call's context starts with it, or, for a prompt that
+must not run, Cline cancels the call with the person's line, which ends the agent's turn.
 
 Codex runs its prompt hooks side by side, so a hook beside the switch writer may read the
 record first. Every hook therefore reads the session through `offView`, which reads an
@@ -207,9 +210,11 @@ and only the waited scripts that send nothing (`local`). A PreToolUse hook on th
 MCP tools (`hooks/loom-tool-hold.mjs`, wired by both plugins for a server with `loom` as a
 word of its name: Codex runs it for an MCP tool and honours its deny) denies the agent's
 own calls, and
-`bin/loom-brief.mjs` refuses with exit code 3. Codex runs that hook only once the person
-trusts it and the generic wiring has none, so under both every prompt of an off session
-also tells the agent not to call the tools.
+`bin/loom-brief.mjs` refuses with exit code 3. Cline's PreToolUse hook runs it too and
+cancels a denied call, which ends the agent's turn. Codex runs that hook only once the
+person trusts it and the generic wiring has none, so under both, and under Cline, whose
+hold stops the agent's work, every prompt of an off session also tells the agent not to
+call the tools.
 
 ### What is never sent later
 

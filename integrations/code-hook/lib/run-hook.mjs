@@ -24,7 +24,7 @@ import {
 import { OFF_GOAL } from "./off-record-gate.mjs";
 import { readNamespaceState, readRecording } from "./recording.mjs";
 import { presenceFor } from "./run-presence.mjs";
-import { stripSwitch } from "./session-switches.mjs";
+import { applyPromptSwitch, stripSwitch } from "./session-switches.mjs";
 import { readPrivateFile, readSessionState, sessionStatePath, touchPrivateFile, writeJsonFile } from "./tmp-state.mjs";
 
 const GOAL_MAX = 2000;
@@ -148,19 +148,37 @@ export function switchContext(payload, client = hookClient()) {
   };
 }
 
+// What the agent is told to do with the person's line (promptSwitchAnswer).
+const LEAD_ONLY = "The user's prompt is only a Loom switch. Reply with this line, word for word, and nothing else: ";
+const LEAD_HELD = "Do not carry out the user's prompt. Reply with this line, word for word, and nothing else: ";
+const LEAD_FIRST = "Start your reply with this line, word for word, then answer the rest of the prompt: ";
+
+/** Apply a prompt's `loom:` switch (applyPromptSwitch) where the client's
+ *  prompt hook cannot block the prompt, so the answer goes to the agent.
+ *  `context`: the agent's line, then the person's line with an instruction to
+ *  reply with it word for word, and nothing else when the prompt was only the
+ *  switch or must not run; "" for nothing. `block` and `person`, as
+ *  applyPromptSwitch gives them, for a client that can stop the prompt later. */
+export function promptSwitchAnswer(payload, client = hookClient()) {
+  const { sw, person, agent, block } = applyPromptSwitch(payload, {
+    client,
+    context: () => switchContext(payload, client),
+  });
+  const lead = !sw.rest ? LEAD_ONLY : block ? LEAD_HELD : LEAD_FIRST;
+  const lines = person ? [agent, lead + person] : [agent];
+  return { context: lines.filter(Boolean).join("\n"), block, person };
+}
+
 /** LOOM_RUN_LEDGER=off: no run is opened, kept, reported on or closed. */
 export function runLedgerEnabled(env = process.env) {
   return envSwitch("LOOM_RUN_LEDGER", true, env);
 }
 
-// The clients whose wiring runs the prompt hooks (`promptHookWired`).
-const PROMPT_HOOK_CLIENTS = new Set(["claude-code", "codex", "generic", "cline"]);
-
 /** Whether the wiring of `client` runs the prompt hooks, which begin the
  *  session's run (loom-run) and apply a `loom:` switch: Claude Code's
  *  launcher, and the Codex, generic and Cline prompt hooks. */
 export function promptHookWired(client) {
-  return PROMPT_HOOK_CLIENTS.has(client);
+  return ["claude-code", "codex", "generic", "cline"].includes(client);
 }
 
 /**

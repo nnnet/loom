@@ -303,6 +303,11 @@ test("off confirmation text", () => {
     confirmationText("T-OFF", { client: "codex" }),
     `${head} Nothing more from this session is kept and recall is paused; Loom tools are held once Codex trusts the plugin's loom-tool-hold hook (/hooks). Codex memories are not paused.${TAIL}`,
   );
+  // Cline cancels a held call, which ends the agent's turn.
+  assert.equal(
+    confirmationText("T-OFF", { client: "cline" }),
+    `${head} Nothing more from this session is kept, recall is paused and Loom tools are held; a held call ends the agent's turn.${TAIL}`,
+  );
   assert.equal(confirmationText("T-OFF", { client: "generic" }), `${head}${notHeld}${TAIL}`);
   assert.equal(
     confirmationText("T-OFF", { client: "claude-code", ...ctx, recording: true }),

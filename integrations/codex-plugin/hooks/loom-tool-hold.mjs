@@ -6,6 +6,8 @@
 // says nothing was sent and how to keep something: the agent's own save or
 // search would otherwise carry the session's text to Loom. Any other tool,
 // and any call of a session on the record, gets no answer. Sends nothing.
+// Cline's PreToolUse hook (integrations/cline) runs it too and cancels a
+// denied call.
 
 import { planeEnabled, readStdinJson, runHookMain, scheduleExit } from "../lib/loom-client.mjs";
 import { isLoomTool } from "../lib/mentor-hint.mjs";

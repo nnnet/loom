@@ -346,8 +346,12 @@ reports a state; it never stops, reassigns or messages a run.
   read `working` while active and only `repeated_failure` makes one `stuck`; nor for an
   edit's result, so a file whose call before the edit was not made or not answered stays
   unrecorded; nor for a task's end, so the run
-  [closes when idle](#a-run-its-client-never-completes). Presence and a task off the
-  record work as in the Claude Code plugin.
+  [closes when idle](#a-run-its-client-never-completes). A task off the record sends
+  only its run's mark, as in the Claude Code plugin, but the agent learns of a switch
+  with its next tool call, and a held Loom tool call ends its turn
+  ([off the record under Cline](../../integrations/cline/README.md#off-the-record)).
+  The primer runs at the task's first tool call, after its first prompt began the run,
+  so the task whose primer first shows the presence notice keeps its own presence off.
 - GitHub Copilot, Cursor and the other clients that reach Loom only through MCP tools or
   the code hook begin no run of their own, and `run.active` does not list their MCP
   sessions' `mcp-` runs. An agent in one that begins a run with `run.begin` reads

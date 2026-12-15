@@ -4,8 +4,9 @@
 //   node loom-cline.mjs <UserPromptSubmit|PreToolUse>   (Cline's payload on stdin)
 //
 // What each hook does, and why only PreToolUse's context reaches the model: README.md.
-// The plugin's scripts run unchanged as child processes (client name `cline`); every
-// path prints `{"cancel": false, ...}` and exits 0.
+// The plugin's scripts run unchanged as child processes (client name `cline`). Every
+// path exits 0 and prints `{"cancel": false, ...}`, but for a tool call Loom holds:
+// `{"cancel": true, "errorMessage": ...}`.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -22,9 +23,11 @@ import {
   redactHead,
   resolveToken,
 } from "../claude-code-plugin/lib/loom-client.mjs";
+import { isLoomTool } from "../claude-code-plugin/lib/mentor-hint.mjs";
 import { RECALLED_TAG } from "../claude-code-plugin/lib/prompt-recall.mjs";
 import { resolveIndexedRepo } from "../claude-code-plugin/lib/repo-scope.mjs";
-import { runLedgerEnabled } from "../claude-code-plugin/lib/run-hook.mjs";
+import { promptSwitchAnswer, runLedgerEnabled } from "../claude-code-plugin/lib/run-hook.mjs";
+import { T_HOLD } from "../claude-code-plugin/lib/session-switches.mjs";
 import { readSessionState, writeSessionState } from "../claude-code-plugin/lib/tmp-state.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -68,6 +71,16 @@ function runPluginHook(script, event, payload, env = {}) {
     child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify(payload));
   });
+}
+
+/** The reason a plugin PreToolUse answer denies its call with; "" for none. */
+export function denialOf(stdout) {
+  try {
+    const out = JSON.parse(String(stdout || ""))?.hookSpecificOutput;
+    return out?.permissionDecision === "deny" ? String(out.permissionDecisionReason || T_HOLD) : "";
+  } catch {
+    return "";
+  }
 }
 
 /** The text a plugin hook gave the model: `hookSpecificOutput.additionalContext` of a
@@ -124,6 +137,13 @@ function toolInput(cline) {
   return cline?.tool_call?.input || cline?.preToolUse?.parameters || {};
 }
 
+/** The plugin's name for an MCP tool call, which Cline names `<server>__<tool>`:
+ *  `mcp__<server>__<tool>`, as Claude Code names it; "" for Cline's own tools. */
+export function mcpToolName(cline) {
+  const name = toolName(cline);
+  return name.includes("__") ? `mcp__${name}` : "";
+}
+
 /** Whether the plugin's pre-edit hook records the files a task's run changes: the
  *  run ledger's switches, as that hook reads them. */
 function runIntents() {
@@ -166,11 +186,23 @@ async function refreshRepoCache(cwd) {
   if (root) await resolveIndexedRepo(root, { consumer: "cline-file-context" });
 }
 
-/** What a hook answers with no context, and nothing to mark. */
-const NOTHING = Object.freeze({ context: "", prime: null });
+/** What a hook answers with nothing to add, cancel or mark. */
+const NOTHING = Object.freeze({ context: "", cancel: "", done: null });
 
-/** The context for the model (`context`) and, on the task's first tool call, `prime`:
- *  the call that marks the task primed, for main to make once the answer is written. */
+/** What main does once it has written an answer that delivered `delivered`'s note and
+ *  hold, and the primer when `primed`: marks the task primed, and drops the note and hold
+ *  unless a prompt has replaced them since. */
+function settle(sessionId, tmp, delivered, primed) {
+  return () => {
+    const state = readSessionState("cline", sessionId, { tmp });
+    const next = { ...state, ...(primed && { primed: true }) };
+    for (const key of ["note", "hold"]) if (state[key] === delivered[key]) next[key] = "";
+    writeSessionState("cline", sessionId, next, { tmp });
+  };
+}
+
+/** The context for the model (`context`), or the error message of a call Cline is to
+ *  cancel (`cancel`), and `done`, for main to call once the answer is written. */
 export async function handle(
   event,
   cline,
@@ -181,28 +213,37 @@ export async function handle(
   if (event === "UserPromptSubmit") {
     const prompt = personPrompt(cline);
     if (!prompt) return NOTHING;
+    const payload = { ...base, prompt, hook_event_name: event };
+    // A `loom:` switch first, as Claude Code's loom-record applies it, so loom-run reads
+    // the session as the switch left it. Cline shows the model nothing this hook answers:
+    // the switch's answer waits for the next tool call (`note`), and a prompt that must
+    // not run stops there with the person's line (`hold`).
+    const sw = planeEnabled("ledger") ? promptSwitchAnswer(payload, CLIENT) : null;
     const state = readSessionState("cline", base.session_id, { tmp });
+    const next = { ...state, note: sw?.context ?? "", hold: sw?.block ? sw.person : "" };
     // kept only where the recall reads it
     if (promptRecallMode() !== "off" && !state.prompt) {
       // redacted before the cut, so a secret across it is still matched whole
-      const kept = redactHead(prompt, PROMPT_CHARS).slice(0, PROMPT_CHARS);
-      writeSessionState("cline", base.session_id, { ...state, prompt: kept }, { tmp });
+      next.prompt = redactHead(prompt, PROMPT_CHARS).slice(0, PROMPT_CHARS);
     }
-    // The plugin's prompt hooks, side by side as under Codex: the switch hook applies a
-    // `loom:` switch, and loom-run begins the task's run at its first prompt and reports
-    // each prompt. loom-run reads the session toward off, so it sends nothing an
-    // `off-record` prompt typed, also before the switch hook has written the switch.
-    const payload = { ...base, prompt, hook_event_name: event };
-    const [answer] = await Promise.all([
-      run("loom-session-switch.mjs", event, payload),
-      run("loom-run.mjs", event, payload),
-    ]);
-    return { context: contextOf(answer), prime: null };
+    writeSessionState("cline", base.session_id, next, { tmp });
+    // begins the task's run at its first prompt and reports each prompt
+    await run("loom-run.mjs", event, payload);
+    return NOTHING;
   }
   if (event !== "PreToolUse") return NOTHING;
   const state = readSessionState("cline", base.session_id, { tmp });
-  const parts = [];
-  let prime = null;
+  // A prompt that must not run stops at its first tool call, where Claude Code blocks it.
+  if (state.hold) return { ...NOTHING, cancel: state.hold, done: settle(base.session_id, tmp, state, false) };
+  // While the task is off the record the plugin's tool hold denies the agent's own Loom
+  // tool call, which would carry the task's text to Loom; Cline can only cancel it.
+  const mcp = mcpToolName(cline);
+  if (isLoomTool(mcp)) {
+    const call = { ...base, tool_name: mcp, tool_input: toolInput(cline), hook_event_name: "PreToolUse" };
+    const held = denialOf(await run("loom-tool-hold.mjs", "PreToolUse", call));
+    if (held) return { ...NOTHING, cancel: held };
+  }
+  const parts = [state.note];
   const started = now();
   if (!state.primed) {
     // The primer fills the checkout's repository cache the file lookups read for the
@@ -217,10 +258,6 @@ export async function handle(
           })
         : Promise.resolve(""),
     ]);
-    // `prime` marks the task once main has written the answer: if Cline cuts the hook
-    // short, the primer is tried again on the next tool call. The recall and file blocks
-    // are not: their scripts mark themselves done before they print.
-    prime = () => writeSessionState("cline", base.session_id, { ...state, primed: true }, { tmp });
     parts.push(withoutRecordingLine(contextOf(primer)), contextOf(recall));
   }
   // With the file block's own switch off: no lookup and no cache refresh, but an edit
@@ -240,7 +277,12 @@ export async function handle(
     const payload = { ...base, ...call, hook_event_name: "PreToolUse" };
     parts.push(contextOf(await run("loom-file-context.mjs", "PreToolUse", payload, env)));
   }
-  return { context: parts.filter(Boolean).join("\n\n"), prime };
+  // Main marks the task primed and drops the switch's note once it has written the
+  // answer: if Cline cuts the hook short, the next tool call tries both again. The
+  // recall and file blocks are not tried again: their scripts mark themselves done
+  // before they print.
+  const done = state.primed && !state.note ? null : settle(base.session_id, tmp, state, !state.primed);
+  return { context: parts.filter(Boolean).join("\n\n"), cancel: "", done };
 }
 
 async function main() {
@@ -251,11 +293,15 @@ async function main() {
   } catch {
     found = NOTHING;
   }
-  const { context, prime } = found;
-  const answer = context ? { cancel: false, contextModification: context } : { cancel: false };
+  const { context, cancel, done } = found;
+  const answer = cancel
+    ? { cancel: true, errorMessage: cancel }
+    : context
+      ? { cancel: false, contextModification: context }
+      : { cancel: false };
   // once the answer is written (a pipe's write can be asynchronous), mark the task and exit
   process.stdout.write(`${JSON.stringify(answer)}\n`, (err) => {
-    if (!err && prime) prime(); // a failed write did not reach Cline
+    if (!err && done) done(); // a failed write did not reach Cline
     process.exit(0);
   });
 }
