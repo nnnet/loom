@@ -121,7 +121,7 @@ test("a unit of any other file speaks with no definition in the answer", () => {
     }
 });
 
-test("in C#, PHP, Kotlin and Swift source every unit speaks but the file's preamble", () => {
+test("in C#, PHP, Kotlin, Swift and Scala source every unit speaks but the file's preamble", () => {
   const fixture = "which pytest fixture builds the temporary database";
   const query = "uploaded files get the wrong permissions";
   for (const path of INTENT.lane_source_paths) {

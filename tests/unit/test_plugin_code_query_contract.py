@@ -163,6 +163,22 @@ class S3Uploader {
 }
 """,
     ),
+    "scala": (
+        "tree_sitter_scala",
+        b"""\
+package upload
+
+import scala.util.Try
+
+class S3Uploader {
+    val Attempts = 3
+
+    def put(key: String): Unit = {
+        println(key)
+    }
+}
+""",
+    ),
 }
 
 
@@ -293,9 +309,9 @@ def test_prompt_pack_knows_every_chunk_kind_of_a_parsed_file():
 
 
 def test_prompt_pack_leaves_out_only_the_preamble_of_a_lane_file():
-    """In a C#, PHP, Kotlin or Swift file the hook leaves out the `file_header` and counts
-    every other unit. The language's lane writes the leading imports as that header, a
-    `function` per method and no `class_skeleton`: a class's head and its constant are an
+    """In a C#, PHP, Kotlin, Swift or Scala file the hook leaves out the `file_header` and
+    counts every other unit. The language's lane writes the leading imports as that header,
+    a `function` per method and no `class_skeleton`: a class's head and its constant are an
     `other` unit, where the chunker of Python or Java source writes them into a
     `class_skeleton`. A file no lane read is line windows, all `other`, with no header
     (`test_prompt_pack_knows_every_chunk_kind_of_a_parsed_file`)."""

@@ -1509,13 +1509,13 @@ in.
   is a place when it is a definition (a function or method, a class, a named
   symbol); the file's leading comments and imports and its module-level code
   are not, and neither is any unit of a source file the index could not parse.
-  In C#, PHP, Kotlin and Swift source every unit is a place but the file's
-  leading comments and imports: their parsers cut a class into its methods,
-  and the lines between them (the class's head, fields, constants and
-  properties) are units of their own, as top-level code is; a file the index
-  still holds as text is line windows. A unit of any other file is a place:
-  a notebook, a component file, SQL, shell, configuration, and source in a
-  language neither rule names (Ruby, Lua, Scala).
+  In C#, PHP, Kotlin, Swift and Scala source every unit is a place but the
+  file's leading comments and imports: their parsers cut a class into its
+  methods, and the lines between them (the class's head, fields, constants
+  and properties) are units of their own, as top-level code is; a file the
+  index still holds as text is line windows. A unit of any other file is a
+  place: a notebook, a component file, SQL, shell, configuration, and source
+  in a language neither rule names (Ruby, Lua).
   A document is a place when the request asks for documentation
   or the prompt names the file: `.md`, `.mdx`, `.markdown`, `.rst`, `.adoc`,
   a change log, release notes or a README by its name (`CHANGES`, `HISTORY`

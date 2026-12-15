@@ -1076,7 +1076,7 @@
       "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- deploy/values.yaml:12-40\n- docs/requirements.txt:1-4\n- web/Upload.vue:20-60\n- src/uploads/worker.ts:8-30 startWorker"
     },
     {
-      "name": "in C#, PHP, Kotlin and Swift source every unit is a place but the file's leading comments and imports, a class's head and fields included",
+      "name": "in C#, PHP, Kotlin, Swift and Scala source every unit is a place but the file's leading comments and imports, a class's head and fields included",
       "prompt": "The upload client sends the wrong storage class",
       "top_k": 5,
       "query": "The upload client sends the wrong storage class",
@@ -1135,6 +1135,20 @@
             "symbol": ""
           },
           {
+            "path": "app/src/main/scala/S3Uploader.scala",
+            "start_line": 1,
+            "end_line": 4,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
+            "path": "scripts/upload.sc",
+            "start_line": 1,
+            "end_line": 2,
+            "kind": "file_header",
+            "symbol": ""
+          },
+          {
             "path": "src/Upload/S3Uploader.php",
             "start_line": 5,
             "end_line": 7,
@@ -1149,6 +1163,13 @@
             "symbol": ""
           },
           {
+            "path": "app/src/main/scala/S3Uploader.scala",
+            "start_line": 5,
+            "end_line": 7,
+            "kind": "other",
+            "symbol": ""
+          },
+          {
             "path": "Sources/Upload/StorageClass.swift",
             "start_line": 1,
             "end_line": 40,
@@ -1157,7 +1178,7 @@
           }
         ]
       },
-      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/Upload/S3Uploader.cs:5-7\n- src/Upload/S3Uploader.cs:9-12 Upload.S3Uploader.Put\n- src/Upload/S3Uploader.php:5-7\n- app/src/main/kotlin/S3Uploader.kt:5-6\n- Sources/Upload/StorageClass.swift:1-40"
+      "block": "Loom index pointers for this prompt, candidates: Read a line range to check one, search if none fits:\n- src/Upload/S3Uploader.cs:5-7\n- src/Upload/S3Uploader.cs:9-12 Upload.S3Uploader.Put\n- src/Upload/S3Uploader.php:5-7\n- app/src/main/kotlin/S3Uploader.kt:5-6\n- app/src/main/scala/S3Uploader.scala:5-7"
     },
     {
       "name": "an accepted answer with no place sends nothing",

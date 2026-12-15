@@ -195,7 +195,9 @@
     "src/Upload/S3Uploader.php",
     "app/src/main/kotlin/S3Uploader.kt",
     "scripts/upload.main.kts",
-    "Sources/Upload/S3Uploader.swift"
+    "Sources/Upload/S3Uploader.swift",
+    "app/src/main/scala/S3Uploader.scala",
+    "scripts/upload.sc"
   ],
   "document_paths": [
     "README.md",
