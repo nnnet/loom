@@ -71,7 +71,6 @@ CLASSIFIED: dict[str, str] = {
     "memory/store/lifecycle.py": WRITES_THE_VECTOR,
     # The publication of rows the Postgres authority committed, with the documents the
     # commit owes.
-    "memory/store/pg_batch.py": WRITES_THE_VECTOR,
     "memory/store/pg_publish.py": WRITES_THE_VECTOR,
     "memory/workers/observe_extract.py": NEVER_EMBEDDED,  # marks on episodic observations
 }

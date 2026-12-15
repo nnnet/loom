@@ -1162,7 +1162,7 @@ async def _history_in_clickhouse(
 ) -> None:
     """Under Postgres, wait until ClickHouse holds every memory row of the key of `row`
     committed so far, so a check reads the key's whole history (`_after_checked`): a write
-    answers at its commit, before its flush. Other keys' rows, and the key's rows at
+    answers at its commit, before its publication. Other keys' rows, and the key's rows at
     `except_version`, are not waited for. A wait that runs out (LOOM_PG_PROJECTION_WAIT_MS,
     or at `deadline`, monotonic) raises, and the check stays owed."""
     if pg.enabled():

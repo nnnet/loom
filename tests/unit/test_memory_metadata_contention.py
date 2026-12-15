@@ -539,9 +539,12 @@ class Revising:
 
         return _hydrate(self.head)
 
-    async def commit(self, batch: Any, *, admission: Any = None, **kw: Any) -> Any:
+    async def commit(
+        self, batch: Any, *, admission: Any = None, documents: Any = (), **kw: Any
+    ) -> Any:
         """The Postgres commit as `pg_memory.commit_versions` makes it: each written key's
-        head is rechecked under its row lock, then the rows are stored."""
+        head is rechecked under its row lock, then the rows are stored, and their search
+        documents staged for the lanes."""
         from server.memory.store import pg_memory
 
         for row in batch:
@@ -549,10 +552,11 @@ class Revising:
             admission.recheck(rows.identity_key(row), self.head)
         stored = [self.stored(dict(row)) for row in batch]
         self.table.extend(stored)
+        self.documents.extend(documents)
         return pg_memory.Committed(rows=stored, audits=[], seqs=[], targets=[], deadline=1e12)
 
-    async def publish(self, committed: Any, *, documents: Any = (), **kw: Any) -> None:
-        self.documents.extend(documents)
+    async def publish(self, committed: Any, **kw: Any) -> None:
+        return None
 
     def update(self, value: str) -> Any:
         from server.memory.api.models_crud import MemoryUpdateByIdInput

@@ -165,6 +165,46 @@ async def test_a_refused_partition_ends_the_pass_and_the_next_pass_adds_it(
     assert journal.names == set(map(pg_journal.partition_name, hours))
 
 
+@pytest.mark.parametrize("migrated", [True, False])
+async def test_a_boot_adds_the_partitions_ahead_before_any_commit(
+    monkeypatch: pytest.MonkeyPatch, migrated: bool
+) -> None:
+    """A server's boot adds what the worker would, so a replica's first commit finds its
+    hour's partition whether or not any process runs the worker; nothing before the
+    journal's migration."""
+    journal = _Journal(set())
+    _store(monkeypatch, journal)
+
+    async def fetchval(sql: str) -> bool:
+        assert "loom.memory_journal" in sql
+        return migrated
+
+    monkeypatch.setattr(pg, "fetchval", fetchval)
+    await pg_journal.prepare()
+    assert journal.tried == (pg_journal.hours_ahead(NOW) if migrated else [])
+
+
+@pytest.mark.parametrize("hour", [0, 1])
+async def test_a_boot_refuses_only_when_the_current_hour_has_no_partition(
+    monkeypatch: pytest.MonkeyPatch, hour: int
+) -> None:
+    """A refused later hour is left to the worker; a refused current hour would fail every
+    commit, so the boot raises."""
+    journal = _Journal(set(), refuse=frozenset({pg_journal.hours_ahead(NOW)[hour]}))
+    _store(monkeypatch, journal)
+
+    async def fetchval(sql: str) -> bool:
+        return True
+
+    monkeypatch.setattr(pg, "fetchval", fetchval)
+    if hour == 0:
+        with pytest.raises(RuntimeError, match="memory_journal_2030030405"):
+            await pg_journal.prepare()
+    else:
+        await pg_journal.prepare()
+    assert len(journal.tried) == hour + 1
+
+
 async def test_a_refused_drop_is_tried_again_by_the_next_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

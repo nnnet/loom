@@ -153,6 +153,33 @@ async def add_partition(hour: datetime) -> bool:
     return True
 
 
+async def add_due(found: Partitions, added: set[str]) -> str:
+    """Add the partitions from the current hour through AHEAD that `found` lacks, in hour
+    order, each into `added` once made: the first a lock refused ('' for none), where it
+    stopped."""
+    for hour in hours_ahead(found.now):
+        name = partition_name(hour)
+        if name in found.attached:
+            continue
+        if not await add_partition(hour):
+            return name
+        added.add(name)
+    return ""
+
+
+async def prepare() -> None:
+    """Add the partitions a commit needs before this process's first one, whether or not
+    a partition worker runs: what a server's boot does. Raises when the current hour's
+    partition is still missing, since every commit would fail. Nothing before the
+    journal's migration."""
+    if not await pg.fetchval("SELECT to_regclass('loom.memory_journal') IS NOT NULL"):
+        return
+    found = await existing()
+    refused = await add_due(found, set())
+    if refused == partition_name(found.now):
+        raise RuntimeError(f"journal partition {refused}: a lock was not taken")
+
+
 async def drop_empty(names: Sequence[str]) -> tuple[int, str]:
     """Detach and drop, in order, each table of `names` that holds no row, starting with the
     partition a detach left pending: how many it dropped, and the one whose lock was not

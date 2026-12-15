@@ -405,8 +405,8 @@ async def _committed_hit(conn: Any, row: Any) -> CacheHit:
     (only those of COMMITTED_REPLAY_OPS mark their keys committed): each revision's
     identity, the first one's at the top level for memory.set, one `written` result
     per row for memory.bulk_set and memory.append_batch, marked
-    `idempotent_replay: committed`. Their ClickHouse delivery is the delivery worker's,
-    as for any commit."""
+    `idempotent_replay: committed`. Their ClickHouse rows are the publication lanes' to
+    send, as for any commit."""
     refs = list(row["revisions"] or [])
     revs = await conn.fetch(
         "SELECT r.namespace, r.seq, r.memory_id::text AS memory_id, r.version, "

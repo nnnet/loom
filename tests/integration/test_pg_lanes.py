@@ -38,11 +38,17 @@ from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
 
+MISS_AFTER_S = pg_memory.STAGE_MISS_AFTER_S
+
 
 @pytest.fixture
 async def stores(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
-    """A Postgres database of the test's own, and the ClickHouse client connected."""
+    """A Postgres database of the test's own, and the ClickHouse client connected. The
+    revisions the tests commit (`drain.stage` with `staged=False`) have no vectors staged:
+    a lane sends them as stubs at once, however young."""
     from server.core.ch import get_client
+
+    monkeypatch.setattr(pg_memory, "STAGE_MISS_AFTER_S", 0.0)
 
     os.environ.get("LOOM_PG_DSN") or pytest.skip("LOOM_PG_DSN not set")
     if not pg.enabled():
@@ -62,7 +68,7 @@ async def stores(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
 async def _stage(count: int) -> list[dict[str, Any]]:
     """`count` revisions of one namespace of a fresh org, committed with no publisher."""
     org = unique_org("lanes")
-    return await drain.stage([(org, "ns0")] * count, 1)
+    return await drain.stage([(org, "ns0")] * count, 1, staged=False)
 
 
 def _bfloat16(values: list[float]) -> bytes:
@@ -111,9 +117,9 @@ async def test_a_lane_pass_publishes_what_a_writer_left_with_the_vectors_it_stag
     seen: list[Any] = []
     documents = pg_delivery._search_documents
 
-    async def recorded(claims: list[Any], **kw: Any) -> list[dict[str, Any]]:
+    def recorded(claims: list[Any], **kw: Any) -> list[dict[str, Any]]:
         seen.extend(claims)
-        return await documents(claims, **kw)
+        return documents(claims, **kw)
 
     monkeypatch.setattr(pg_delivery, "_search_documents", recorded)
     done = await pg_delivery.lane_pass()
@@ -136,6 +142,38 @@ async def test_a_lane_pass_publishes_what_a_writer_left_with_the_vectors_it_stag
     deleted, _ = await pg_memory.sweep_staged(100)
     assert deleted == 1 and await _staged_versions(org) == []
     assert await _staged_versions(owed["org"]) == [int(owed["version"])]  # still owed
+
+
+async def test_a_young_revision_with_nothing_staged_is_held_back_not_sent_as_a_stub(
+    stores: None, ch_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit too young for its staged vectors to be lost is claimed, sent nothing and
+    handed back uncounted, due again shortly; once old enough it goes as a stub."""
+    monkeypatch.setattr(pg_memory, "STAGE_MISS_AFTER_S", MISS_AFTER_S)
+    committed = await _stage(1)
+    org = committed[0]["org"]
+    done = await pg_delivery.lane_pass()
+    assert (done.claimed, done.published, done.failed) == (1, 0, 0)
+    row = await pg.fetchrow(
+        "SELECT attempts, held, settled, lease_until - now() AS due_in "
+        "FROM loom.memory_deliveries WHERE org = $1",
+        org,
+    )
+    assert (row["attempts"], row["held"], row["settled"]) == (0, False, False)
+    assert 0 < row["due_in"].total_seconds() <= 0.2
+    await pg.execute(
+        "UPDATE loom.memory_revisions SET committed_at = now() - make_interval(secs => $2) "
+        "WHERE org = $1",
+        org,
+        MISS_AFTER_S,
+    )
+    await pg.execute("UPDATE loom.memory_deliveries SET lease_until = now() WHERE org = $1", org)
+    done = await pg_delivery.lane_pass()
+    assert (done.claimed, done.published) == (1, 1)
+    versions = {(org, "ns0", committed[0]["memory_key"]): int(committed[0]["version"])}
+    assert drain.verify(ch_client, org, versions) == {
+        "missing": {"memory": 0, "memory_embeddings": 0}
+    }
 
 
 async def _claim(org: str) -> pg_memory.Claimed:
@@ -201,7 +239,7 @@ async def test_suspects_beside_a_revision_that_hangs_land(
     """Three suspects, one of which ClickHouse never answers: split with it alone, the two
     others land in the pass, and the silent one counts nothing."""
     org = unique_org("lanes")
-    committed = await drain.stage([(org, f"ns{i}") for i in range(3)], 3)
+    committed = await drain.stage([(org, f"ns{i}") for i in range(3)], 3, staged=False)
     claims = await pg_memory.claim_due(10, refused=[])
     none = [False] * 3
     await pg_memory.release_unanswered(claims, isolate=none, silent=none, counted=none)
@@ -249,7 +287,7 @@ async def test_suspects_that_hang_together_are_isolated_at_their_third_silent_se
     the four suspects and the third isolates them. Sent alone, the healthy two land and the
     two that hang count an attempt each."""
     org = unique_org("lanes")
-    await drain.stage([(org, "ns0"), (org, "ns0"), (org, "ns1"), (org, "ns1")], 2)
+    await drain.stage([(org, "ns0"), (org, "ns0"), (org, "ns1"), (org, "ns1")], 2, staged=False)
     claims = await pg_memory.claim_due(10, refused=[])
     none = [False] * 4
     await pg_memory.release_unanswered(claims, isolate=none, silent=none, counted=none)
@@ -318,7 +356,8 @@ async def test_a_stopped_pass_holds_back_only_the_claims_still_held(stores: None
     held, attempts, is_parked, due_in = rows[waiting.seq]
     assert not held and attempts == 0 and not is_parked and 0 < due_in <= 0.2
     held, attempts, is_parked, due_in = rows[counted.seq]
-    assert not held and attempts == 1 and not is_parked and due_in > 10
+    assert not held and attempts == 1 and not is_parked
+    assert 0.2 < due_in <= settings.pg_publish_lease_seconds
     assert rows[parked.seq][:3] == (False, 1, True)
 
 

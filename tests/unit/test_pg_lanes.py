@@ -138,8 +138,8 @@ async def test_a_held_lane_passes_and_a_lane_given_back_stops(
 async def test_a_lane_with_no_flush_interval_still_pauses_between_passes(
     table: _Leases, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """LOOM_PG_PUBLISH_INTERVAL_MS 0 sends a request's flush at once; a lane still waits
-    `MIN_PAUSE_S` between passes rather than claiming back to back."""
+    """LOOM_PG_PUBLISH_INTERVAL_MS 0 asks for no pause; a lane still waits `MIN_PAUSE_S`
+    between passes rather than claiming back to back."""
     passes: list[bool] = []
 
     async def lane_pass(*, outage: bool = False, lane: int = 0) -> pg_delivery.LanePass:
@@ -270,7 +270,7 @@ async def test_the_check_reports_dropped_standbys_only_under_synchronous_durabil
     assert _lane_check() == pg_pipeline.LaneCheck(0.0, dropped)
 
 
-async def test_clickhouse_only_delivery_off_and_workers_off_run_no_lanes(
+async def test_clickhouse_only_and_delivery_off_run_no_lanes_and_a_web_replica_runs_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def forbidden(*_: Any, **__: Any) -> Any:
@@ -283,11 +283,20 @@ async def test_clickhouse_only_delivery_off_and_workers_off_run_no_lanes(
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(settings, "pg_delivery_enabled", False)
     assert pg_lanes.start() is None
-    # A pure web replica runs none.
+    # A replica that runs no background work runs them: they send what its requests commit.
+    ran: list[bool] = []
+
+    async def run(self: pg_lanes.Lanes) -> None:
+        ran.append(True)
+
+    monkeypatch.setattr(pg_lanes.Lanes, "run", run)
     monkeypatch.setattr(settings, "pg_delivery_enabled", True)
     monkeypatch.setattr(settings, "background_workers", "off")
-    assert pg_lanes.start() is None
+    task = pg_lanes.start()
+    assert task is not None
+    await task
     await pg_lanes.stop()
+    assert ran == [True]
 
 
 def _claim(seq: int) -> Any:

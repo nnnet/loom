@@ -617,16 +617,17 @@ async def test_under_postgres_a_reinstated_rows_stub_goes_with_the_publish(
     settled: list[Any] = []
     held: list[Any] = []
 
-    async def _commit(rows: list[Any], *, targets: Any, **_: Any) -> Any:
+    async def _commit(rows: list[Any], *, targets: Any, documents: Any = (), **_: Any) -> Any:
         owed.extend(targets)
         committed.extend(rows)
+        published.extend(documents)  # staged with the commit, for the lanes to send
         seqs = [("test", "personal", i) for i in range(len(rows))]
         return pg_memory.Committed(
             rows=rows, audits=[], seqs=seqs, targets=list(targets), deadline=time.monotonic() + 60
         )
 
-    async def _published(_committed: Any, *, documents: Any = (), **_: Any) -> None:
-        published.extend(documents)
+    async def _published(_committed: Any, **_: Any) -> None:
+        return None
 
     async def _complete_each(clears: list[Any]) -> None:
         settled.extend(clears)
@@ -661,7 +662,7 @@ async def test_under_postgres_a_reinstated_rows_stub_goes_with_the_publish(
     assert document["tombstoned_at"] is None
     tombstones = [(s["memory_key"], s["tombstoned_at"]) for s in calls["stubs"]]
     assert tombstones == [("deleted", deleted_at), ("born", _NOW)]
-    assert settled == [] and held == []  # the flush settles it, not a read before
+    assert settled == [] and held == []  # the lanes settle it, not a read before
 
 
 async def test_a_batch_whose_stub_fails_is_still_announced(
@@ -720,20 +721,21 @@ async def test_under_postgres_a_batch_whose_lease_ran_out_is_announced(
     calls: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The follow-ups never start, so the reinstated delete's tombstone stub is not
-    inserted: the batch is announced all the same, and the live row's stub still goes
-    with the publish."""
+    inserted: the batch is announced all the same, and the live row's document is still
+    staged with the commit."""
     from server.memory.store import pg_memory, pg_publish
 
     published: list[Any] = []
 
-    async def _commit(rows: list[Any], *, targets: Any, **_: Any) -> Any:
+    async def _commit(rows: list[Any], *, targets: Any, documents: Any = (), **_: Any) -> Any:
+        published.extend(documents)
         seqs = [("test", "personal", i) for i in range(len(rows))]
         return pg_memory.Committed(
             rows=rows, audits=[], seqs=seqs, targets=list(targets), deadline=time.monotonic() - 1
         )
 
-    async def _published(_committed: Any, *, documents: Any = (), **_: Any) -> None:
-        published.extend(documents)
+    async def _published(_committed: Any, **_: Any) -> None:
+        return None
 
     announced = await _announced_into(monkeypatch)
     _authority_holds(monkeypatch, calls)

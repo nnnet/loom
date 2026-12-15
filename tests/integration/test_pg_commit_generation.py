@@ -86,7 +86,6 @@ async def _commit(
         rules={},
         admission=admission,
         request_id=request or keys[0],
-        publisher_lease=False,
     )
 
 

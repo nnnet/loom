@@ -6646,27 +6646,35 @@ class StorageSettings(BaseModel):
     # Seconds each process keeps its own backlog reading for
     # `GET /v1/health?include=postgres`.
     pg_backlog_health_cache_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
-    # Seconds the writing request holds its revisions' delivery; past it, a publication
-    # lane or a waiting admission in the namespace publishes them instead.
+    # Seconds a memory write waits for the publication lanes to publish its commit before
+    # it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes
+    # ClickHouse rows of its own for; also how long a knowledge write holds its
+    # document's delivery.
     pg_request_lease_seconds: int = Field(default=5, ge=1)
-    # Average ms between a process's publication flushes (one insert per table each),
-    # capped at half `LOOM_PG_PROJECTION_WAIT_MS`; bursts up to a second's worth; 0: none.
-    # Also the ms between the starts of a publication lane's passes, at least 50.
-    pg_publish_interval_ms: Annotated[int, LIVE] = Field(default=250, ge=0, le=2000)
-    # Publication lanes a cell runs, which publish the revisions a request did not; a
+    # Ms between the starts of a publication lane's passes, at least 50: how long a
+    # commit can wait for its first send.
+    pg_publish_interval_ms: Annotated[int, LIVE] = Field(default=100, ge=0, le=2000)
+    # Publication lanes a cell runs, which publish every committed memory revision; a
     # process holds at most this many divided by the live processes, rounded up.
     pg_publish_lanes: int = Field(default=2, ge=1)
     # On a replicated ClickHouse, ms a publication lane waits for every replica to show
     # its send before it clears the deliveries with unconfirmed markers, which a read in
     # their namespace waits on (self-managed replicas) or reads sequentially past (shared).
     pg_publish_confirm_budget_ms: Annotated[int, LIVE] = Field(default=1000, ge=0)
-    # Seconds the delivery workers hold a memory revision's or a knowledge document's
-    # delivery before another may take it; also how long the conflict resolver sets aside
-    # a row whose flagged peer is not yet in ClickHouse.
+    # Seconds a publication lane holds the memory revisions' deliveries it claimed, for
+    # each send, before another may take them.
+    pg_publish_lease_seconds: int = Field(default=5, ge=5)
+    # Seconds the knowledge delivery worker holds a knowledge document's delivery before
+    # another may take it; also how long the conflict resolver sets aside a row whose
+    # flagged peer is not yet in ClickHouse.
     pg_delivery_lease_seconds: int = Field(default=30, ge=5)
-    # Background delivery of committed memory revisions and knowledge documents a request
-    # did not publish (the publication lanes, the pg_delivery and knowledge_pg_delivery
-    # workers). The retention sweep workers run whatever it says.
+    # Publication of committed memory revisions (the publication lanes, which every
+    # serving process runs) and knowledge documents a request did not publish (the
+    # pg_delivery and knowledge_pg_delivery workers). Off, a memory write's publication
+    # stays pending: memory.set and the other writes answer PUBLICATION_PENDING at their
+    # commit, a copy of a head (a pin, a restore) answers done, and the rows reach
+    # ClickHouse only when an admission or a search waiting on their namespace sends them.
+    # The retention sweep workers run whatever it says.
     pg_delivery_enabled: bool = True
     # Seconds between delivery and retention sweep passes while there is work.
     pg_delivery_interval_seconds: int = 2
@@ -6745,14 +6753,16 @@ class StorageSettings(BaseModel):
 
     @model_validator(mode="after")
     def _check_pg_lease_margin(self) -> StorageSettings:
-        """A margin as long as a lease ends every lease before its first send: each write
-        would answer PUBLICATION_PENDING and leave all publication to the worker."""
+        """A margin as long as a lease ends every lease before its first send: no send
+        would start, and each write would answer PUBLICATION_PENDING."""
         if self.storage_authority == "postgres" and self.pg_lease_margin_seconds >= min(
-            self.pg_request_lease_seconds, self.pg_delivery_lease_seconds
+            self.pg_request_lease_seconds,
+            self.pg_publish_lease_seconds,
+            self.pg_delivery_lease_seconds,
         ):
             raise ValueError(
-                "LOOM_PG_LEASE_MARGIN_SECONDS must be smaller than LOOM_PG_REQUEST_LEASE_SECONDS "
-                "and LOOM_PG_DELIVERY_LEASE_SECONDS"
+                "LOOM_PG_LEASE_MARGIN_SECONDS must be smaller than LOOM_PG_REQUEST_LEASE_SECONDS, "
+                "LOOM_PG_PUBLISH_LEASE_SECONDS and LOOM_PG_DELIVERY_LEASE_SECONDS"
             )
         return self
 

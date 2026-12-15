@@ -990,19 +990,6 @@ def test_independent_workload_reader_consumes_one_bounded_api_cost_sample(
             yield sample, b""
         if change == "duplicate":
             yield sample, b""
-        for index in range(5):
-            yield (
-                dict(
-                    kind="worker",
-                    arm=0,
-                    index=index,
-                    claimed=500,
-                    published=500,
-                    failed=0,
-                    unanswered=0,
-                ),
-                b"",
-            )
         yield dict(kind="delivery_block", arm=0, elapsed_seconds=1.0, rows=2500, rps=2500.0), b""
         yield (
             dict(

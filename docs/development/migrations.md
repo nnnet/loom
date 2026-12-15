@@ -268,6 +268,20 @@ spaces. Other expressions, included columns and additional statements are
 refused before the ledger changes. This is not a general escape from
 transactional migrations.
 
+An online index is retired by a later file of this form alone, which drops it
+concurrently (`053_drop_memory_current_newest_live.sql`):
+
+```sql
+-- loom:drop-online-index loom.memory_current_newest_live
+DROP INDEX CONCURRENTLY IF EXISTS loom.memory_current_newest_live;
+```
+
+It names an index an earlier file declares, else the journal is refused before the
+ledger changes. The runner runs it as it builds an index, under the online key with no
+lock timeout, and records it. The file that built the index stays in the journal and is
+never built again: a database that has not run it records it without a build, and no
+boot checks its index.
+
 The runner takes session advisory locks by retrying `pg_try_advisory_lock`, with
 no transaction or snapshot between attempts. It releases the ordinary migration
 key before acquiring a separate schema-scoped online-index key and running

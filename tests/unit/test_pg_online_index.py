@@ -443,6 +443,38 @@ def test_postgres_journals_declare_online_forms() -> None:
     for directory in (PG_MIGRATIONS_DIR, ROUTER_MIGRATIONS_DIR):
         for path in pg_migrate.migration_files(directory):
             sql = path.read_text()
-            parsed = pg_online_index.parse(sql)
+            parsed = pg_online_index.declared(sql)
             if "CONCURRENTLY" in sql:
                 assert parsed is not None, f"{path.name} lacks an online-index declaration"
+
+
+DROP = """-- loom:drop-online-index loom_router.placements_by_cell_org
+DROP INDEX CONCURRENTLY IF EXISTS loom_router.placements_by_cell_org;
+"""
+
+
+def test_a_drop_names_one_index_and_holds_nothing_else() -> None:
+    dropped = pg_online_index.declared(DROP)
+    assert dropped == pg_online_index.DroppedIndex("loom_router", "placements_by_cell_org")
+    assert pg_online_index.parse_drop(SQL) is None
+    for sql in (
+        DROP.replace("IF EXISTS ", ""),
+        DROP.replace("loom_router.placements_by_cell_org;", "loom_router.other;"),
+        DROP + "DROP TABLE loom_router.placements;\n",
+    ):
+        with pytest.raises(ValueError, match="drop-online-index"):
+            pg_online_index.parse_drop(sql)
+
+
+@pytest.mark.parametrize("built", [True, False])
+def test_a_drop_needs_an_earlier_file_that_declares_its_index(tmp_path, built: bool) -> None:
+    from server.core.schema import pg_migrate
+
+    (tmp_path / "002_drop.sql").write_text(DROP)
+    if built:
+        (tmp_path / "001_index.sql").write_text(SQL)
+        _, indexes = pg_migrate._validated(tmp_path, "loom_router")
+        assert pg_migrate._retired(indexes) == {'"loom_router"."placements_by_cell_org"'}
+    else:
+        with pytest.raises(ValueError, match="002_drop.sql drops an online index"):
+            pg_migrate._validated(tmp_path, "loom_router")

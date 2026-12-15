@@ -626,14 +626,14 @@ def op_reads(
 ) -> dict[str, Any]:
     """What the op's ClickHouse statements read and the CPU they used in the window, per
     call sent (refused calls' statements included), and the largest statement's memory.
-    `flushes`: also the publication batch's statements in the window (under the Postgres
-    authority a write's inserts are sent by it, tagged `pg_batch.flush`, not by the op)."""
+    `flushes`: also the publication lanes' statements in the window (under the Postgres
+    authority a write's inserts are sent by them, tagged `pg_lanes`, not by the op)."""
     r = ch.query(
         "SELECT count(), sum(read_bytes), max(memory_usage), countIf(type != 'QueryFinish'), "
         "sum(ProfileEvents['OSCPUVirtualTimeMicroseconds']) "
         "FROM system.query_log WHERE type != 'QueryStart' "
         "AND (startsWith(log_comment, {op:String}) "
-        "OR ({flushes:Bool} AND startsWith(log_comment, 'pg_batch.flush'))) "
+        "OR ({flushes:Bool} AND startsWith(log_comment, 'pg_lanes'))) "
         "AND event_time_microseconds BETWEEN fromUnixTimestamp64Micro({a:Int64}) "
         "AND fromUnixTimestamp64Micro({b:Int64})",
         parameters={
@@ -1006,15 +1006,15 @@ def _sample_every_second(
         stop.wait(1.0)
 
 
-COMMIT_TOKEN = 1  # pg_memory.COMMIT_TOKEN
+FIRST_TOKEN = 1  # pg_memory.FIRST_TOKEN
 
-# The deliveries of the run's orgs taken from their commit's lease by the delivery worker
-# or a waiting admission: writes their process's flush left to the worker. Each stays,
-# settled, at least the insert bound (over 60 s) after its lease ends, so a sample a second
-# sees each one.
+# The deliveries of the run's orgs taken from their first sender (a lane, or a writer with
+# follow-ups) by another lane or a waiting admission: sends their first holder did not
+# finish within its lease. Each stays, settled, at least the insert bound (over 60 s) after
+# its lease ends, so a sample a second sees each one.
 _TAKEN_OVER = (
     "SELECT org, namespace, seq FROM loom.memory_deliveries"
-    f" WHERE org = ANY($1) AND lease_token <> {COMMIT_TOKEN}"
+    f" WHERE org = ANY($1) AND lease_token > {FIRST_TOKEN}"
 )
 
 

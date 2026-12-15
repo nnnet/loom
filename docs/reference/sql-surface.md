@@ -198,11 +198,11 @@ the user's `user_id` to `<erased>`, as it does in `loom.agent_events`.
 
 The views read ClickHouse at query time; nothing is copied. Postgres holds live memory
 ([storage authority](../architecture/storage-authority.md)), and `loom.memory` and
-`loom.memory_versions` are projections published after each commit, in a flush every
-`LOOM_PG_PUBLISH_INTERVAL_MS` (250 ms by default). A committed memory write is in
-`sql_v1_memories` and `sql_v1_memory_history` once its flush lands, normally within about
-one interval; a delivery that a stopped writer left is published by the delivery worker,
-which can take longer. The views wait for nothing: unlike `memory.search`, which answers
+`loom.memory_versions` are projections the publication lanes publish after each commit,
+in a pass every `LOOM_PG_PUBLISH_INTERVAL_MS` (100 ms by default). A committed memory
+write is in `sql_v1_memories` and `sql_v1_memory_history` once its send lands, normally
+within about one interval; one a send left owed lands at a later pass, which can take
+longer. The views wait for nothing: unlike `memory.search`, which answers
 `PROJECTION_BEHIND` past `LOOM_PG_PROJECTION_WAIT_MS`, a view serves what ClickHouse holds.
 Conversations and the request ledger are written to ClickHouse directly.
 

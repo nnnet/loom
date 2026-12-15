@@ -8,6 +8,7 @@ import contextlib
 import os
 import uuid
 from collections.abc import AsyncIterator, Mapping
+from datetime import timedelta
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -61,9 +62,23 @@ async def drop_database(admin_dsn: str, name: str, *, force: bool = True) -> Non
         await admin.close()
 
 
+async def _journal_partitions(conn: Any) -> None:
+    """The memory journal's partitions of this hour and the next, which a commit writes
+    into and a server's boot adds (`pg_journal.prepare`)."""
+    from server.memory.store import pg_journal
+
+    for hour in pg_journal.hours_ahead(await conn.fetchval("SELECT now()"))[:2]:
+        await conn.execute(
+            f"CREATE TABLE loom.{pg_journal.partition_name(hour)} PARTITION OF "
+            f"loom.memory_journal FOR VALUES FROM ('{hour.isoformat()}') "
+            f"TO ('{(hour + timedelta(hours=1)).isoformat()}')"
+        )
+
+
 @contextlib.asynccontextmanager
-async def own_database() -> AsyncIterator[str]:
-    """The DSN of a new database holding every Postgres migration."""
+async def own_database(*, journal: bool = True) -> AsyncIterator[str]:
+    """The DSN of a new database holding every Postgres migration and, with `journal`, the
+    journal partitions a commit needs."""
     dsn = os.environ.get("LOOM_PG_DSN") or pytest.skip("LOOM_PG_DSN not set")
     import asyncpg
 
@@ -79,6 +94,9 @@ async def own_database() -> AsyncIterator[str]:
                 await conn.close()
 
         await pg_migrate.migrate(connect=_connect)
+        if journal:
+            async with _connect() as conn:
+                await _journal_partitions(conn)
         yield target
     finally:
         await drop_database(dsn, name)

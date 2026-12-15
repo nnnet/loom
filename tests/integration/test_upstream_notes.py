@@ -396,23 +396,29 @@ async def test_a_head_clickhouse_lacks_answers_unknown_under_postgres(
     from server.core import pg
 
     pg.enabled() or pytest.skip("needs the Postgres authority")
-    from server.memory.store import pg_publish
+    from server.memory.store import pg_memory, pg_publish
     from server.observability import degradations
     from server.settings import settings
 
     await _rested(ns)
-    monkeypatch.setattr(settings, "pg_request_lease_seconds", 60)
     monkeypatch.setattr(settings, "pg_projection_wait_ms", 500)
     publish = pg_publish.publish
+    due_s = pg_memory.DUE_AFTER_S
 
     async def lost_flush(committed: Any, **kw: Any) -> None:
         if committed.rows[0]["memory_key"] != lagging:
             await publish(committed, **kw)
 
+    async def written(key: str, value: str, **more: Any) -> None:
+        # The lagging write's delivery is due in an hour, so no lane publishes it here.
+        monkeypatch.setattr(pg_memory, "DUE_AFTER_S", 3600.0 if key == lagging else due_s)
+        await _set(ns, key, value, **more)
+        monkeypatch.setattr(pg_memory, "DUE_AFTER_S", due_s)
+
     monkeypatch.setattr(pg_publish, "publish", lost_flush)
     if lagging == DECISION:  # the same claim with a tag: a version that moves no reference
-        await _set(ns, DECISION, "Ledger writers take a row lock first.", tags=["ledger"])
-    await _set(ns, ASSUMPTION, "Billing moved to Postgres advisory locks for ledger writes.")
+        await written(DECISION, "Ledger writers take a row lock first.", tags=["ledger"])
+    await written(ASSUMPTION, "Billing moved to Postgres advisory locks for ledger writes.")
     monkeypatch.setattr(pg_publish, "publish", publish)
     with degradations.scoped() as notes:
         got = await _get(ns)

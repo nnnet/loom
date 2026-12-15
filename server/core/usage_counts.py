@@ -69,8 +69,7 @@ FROM usage_delta d JOIN usage_sum s USING (org)
 """
 _APPLY = f"WITH {apply_ctes(1)} {USAGE_ANSWER}"
 
-# The live heads of one org, as each store serves them; the memories count reads the
-# partial index memory_current_newest_live alone.
+# The live heads of one org, as each store serves them.
 _LIVE = {
     org_quota.MEMORIES: (
         "SELECT count(*) FROM loom.memory_current "

@@ -244,4 +244,15 @@ DEFAULT_CHANGES: tuple[DefaultChange, ...] = (
             "A centred 200-character excerpt carries the match; the prompt budget holds more turns."
         ),
     ),
+    DefaultChange(
+        version="1.5.0",
+        name="pg_publish_interval_ms",
+        old=250,
+        new=100,
+        why=(
+            "Under the Postgres authority the publication lanes send every memory write, so "
+            "a write waits up to one lane pass for its first send; a cell's two lanes at "
+            "100 ms still send at most 20 inserts a second into each memory table."
+        ),
+    ),
 )

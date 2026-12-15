@@ -1607,8 +1607,8 @@ def _revise(
 
 async def _published(org: str, ns: str, key: tuple[str, str, str, str]) -> None:
     """The key's revisions are in ClickHouse before the test reads it. A commit whose
-    publication was left pending is the delivery worker's, which CI runs off: it is
-    delivered here once its lease ends, as that worker delivers it."""
+    publication was left pending is the publication lanes': it is delivered here too
+    once its lease ends, as a lane delivers it."""
     from server.memory.app.pg_delivery import deliver_namespace
     from server.memory.store import pg_memory
     from tests.integration._publisher_wait import publisher_wait_s

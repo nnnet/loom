@@ -399,7 +399,7 @@ which another role's open transaction escapes the [snapshot alert](#long-transac
 While the standbys are not attached a commit waits for them, up to
 `LOOM_PG_STATEMENT_TIMEOUT_MS` plus one second, and then answers 503
 `POSTGRES_UNAVAILABLE` with `outcome_unknown`: the cancelled wait leaves the commit on
-the primary alone. The delivery worker publishes it to ClickHouse only once the standbys
+the primary alone. The publication lanes publish it to ClickHouse only once the standbys
 hold it, so a failover in between leaves nothing of it in ClickHouse
 ([storage authority](../architecture/storage-authority.md#only-durable-revisions-are-published)).
 A publisher that sends another session's commit reads it again in a transaction that

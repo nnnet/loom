@@ -1714,14 +1714,15 @@ publication lanes publish a backlog, as a cell has after a ClickHouse outage. It
 revisions of 4,096-byte values owing their memory row, search document and audit row, with
 no lease held, round-robin over `--namespaces` namespaces in up to 500 orgs, so the oldest
 leases mix the namespaces and a 500-claim batch spans up to 500 of them. No search document
-is in ClickHouse and no writer staged vectors, so the lanes embed every one, with the fake
-embedder: no paid call is made, and a provider's `embed_many` latency adds to every figure.
-The harness then runs the real lane pass (`pg_delivery.lane_pass`) in its own process, in
-rounds: a pass of each of `LOOM_PG_PUBLISH_LANES` lanes side by side, then the audit outbox
-the `pg_delivery` worker publishes, each round starting `LOOM_PG_PUBLISH_INTERVAL_MS` after
-the last one started, until nothing is owed or `--max-seconds` (3,600) runs out. Owed counts
-the deliveries a search waits for and the audit outbox's rows: a delivery claimed again
-after a cut pass released it defers its audit row to the outbox.
+is in ClickHouse, and each revision's vectors are staged as its writer stages them, one
+fixed vector of the embedder's size standing for them: the lanes build every document from
+the stage and embed nothing, so no model is called. The harness then runs the real lane pass
+(`pg_delivery.lane_pass`) in its own process, in rounds: a pass of each of
+`LOOM_PG_PUBLISH_LANES` lanes side by side, then the audit outbox the `pg_delivery` worker
+publishes, each round starting `LOOM_PG_PUBLISH_INTERVAL_MS` after the last one started,
+until nothing is owed or `--max-seconds` (3,600) runs out. Owed counts the deliveries a
+search waits for and the audit outbox's rows: a delivery claimed again after a cut pass
+released it defers its audit row to the outbox.
 
 - **Drain rate**: revisions published over the time from the first round's start until
   nothing was owed, the waits between rounds included. **Pass rate**: over the rounds' own
@@ -1757,8 +1758,8 @@ No run of the lanes is recorded: the gate stays open until the harness runs on a
 does not saturate. The fleet runs' 921 writes in 109 delivery inserts ([several serving
 processes](#memory-at-scale)) were what earlier runs had left, published beside the fleet's
 own flushes, so they show a backlog, not how fast it drains. `cell_trigger_gate.py`'s
-`delivery_rps` times five back-to-back lane passes on one namespace with no wait between
-them, and its gate reads only the trigger on/off ratio.
+`delivery_rps` times the fixture server's lanes draining 2,500 revisions of one namespace,
+and its gate reads only the trigger on/off ratio.
 
 ```bash
 # the gate's shape, then the other shapes and settings
@@ -2567,16 +2568,22 @@ and the row proof requires each exact returned version and active status. This m
 trigger cost for independent writes, not semantic conflict resolution. Each API run has
 50 unmeasured warmups and 2,000 sequential measured requests with
 4,096-byte values, with five runs per arm in counterbalanced order. Each delivery block
-times five complete `pg_delivery.run_pass` calls at the unchanged configured batch size,
-with five blocks per arm. The latency gate reads the p99 rise (on minus off) of each
-counterbalanced pair after the first. The first pair's on arm runs on the empty namespace,
-where latency climbs fastest. `p99_delta_ms` is the rises' mean and `p99_delta_bounds_ms`
-their paired bootstrap interval (`bench/bootstrap.py`, `paired_bootstrap`), narrower than
-its nominal 95% with four pairs. `latency_verdict` is `fail` when the lower bound is above
-10 ms, `pass` when the upper bound is at most 10 ms, and `unresolved` otherwise, which does
-not fail the gate. A run's p99 moves by tens of milliseconds from one run to the next, so
-one gate run fails a rise reliably only once it exceeds 10 ms by about twice that spread;
-the statement timings above bound the triggers' own cost. The throughput gate is
+stages 2,500 revisions with their vectors and times the fixture server's publication lanes
+draining them at the unchanged configured batch size, with five blocks per arm. The timer
+starts when the deliveries come due, 50 ms after the commit, since no lane claims one
+before, and stops at the first of its reads, 10 ms apart, that finds none owed; the driver
+checks the committed rows after it. The time still holds the wait for a lane's next pass,
+up to one `LOOM_PG_PUBLISH_INTERVAL_MS` (100 ms by default), which both arms share, so it
+draws the throughput loss toward zero by its share of a block's time. The latency gate
+reads the p99 rise (on minus off) of each counterbalanced pair after the first. The first
+pair's on arm runs on the empty namespace, where latency climbs fastest. `p99_delta_ms` is
+the rises' mean and `p99_delta_bounds_ms` their paired bootstrap interval
+(`bench/bootstrap.py`, `paired_bootstrap`), narrower than its nominal 95% with four pairs.
+`latency_verdict` is `fail` when the lower bound is above 10 ms, `pass` when the upper
+bound is at most 10 ms, and `unresolved` otherwise, which does not fail the gate. A run's
+p99 moves by tens of milliseconds from one run to the next, so one gate run fails a rise
+reliably only once it exceeds 10 ms by about twice that spread; the statement timings
+above bound the triggers' own cost. The throughput gate is
 `1 - median(rows_per_second_on) / median(rows_per_second_off) <= 0.10`.
 The driver retains every run and raw outcome; it does not substitute statement timings.
 
