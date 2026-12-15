@@ -141,11 +141,11 @@ describe("the drafts that wait in a namespace", () => {
     });
   });
 
-  it("keeps the skill count while the memory projection is behind", async () => {
+  it.each(["PROJECTION_BEHIND", "POSTGRES_UNAVAILABLE"])("keeps the skill count on %s", async (code) => {
     const id = { org: "acme", namespace: "team" };
     const fetchMock = stubFetch();
     fetchMock
-      .mockResolvedValueOnce(Response.json({ detail: { code: "PROJECTION_BEHIND" } }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ detail: { code } }, { status: 503 }))
       .mockResolvedValueOnce(Response.json({ total: 4 }));
     expect(await countReviewDrafts(id, { skills: true, documents: true })).toEqual({
       skillDrafts: 4,
@@ -167,6 +167,7 @@ describe("the drafts that wait in a namespace", () => {
   it.each([
     [503, "PROJECTION_BEHIND", false],
     [403, "AUTH_INSUFFICIENT", true],
+    [503, "OVERLOADED", true],
   ] as const)(
     "does not fetch a skill count after worklist error %s %s with skills=%s",
     async (status, code, skills) => {

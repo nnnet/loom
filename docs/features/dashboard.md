@@ -2560,8 +2560,8 @@ conflicts and pending proposals in one `conflicts.list` call with `count_only`. 
 `namespace.worklist` call with `count_only` reads the totals for the draft kinds the caller
 can decide on. A viewer counts conflicts and proposals. A writer also counts document
 drafts (`document_draft`). An admin counts those and skill drafts (`skill_draft`).
-If the memory projection is behind, `skill.list` supplies the skill draft total for an
-admin. An unavailable total stays unknown and contributes nothing to the badge. A review that is due on the Stewardship tab is not counted, and
+If the memory projection is behind or its authority is unavailable, `skill.list`
+supplies the skill draft total for an admin. An unavailable total stays unknown and contributes nothing to the badge. A review that is due on the Stewardship tab is not counted, and
 neither is a schema check, whatever its state. On the collapsed rail the count is part of the link's name. While the role is being read the
 rail shows no entry. When the role cannot be read, because the membership read failed or
 the caller holds no grant on the namespace, the entry is listed with no count and no

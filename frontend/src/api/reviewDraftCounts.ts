@@ -42,13 +42,18 @@ export async function countReviewDrafts(
         : null,
     };
   } catch (error) {
-    if (!kinds.skills || !(error instanceof ApiError) || error.code !== "PROJECTION_BEHIND") throw error;
+    if (
+      !kinds.skills ||
+      !(error instanceof ApiError) ||
+      (error.code !== "PROJECTION_BEHIND" && error.code !== "POSTGRES_UNAVAILABLE")
+    )
+      throw error;
     // Skill drafts do not depend on the memory projection.
     const answer = await post<{ total?: number | null }>("/v1/skill.list", {
       ...scope,
       ...WAITING_SKILL_DRAFTS,
       count_only: true,
     });
-    return { skillDrafts: answer.total ?? null, documentDrafts: null };
+    return { skillDrafts: typeof answer.total === "number" ? answer.total : null, documentDrafts: null };
   }
 }
