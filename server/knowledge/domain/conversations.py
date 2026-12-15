@@ -32,8 +32,13 @@ TITLE_REFUSED = "title_refused"
 
 
 def title_refused(raw_metadata: object) -> bool:
-    """Whether the titler marked the thread with `TITLE_REFUSED`."""
-    return metadata_object(raw_metadata).get(TITLE_REFUSED) is True
+    """Whether the thread's metadata holds the `TITLE_REFUSED` mark, read as ClickHouse's
+    JSONExtractBool reads it in `TITLED_ROW`: JSON true, or a nonzero integer that fits
+    64 bits. The titler writes true; a caller's metadata may hold either."""
+    mark = metadata_object(raw_metadata).get(TITLE_REFUSED)
+    if isinstance(mark, bool):
+        return mark
+    return isinstance(mark, int) and mark != 0 and -(2**63) <= mark < 2**64
 
 
 def with_title_refused(meta: dict[str, Any]) -> str:
@@ -42,8 +47,8 @@ def with_title_refused(meta: dict[str, Any]) -> str:
 
 
 def shows_titler_work(title: str, raw_metadata: object) -> bool:
-    """Whether a thread's metadata shows the titler's work: a title, or its refusal mark
-    (`TITLED_ROW` in ClickHouse)."""
+    """Whether a thread's metadata shows the titler's work: a title, or its refusal mark.
+    `TITLED_ROW` is the same check in ClickHouse."""
     return title != "" or title_refused(raw_metadata)
 
 

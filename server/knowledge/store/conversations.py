@@ -843,7 +843,7 @@ def embedding_insert_settings(vector: list[float]) -> dict[str, Any]:
 
 
 # A thread metadata row that shows the titler's work: a title, or its mark that it
-# refused one. Binds `refused` to TITLE_REFUSED.
+# refused one (`shows_titler_work` in Python). Binds `refused` to TITLE_REFUSED.
 TITLED_ROW = "(title != '' OR JSONExtractBool(metadata, {refused:String}))"
 
 

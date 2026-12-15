@@ -15,8 +15,8 @@ projected head enqueues the removal of its row (`expire`). Each job names the th
 namespace and the head's user, so the namespace's and the user's erasure fence it.
 
 Postgres cannot store a NUL character or a lone surrogate. A write refuses such text in
-any column it sends with a ValidationError naming the column, never the value; a read by
-such a key finds no head and sends no statement.
+any column it stores with a ValidationError naming the column, never the value; an update
+or a read by such a key finds no head and sends no statement.
 """
 
 from __future__ import annotations
@@ -182,14 +182,10 @@ async def update(
     kept, in one transaction with its publication when the head is projected. None when
     the agent's thread has no head. A field left out keeps what the head shows, and a
     head showing the titler's work is projected already, so the fields sent decide."""
+    if pg.unstorable((org, namespace, thread_id, agent)):
+        return None  # no head holds what Postgres cannot store
     sent = {"title": title, "metadata": metadata, "run_id": run_id}
-    refuse_unstorable(
-        org=org,
-        namespace=namespace,
-        thread_id=thread_id,
-        agent=agent,
-        **{name: value for name, value in sent.items() if value is not None},
-    )
+    refuse_unstorable(**{name: value for name, value in sent.items() if value is not None})
     shown = shows_titler_work(title or "", metadata)
     async with pg.transaction() as conn:
         row = await conn.fetchrow(

@@ -1680,6 +1680,31 @@ KNOWLEDGE_LOCK_KEY = "hashtextextended('loom.knowledge/' || $1::text || '/' || $
 SOURCES_LOCK_KEY = "hashtextextended('loom.sources/' || $1::text || '/' || $2::text, 0)"
 
 
+async def _lock_namespaces(
+    conn: Any,
+    prefix: str,
+    org: str,
+    namespaces: list[str],
+    *,
+    exclusive: bool,
+    client_s: float | None = None,
+) -> None:
+    """The advisory lock `prefix` names of each of `namespaces`, to the end of the
+    transaction: one per distinct key, in ascending key order, so two holders of several
+    never wait in a cycle."""
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    keys = await conn.fetch(
+        "SELECT DISTINCT hashtextextended($1::text || $2::text || '/' || n, 0) AS k "
+        "FROM unnest($3::text[]) AS n ORDER BY k",
+        prefix,
+        org,
+        namespaces,
+        timeout=client_s,
+    )
+    for row in keys:
+        await conn.execute(f"SELECT {fn}($1::bigint)", row["k"], timeout=client_s)
+
+
 async def lock_suites(
     conn: Any,
     org: str,
@@ -1691,34 +1716,17 @@ async def lock_suites(
     """The advisory lock of each of `namespaces`' regression suites, to the end of the
     transaction. A result or draft write and a page of the boot's copy hold it shared, so
     they do not wait for each other; a publish and an erasure hold it exclusive, so no
-    write of the namespace commits beside them. One per distinct key, in ascending key
-    order, so two holders of several never wait in a cycle."""
-    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
-    keys = await conn.fetch(
-        "SELECT DISTINCT hashtextextended('loom.suites/' || $1::text || '/' || n, 0) AS k "
-        "FROM unnest($2::text[]) AS n ORDER BY k",
-        org,
-        namespaces,
-        timeout=client_s,
+    write of the namespace commits beside them."""
+    await _lock_namespaces(
+        conn, "loom.suites/", org, namespaces, exclusive=exclusive, client_s=client_s
     )
-    for row in keys:
-        await conn.execute(f"SELECT {fn}($1::bigint)", row["k"], timeout=client_s)
 
 
 async def lock_threads(conn: Any, org: str, namespaces: list[str], *, exclusive: bool) -> None:
     """The advisory lock of each of `namespaces`' conversation thread heads, to the end of
     the transaction. A titler write holds its namespace's shared, and a census count of
-    the namespaces holds them exclusive, so the count waits for a title in flight. One per
-    distinct key, in ascending key order, as `lock_suites` takes its own."""
-    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
-    keys = await conn.fetch(
-        "SELECT DISTINCT hashtextextended('loom.threads/' || $1::text || '/' || n, 0) AS k "
-        "FROM unnest($2::text[]) AS n ORDER BY k",
-        org,
-        namespaces,
-    )
-    for row in keys:
-        await conn.execute(f"SELECT {fn}($1::bigint)", row["k"])
+    the namespaces holds them exclusive, so the count waits for a title in flight."""
+    await _lock_namespaces(conn, "loom.threads/", org, namespaces, exclusive=exclusive)
 
 
 async def lock_thread_user(conn: Any, org: str, user_id: str, *, exclusive: bool) -> None:

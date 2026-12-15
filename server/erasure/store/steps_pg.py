@@ -850,16 +850,21 @@ async def scrub_pg_document_people(
     return rewritten
 
 
-# A page of a scope's conversation thread heads, in key order, locked: `{pred}` binds $2,
-# and `{order}` is the key past it, which the scope's index serves.
-_THREAD_PAGE = (
-    "SELECT namespace, thread_id FROM loom.conversation_threads WHERE org = $1 AND {pred} "
-    "ORDER BY {order} LIMIT $3 FOR UPDATE"
+# A page of a scope's conversation thread heads deleted, picked in key order and locked:
+# `{pred}` binds $2, and `{order}` is the key past it, which the scope's index serves.
+# The lock is taken below the LIMIT, so a head another transaction deleted is passed over
+# and the page is short only when the scope has no more heads.
+_DELETE_THREAD_PAGE = """
+WITH picked AS (
+    SELECT namespace, thread_id FROM loom.conversation_threads
+    WHERE org = $1 AND {pred} ORDER BY {order} LIMIT $3 FOR UPDATE
+), gone AS (
+    DELETE FROM loom.conversation_threads t USING picked p
+    WHERE t.org = $1 AND t.namespace = p.namespace AND t.thread_id = p.thread_id
+    RETURNING 1
 )
-_DELETE_THREADS = (
-    "DELETE FROM loom.conversation_threads WHERE org = $1 AND (namespace, thread_id) IN "
-    "(SELECT * FROM unnest($2::text[], $3::text[]))"
-)
+SELECT count(*) FROM gone
+"""
 
 
 async def _erase_threads(org: str, parts: list[tuple[str, str, str]]) -> int:
@@ -875,19 +880,11 @@ async def _erase_threads(org: str, parts: list[tuple[str, str, str]]) -> int:
     # A large scope outlasts a request's statement budget: its own connection, with none.
     async with pg.dedicated(session_class="long") as conn:
         for n, (pred, arg, order) in enumerate(parts):
-            page_sql = _THREAD_PAGE.format(pred=pred, order=order)
+            page_sql = _DELETE_THREAD_PAGE.format(pred=pred, order=order)
             picked = limit
             while picked == limit:
                 async with conn.transaction():
-                    rows = await conn.fetch(page_sql, org, arg, limit)
-                    picked = len(rows)
-                    if rows:
-                        await conn.execute(
-                            _DELETE_THREADS,
-                            org,
-                            [r["namespace"] for r in rows],
-                            [r["thread_id"] for r in rows],
-                        )
+                    picked = int(await conn.fetchval(page_sql, org, arg, limit))
                     if picked < limit and n == len(parts) - 1:
                         await _mark_step(conn, org)
                 removed += picked
@@ -918,9 +915,10 @@ async def delete_pg_threads_by_user(org: str, user_id: str) -> int:
 async def delete_pg_threads_by_session(org: str, namespace: str, session_id: str) -> int:
     """The session's thread head (`session_id` is the thread's id) and its publications.
     One transaction deletes the head, cancels the thread's ready and running publish jobs
-    and marks the step; once their runs, and those another erasure cancelled in flight,
-    can no longer send, the jobs it cancelled are deleted. `conversations.tombstone`,
-    which runs next, then finds every projection row they could land."""
+    and marks the step; once their runs, and those of the jobs that ended with a send in
+    flight (`jobs.fence_thread`), can no longer send, the jobs it cancelled are deleted.
+    `conversations.tombstone`, which runs next, then finds every projection row they
+    could land."""
     if pg.unstorable((org, namespace, session_id)):
         return 0  # no row holds what Postgres cannot store
     async with pg.dedicated(session_class="long") as conn, conn.transaction():

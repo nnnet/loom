@@ -316,8 +316,9 @@ SELECT left_s FROM locked
 # The jobs of kind $2 naming thread $4 of namespace $3 whose runs may still send, by one
 # probe of `jobs_by_thread` however many jobs of the kind wait, each with its lease left
 # read before the cancel and whether this fence cancels it (`live`): the ready and running
-# ones, locked in id order and cancelled, and those another erasure cancelled with a run in
-# flight while that run's lease, and the insert bound ($5) past it, last.
+# ones, locked in id order and cancelled, and those that ended with a send in flight (one
+# another erasure cancelled, or one that failed after a send that may still land) while
+# that run's lease, and the insert bound ($5) past it, last.
 _FENCE_THREAD = f"""
 WITH locked AS (
     SELECT j.id, j.state IN ('ready', 'running') AS live, {_LEFT_S} AS left_s
@@ -325,7 +326,8 @@ WITH locked AS (
     WHERE j.org = $1 AND j.kind = $2 AND j.namespace = $3
       AND (j.payload->>'thread_id') COLLATE "C" = $4
       AND (j.state IN ('ready', 'running')
-           OR (j.state = 'cancelled' AND j.lease_until > now() - make_interval(secs => $5)))
+           OR (j.state IN ('cancelled', 'failed')
+               AND j.lease_until > now() - make_interval(secs => $5)))
     ORDER BY j.id FOR UPDATE OF j
 ), cancelled AS (
     UPDATE loom.jobs j SET {_CANCEL_SET} FROM locked
@@ -758,9 +760,10 @@ async def fence_thread(conn: Any, org: str, kind: str, namespace: str, thread_id
     """A thread's erasure fence over the jobs of `kind` naming it, in `conn`'s transaction:
     each ready or running one cancelled, its token raised, so no run starts on it and a run
     in flight writes nothing more (`dropped`, which the erasure deletes once their leases
-    passed, `delete_ids`). The leases are theirs and those of the runs another erasure
-    cancelled in flight, which may still send until then and which that erasure deletes.
-    A done job is left as it is: its run has ended."""
+    passed, `delete_ids`). The leases are theirs and those of the jobs that ended with a
+    send in flight, cancelled by another erasure or failed, whose send may still land
+    until then; this fence leaves those jobs as they are. A done job is left too: its send
+    landed before it ended."""
     rows = await conn.fetch(_FENCE_THREAD, org, kind, namespace, thread_id, pg.insert_bound_s())
     return Fenced(
         dropped=[r["id"] for r in rows if r["live"]],

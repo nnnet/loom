@@ -17,8 +17,10 @@ from server.core import pg
 from server.core.errors import ValidationError
 from server.erasure.app import replay, saga_steps
 from server.erasure.store import census, steps_pg
-from server.knowledge.domain.conversations import shows_titler_work
+from server.knowledge.domain.conversations import TITLE_REFUSED, shows_titler_work
 from server.knowledge.store import pg_threads
+from server.knowledge.store.conversations import TITLED_ROW
+from tests.unit import clickhouse_local
 
 STEP = "pg_threads.delete"
 TABLE = "pg:loom.conversation_threads"
@@ -90,21 +92,46 @@ def test_a_head_holds_its_namespace_in_use() -> None:
     assert "loom.conversation_threads" in steps_pg.PG_IN_USE_TABLES
 
 
-@pytest.mark.parametrize(
-    ("title", "metadata", "shown"),
-    [
-        ("", "{}", False),
-        ("Refunds", "{}", True),
-        ("", '{"title_refused": true}', True),
-        ("", '{"title_refused": 1}', False),
-        ("", "not json", False),
-        ("", None, False),
-    ],
-)
+_TITLER_WORK = [
+    ("", "{}", False),
+    ("Refunds", "{}", True),
+    ("", '{"title_refused": true}', True),
+    ("", '{"title_refused": false}', False),
+    # A caller's metadata may hold the mark as a number, which JSONExtractBool reads.
+    ("", '{"title_refused": 1}', True),
+    ("", '{"title_refused": -1}', True),
+    ("", '{"title_refused": 18446744073709551615}', True),
+    ("", '{"title_refused": 0}', False),
+    ("", '{"title_refused": 18446744073709551616}', False),
+    ("", '{"title_refused": 1.0}', False),
+    ("", '{"title_refused": "true"}', False),
+    ("", "not json", False),
+    ("", "[1]", False),
+]
+
+
+@pytest.mark.parametrize(("title", "metadata", "shown"), [*_TITLER_WORK, ("", None, False)])
 def test_the_titlers_work_is_a_title_or_its_refusal_mark(
     title: str, metadata: str | None, shown: bool
 ) -> None:
     assert shows_titler_work(title, metadata) is shown
+
+
+@pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="needs the clickhouse binary")
+def test_titled_row_in_clickhouse_reads_the_titlers_work_as_python_does() -> None:
+    """Fails when the two disagree: the titler would title in one mode a thread the
+    other leaves alone."""
+    rows = clickhouse_local.run(
+        [],
+        f"SELECT toBool({TITLED_ROW}) AS shown FROM (SELECT arrayJoin(arrayZip("
+        "{titles:Array(String)}, {metas:Array(String)})) AS c, c.1 AS title, c.2 AS metadata)",
+        {
+            "titles": [t for t, _, _ in _TITLER_WORK],
+            "metas": [m for _, m, _ in _TITLER_WORK],
+            "refused": TITLE_REFUSED,
+        },
+    )
+    assert [r["shown"] for r in rows] == [shown for _, _, shown in _TITLER_WORK]
 
 
 _FIELDS = {
@@ -143,6 +170,8 @@ def test_a_key_postgres_cannot_store_holds_no_head(no_postgres: None) -> None:
 
     async def run() -> None:
         assert await pg_threads.fetch_head("o", "n", bad) is None
+        assert await pg_threads.update("o", "n", bad, "a", title="x") is None
+        assert await pg_threads.update("o", "n", "t", bad, title="x") is None
         assert await pg_threads.fetch_heads([("o", "n", bad)]) == {}
         assert await pg_threads.titles("o", [("n", bad)]) == {}
         assert await pg_threads.untitle("o", "n", [bad]) == []

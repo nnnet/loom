@@ -409,6 +409,23 @@ async def test_the_session_step_waits_out_a_run_another_erasure_cancelled(
     assert (job["id"], job["state"]) == (running.id, "cancelled")
 
 
+async def test_the_session_step_waits_out_the_send_of_a_job_that_failed(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that gave its job up after its insert timed out ends it with no lease left,
+    while that insert may still land within the insert bound: the thread's erasure waits
+    it out, and leaves the failed job as it is."""
+    waits = _record_waits(monkeypatch)
+    await _create(title="Refunds")
+    _, (failed,) = await jobs.claim(KIND, limit=1, lease_s=60)
+    await jobs.fail(failed, "the insert timed out")
+    assert await steps_pg.delete_pg_threads_by_session("o", "n", "t") == 1
+    (leases,) = waits
+    assert len(leases) == 1 and -5 < leases[0] <= 0
+    (job,) = await _jobs()
+    assert (job["id"], job["state"]) == (failed.id, "failed")
+
+
 async def test_the_thread_fence_reads_its_jobs_by_one_probe(dsn: str) -> None:
     """Fails on a fence that reads the org's jobs of the kind, or the namespace's of every
     kind: its plan probes `jobs_by_thread` beside thousands of other jobs."""

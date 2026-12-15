@@ -51,7 +51,7 @@ class _Conn:
         return "OK"
 
     async def fetch(self, sql: str, *args: Any, **_: Any) -> list[Any]:
-        assert "loom.suites/" in sql
+        assert "loom.suites/" in args
         return [{"k": 1}]
 
 
