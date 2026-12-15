@@ -1146,7 +1146,7 @@ async def test_the_leader_sweeps_reader_rows_on_a_cell_whatever_clickhouse_does(
     sweep = ["fence", org_registry.LOCAL_COMMIT, org_registry._SWEEP_READERS]
     assert swept == (sweep if holds else [])
     assert fences == ([(False, 7)] if holds else [])
-    assert keeper.swept == (["loom.instances", "loom.cell_heartbeats"] if clickhouse_up else [])
+    assert keeper.swept == (["loom.instances"] if clickhouse_up else [])
     await instances.tick(keeper, term=election_fence.Term(7))
     await instances.tick(keeper, term=None)
     assert await background.drain_task_sets(timeout_s=1)

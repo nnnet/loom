@@ -75,19 +75,27 @@ async def stores(monkeypatch: pytest.MonkeyPatch):
             _live(live),
         )
         # The first cell's processes run without LOOM_CELL until attach.
-        await ch.insert(instances.CELL_TABLE, [{**instances.cell_row(), "cell": ""}])
+        await _beat({**instances.cell_row(), "cell": ""})
         yield ch, live
     finally:
         cell.set_deployment_id("")
-        await ch.execute(
-            f"ALTER TABLE {instances.CELL_TABLE} DELETE WHERE instance_id LIKE {{p:String}}",
-            {"p": instances.instance_id() + "%"},
-        )
         await ch.disconnect()
         await pg.close_pool()
         await directory.close()
         await drop_database(cell_dsn, cell_db)
         await drop_database(router_dsn, router_db)
+
+
+async def _beat(row: dict[str, Any]) -> None:
+    """A process's cell row in the cell's Postgres, as its beat writes it; the row goes
+    with the test's database."""
+    await pg.execute(
+        instances._UPSERT_CELL,
+        row["instance_id"],
+        row["cell"],
+        row["tenancy_mode"],
+        row["fingerprint"],
+    )
 
 
 def _live(ids: list[str]) -> Any:
@@ -196,14 +204,11 @@ async def test_the_first_cell_registers_and_writes_its_rows_once(stores, capsys)
     # Before attach the own row stands: a process on neither its current nor its next
     # (a configuration rolled out without `loom cell update`) is refused, nothing written.
     drifted = cell.as_value({**cell.mine(), "oidc_client_id": "drifted"})
-    await ch.insert(
-        instances.CELL_TABLE,
-        [{**instances.cell_row(), "fingerprint": json.dumps(drifted, sort_keys=True)}],
-    )
+    await _beat({**instances.cell_row(), "fingerprint": json.dumps(drifted, sort_keys=True)})
     with pytest.raises(cell_prepare.Refused, match="neither this cell's own row's current"):
         await _prepare(ch, _args(), _router_transport())
     assert (await _cell_rows())["current"] == reported
-    await ch.insert(instances.CELL_TABLE, [instances.cell_row()])
+    await _beat(instances.cell_row())
     # Once attach wrote the cell's fingerprint to the directory, a rerun writes the own row
     # from it, overwriting one that differs.
     import asyncpg
@@ -235,7 +240,7 @@ async def test_processes_that_disagree_write_no_row(stores) -> None:
     with pytest.raises(cell_prepare.Refused, match="no readable heartbeat row"):
         await _prepare(ch, _args(), _router_transport())
     theirs = {**instances.cell_row(), "instance_id": other}
-    await ch.insert(instances.CELL_TABLE, [{**theirs, "cell": "eu-2"}])
+    await _beat({**theirs, "cell": "eu-2"})
     with pytest.raises(cell_prepare.Refused, match="another LOOM_CELL"):
         await _prepare(ch, _args(), _router_transport())
     assert await directory.first_cell() is None
@@ -243,10 +248,7 @@ async def test_processes_that_disagree_write_no_row(stores) -> None:
     # to say (after attach, a rollout runs `current` and `next`), so the cell registers and
     # no row is written until they agree; a rerun then finishes.
     fields = {**cell.mine(), "oidc_client_id": "another-client"}
-    await ch.insert(
-        instances.CELL_TABLE,
-        [{**theirs, "fingerprint": json.dumps(cell.as_value(fields), sort_keys=True)}],
-    )
+    await _beat({**theirs, "fingerprint": json.dumps(cell.as_value(fields), sort_keys=True)})
     with pytest.raises(cell_prepare.Refused, match="different configurations"):
         await _prepare(ch, _args(), _router_transport())
     assert await _cell_rows() == {"first": None, "mode": None, "current": None, "next": None}
@@ -295,7 +297,7 @@ async def test_a_later_cell_registers_after_the_first_as_enforced(
             later_id,
         )
         cell.set_deployment_id(later_id)
-        await ch.insert(instances.CELL_TABLE, [instances.cell_row()])
+        await _beat(instances.cell_row())
         sha = hashlib.sha256(b"lcr_eu-2").hexdigest()
         args = _args(
             cell="eu-2",
@@ -308,9 +310,7 @@ async def test_a_later_cell_registers_after_the_first_as_enforced(
         # boot, so the router registers nothing.
         unset = instances.instance_id() + "-unset"
         live_ids.append(unset)
-        await ch.insert(
-            instances.CELL_TABLE, [{**instances.cell_row(), "instance_id": unset, "cell": ""}]
-        )
+        await _beat({**instances.cell_row(), "instance_id": unset, "cell": ""})
         with pytest.raises(cell_prepare.Refused, match="without its LOOM_CELL"):
             await _prepare(ch, args, transport)
         cells, _aliases = await directory.routing()

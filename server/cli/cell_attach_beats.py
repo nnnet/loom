@@ -1,8 +1,9 @@
 """The first attach's judgment of the cell's processes, from their heartbeats
 (docs/architecture/cells.md, "Attaching a cell" and "The heartbeat's keys").
 
-Every check reads both heartbeat tables across every deployment sharing the ClickHouse, as
-prepare does, stopped rows included (`instances.read_recent`), and judges in one order:
+Every check reads the instance rows of every deployment sharing the ClickHouse, as prepare
+does, stopped rows included (`instances.read_recent`), and their cell rows from this cell's
+Postgres (`instances.read_cell_rows`), and judges in one order:
 
 - `cell` first: a live process whose `LOOM_CELL` is unset or another cell refuses at once;
   a stopped one, or a row with no cell row that is no longer live, may still be writing
@@ -68,13 +69,7 @@ class Beat:
 
 async def read_beats(ch: Any, *, since: str | None = None) -> list[Beat]:
     rows = await instances.read_recent(ch, window_s=widened_window_s(), since=since)
-    ids = [str(r["instance_id"]) for r in rows]
-    cells = await ch.query_all(
-        f"SELECT instance_id, cell, tenancy_mode, fingerprint FROM {instances.CELL_TABLE} "
-        "WHERE has({ids:Array(String)}, instance_id)",
-        {"ids": ids},
-    )
-    by_id = {str(r["instance_id"]): r for r in cells}
+    by_id = await instances.read_cell_rows([str(r["instance_id"]) for r in rows])
     out = []
     for r in rows:
         found = by_id.get(str(r["instance_id"]))
@@ -103,13 +98,17 @@ def _decoded(text: str) -> dict[str, Any] | None:
 
 
 BOOTING = "still booting at the end of {until}"
-# A process under the ClickHouse authority writes no cell row: a young one looks booting.
+# A process under the ClickHouse authority, or one writing to another Postgres, leaves no
+# cell row here: a young one looks booting.
 NO_CELL_ROW = (
-    "reports no cell row at the end of {until}: still booting, or it runs under the "
+    "reports no cell row at the end of {until}: still booting, it runs under the "
     "ClickHouse authority, which writes none (a cell needs LOOM_STORAGE_AUTHORITY=postgres "
-    "on every process)"
+    "on every process), or its LOOM_PG_DSN is not this cell's Postgres"
 )
-STOPPED_NO_ROW = "stopped with no cell row (booting, or under the ClickHouse authority)"
+STOPPED_NO_ROW = (
+    "stopped with no cell row (booting, under the ClickHouse authority, or with a "
+    "LOOM_PG_DSN that is not this cell's Postgres)"
+)
 STALE_OPEN = (
     "still reports cell state 'open', a read from before prepare, at the end of {until}: "
     "check its log for 'cell state: read failed' or 'cell heartbeat failed' and that its "
@@ -236,8 +235,8 @@ def _no_cell_row(out: Verdict, b: Beat, stopped_unset: StoppedUnset) -> None:
                 f"process {b.instance_id}",
                 f"reports no cell row though it started at {b.started_at}: it runs under "
                 "the ClickHouse authority, which writes none (a cell needs "
-                "LOOM_STORAGE_AUTHORITY=postgres on every process), or check its log for "
-                "'cell heartbeat failed'",
+                "LOOM_STORAGE_AUTHORITY=postgres on every process), its LOOM_PG_DSN is not "
+                "this cell's Postgres, or check its log for 'cell heartbeat failed'",
             )
         )
 
@@ -417,7 +416,8 @@ class Watch:
             Refusal(
                 f"process {i}",
                 f"ran during the rescan with no cell row (last beat {at}): it stopped while "
-                "booting, or runs under the ClickHouse authority, which writes none",
+                "booting, runs under the ClickHouse authority, which writes none, or its "
+                "LOOM_PG_DSN is not this cell's Postgres",
             )
             for i, at in sorted(self.no_cell.items())
             if i not in self.cell_ids and i not in self.live

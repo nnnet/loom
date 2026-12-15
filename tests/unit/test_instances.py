@@ -4,12 +4,17 @@ limiter divides by, and the beat's drift check and leader publish."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from server.core import deployment_config as dc
-from server.core import instances, ratelimit
+from server.core import election_fence, instances, org_registry, pg, ratelimit
+from server.core.ch import _heartbeat_slot_var
 from server.core.election_fence import NO_TERM
 from server.core.ratelimit import Limit, Limiter
 from server.settings import settings
@@ -24,7 +29,6 @@ class _Ch:
 
     def __init__(self, live: list[dict[str, Any]] | None = None) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
-        self.cell_rows: dict[str, dict[str, Any]] = {}
         self.extra_live = live or []
         self.executed: list[str] = []
         self.config: dict[str, Any] | None = None
@@ -52,15 +56,53 @@ class _Ch:
             for r in rows:
                 self.rows[r["instance_id"]] = r
         elif table == instances.CELL_TABLE:
-            for r in rows:
-                self.cell_rows[r["instance_id"]] = r
+            raise AssertionError("a cell row went to ClickHouse")
         else:
-            import json
-
             self.config = json.loads(str(rows[0]["value"]))
 
     async def execute(self, sql: str, params: dict[str, Any] | None = None, **_: Any) -> None:
         self.executed.append(sql)
+
+
+class _Postgres:
+    """The Postgres authority: a beat's transactions land their upserts in `rows`, and the
+    pooled statements outside a transaction (the leader's sweep) are recorded in `pooled`.
+    With `fail_beat` set every transaction is refused, as a pool no connection frees."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.transactions: list[list[str]] = []
+        self.pooled: list[tuple[Any, ...]] = []
+        self.fail_beat = False
+        monkeypatch.setattr(settings, "storage_authority", "postgres")
+
+        @contextlib.asynccontextmanager
+        async def transaction() -> AsyncIterator[Any]:
+            if self.fail_beat:
+                raise TimeoutError("every pooled connection is held")
+            sent: list[str] = []
+            self.transactions.append(sent)
+
+            async def execute(sql: str, *args: Any) -> str:
+                assert not _heartbeat_slot_var.get(), "the cell beat took a ClickHouse slot"
+                sent.append(sql)
+                if sql == instances._UPSERT_CELL:
+                    instance_id, cell, mode, fingerprint = args
+                    self.rows[instance_id] = {
+                        "cell": cell,
+                        "tenancy_mode": mode,
+                        "fingerprint": json.loads(fingerprint),
+                    }
+                return "OK"
+
+            yield SimpleNamespace(execute=execute)
+
+        async def pooled(sql: str, *args: Any) -> str:
+            self.pooled.append((sql, *args))
+            return "DELETE 0"
+
+        monkeypatch.setattr(pg, "transaction", transaction)
+        monkeypatch.setattr(pg, "execute", pooled)
 
 
 @pytest.fixture(autouse=True)
@@ -85,16 +127,96 @@ def test_a_beat_writes_this_process_row_with_its_fingerprints() -> None:
     assert row["serving"] == 1 and row["schema_version"] == instances.schema_version() > 0
 
 
-def test_a_postgres_beat_writes_its_cell_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "storage_authority", "postgres")
+def test_a_postgres_beat_upserts_its_cell_row_committed_locally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One transaction that commits after the local flush, so a stalled synchronous standby
+    holds no beat, and outside ClickHouse's heartbeat slot."""
+    postgres = _Postgres(monkeypatch)
     ch = _Ch()
     asyncio.run(instances.tick(ch, term=None))
-    assert set(ch.cell_rows[instances.instance_id()]) == {
-        "instance_id",
-        "cell",
-        "tenancy_mode",
-        "fingerprint",
+    assert postgres.transactions == [[org_registry.LOCAL_COMMIT, instances._UPSERT_CELL]]
+    row = instances.cell_row()
+    assert postgres.rows[instances.instance_id()] == {
+        "cell": row["cell"],
+        "tenancy_mode": row["tenancy_mode"],
+        "fingerprint": json.loads(row["fingerprint"]),
     }
+    assert postgres.pooled == [] and list(ch.rows) == [instances.instance_id()]
+
+
+def test_the_next_beat_carries_a_changed_mode_and_the_first_cell_state_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    postgres = _Postgres(monkeypatch)
+    mode, marked = ["recording"], [None]
+    monkeypatch.setattr(instances.cell, "reported_mode", lambda: mode[0])
+    monkeypatch.setattr(instances.cell, "marked", lambda: marked[0])
+    ch = _Ch()
+    asyncio.run(instances.tick(ch, term=None))
+    row = postgres.rows[instances.instance_id()]
+    assert (row["tenancy_mode"], row["fingerprint"]["marked"]) == ("recording", None)
+    mode[0], marked[0] = "enforced", True
+    asyncio.run(instances.tick(ch, term=None))
+    row = postgres.rows[instances.instance_id()]
+    assert (row["tenancy_mode"], row["fingerprint"]["marked"]) == ("enforced", True)
+
+
+def test_a_failed_cell_beat_leaves_the_rest_of_the_beat_to_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The beat still checks the configuration and, on the leader, publishes and sweeps;
+    the next beat writes the row."""
+    postgres = _Postgres(monkeypatch)
+    postgres.fail_beat = True
+    ran: list[str] = []
+
+    async def check(_ch: Any) -> None:
+        ran.append("check")
+
+    async def publish(_ch: Any, **_: Any) -> None:
+        ran.append("publish")
+
+    monkeypatch.setattr(dc, "check", check)
+    monkeypatch.setattr(dc, "publish", publish)
+    monkeypatch.setattr(instances.org_registry, "sweep_readers", lambda _t: ran.append("readers"))
+    ch = _Ch()
+    asyncio.run(instances.tick(ch, term=_LEADING))
+    assert ran == ["check", "publish", "readers"] and postgres.rows == {}
+    assert [sql for sql, *_ in postgres.pooled] == [instances._SWEEP_CELL_ROWS]
+    postgres.fail_beat = False
+    asyncio.run(instances.tick(ch, term=None))
+    assert instances.instance_id() in postgres.rows
+
+
+def test_the_leader_sweeps_old_cell_rows_in_postgres_in_its_term(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    postgres = _Postgres(monkeypatch)
+    ch = _Ch()
+    asyncio.run(instances.tick(ch, term=election_fence.Term(7)))
+    assert postgres.pooled == [(instances._SWEEP_CELL_ROWS, instances.PRUNE_AFTER_S, False, 7)]
+    assert [sql.split()[2] for sql in ch.executed] == ["loom.instances"]
+
+
+def test_a_clickhouse_only_beat_sends_no_cell_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    touched: list[str] = []
+
+    def postgres(name: str) -> Any:
+        async def call(*_a: Any, **_k: Any) -> None:
+            touched.append(name)
+
+        return call
+
+    for name in ("transaction", "execute", "fetch", "fetchrow", "fetchval"):
+        monkeypatch.setattr(pg, name, postgres(name))
+    ch = _Ch()
+    asyncio.run(instances.tick(ch, term=_LEADING))
+    assert touched == [] and list(ch.rows) == [instances.instance_id()]
+    assert not any("cell_heartbeats" in sql for sql in ch.executed)
 
 
 @pytest.mark.parametrize("why", ["draining", "drifted"])
@@ -227,10 +349,10 @@ def test_a_beat_flags_drift_and_the_leader_replaces_only_a_snapshot_it_agrees_wi
     # A drifted leader keeps the deployment's snapshot: `loom deployment publish` replaces it.
     asyncio.run(instances.tick(ch, term=_LEADING))
     assert ch.config == stored and dc.drift()
-    # The leader sweeps old keys of both tables, under the ClickHouse authority too: an
-    # older build there still writes cell beats.
+    # The leader sweeps old instance keys. The cell rows are Postgres rows, and nothing
+    # writes ClickHouse's loom.cell_heartbeats, so no sweep of it runs in either mode.
     assert any("loom.instances DELETE" in sql for sql in ch.executed)
-    assert any("loom.cell_heartbeats DELETE" in sql for sql in ch.executed)
+    assert not any("cell_heartbeats" in sql for sql in ch.executed)
     # No other live instance runs the stored one: the leader adopts its own.
     ch.config = {**dc.snapshot(settings), "note": "another build's snapshot"}
     asyncio.run(instances.tick(ch, term=_LEADING))
@@ -351,8 +473,6 @@ def test_tick_and_stop_keep_beating_when_the_request_pool_is_full(
             self.sent.append(f"INSERT {table}")
 
     monkeypatch.setattr(settings, "deployment", False)
-    # Only the Postgres authority writes the cell beat, the slot's second use each tick.
-    monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "ch_pool_maxsize", 2)
     monkeypatch.setattr(settings, "ch_pool_wait_ms", 20)
     monkeypatch.setattr(settings, "instance_heartbeat_seconds", 0.05)
@@ -385,7 +505,6 @@ def test_tick_and_stop_keep_beating_when_the_request_pool_is_full(
                 await instances.tick(client, term=None)
                 assert len(instances.live_rows()) == 1
                 assert f"INSERT {instances.TABLE}" in driver.sent
-                assert f"INSERT {instances.CELL_TABLE}" in driver.sent
                 assert ch_mod.pool_reading() == reading_after_request
 
             # Shutdown stop beat also succeeds while the request pool is full.
@@ -433,8 +552,6 @@ def test_configuration_read_overlap_does_not_starve_heartbeat_writes(
             self.inserts.append(table)
 
     monkeypatch.setattr(settings, "deployment", True)
-    # Only the Postgres authority writes the cell beat, the second heartbeat write.
-    monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "ch_pool_maxsize", 4)
     monkeypatch.setattr(settings, "ch_pool_wait_ms", 30)
 
@@ -448,11 +565,10 @@ def test_configuration_read_overlap_does_not_starve_heartbeat_writes(
         await asyncio.wait_for(config_entered.wait(), timeout=2.0)
         try:
             # Disable deployment check inside tick so tick itself does not also block on
-            # the held deployment_config read while we assert both heartbeat writes land.
+            # the held deployment_config read while we assert the heartbeat write lands.
             monkeypatch.setattr(settings, "deployment", False)
             await instances.tick(client, term=None)
             assert instances.TABLE in driver.inserts
-            assert instances.CELL_TABLE in driver.inserts
             assert len(instances.live_rows()) == 1
 
             driver.inserts.clear()

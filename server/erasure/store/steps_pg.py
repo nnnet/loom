@@ -997,6 +997,10 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     ),
     "loom.graph_writes": "a graph-write counter and its last time per namespace; no content.",
     "loom.leases": "a lease's name, holder, nonce, fencing token and times; no content.",
+    "loom.cell_heartbeats": (
+        "each running process's cell, tenancy mode and configuration fingerprint, by instance "
+        "id; no tenant data, and the leader deletes a row an hour past its last beat."
+    ),
     "loom.budget_warning_claims": (
         "the event id and UTC day of each budget warning sent; no content; a claim deletes "
         "its org's rows from before the previous day, and the org's go with it."

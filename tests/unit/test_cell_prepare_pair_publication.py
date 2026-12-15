@@ -197,7 +197,7 @@ async def test_normal_prepare_publishes_later_pair_before_local_acknowledgment(
     fields = cell.fingerprint("dep-1")
     beat = _beat("web", fields, on=name)
 
-    async def beats(_client):
+    async def beats(_client, _conn):
         return [beat]
 
     async def write_nonces(_client, nonces):

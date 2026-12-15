@@ -164,7 +164,7 @@ async def _serve(fd: int, alive_fd: int) -> None:
             # The passes verify tokens and judge the gate as the parent does: the child
             # reads the cell's rows itself.
             services += await boot.start_cell_state()
-            services.append(retirement.get_gate().track(await instances.start_cell_heartbeat(ch)))
+            services.append(retirement.get_gate().track(await instances.start_cell_heartbeat()))
         services += await _start_services(ch)
         supervisor = get_supervisor()
         # The source sync's worker copies read through the provisioned source workers; their

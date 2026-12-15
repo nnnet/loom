@@ -4,8 +4,11 @@ heartbeat (server/core/cell.py, docs/architecture/cells.md)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 from unittest.mock import AsyncMock, call
 from uuid import UUID
 
@@ -14,7 +17,15 @@ from pydantic import ValidationError
 
 from server import boot, worker_main
 from server.auth import jwt
-from server.core import cell, cell_probe, instances, pg, pg_profile, provider_process
+from server.core import (
+    cell,
+    cell_probe,
+    election_fence,
+    instances,
+    pg,
+    pg_profile,
+    provider_process,
+)
 from server.core import ch as ch_mod
 from server.settings import Settings, settings
 from server.transport.model_maintenance import ModelMaintenanceMiddleware
@@ -612,6 +623,21 @@ def test_a_failed_read_keeps_the_last_rows_only_up_to_the_stale_bound(
     assert not cell.readiness_check().ok
 
 
+def _transactions(sent: Callable[[str], None]) -> Any:
+    """A `pg.transaction` that hands each statement to `sent`."""
+
+    class _Conn:
+        async def execute(self, sql: str, *_args: Any) -> str:
+            sent(sql)
+            return "OK"
+
+    @contextlib.asynccontextmanager
+    async def transaction() -> AsyncIterator[_Conn]:
+        yield _Conn()
+
+    return transaction
+
+
 @pytest.mark.parametrize("in_a_cell", [True, False], ids=["in-a-cell", "outside-a-cell-reads-none"])
 def test_the_workers_child_reads_its_cell_rows_only_in_a_cell(
     monkeypatch: pytest.MonkeyPatch, in_a_cell: bool
@@ -633,7 +659,8 @@ def test_the_workers_child_reads_its_cell_rows_only_in_a_cell(
         async def connect(self) -> None:
             return None
 
-        async def insert(self, table, rows) -> None:
+    def _sent(sql: str) -> None:
+        if sql == instances._UPSERT_CELL:
             order.append("cell beat")
 
     async def _nothing(*_a, **_k) -> None:
@@ -662,6 +689,7 @@ def test_the_workers_child_reads_its_cell_rows_only_in_a_cell(
     monkeypatch.setattr(worker_main, "_start_services", _services)
     monkeypatch.setattr(worker_main, "_enroll", AsyncMock())
     monkeypatch.setattr(boot, "start_cell_state", _cell_state)
+    monkeypatch.setattr(pg, "transaction", _transactions(_sent))
     monkeypatch.setattr(boot, "open_storage_authority", _nothing)
     monkeypatch.setattr(boot, "close_storage_authority", _nothing)
     monkeypatch.setattr(boot, "leave_deployment", _nothing)
@@ -716,26 +744,23 @@ def test_a_failed_instance_beat_still_writes_the_cell_beat(monkeypatch: pytest.M
 
     class _CH:
         async def insert(self, table: str, rows: list) -> None:
-            if table == instances.TABLE:
-                raise ConnectionError("keeper")
-            written.append(table)
-
-        async def query_all(self, *_a, **_k) -> list:
-            return []
+            raise ConnectionError("keeper")
 
     async def _nothing(*_a, **_k) -> None:
         return None
 
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(instances.deployment_config, "check", _nothing)
+    monkeypatch.setattr(pg, "transaction", _transactions(written.append))
     asyncio.run(instances.tick(_CH(), term=None))
-    assert written == [instances.CELL_TABLE]
+    assert written == [instances.org_registry.LOCAL_COMMIT, instances._UPSERT_CELL]
 
 
 @pytest.mark.parametrize("failing", ["loom.instances", "loom.cell_heartbeats"])
 def test_a_failed_sweep_leaves_the_other_tables_sweep_to_run(
     monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
+    """The instance keys in ClickHouse and, under the Postgres authority, the cell rows."""
     swept: list[str] = []
 
     class _CH:
@@ -744,8 +769,17 @@ def test_a_failed_sweep_leaves_the_other_tables_sweep_to_run(
             if failing in sql:
                 raise ConnectionError("keeper")
 
+    async def _execute(sql: str, *_args) -> str:
+        swept.append(sql.split()[2])
+        if failing in sql:
+            raise ConnectionError("postgres")
+        return "DELETE 0"
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(pg, "execute", _execute)
     monkeypatch.setattr(instances, "_pruned_at", float("-inf"))
-    asyncio.run(instances._prune(_CH()))  # each failure is logged by its own sweep
+    # each failure is logged by its own sweep
+    asyncio.run(instances._prune(_CH(), election_fence.UNFENCED))
     assert swept == ["loom.instances", "loom.cell_heartbeats"]
 
 

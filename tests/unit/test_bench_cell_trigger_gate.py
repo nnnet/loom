@@ -836,6 +836,22 @@ class ProofPG:
             return self.fault != "held"
         raise AssertionError(sql)
 
+    async def fetch(self, sql, *params):
+        self.sql.append(sql)
+        if "FROM loom.cell_heartbeats" in sql:
+            ((instance_id,),) = params
+            return [
+                {
+                    "instance_id": instance_id,
+                    "cell": "gate-cell",
+                    "tenancy_mode": "enforced",
+                    "fingerprint": json.dumps(
+                        {"serves": True, "marked": self.fault != "fingerprint"}
+                    ),
+                }
+            ]
+        raise AssertionError(sql)
+
     async def close(self, **kwargs):
         self.closed = True
 
@@ -864,16 +880,6 @@ class ProofCH:
             return [{"n": int(self.fault == "saved_provider")}]
         if "FROM loom.runtime_overrides" in sql:
             return [{"n": int(self.fault == "overrides")}]
-        if "FROM loom.cell_heartbeats" in sql:
-            return [
-                {
-                    "cell": "gate-cell",
-                    "tenancy_mode": "enforced",
-                    "fingerprint": json.dumps(
-                        {"serves": True, "marked": self.fault != "fingerprint"}
-                    ),
-                }
-            ]
         raise AssertionError(sql)
 
     async def close(self):
@@ -1543,6 +1549,21 @@ async def test_review_composed_proof_matches_actual_server_fingerprints_and_heal
                 return {"current_fp": json.dumps(cell.as_value(mine)), "next_fp": None}
             return await super().fetchrow(sql, *params)
 
+        async def fetch(self, sql, *params):
+            if "FROM loom.cell_heartbeats" in sql:
+                assert params == ([fixture.instance_id],)
+                return [
+                    {
+                        "instance_id": fixture.instance_id,
+                        "cell": fixture.cell,
+                        "tenancy_mode": "enforced",
+                        "fingerprint": json.dumps(
+                            {**cell.as_value(mine), "serves": True, "marked": True}
+                        ),
+                    }
+                ]
+            return await super().fetch(sql, *params)
+
     class CH(ProofCH):
         async def query_all(self, sql, params=None):
             if "FROM loom.namespaces" in sql:
@@ -1564,16 +1585,6 @@ async def test_review_composed_proof_matches_actual_server_fingerprints_and_heal
                         "host": "other" if fault == "host" else socket.gethostname(),
                         **fingerprints,
                         **({fault: "wrong"} if fault.endswith("_fp") else {}),
-                    }
-                ]
-            if "FROM loom.cell_heartbeats" in sql:
-                return [
-                    {
-                        "cell": fixture.cell,
-                        "tenancy_mode": "enforced",
-                        "fingerprint": json.dumps(
-                            {**cell.as_value(mine), "serves": True, "marked": True}
-                        ),
                     }
                 ]
             return await super().query_all(sql, params)

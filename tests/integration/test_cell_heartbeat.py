@@ -1,12 +1,13 @@
 """Under the Postgres authority every server reports its cell, tenancy mode and
-configuration fingerprint in `loom.cell_heartbeats`, beside its `loom.instances` row, even
-outside a cell: `loom cell prepare` reads the fingerprint before `LOOM_CELL` is rolled out
-(docs/architecture/cells.md). Under the ClickHouse authority no cell can run, and a server
-writes no cell heartbeat. Each test runs on a server of its authority and skips on the
+configuration fingerprint in Postgres's `loom.cell_heartbeats`, beside its ClickHouse
+`loom.instances` row, even outside a cell: `loom cell prepare` reads the fingerprint before
+`LOOM_CELL` is rolled out (docs/architecture/cells.md). ClickHouse's table of that name gets
+no row in either authority. Each test runs on a server of its authority and skips on the
 other."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from typing import Any
@@ -20,7 +21,7 @@ from tests.integration._resources import ch_client_from_env
 def _server(control_plane_url: str) -> tuple[Any, dict[str, Any], str, str]:
     """The ClickHouse client, /v1/health, and the recorded authority and deployment id."""
     if not os.environ.get("LOOM_CH_HOST"):
-        pytest.skip("needs LOOM_CH_HOST: the test reads loom.cell_heartbeats")
+        pytest.skip("needs LOOM_CH_HOST: the test reads loom.instances")
     with httpx.Client(base_url=control_plane_url, timeout=10.0) as c:
         health = c.get("/v1/health").json()
     ch = ch_client_from_env()
@@ -46,19 +47,41 @@ def _instance_id(ch: Any, health: dict[str, Any]) -> str:
     return str(rows[0][0])
 
 
+async def _pg_cell_row(instance_id: str) -> Any:
+    import asyncpg
+
+    conn = await asyncpg.connect(os.environ["LOOM_PG_DSN"], timeout=5, command_timeout=5)
+    try:
+        return await conn.fetchrow(
+            "SELECT cell, tenancy_mode, fingerprint FROM loom.cell_heartbeats "
+            "WHERE instance_id = $1",
+            instance_id,
+        )
+    finally:
+        await conn.close()
+
+
+def _ch_cell_rows(ch: Any, instance_id: str) -> int:
+    rows = ch.query(
+        "SELECT count() FROM loom.cell_heartbeats WHERE instance_id = {i:String}",
+        parameters={"i": instance_id},
+    ).result_rows
+    return int(rows[0][0])
+
+
 def test_the_server_reports_its_fingerprint_beside_its_instance_row(
     control_plane_url: str,
 ) -> None:
     ch, health, storage_authority, deployment_id = _server(control_plane_url)
     if storage_authority != "postgres":
         pytest.skip("needs the Postgres authority: only it writes cell heartbeats")
-    rows = ch.query(
-        "SELECT cell, tenancy_mode, fingerprint FROM loom.cell_heartbeats "
-        "WHERE instance_id = {i:String} ORDER BY heartbeat_at DESC LIMIT 1",
-        parameters={"i": _instance_id(ch, health)},
-    ).result_rows
-    assert rows, f"no cell heartbeat for {health['instance']}"
-    cell, mode, raw = rows[0]
+    if not os.environ.get("LOOM_PG_DSN"):
+        pytest.skip("needs LOOM_PG_DSN: the test reads Postgres's loom.cell_heartbeats")
+    instance_id = _instance_id(ch, health)
+    row = asyncio.run(_pg_cell_row(instance_id))
+    assert row is not None, f"no cell heartbeat for {health['instance']}"
+    assert _ch_cell_rows(ch, instance_id) == 0
+    cell, mode, raw = row["cell"], row["tenancy_mode"], row["fingerprint"]
     # The suite's server is not a cell; its state read derives `open`.
     assert (cell, mode) == ("", "open")
     value = json.loads(raw)
@@ -85,9 +108,4 @@ def test_a_clickhouse_only_server_writes_no_cell_heartbeat(control_plane_url: st
     if storage_authority == "postgres":
         pytest.skip("the ClickHouse authority's case")
     # A fresh id per process, so no row of an earlier process can match.
-    instance_id = _instance_id(ch, health)
-    rows = ch.query(
-        "SELECT count() FROM loom.cell_heartbeats WHERE instance_id = {i:String}",
-        parameters={"i": instance_id},
-    ).result_rows
-    assert rows[0][0] == 0
+    assert _ch_cell_rows(ch, _instance_id(ch, health)) == 0

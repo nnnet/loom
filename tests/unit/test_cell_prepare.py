@@ -386,7 +386,7 @@ async def test_the_processes_live_after_the_wait_are_the_ones_judged(monkeypatch
     async def _rows_read(_conn: Any) -> cell_prepare._CellRows:
         return _rows()
 
-    async def _beats(_ch: Any) -> list[cell_prepare._Beat]:
+    async def _beats(_ch: Any, _conn: Any) -> list[cell_prepare._Beat]:
         return reads.pop(0)
 
     async def _nothing(*_a: Any) -> Any:
@@ -469,3 +469,24 @@ def test_an_unreadable_own_next_value_is_refused_without_a_hint() -> None:
         )
     assert "unreadable" in str(refused.value)
     assert "drop --probe-url" not in str(refused.value)
+
+
+async def test_the_beats_pair_each_live_instance_with_its_postgres_cell_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live instances from ClickHouse, their cell rows from this cell's Postgres, read on
+    the command's session; a live process with no row reports none."""
+    from types import SimpleNamespace
+
+    from server.core import instances
+
+    live = [{"instance_id": "a", "keys_fp": "k"}, {"instance_id": "b", "keys_fp": "k"}]
+    monkeypatch.setattr(instances, "read_live", AsyncMock(return_value=live))
+    row = {"instance_id": "a", "cell": "eu-1", "tenancy_mode": "", "fingerprint": '{"v": 1}'}
+    conn = SimpleNamespace(fetch=AsyncMock(return_value=[row]))
+    beats = await cell_prepare._read_beats(object(), conn)
+    assert [(b.instance_id, b.cell, b.fingerprint) for b in beats] == [
+        ("a", "eu-1", {"v": 1}),
+        ("b", "", None),
+    ]
+    assert conn.fetch.call_args.args == (instances._CELL_ROWS, ["a", "b"])

@@ -1728,14 +1728,7 @@ async def proof(
                     "prior native participant not positively retired",
                 )
         need(serving == 1, "single native serving participant")
-        beat = await rows(
-            ch,
-            (
-                f"SELECT fingerprint,cell,tenancy_mode FROM "
-                f"`{db}`.cell_heartbeats WHERE instance_id={{id:String}}"
-            ),
-            {"id": instance},
-        )
+        beat = list((await instances.read_cell_rows([instance], conn)).values())
         need(len(beat) == 1, "API heartbeat")
         value = json.loads(beat[0]["fingerprint"])
         need(

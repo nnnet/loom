@@ -660,11 +660,7 @@ async def _proof(
         all(live[0].get(key) == value for key, value in launch["fingerprints"].items()),
         "serving configuration fingerprints",
     )
-    beats = await ch.query_all(
-        "SELECT instance_id, cell, tenancy_mode, fingerprint FROM "
-        "loom.cell_heartbeats WHERE instance_id = {id:String}",
-        {"id": fixture.instance_id},
-    )
+    beats = list((await instances.read_cell_rows([fixture.instance_id], conn)).values())
     _require(
         len(beats) == 1
         and beats[0]["cell"] == fixture.cell

@@ -292,9 +292,8 @@ async def _live(ch: Any, identities: list[dict[str, Any]], mode: str) -> None:
     async with asyncio.timeout(_WAIT_S):
         while True:
             rows = await instances.read_live(ch, all_deployments=True)
-            # KeeperMap PRIMARY KEY instance_id: one current row, no merge ordering.
-            cells = await ch.query_all(f"SELECT * FROM {instances.CELL_TABLE}")
-            by_id = {r["instance_id"]: r for r in cells}
+            # The cell's Postgres keeps one row an instance id.
+            by_id = await instances.read_cell_rows(sorted(expected))
             if {r["instance_id"] for r in rows} == expected and all(
                 i["instance"] in by_id
                 and by_id[i["instance"]]["tenancy_mode"] == mode
@@ -466,12 +465,11 @@ async def test_attach_with_two_live_api_replicas(
                         == 0
                     )
                     # Attach returns only once both replicas report `enforced`: one read.
-                    reported = await stores["ch"].query_all(
-                        f"SELECT tenancy_mode FROM {instances.CELL_TABLE} "
-                        "WHERE has({ids:Array(String)}, instance_id)",
-                        {"ids": [i["instance"] for i in identities]},
-                    )
-                    assert [r["tenancy_mode"] for r in reported] == ["enforced", "enforced"]
+                    reported = await instances.read_cell_rows([i["instance"] for i in identities])
+                    assert [r["tenancy_mode"] for r in reported.values()] == [
+                        "enforced",
+                        "enforced",
+                    ]
                     assert json.loads(capsys.readouterr().out)["state"] == "serving"
                     assert await _mode() == "enforced"
                     row = await _row()

@@ -112,6 +112,44 @@ def test_a_stopped_unset_process_refuses_or_is_waited_on_as_asked() -> None:
     )
 
 
+async def test_the_beats_read_the_cell_rows_from_postgres_on_the_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The instance rows come from ClickHouse, the cell rows from this cell's Postgres:
+    attach's watch reads beside its own session, so on the pool."""
+    recent = [
+        {
+            "instance_id": i,
+            "live": 1,
+            "stopped": 0,
+            "keys_fp": "k",
+            "last_beat": "2026-01-01 00:00:00.000",
+            "started": "2026-01-01 00:00:00.000",
+            "booted": 1,
+        }
+        for i in ("a", "b")
+    ]
+    sent: list[tuple[Any, ...]] = []
+
+    async def read_recent(_ch: Any, **_kw: Any) -> list[dict[str, Any]]:
+        return recent
+
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        sent.append((sql, *args))
+        return [
+            {"instance_id": "a", "cell": "eu-1", "tenancy_mode": "enforced", "fingerprint": "{}"}
+        ]
+
+    monkeypatch.setattr(instances, "read_recent", read_recent)
+    monkeypatch.setattr(instances.pg, "fetch", fetch)
+    found = await beats.read_beats(object())
+    assert [(b.instance_id, b.cell, b.mode, b.value) for b in found] == [
+        ("a", "eu-1", "enforced", {}),
+        ("b", None, "", None),
+    ]
+    assert sent == [(instances._CELL_ROWS, ["a", "b"])]
+
+
 def test_a_live_instance_with_no_cell_row_is_booting() -> None:
     verdict = _judge([_beat("a", cell_name=None)])
     assert (verdict.refusals, list(verdict.booting)) == ([], ["a"])
@@ -134,8 +172,8 @@ async def test_settle_refuses_a_process_past_its_boot_with_no_cell_row_at_once(
     assert [str(r) for r in e.value.refusals] == [
         "process a: reports no cell row though it started at 2025-12-31 23:00:00.000: it runs "
         "under the ClickHouse authority, which writes none (a cell needs "
-        "LOOM_STORAGE_AUTHORITY=postgres on every process), or check its log for 'cell "
-        "heartbeat failed'"
+        "LOOM_STORAGE_AUTHORITY=postgres on every process), its LOOM_PG_DSN is not this "
+        "cell's Postgres, or check its log for 'cell heartbeat failed'"
     ]
     assert wait.spent == 1.0
 
@@ -321,9 +359,10 @@ async def test_settle_names_its_deadline_in_a_booting_refusal(clock: _Clock) -> 
     # A process with no cell row may run under the ClickHouse authority; one whose row has
     # no router yet is booting.
     assert [str(r) for r in e.value.refusals] == [
-        "process a: reports no cell row at the end of the final checks: still booting, or it "
+        "process a: reports no cell row at the end of the final checks: still booting, it "
         "runs under the ClickHouse authority, which writes none (a cell needs "
-        "LOOM_STORAGE_AUTHORITY=postgres on every process)",
+        "LOOM_STORAGE_AUTHORITY=postgres on every process), or its LOOM_PG_DSN is not this "
+        "cell's Postgres",
         "process b: still reports cell state 'open', a read from before prepare, at the end "
         "of the final checks: check its log for 'cell state: read failed' or 'cell heartbeat "
         "failed' and that its LOOM_PG_DSN is this cell's Postgres",
@@ -506,7 +545,8 @@ async def test_the_watch_refuses_a_process_seen_without_a_cell_row_once_it_is_go
     await watch.read_once()
     assert [str(r) for r in watch.refusals()] == [
         "process a: ran during the rescan with no cell row (last beat 2026-01-01 00:00:00.000): "
-        "it stopped while booting, or runs under the ClickHouse authority, which writes none"
+        "it stopped while booting, runs under the ClickHouse authority, which writes none, or "
+        "its LOOM_PG_DSN is not this cell's Postgres"
     ]
 
 

@@ -132,17 +132,13 @@ async def _read_rows(conn: Any, *, count_tenancy: bool = True) -> _CellRows:
     )
 
 
-async def _read_beats(ch: Any) -> list[_Beat]:
-    """Every live process sharing this ClickHouse, with its heartbeat row if it wrote one."""
+async def _read_beats(ch: Any, conn: Any) -> list[_Beat]:
+    """Every live process sharing this ClickHouse, with its heartbeat row if it wrote one
+    (in this cell's Postgres, read on `conn`)."""
     from server.core import instances
 
     live = await instances.read_live(ch, all_deployments=True)
-    rows = await ch.query_all(
-        f"SELECT instance_id, cell, fingerprint FROM {instances.CELL_TABLE} "
-        "WHERE has({ids:Array(String)}, instance_id)",
-        {"ids": [str(r["instance_id"]) for r in live]},
-    )
-    reported = {str(r["instance_id"]): r for r in rows}
+    reported = await instances.read_cell_rows([str(r["instance_id"]) for r in live], conn)
     beats = []
     for r in live:
         row = reported.get(str(r["instance_id"]))
@@ -177,9 +173,9 @@ def _beat_fields(beats: list[_Beat], rows: _CellRows) -> list[dict[str, Any]]:
     if missing:
         raise Refused(
             f"live process(es) {', '.join(missing[:5])} report no readable heartbeat row: a build "
-            "before cells (upgrade it), one that just started (rerun shortly), or one under "
+            "before cells (upgrade it), one that just started (rerun shortly), one under "
             "the ClickHouse authority (a cell needs LOOM_STORAGE_AUTHORITY=postgres on every "
-            "process)"
+            "process), or one whose LOOM_PG_DSN is not this cell's Postgres"
         )
     elsewhere = [b.instance_id for b in beats if b.cell and b.cell != settings.cell]
     if elsewhere:
@@ -574,7 +570,7 @@ async def _prepare_locked(
     if rows.first is not None and rows.first[1] != settings.cell:
         raise Refused(f"this cell's Postgres is cell {rows.first[1]!r}'s")
     # Refused before anything is written: a process this cell cannot take on its own.
-    beats = await _read_beats(ch)
+    beats = await _read_beats(ch, conn)
     every = _beat_fields(beats, rows)
     body: dict[str, Any] = {
         "host": cell.normalise_host(args.host),
@@ -612,7 +608,7 @@ async def _prepare_locked(
     else:
         await delete_nonces(ch, body["nonces"])
     # The processes may have changed while the probe was retried: judge the ones live now.
-    beats = await _read_beats(ch)
+    beats = await _read_beats(ch, conn)
     every = _beat_fields(beats, rows)
     if later:
         _refuse_other_keys_fp(

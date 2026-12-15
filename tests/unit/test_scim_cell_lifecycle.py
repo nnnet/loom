@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server import boot
-from server.core import cell, cell_router, org_registry, pg
+from server.core import cell, cell_router, instances, org_registry, pg
 from server.settings import settings
 from tests.unit.clock_fake import ManualClock
 
@@ -150,8 +150,9 @@ def test_worker_checks_cell_before_services_and_drains_before_leaving(
     monkeypatch.setattr(worker_main.child, "exit_past_deadline", lambda *_a: None)
     monkeypatch.setattr(worker_main.child, "beat", AsyncMock())
     monkeypatch.setattr(leader, "_CURRENT", leader.current())
-    # The worker writes its first cell heartbeat through `insert` before its services.
-    client = type("Client", (), {"connect": AsyncMock(), "insert": AsyncMock()})
+    # The worker writes its first cell heartbeat before its services.
+    monkeypatch.setattr(instances, "cell_beat", AsyncMock())
+    client = type("Client", (), {"connect": AsyncMock()})
     monkeypatch.setattr(ch, "get_client", lambda: client())
     monkeypatch.setattr(boot, "open_storage_authority", AsyncMock())
     monkeypatch.setattr(boot, "close_storage_authority", AsyncMock())
@@ -211,8 +212,9 @@ async def test_worker_enrolls_before_acceptance_and_checks_policy_before_busines
     monkeypatch.setattr(worker_main.child, "exit_past_deadline", lambda *_a: None)
     monkeypatch.setattr(worker_main.child, "beat", AsyncMock())
     monkeypatch.setattr(leader, "_CURRENT", leader.current())
-    # The worker writes its first cell heartbeat through `insert` before its services.
-    client = type("Client", (), {"connect": AsyncMock(), "insert": AsyncMock()})
+    # The worker writes its first cell heartbeat before its services.
+    monkeypatch.setattr(instances, "cell_beat", AsyncMock())
+    client = type("Client", (), {"connect": AsyncMock()})
     monkeypatch.setattr(ch, "get_client", lambda: client())
     monkeypatch.setattr(boot, "open_storage_authority", AsyncMock())
     monkeypatch.setattr(boot, "close_storage_authority", AsyncMock())

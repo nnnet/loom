@@ -181,12 +181,9 @@ async def replacement(
 ) -> bool:
     reader = CompleteReads(ch)
     live = await instances.read_live(reader, all_deployments=True)
-    reported = await reader.query_all(
-        f"SELECT instance_id, cell, tenancy_mode, fingerprint FROM {instances.CELL_TABLE} "
-        "WHERE has({ids:Array(String)}, instance_id)",
-        {"ids": [str(row["instance_id"]) for row in live]},
+    by_instance = await instances.read_cell_rows(
+        [str(row["instance_id"]) for row in live], run.owner.conn
     )
-    by_instance = {str(row["instance_id"]): row for row in reported}
     for instance in live:
         beat = by_instance.get(str(instance["instance_id"]))
         if not beat or not instance["serving"] or beat["cell"] != run.args.cell:

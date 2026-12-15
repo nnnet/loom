@@ -271,12 +271,10 @@ async def _close_cell_stores(
             "SETTINGS mutations_sync = 2",
             {"d": deployment},
         ),
-        *(
-            ch.execute(
-                f"ALTER TABLE {table} DELETE WHERE has({{ids:Array(String)}}, instance_id)",
-                {"ids": ids},
-            )
-            for table in (instances.TABLE, instances.CELL_TABLE)
+        # The cell rows go with the cell's database.
+        ch.execute(
+            f"ALTER TABLE {instances.TABLE} DELETE WHERE has({{ids:Array(String)}}, instance_id)",
+            {"ids": ids},
         ),
         ch.execute("DELETE FROM loom.namespaces WHERE startsWith(org, {p:String})", {"p": tag}),
         ch.disconnect(),
@@ -326,17 +324,7 @@ async def _beat(
         instances.TABLE, [{**instances.row(stopped=stopped), "instance_id": instance_id}]
     )
     if cell_name is not None:
-        await ch.insert(
-            instances.CELL_TABLE,
-            [
-                {
-                    "instance_id": instance_id,
-                    "cell": cell_name,
-                    "tenancy_mode": mode,
-                    "fingerprint": _value(**keys),
-                }
-            ],
-        )
+        await pg.execute(instances._UPSERT_CELL, instance_id, cell_name, mode, _value(**keys))
 
 
 async def _prepare(stores: dict[str, Any], network: _Network) -> None:

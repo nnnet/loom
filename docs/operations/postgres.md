@@ -409,18 +409,19 @@ the [upgrade procedure](upgrades.md#upgrade-procedure) checks for them, and for 
 `pg_dump`, before the deploy. A boot that finds another boot migrating waits for it,
 without a limit, and starts once its migrations are done.
 
-Every Loom connection sets `synchronous_commit = on` itself, whatever the server's
-default. The boot warns when fewer standbys are attached than a commit waits for, and
-when its role cannot see `pg_stat_replication`. While they are not attached a commit
-waits for them, up to `LOOM_PG_STATEMENT_TIMEOUT_MS` plus one second, and then answers 503
-`POSTGRES_UNAVAILABLE` with `outcome_unknown`: the cancelled wait leaves the commit on
-the primary alone. The delivery worker publishes it to ClickHouse only once the standbys
-hold it, so a failover in between leaves nothing of it in ClickHouse
+Every Loom connection sets `synchronous_commit = on` itself, whatever the server's default;
+only the cell heartbeat and a cell's reader acknowledgements, rows the next beat or read
+rewrites, commit after the local flush. The boot warns when fewer standbys are attached than
+a commit waits for, and when its role cannot see `pg_stat_replication`. While they are not
+attached a commit waits for them, up to `LOOM_PG_STATEMENT_TIMEOUT_MS` plus one second, and
+then answers 503 `POSTGRES_UNAVAILABLE` with `outcome_unknown`: the cancelled wait leaves
+the commit on the primary alone. The delivery worker publishes it to ClickHouse only once
+the standbys hold it, so a failover in between leaves nothing of it in ClickHouse
 ([storage authority](../architecture/storage-authority.md#only-durable-revisions-are-published)).
-A publisher that sends another session's commit reads it again in a transaction that
-commits a transactional logical message with the prefix `loom.durable`, so a
-change-data-capture consumer of the database receives one per such read; the boot
-refuses a role that may not write one.
+A publisher that sends another session's commit reads it again in a transaction that commits
+a transactional logical message with the prefix `loom.durable`, so a change-data-capture
+consumer of the database receives one per such read; the boot refuses a role that may not
+write one.
 
 The workers election's calls wait for the standbys too, but are cut at a twelfth of
 `LOOM_SUPERVISOR_LEASE_TTL_S` (2.5 s at the default 30). While the standbys' flush lags more

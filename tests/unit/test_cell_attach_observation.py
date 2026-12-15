@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -16,6 +17,7 @@ from server.core import (
     cell_router,
     deployment_config,
     instances,
+    pg,
     provider_process,
     retirement,
 )
@@ -63,8 +65,12 @@ async def _readers_accept(row: dict) -> None:
         return
     live = [{"instance_id": "p1", "serving": True}]
     stored = {**row, "instance_id": "p1", "cell": "first", "tenancy_mode": "enforced"}
-    ch = SimpleNamespace(query_all=AsyncMock(return_value=[stored]))
-    run = SimpleNamespace(args=SimpleNamespace(cell="first"), row={"is_first": True})
+    ch = SimpleNamespace()
+    run = SimpleNamespace(
+        args=SimpleNamespace(cell="first"),
+        row={"is_first": True},
+        owner=SimpleNamespace(conn=SimpleNamespace(fetch=AsyncMock(return_value=[stored]))),
+    )
     rows = {str(IDENTITY): {"state": "running", "host_proof": PROOF}}
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(instances, "read_live", AsyncMock(return_value=live))
@@ -143,9 +149,21 @@ async def test_unsupported_process_observation_never_invents_capability(
 
 @pytest.mark.asyncio
 async def test_cell_only_loop_retries_a_missed_beat_and_stops_its_owned_task(monkeypatch):
-    ch = SimpleNamespace(insert=AsyncMock())
-    expected = RuntimeError("missed heartbeat")
-    ch.insert.side_effect = [None, expected, None]
+    beats = []
+    outcomes = iter([None, RuntimeError("missed heartbeat"), None])
+
+    async def execute(sql, *_args):
+        if sql == instances._UPSERT_CELL:
+            beats.append(sql)
+            if error := next(outcomes):
+                raise error
+        return "OK"
+
+    @contextlib.asynccontextmanager
+    async def transaction():
+        yield SimpleNamespace(execute=execute)
+
+    monkeypatch.setattr(pg, "transaction", transaction)
     entered = asyncio.Event()
     resume = asyncio.Event()
     period = settings.instance_heartbeat_seconds
@@ -162,13 +180,12 @@ async def test_cell_only_loop_retries_a_missed_beat_and_stops_its_owned_task(mon
     monkeypatch.setattr(instances.asyncio, "sleep", sleep)
     task = None
     try:
-        task = await instances.start_cell_heartbeat(ch)
+        task = await instances.start_cell_heartbeat()
         async with asyncio.timeout(0.5):
             await entered.wait()
         assert sleeps == [period, period, period]
         assert tags == [instances.QUERY_TAG] * 3
-        assert ch.insert.await_count == 3
-        assert all(call.args[0] == instances.CELL_TABLE for call in ch.insert.await_args_list)
+        assert len(beats) == 3
         assert current_query_tag() == ""
     finally:
         if task is not None:
