@@ -1,9 +1,9 @@
 """The Postgres-mode check on the tables a release moves to Postgres: once a table's copy is
 done (its marker in `loom.pg_copies`, `server/core/pg_copy.py`), no server statement reads
-or writes the ClickHouse table but the copy's own and org deletion's. It reads
-system.query_log at the end of each run of the suite (`conftest._moved_tables_left_alone`),
-so it covers every path the run drove; tests/unit/test_moved_auth_tables.py covers the
-sites a census can see.
+or writes the ClickHouse table it read (`Copy.source`) but the copy's own and org
+deletion's. It reads system.query_log at the end of each run of the suite
+(`conftest._moved_tables_left_alone`), so it covers every path the run drove;
+tests/unit/test_moved_auth_tables.py covers the sites a census can see.
 
 A server statement carries a `log_comment` (its query tag, or the calling function:
 `server.core.ch.query_settings`); a statement the suite sends on its own client carries
@@ -45,17 +45,25 @@ async def copies_done(dsn: str) -> dict[str, datetime]:
 
 
 def statements_after_copy(client: Any, database: str, done: dict[str, datetime]) -> list[str]:
-    """The server statements on each copied table since its copy was done, but the copy's
-    and org deletion's."""
+    """The server statements on the ClickHouse table of each done copy since it was done,
+    but the copy's and org deletion's; a table ClickHouse does not hold is named too, so a
+    misnamed source cannot pass."""
+    from server import boot
     from server.core import pg_copy
     from server.erasure.app import org_delete
 
     exempt = [pg_copy.QUERY_TAG, f"worker.{org_delete.WORKER}"]
     client.command("SYSTEM FLUSH LOGS query_log")
     found = []
-    for name, at in sorted(done.items()):
-        table = f"{database}.{name}"
-        params = {"table": table, "done_us": int(at.timestamp() * 1_000_000), "exempt": exempt}
+    for copy in boot.table_copies():
+        if copy.name not in done:
+            continue
+        table = f"{database}.{copy.source}"
+        if client.query(f"EXISTS TABLE {table}").result_rows != [(1,)]:
+            found.append(f"{table}: copy {copy.name!r} reads a table ClickHouse does not hold")
+            continue
+        done_us = int(done[copy.name].timestamp() * 1_000_000)
+        params = {"table": table, "done_us": done_us, "exempt": exempt}
         for r in client.query(_STATEMENTS, parameters=params).named_results():
             found.append(
                 f"{table}: {r['n']} {r['query_kind']} under {r['tag']!r}, e.g. {r['query'][:300]}"

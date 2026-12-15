@@ -308,7 +308,7 @@ def _copy(name: str, source: _Source, *, after_copy: Any = None) -> pg_copy.Copy
     async def insert(conn: Any, rows: Sequence[dict[str, Any]]) -> None:
         await _copy_insert(conn, rows, f"copied_{name}")
 
-    return pg_copy.Copy(name, source.page, insert, lambda r: r["id"], after_copy)
+    return pg_copy.Copy(name, f"source_{name}", source.page, insert, lambda r: r["id"], after_copy)
 
 
 @contextlib.asynccontextmanager

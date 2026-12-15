@@ -167,6 +167,15 @@ def test_each_kind_is_known_and_each_postgres_function_exists(table: str) -> Non
         assert callable(getattr(importlib.import_module(module), name, None)), (site, kind)
 
 
+def test_the_boot_copies_the_tables_this_census_covers() -> None:
+    """Each copy's ClickHouse table is a moved table here, so its sites are listed and the
+    Postgres-mode integration runs check its statements after the copy
+    (tests/integration/_moved_tables.py)."""
+    from server import boot
+
+    assert sorted(c.source for c in boot.table_copies()) == sorted(MOVED)
+
+
 def _module(tmp_path: Path, name: str, text: str) -> Path:
     # Under ROOT, as the census reports paths relative to it.
     path = tmp_path / name

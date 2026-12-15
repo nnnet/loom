@@ -2,6 +2,7 @@
  "assistant_model",
  "assistant_provider",
  "audit_verify_max_rows_per_pass",
+ "auth_attempts_new_keys_per_window",
  "auth_machine_discovery_ttl_s",
  "auth_oidc_discovery_ttl_s",
  "budget_spend_cache_seconds",

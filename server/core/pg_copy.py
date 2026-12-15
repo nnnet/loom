@@ -43,6 +43,8 @@ QUERY_TAG = "boot.pg_copy"
 class Copy:
     # The marker's name: the Postgres table the copy fills.
     name: str
+    # The ClickHouse table it reads, in Loom's database.
+    source: str
     # (ch, after, limit) -> the next live rows after the key `after` (None: from the
     # first), in key order, at most `limit`.
     page: Callable[[Any, Any, int], Awaitable[list[dict[str, Any]]]]
@@ -55,7 +57,7 @@ class Copy:
 
 
 async def copy_at_boot(ch: Any, copies: Sequence[Copy]) -> int:
-    """Under the Postgres authority, finish each of `copies` (`server.boot.copy_tables`)
+    """Under the Postgres authority, finish each of `copies` (`server.boot.table_copies`)
     an earlier boot did not; the rows copied."""
     if not pg.enabled():
         return 0
