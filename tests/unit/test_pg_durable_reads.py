@@ -36,13 +36,13 @@ _NOT_READS = {
         "drop_outbox", "fail_outbox", "sweep_erasure_evidence", "record_failure", "redact",
         "fold_usage", "republish_targets", "hold_for_republish", "hold", "release_held",
         "clear_payloads", "release_unanswered", "hold_back", "release_parked", "sweep_staged",
-        "bfloat16_floats", "point_old_deliveries",
+        "bfloat16_floats", "point_old_deliveries", "delete_pg_memory_keys",
     },
     "pg_documents": {
         "refuse_unstorable_keys", "encode_row", "decode_row", "commit", "complete",
         "complete_own", "drop_unbacked", "claim_due", "failed", "release", "drop_version",
         "sweep_erasure_evidence", "sweep_settled", "keep_text", "restore_text",
-        "hold_for_republish", "hold_heads", "release_held",
+        "hold_for_republish", "hold_heads", "release_held", "delete_pg_knowledge_by_uris",
     },
     # Writes, each in its own transaction, and the ClickHouse projection; `take` commits
     # the token it returns; `expire` is one autocommit delete.
@@ -89,6 +89,8 @@ _CALLERS = {
     "through a claim",
     "server/knowledge/app/pg_serving.py": "filters what a knowledge search serves; sends nothing",
     "server/knowledge/store/blobs.py": "keeps originals a commit owes; deletes none of them",
+    "server/knowledge/store/document_purge.py": "counts what a purge left behind for its "
+    "verification; sends nothing",
     "server/knowledge/store/datasets.py": "catalog rows to the caller; a write it decides "
     "(a carry, an approval) projects only its own commit",
     "server/knowledge/store/documents.py": "reads beside the writer's own commit; "

@@ -247,7 +247,7 @@ async def _mark(org: str, ids: list[str]) -> list[int]:
     from server.memory.store import pg_memory
 
     revisions = await pg.fetch(
-        "SELECT namespace, seq FROM loom.memory_revisions WHERE org = $1"
+        "SELECT namespace, seq, committed_at FROM loom.memory_journal WHERE org = $1"
         " AND memory_id = ANY($2::uuid[])",
         org,
         [UUID(i) for i in ids],
@@ -258,6 +258,7 @@ async def _mark(org: str, ids: list[str]) -> list[int]:
         [org] * n,
         [r["namespace"] for r in revisions],
         [r["seq"] for r in revisions],
+        [r["committed_at"] for r in revisions],
         [pg_memory.MEMORY_ROW] * n,
         [""] * n,
     )

@@ -242,9 +242,15 @@ def _search_admit() -> Awaitable[None]:
 
 
 @pytest.mark.parametrize(
-    "rows",
-    [[PARKED], [_behind("m", 4), PARKED], [], [_behind("m", 4)]],
-    ids=["parked", "owed-and-parked", "none", "owed"],
+    ("rows", "head"),
+    [
+        ([PARKED], True),
+        ([_behind("m", 4), PARKED], True),
+        ([PARKED], False),
+        ([], False),
+        ([_behind("m", 4)], False),
+    ],
+    ids=["parked", "owed-and-parked", "parked-not-a-head", "none", "owed"],
 )
 @pytest.mark.asyncio
 async def test_a_search_over_a_namespace_with_a_parked_write_says_so(
@@ -252,25 +258,32 @@ async def test_a_search_over_a_namespace_with_a_parked_write_says_so(
     waits: list[tuple[str, int]],
     monkeypatch: pytest.MonkeyPatch,
     rows: list[dict[str, Any]],
+    head: bool,
 ) -> None:
     """A parked delivery is in no namespace's watermark, so the barrier waits for none and
     the search reads without its rows: the answer names that in `degraded`, and the
-    namespace is not refused."""
+    namespace is not refused. A parked revision its key's head has replaced is not
+    named."""
     from server.memory.app.search import term_leg
 
     monkeypatch.setattr(term_leg, "launch", lambda *_: None)
-    fake.rows, fake.value = rows, False
+    fake.rows, fake.value = rows, head
     degradations.begin()
     await _search_admit()
-    parked = PARKED in rows
-    assert degradations.current() == (["memory.search: writes_parked"] if parked else [])
+    assert degradations.current() == (["memory.search: writes_parked"] if head else [])
     assert waits == ([("m", 4)] if _behind("m", 4) in rows else [])
-    # The barrier's one statement probes the parked deliveries of the namespaces read
-    # whose revision is still its key's live head.
+    # The barrier's statement probes the parked deliveries of the namespaces read; only
+    # once it found one does a second statement ask whether its revision is still its
+    # key's live head, from the journal.
     (sql, args), *after = fake.calls
     assert "UNION ALL SELECT 'parked'" in sql and "d.namespace = ANY($3::text[])" in sql
-    assert "JOIN loom.memory_current c" in sql and pg_memory.PAYLOAD_CLEARED not in sql
+    assert "JOIN loom.memory_current c" not in sql and pg_memory.PAYLOAD_CLEARED not in sql
     assert args == ("o", pg_memory.SEARCHED, ["n", "m"], 20.0 + write_stamps.SLACK_S)
+    if PARKED in rows:
+        (heads, heads_args), *after = after
+        assert heads.startswith("SELECT EXISTS") and "JOIN loom.memory_journal j" in heads
+        assert "JOIN loom.memory_current c" in heads
+        assert heads_args == ("o", pg_memory.SEARCHED, ["n", "m"])
     # A wait it did not find parked is probed again once the wait ends.
     assert len(after) == int(rows == [_behind("m", 4)])
 
@@ -315,13 +328,13 @@ async def test_a_search_trace_names_a_parked_write_as_its_search_does(
     monkeypatch.setattr(trace, "get_embedder", lambda: SimpleNamespace(model_name="m"))
     monkeypatch.setattr(trace, "embed_query", embed_query)
     monkeypatch.setattr(retrieval, "vector_search_trace", scored)
-    fake.rows = [PARKED]
+    fake.rows, fake.value = [PARKED], True
     degradations.begin()
     traced = MemorySearchTraceInput(org="o", namespace="n", agent="a", query="q")
     await trace.handle_memory_search_trace(traced)
     assert degradations.current() == ["memory.search: writes_parked"]
-    ((sql, _),) = fake.calls
-    assert "UNION ALL SELECT 'parked'" in sql and "JOIN loom.memory_current c" in sql
+    (sql, _), (heads, _) = fake.calls
+    assert "UNION ALL SELECT 'parked'" in sql and "JOIN loom.memory_current c" in heads
 
 
 @pytest.mark.asyncio

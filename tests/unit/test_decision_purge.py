@@ -500,6 +500,9 @@ async def test_the_postgres_delete_is_one_transaction_in_the_commits_order(
     ]
     at = [next(i for i, sql in enumerate(sent) if needle in sql) for needle in order]
     assert at == sorted(at)
+    # The deliveries are found by the journal rows they point at, as an erasure page's are.
+    (locking,) = [sql for sql in sent if sql.startswith("SELECT 1 FROM loom.memory_deliveries d")]
+    assert "JOIN loom.memory_journal r ON (r.org, r.namespace, r.seq, r.committed_at)" in locking
     # one statement scrubs every pair's jobs
     assert sum(sql.startswith("scrub_memories") for sql in sent) == 1
     assert waited == [[2.5, 1.0]]

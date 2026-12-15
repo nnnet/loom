@@ -22,7 +22,7 @@ _CLEARING = "the payload clearing pass reads the payloads it clears until it is 
 _MOVER = "the authority mover copies a scope's revisions into the table and verifies them"
 _READERS = {
     ("server/erasure/store/steps_pg.py", "_DEPENDENTS"): _ERASER,
-    ("server/erasure/store/steps_pg.py", "_DELETE_KEYS"): _ERASER,
+    ("server/memory/domain/pg_followers.py", "DELETE_CONTENT_KEYS_SQL"): _ERASER,
     ("server/erasure/store/steps_pg.py", "_candidates"): _ERASER,
     ("server/erasure/store/steps_pg.py", "_capture_history"): _ERASER,
     ("server/memory/store/pg_memory.py", "clearable_revisions"): _CLEARING,

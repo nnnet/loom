@@ -542,17 +542,19 @@ First step: the `pg_journal_partitions` worker's status and passes in
 
 ## LoomJournalPastHorizon
 
-The oldest memory journal partition's hour has ended more than 2 hours past the horizon
-(`LOOM_PG_PAYLOAD_RESTORE_HORIZON_MINUTES`, by default twice
-`LOOM_CH_BACKUP_INTERVAL_MINUTES` plus 60 minutes) for 5 minutes: the partition worker has
-not dropped it. The journal keeps growing and every statement that does not name
-`committed_at` plans one more partition.
+The oldest memory journal partition's hour has ended more than 2 hours past the journal's
+horizon (`LOOM_PG_PAYLOAD_RESTORE_HORIZON_MINUTES`, by default twice
+`LOOM_CH_BACKUP_INTERVAL_MINUTES` plus 60 minutes, and at least 24 hours) for 5 minutes: the
+partition worker has not dropped it. The journal keeps growing and every statement that does
+not name `committed_at` plans one more partition.
 
-First step: the `pg_journal_partitions` worker's status, then whether the partition still
-holds rows (`SELECT count(*) FROM loom.<partition>`), which keep it. One that holds none
-waits on its detach, which waits for every snapshot older than it: the oldest snapshot's
-holder (LoomSnapshotHeld, the oldest `xact_start` in `pg_stat_activity`), or a lock on the
-journal as for LoomJournalPartitionRefused.
+First step: the `pg_journal_partitions` worker's status, then its `a delivery or a marker
+still needs it; kept` warning: a delivery still pointing into the partition's hour once its
+rows were carried forward, or an unconfirmed marker whose revision only the partition holds,
+keeps it ([the journal](../architecture/storage-authority.md#the-journal-and-the-vector-stage)).
+One that nothing keeps waits on its detach, which waits for every snapshot older than it:
+the oldest snapshot's holder (LoomSnapshotHeld, the oldest `xact_start` in
+`pg_stat_activity`), or a lock on the journal as for LoomJournalPartitionRefused.
 
 ## LoomSearchWaitDeadline
 

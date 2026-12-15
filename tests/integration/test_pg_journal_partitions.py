@@ -4,8 +4,8 @@ ahead with the journal's keys and settings, a partition added beside an open wri
 refused while the journal's lock is held and added by the next pass, a table left out of
 the journal attached again, the partitions past the horizon dropped beside an open read
 with each namespace's floor raised, a delivery's row carried forward before its partition
-is dropped, a pending detach finished before an older partition's, and two passes at
-once."""
+is dropped, a marked revision carried forward, the lost-version rule across a key's
+memories, a pending detach finished before an older partition's, and two passes at once."""
 
 from __future__ import annotations
 
@@ -153,6 +153,35 @@ async def test_a_row_a_delivery_points_at_is_carried_forward_before_its_partitio
         k: v for k, v in before.items() if k != "committed_at"
     }
     assert await _floor(conn) == 4
+
+
+async def test_a_marked_revision_the_partition_alone_holds_is_carried_forward(
+    conn: Any,
+) -> None:
+    """An unconfirmed marker outlasting its delivery keeps its revision in the journal: the
+    drop copies the partition's newest row of the marked seq into the current hour, once,
+    and leaves a marked seq a later hour already holds and an unmarked one."""
+    assert (await pg_journal_partitions.run_pass())["added"] == 49
+    old, at = await _past(conn, 3)
+    for seq in (4, 5, 6):
+        await _row(conn, f"'{at.isoformat()}'", seq=seq)
+    await _row(conn, f"'{(at + timedelta(minutes=5)).isoformat()}'", seq=4)
+    await _row(conn, "now()", seq=5)  # a copy a hold made
+    for seq in (4, 5):
+        await conn.execute(
+            "INSERT INTO loom.memory_unconfirmed (org, namespace, tbl, witness, version, seq) "
+            """VALUES ('o', 'n', 'memory', '["a", "u", "-", "k"]', 1, $1)""",
+            seq,
+        )
+    newest = await conn.fetchval(
+        "SELECT memory_id FROM loom.memory_journal WHERE seq = 4 ORDER BY committed_at DESC"
+    )
+    assert await pg_journal_partitions.run_pass() == {"added": 0, "dropped": 1, "refused": 0}
+    assert await conn.fetchval("SELECT to_regclass($1)", f"loom.{old}") is None
+    left = await conn.fetch("SELECT seq, memory_id FROM loom.memory_journal ORDER BY seq")
+    assert [(r["seq"], r["memory_id"]) for r in left if r["seq"] == 4] == [(4, newest)]
+    assert [r["seq"] for r in left] == [4, 5]
+    assert await _floor(conn) == 6
 
 
 async def test_a_carry_forward_behind_a_redaction_copies_the_row_it_scrubbed(
@@ -339,6 +368,63 @@ async def test_a_version_the_journal_lacks_is_dropped_only_below_the_floors_revi
     assert sorted(served) == [(str(memory_id), 1), (str(memory_id), 3)]
     assert served[(str(memory_id), 1)].value == "from ClickHouse"
     assert served[(str(memory_id), 3)].value == "from the journal"
+
+
+async def test_a_lost_version_of_a_key_written_over_a_deleted_memory_is_lost(
+    conn: Any,
+) -> None:
+    """A key's versions rise across its memories: memory A's revisions above the floor
+    prove that B's version 3, committed after them and missing from the journal, is a
+    commit a failover lost, though B has no revision in the journal, when the history page
+    or the rollback's read lists A's versions too."""
+    from server.memory.store import pg_memory
+
+    assert (await pg_journal_partitions.run_pass())["added"] == 49
+    a, b, c = (uuid.uuid4() for _ in range(3))
+    row = {
+        "org": "o",
+        "namespace": "n",
+        "agent": "a",
+        "user_id": "u",
+        "session_id": "-",
+        "memory_key": "k",
+        "memory_type": "semantic",
+        "value": '"from ClickHouse"',
+        "confidence": 1.0,
+        "pinned": False,
+        "created_at": datetime(2026, 1, 1),
+    }
+    await conn.execute(
+        "INSERT INTO loom.memory_journal_floor (org, namespace, through_seq) VALUES ('o', 'n', 20)"
+    )
+    # A's version 1 and its delete, version 2, then C's version 5, the head.
+    for seq, memory_id, version in ((30, a, 1), (31, a, 2), (50, c, 5)):
+        stored = {**row, "memory_id": str(memory_id), "version": version}
+        await conn.execute(
+            "INSERT INTO loom.memory_journal (org, namespace, seq, committed_at, user_id, "
+            "agent, session_id, memory_key, memory_id, version, content_sha256, actor, "
+            "source_class, payload) VALUES ('o', 'n', $1, now(), 'u', 'a', '-', 'k', $2, $3, "
+            "'', 't', 'asserted', $4::jsonb)",
+            seq,
+            memory_id,
+            version,
+            json.dumps({"row": pg_memory.slim_row(pg_memory.encode_row(stored))}, default=str),
+        )
+    await conn.execute(
+        "INSERT INTO loom.memory_current (org, namespace, agent, user_id, session_id, "
+        "memory_key, memory_id, version, seq, content_sha256, row) "
+        "VALUES ('o', 'n', 'a', 'u', '-', 'k', $1, 5, 50, '', '{}')",
+        c,
+    )
+    page = [(str(m), "a", "u", "-", v) for m, v in ((c, 5), (b, 3), (a, 2), (a, 1))]
+    held = await pg_memory.held_revisions("o", "n", "k", page)
+    assert held == {(str(a), 1), (str(a), 2), (str(c), 5)}
+
+    read = [
+        pg_memory._hydrate({**row, "memory_id": str(m), "version": v}) for m, v in ((a, 1), (b, 3))
+    ]
+    served = await pg_memory.revisions_at("o", "n", read)
+    assert sorted(served) == [(str(a), 1)]
 
 
 async def test_a_table_left_out_of_the_journal_is_attached_again(conn: Any) -> None:

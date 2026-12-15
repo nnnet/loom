@@ -447,9 +447,10 @@ async def test_a_lock_not_taken_in_time_refuses_the_partition(
 
 _LOCK = pg_journal._LOCK_POINTING
 _CARRY = pg_journal._carry_forward(_NAME)
+_MARKED = pg_journal._marked(_NAME)
 _POINTED = (
     "SELECT EXISTS (SELECT 1 FROM loom.memory_deliveries d "
-    "WHERE d.committed_at >= $1 AND d.committed_at < $2)"
+    f"WHERE d.committed_at >= $1 AND d.committed_at < $2) OR EXISTS ({_MARKED})"
 )
 _FLOOR = pg_journal._raise_floor(_NAME)
 _HOUR = (datetime(2030, 3, 4, 5, tzinfo=UTC), datetime(2030, 3, 4, 6, tzinfo=UTC))
@@ -497,9 +498,21 @@ def test_the_carry_forward_copies_the_pointed_rows_into_the_current_hour() -> No
     )
     assert "SELECT j.org, j.namespace, j.seq, now(), j.user_id" in _CARRY
     assert f"FROM loom.{_NAME} j JOIN owed o" in _CARRY
+    # And the marked revisions the partition alone holds.
+    assert " UNION ALL SELECT j.org, j.namespace, j.seq, now(), " in _CARRY
+    assert f"FROM ({_MARKED}) j ON CONFLICT DO NOTHING" in _CARRY
     assert _CARRY.endswith(
         "UPDATE loom.memory_deliveries d SET committed_at = now() FROM owed o "
         "WHERE (d.org, d.namespace, d.seq) = (o.org, o.namespace, o.seq)"
+    )
+    # A marked revision's newest row in the partition, unless a later hour holds a copy.
+    assert _MARKED == (
+        f"SELECT DISTINCT ON (j.org, j.namespace, j.seq) j.* FROM loom.{_NAME} j "
+        "WHERE EXISTS (SELECT 1 FROM loom.memory_unconfirmed u "
+        "WHERE (u.org, u.namespace, u.seq) = (j.org, j.namespace, j.seq)) "
+        "AND NOT EXISTS (SELECT 1 FROM loom.memory_journal x "
+        "WHERE (x.org, x.namespace, x.seq) = (j.org, j.namespace, j.seq) "
+        "AND x.committed_at >= $2) ORDER BY j.org, j.namespace, j.seq, j.committed_at DESC"
     )
     assert _FLOOR == (
         "INSERT INTO loom.memory_journal_floor AS f (org, namespace, through_seq) "

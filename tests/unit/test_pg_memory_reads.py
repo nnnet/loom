@@ -830,30 +830,27 @@ async def test_held_revisions_names_the_versions_the_journal_holds_under_the_key
     ) in sql
     # Lost only when newer than the key's head or than a revision above the journal's
     # floor: an older one may be a version the journal dropped past its horizon. Read once
-    # for each memory and identity of the page.
-    assert "FROM (SELECT DISTINCT memory_id, agent, user_id, session_id FROM w) k)" in sql
-    dropped = pg_memory._dropped_through(
-        "$1", "$2", "k.memory_id", "k.agent", "k.user_id", "k.session_id", "$3"
-    )
-    assert dropped in sql
-    assert "WHERE w.version <= keys.dropped" in sql
+    # for each identity of the page, over every memory it lists.
+    assert "FROM (SELECT DISTINCT agent, user_id, session_id FROM w) k)" in sql
+    assert pg_memory._dropped_through("k", "$3", "$4::uuid[]") in sql
+    assert "JOIN keys USING (agent, user_id, session_id) WHERE w.version <= keys.dropped" in sql
 
 
 def test_a_version_is_dropped_through_the_head_and_the_lowest_revision_above_the_floor() -> None:
     """The newest version a drop can have taken: at or below the key's head and below the
-    lowest revision of the memory under the key above the namespace's floor, read by the
-    memory's id, either one alone when the other is missing (`least` passes over a NULL)."""
-    sql = pg_memory._dropped_through(
-        "$1", "$2", "w.memory_id", "w.agent", "w.user_id", "w.session_id", "$3"
-    )
+    lowest revision of the key above the namespace's floor among the memories given, read
+    by their ids, either one alone when the other is missing (`least` passes over a
+    NULL)."""
+    sql = pg_memory._dropped_through("w", "$3", "$4::uuid[]")
     assert sql.startswith(
         "least(coalesce((SELECT c.version FROM loom.memory_current c "
         "WHERE c.org = $1 AND c.namespace = $2 "
         "AND (c.agent, c.user_id, c.session_id, c.memory_key) = "
         "(w.agent, w.user_id, w.session_id, $3)), 0), "
         "(SELECT min(j.version) FROM loom.memory_journal j WHERE j.org = $1 "
-        "AND j.memory_id = w.memory_id AND j.namespace = $2 AND j.user_id = w.user_id "
-        "AND j.agent = w.agent AND j.session_id = w.session_id AND j.memory_key = $3 "
+        "AND j.memory_id = ANY($4::uuid[]) AND j.namespace = $2 "
+        "AND (j.agent, j.user_id, j.session_id, j.memory_key) = "
+        "(w.agent, w.user_id, w.session_id, $3) "
         "AND j.seq > coalesce((SELECT f.through_seq FROM loom.memory_journal_floor f "
     )
 

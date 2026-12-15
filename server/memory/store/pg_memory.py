@@ -275,32 +275,25 @@ def _floor(org: str, namespace: str) -> str:
     )
 
 
-def _dropped_through(
-    org: str,
-    namespace: str,
-    memory_id: str,
-    agent: str,
-    user_id: str,
-    session_id: str,
-    memory_key: str,
-) -> str:
-    """The newest version of the memory under the key (each part SQL) that its journal may
-    lack because a drop took it: at or below the key's head, and below every revision of
-    the memory under the key that the journal holds above its namespace's floor, which has
-    every later revision beside it. A version above it that the journal lacks is a commit
-    a failover lost. The journal is read by the memory's id, which its index leads with."""
-    key = (
-        f"j.org = {org} AND j.memory_id = {memory_id} AND j.namespace = {namespace} "
-        f"AND j.user_id = {user_id} AND j.agent = {agent} AND j.session_id = {session_id} "
-        f"AND j.memory_key = {memory_key}"
-    )
+def _dropped_through(alias: str, memory_key: str, ids: str) -> str:
+    """The newest version under the key of row `alias` (its agent, user_id and session_id,
+    and `memory_key`; SQL) that the journal of namespace $1, $2 may lack because a drop took
+    it: at or below the key's head, and below every revision of the key the journal holds
+    above the namespace's floor. A key's versions rise one commit at a time under its head's
+    lock, a write over a deleted memory's included, which takes a new id, so the journal
+    holds every version above such a revision. A version above this one that the journal
+    lacks is a commit a failover lost. The journal is read by memory id, which its index
+    leads with: only the revisions of `ids` (SQL, a uuid[]) count."""
     return (
         "least(coalesce((SELECT c.version FROM loom.memory_current c "
-        f"WHERE c.org = {org} AND c.namespace = {namespace} "
+        "WHERE c.org = $1 AND c.namespace = $2 "
         "AND (c.agent, c.user_id, c.session_id, c.memory_key) = "
-        f"({agent}, {user_id}, {session_id}, {memory_key})), 0), "
-        f"(SELECT min(j.version) FROM loom.memory_journal j WHERE {key} "
-        f"AND j.seq > {_floor(org, namespace)}))"
+        f"({alias}.agent, {alias}.user_id, {alias}.session_id, {memory_key})), 0), "
+        f"(SELECT min(j.version) FROM loom.memory_journal j WHERE j.org = $1 "
+        f"AND j.memory_id = ANY({ids}) AND j.namespace = $2 "
+        "AND (j.agent, j.user_id, j.session_id, j.memory_key) = "
+        f"({alias}.agent, {alias}.user_id, {alias}.session_id, {memory_key}) "
+        f"AND j.seq > {_floor('$1', '$2')}))"
     )
 
 
@@ -1942,7 +1935,7 @@ async def _complete_in(
     # `_lock_held`'s lock, with what is left of each delivery and the milliseconds since
     # its revision's commit on Postgres's clock.
     locked = await conn.fetch(
-        "SELECT d.org, d.namespace, d.seq, d.targets, d.lease_token, "
+        "SELECT d.org, d.namespace, d.seq, d.committed_at, d.targets, d.lease_token, "
         "extract(epoch FROM clock_timestamp() - d.committed_at) * 1000 AS lag_ms "
         f"FROM loom.memory_deliveries d, {_HELD_LIST} "
         f"WHERE {_HELD_MATCH} ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d",
@@ -1990,6 +1983,7 @@ async def _complete_in(
             [r["org"] for r in marked],
             [r["namespace"] for r in marked],
             [r["seq"] for r in marked],
+            [r["committed_at"] for r in marked],
             [int(r["targets"]) & mark for r in marked],
             named,
         )
@@ -3492,25 +3486,25 @@ def _meta(col: str, alias: str = "") -> str:
 
 @functools.cache
 def _mark_sql() -> str:
-    """One unconfirmed marker per cleared target ($4, a delivery's MEMORY_ROW and
-    SEARCH_DOC bits) of each revision ($1-$3), witnessed by the revision's key and version
-    (`unconfirmed.spec`); its search document's also by scope 'private' and the model it
-    was built with ($5)."""
+    """One unconfirmed marker per cleared target ($5, a delivery's MEMORY_ROW and
+    SEARCH_DOC bits) of each delivery ($1-$4), witnessed by the key and version of the
+    journal row it points at (`unconfirmed.spec`); its search document's also by scope
+    'private' and the model it was built with ($6)."""
 
     def witness(table: str) -> str:
-        given = {"user_id": "r.user_id", "scope": "'private'::text", "embedding_model": "k.model"}
+        given = {"scope": "'private'::text", "embedding_model": "d.model"}
         columns = unconfirmed.spec(table).columns
-        return f"jsonb_build_array({', '.join(given.get(c) or _meta(c, 'r') for c, _ in columns)})"
+        return f"jsonb_build_array({', '.join(given.get(c) or f'j.{c}' for c, _ in columns)})"
 
     return (
         f"INSERT INTO {unconfirmed.TABLE} (org, namespace, tbl, witness, version, user_id, seq) "
-        f"SELECT r.org, r.namespace, t.tbl, CASE t.bit WHEN {MEMORY_ROW} THEN "
-        f"{witness('memory')} ELSE {witness('memory_embeddings')} END, r.version, r.user_id, "
-        "r.seq FROM unnest($1::text[], $2::text[], $3::bigint[], $4::int[], $5::text[]) "
-        "AS k(org, namespace, seq, bits, model) JOIN loom.memory_revisions r "
-        "ON (r.org, r.namespace, r.seq) = (k.org, k.namespace, k.seq) "
+        f"SELECT j.org, j.namespace, t.tbl, CASE t.bit WHEN {MEMORY_ROW} THEN "
+        f"{witness('memory')} ELSE {witness('memory_embeddings')} END, j.version, j.user_id, "
+        "j.seq FROM unnest($1::text[], $2::text[], $3::bigint[], $4::timestamptz[], "
+        "$5::int[], $6::text[]) AS d(org, namespace, seq, committed_at, bits, model) "
+        f"JOIN loom.memory_journal j ON {_POINTED} "
         f"JOIN (VALUES ({MEMORY_ROW}, 'memory'), ({SEARCH_DOC}, 'memory_embeddings')) "
-        "AS t(bit, tbl) ON k.bits & t.bit <> 0"
+        "AS t(bit, tbl) ON d.bits & t.bit <> 0"
     )
 
 
@@ -3575,9 +3569,12 @@ async def revisions_at(
     holds them, by `(memory_id, version)`: a redaction scrubs the journal and records
     itself in `memory_redactions` before it scrubs ClickHouse's copies, and an erasure
     removes the journal's rows and keeps the memory's id as deletion evidence. A version
-    the journal does not hold because a drop took it (`_dropped_through`) serves
-    ClickHouse's row, scrubbed when a redaction of it is recorded, and nothing while its
-    memory's id is erased; one a failover lost is not served."""
+    the journal does not hold because a drop took it (`_dropped_through`, over the memories
+    of `read`) serves ClickHouse's row, scrubbed when a redaction of it is recorded, and
+    nothing while its memory's id is erased; one a failover lost is not served. A rollback
+    reads one version a key, so a version of a key written over a deleted memory is judged
+    by its own memory's revisions alone: a lost one with no earlier revision of its memory
+    above the floor is served as one a drop took."""
     if pg.unstorable([org, namespace]):
         return {}
     # A key Postgres cannot store has no revision it holds.
@@ -3588,9 +3585,7 @@ async def revisions_at(
     }
     if not by_version:
         return {}
-    dropped = _dropped_through(
-        "$1", "$2", "w.memory_id", "w.agent", "w.user_id", "w.session_id", "w.memory_key"
-    )
+    dropped = _dropped_through("w", "w.memory_key", "$3::uuid[]")
     rows = await pg.fetch(
         "SELECT w.memory_id::text AS wanted_id, w.version AS wanted_version, j.*, "
         "x.redacted_at AS redacted_at, x.reason AS redaction_reason, "
@@ -4549,8 +4544,8 @@ async def held_revisions(
     from ClickHouse's history, the (memory_id, version) the authority holds or may have
     dropped from its journal: a commit a failover lost is a version ClickHouse alone holds.
     A version is lost when the journal lacks it and no drop can have taken it
-    (`_dropped_through`). An id that is no UUID and a name Postgres cannot store name no
-    revision."""
+    (`_dropped_through`, over every memory of the page). An id that is no UUID and a name
+    Postgres cannot store name no revision."""
     wanted: list[tuple[UUID, str, str, str, int]] = []
     for memory_id, agent, user_id, session_id, version in versions:
         try:
@@ -4562,22 +4557,20 @@ async def held_revisions(
     if not wanted or pg.unstorable((org, namespace, memory_key)):
         return set()
     # Whether the journal holds each version is one read of the memories' rows, and the
-    # version a drop may have taken one read for each memory and identity, not for each
-    # version. The id may sit under another key too (a namespace restored into itself).
-    dropped = _dropped_through(
-        "$1", "$2", "k.memory_id", "k.agent", "k.user_id", "k.session_id", "$3"
-    )
+    # version a drop may have taken one read for each identity over every memory of the
+    # page, not one for each version. The id may sit under another key too (a namespace
+    # restored into itself).
+    dropped = _dropped_through("k", "$3", "$4::uuid[]")
     rows = await pg.fetch(
         "WITH w AS (SELECT * FROM unnest($4::uuid[], $5::text[], $6::text[], $7::text[], "
         "$8::bigint[]) AS w(memory_id, agent, user_id, session_id, version)), "
         "held AS MATERIALIZED (SELECT j.memory_id, j.version, j.agent, j.user_id, j.session_id "
         "FROM loom.memory_journal j WHERE j.org = $1 AND j.memory_id = ANY($4::uuid[]) "
         "AND j.namespace = $2 AND j.memory_key = $3), "
-        "keys AS MATERIALIZED (SELECT k.memory_id, k.agent, k.user_id, k.session_id, "
-        f"{dropped} AS dropped "
-        "FROM (SELECT DISTINCT memory_id, agent, user_id, session_id FROM w) k) "
+        f"keys AS MATERIALIZED (SELECT k.agent, k.user_id, k.session_id, {dropped} AS dropped "
+        "FROM (SELECT DISTINCT agent, user_id, session_id FROM w) k) "
         "SELECT w.memory_id::text AS memory_id, w.version FROM w "
-        "JOIN keys USING (memory_id, agent, user_id, session_id) WHERE w.version <= keys.dropped "
+        "JOIN keys USING (agent, user_id, session_id) WHERE w.version <= keys.dropped "
         "OR (w.memory_id, w.version, w.agent, w.user_id, w.session_id) IN (SELECT * FROM held)",
         org,
         namespace,
@@ -4866,9 +4859,11 @@ async def delete_pg_memory_keys(
             org,
             sorted({ns for ns, _ in wanted}),
         )
+        # Found by the journal rows they point at, as an erasure page finds them.
         await conn.execute(
-            "SELECT 1 FROM loom.memory_deliveries d JOIN loom.memory_revisions r "
-            f"USING (org, namespace, seq) WHERE {where_r} "
+            "SELECT 1 FROM loom.memory_deliveries d JOIN loom.memory_journal r "
+            "ON (r.org, r.namespace, r.seq, r.committed_at) "
+            f"= (d.org, d.namespace, d.seq, d.committed_at) WHERE {where_r} "
             "ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d",
             *args,
         )

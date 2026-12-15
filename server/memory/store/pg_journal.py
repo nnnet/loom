@@ -12,8 +12,10 @@ the same reason, then `DROP TABLE`.
 No foreign key points at the journal, so nothing in Postgres stops a drop while a delivery
 still points into the partition. Every statement that writes a delivery points it at a
 journal row written in its own transaction (a commit, `pg_memory.hold`, the carry-forward
-here), so once a partition's hour is past the horizon nothing new points into it, and the
-drop carries forward what still does, then checks that nothing does before it detaches."""
+here), and a delivery's unconfirmed marker names the revision of the row its delivery
+points at, so once a partition's hour is past the horizon nothing new points into it. The
+drop carries forward what still does, a marker's revision included, then checks that
+nothing does before it detaches."""
 
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
-from server.core import pg
+from server.core import pg, unconfirmed
 from server.memory.store.pg_memory import JOURNAL_COLUMNS
 
 log = logging.getLogger(__name__)
@@ -197,10 +199,26 @@ _POINTING = "loom.memory_deliveries d WHERE d.committed_at >= $1 AND d.committed
 _LOCK_POINTING = f"SELECT 1 FROM {_POINTING} ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d"
 
 
+def _marked(name: str) -> str:
+    """The newest row in partition `name` of each seq an unconfirmed marker names, when no
+    hour from the partition's end ($2) on holds a copy of it: the journal keeps a marker's
+    revision while the marker lasts, so a drop carries the row forward and keeps a
+    partition that still holds the only one."""
+    return (
+        f"SELECT DISTINCT ON (j.org, j.namespace, j.seq) j.* FROM loom.{name} j "
+        f"WHERE EXISTS (SELECT 1 FROM {unconfirmed.TABLE} u "
+        "WHERE (u.org, u.namespace, u.seq) = (j.org, j.namespace, j.seq)) "
+        "AND NOT EXISTS (SELECT 1 FROM loom.memory_journal x "
+        "WHERE (x.org, x.namespace, x.seq) = (j.org, j.namespace, j.seq) "
+        "AND x.committed_at >= $2) ORDER BY j.org, j.namespace, j.seq, j.committed_at DESC"
+    )
+
+
 def _carry_forward(name: str) -> str:
     """Copy the rows of partition `name` that a delivery points at into the current hour
-    and point the deliveries at the copies, which `_LOCK_POINTING` locked. The copy is read
-    from the partition's own table, so the statement locks no other partition."""
+    and point the deliveries at the copies, which `_LOCK_POINTING` locked; and copy there
+    the marked revisions the partition alone holds (`_marked`). The rows are read from the
+    partition's own table."""
     copied = ", ".join(
         "now()" if col == "committed_at" else f"j.{col}" for col in JOURNAL_COLUMNS.split(", ")
     )
@@ -208,7 +226,8 @@ def _carry_forward(name: str) -> str:
         f"WITH owed AS (SELECT d.org, d.namespace, d.seq, d.committed_at FROM {_POINTING}), "
         f"copied AS (INSERT INTO loom.memory_journal ({JOURNAL_COLUMNS}) SELECT {copied} "
         f"FROM loom.{name} j JOIN owed o ON (j.org, j.namespace, j.seq, j.committed_at) "
-        "= (o.org, o.namespace, o.seq, o.committed_at) ON CONFLICT DO NOTHING) "
+        f"= (o.org, o.namespace, o.seq, o.committed_at) UNION ALL SELECT {copied} "
+        f"FROM ({_marked(name)}) j ON CONFLICT DO NOTHING) "
         "UPDATE loom.memory_deliveries d SET committed_at = now() FROM owed o "
         "WHERE (d.org, d.namespace, d.seq) = (o.org, o.namespace, o.seq)"
     )
@@ -230,7 +249,8 @@ async def drop_past(names: Sequence[str]) -> tuple[int, str]:
     """Drop, in order, each table of `names` (partitions past the horizon), starting with
     the partition a detach left pending: how many it dropped, and the one whose lock was
     not taken within LOCK_TIMEOUT ("" for none), which ends the step. A partition a delivery
-    still points at once its rows were carried forward is kept, attached if it was not.
+    still points at once its rows were carried forward, or that alone holds a marked
+    revision, is kept, attached if it was not.
     Nothing is done while another session holds the drops."""
     import asyncpg
 
@@ -261,13 +281,14 @@ async def _drop(conn: Any, name: str) -> bool:
         return False
     start = hour_of(name)
     hour = (start, start + timedelta(hours=1))
-    pointed = f"SELECT EXISTS (SELECT 1 FROM {_POINTING})"
+    # A delivery pointing into it, or a marker naming a revision it alone holds.
+    pointed = f"SELECT EXISTS (SELECT 1 FROM {_POINTING}) OR EXISTS ({_marked(name)})"
     if state == "attached":
         async with conn.transaction():
             await conn.execute(_LOCK_POINTING, *hour)
             await conn.execute(_carry_forward(name), *hour)
         if await conn.fetchval(pointed, *hour):
-            log.warning("journal partition %s: a delivery still points into it; kept", name)
+            log.warning("journal partition %s: a delivery or a marker still needs it; kept", name)
             return False
         await conn.execute(_raise_floor(name))
         # Waits for every transaction that could still see the partition; a timeout in

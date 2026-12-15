@@ -197,7 +197,7 @@ that moves it.
 | `loom.memory_current`                   | `(org, namespace, agent, user_id, session_id, memory_key)` | the head of each key: its `loom.memory` row as JSON, without its default fields and its typed columns' fields, with its identity, `memory_id`, `version`, `seq`, `content_sha256` in typed columns                                                                                                                                                                                                                   |
 | `loom.memory_revisions`                 | `(org, namespace, seq)`                                    | every committed row, append-only (a redaction scrubs one in place, and with `LOOM_PG_PAYLOAD_CLEAR_ENABLED` the clearing pass clears a delivered one's payload past the horizon: [payload clearing](#payload-clearing)), with its hash-only audit row and its metadata in typed columns ([revision metadata](#revision-metadata)); no reader reads a revision from it                                                |
 | `loom.memory_deliveries`                | `(org, namespace, seq)`                                    | the targets a revision still owes ClickHouse (bits: 1 memory row, 2 search document, 4 audit row, 8 a deleted decision's record, 16 the old vectors), its lease and fencing token; deleted when the last target lands                                                                                                                                                                                                |
-| `loom.memory_unconfirmed`               | `(org, namespace, id)`                                     | on a replicated ClickHouse, the rows ClickHouse acknowledged that no confirm has seen on every replica: a table, a witness row's key and version, and the revision (`seq`) of a delivery's marker; keys and versions, no values ([confirmed publication](#confirmed-publication))                                                                                                       |
+| `loom.memory_unconfirmed`               | `(org, namespace, id)`                                     | on a replicated ClickHouse, the rows ClickHouse acknowledged that no confirm has seen on every replica: a table, a witness row's key and version, and the revision (`seq`) of a delivery's marker; keys and versions, no values ([confirmed publication](#confirmed-publication))                                                                                                                                    |
 | `loom.memory_journal`                   | `(org, namespace, seq, committed_at)`                      | each commit's payload (its stored row without its typed columns and its audit row) with its identity in typed columns, append-only, partitioned by the hour of the commit; written by the commit, by `loom reconcile`'s hold and by a partition drop's carry-forward, kept for the journal's horizon, and read by every reader of a revision ([the journal and the vector stage](#the-journal-and-the-vector-stage)) |
 | `loom.memory_journal_floor`             | `(org, namespace)`                                         | the highest seq of the namespace the journal may lack: its generation when migration 054 ran, raised to a partition's highest seq before the partition is dropped                                                                                                                                                                                                                                                    |
 | `loom.memory_vector_stage`              | `(org, namespace, memory_id, version)`                     | UNLOGGED: the vectors and conflict resolver mark of a writer's search document for one version, written by its commit, until a send publishes them                                                                                                                                                                                                                                                                   |
@@ -413,23 +413,28 @@ scrubs. A journal row stores the row without the fields its typed columns hold
 Every reader of a revision reads the journal, and none reads `memory_revisions`
 (`tests/unit/test_journal_readers.py`), which only its writers, the payload clearing pass
 and the erasure's deletes still touch. A delivery points at its journal row by
-`(org, namespace, seq, committed_at)` (`pg_memory._POINTED`): a lane's claim, a parked
-head, a republish and the erasure page's lock join on it. A read by range (an admission's
-gap, a hold, `memory.history`, a redaction's reach) takes the newest copy of each seq,
-since a hold or a drop's carry-forward copies a row under its seq into the current hour.
-The history reads (`history_target`, `status_before`, `revisions_at`, the moved-source
-refusal) read the journal, then ClickHouse's `memory_versions` for what the journal no
-longer holds, as do `memory.history`'s held versions (`pg_memory.held_revisions`). A version
-the journal lacks was taken by a drop only when it is at or below its key's head and below
-the lowest revision of its memory under the key that the journal holds above its namespace's
-floor (`pg_memory._dropped_through`); any other is a commit a failover lost, which history
-leaves out and a rollback does not serve. Migration 054 starts each namespace's floor at its
-generation, so every revision committed before the journal counts as one the journal may
-lack, and copies the redaction of every revision into `memory_redactions`. A server's boot
-then points each delivery that has no `committed_at`, one written before the journal, at a
-journal copy of its revision taken at the boot's time (`pg_memory.point_old_deliveries`),
-after it adds the current hour's partition the copy needs, a batch at a time so a large
-backlog stays within the statement timeout.
+`(org, namespace, seq, committed_at)` (`pg_memory._POINTED`): a lane's claim, a parked head,
+a republish and the erasure page's lock join on it. A read by range (an admission's gap, a
+hold, `memory.history`, a redaction's reach) takes the newest copy of each seq, since a hold
+or a drop's carry-forward copies a row under its seq into the current hour. The history
+reads (`history_target`, `status_before`, `revisions_at`, the moved-source refusal) read the
+journal, then ClickHouse's `memory_versions` for what the journal no longer holds, as do
+`memory.history`'s held versions (`pg_memory.held_revisions`). A version the journal lacks
+was taken by a drop only when it is at or below its key's head and below the lowest revision
+of the key that the journal holds above its namespace's floor
+(`pg_memory._dropped_through`): a key's versions rise one commit at a time, a write over a
+deleted memory included, which takes a new id. Any other is a commit a failover lost, which
+history leaves out and a rollback does not serve. The journal is read by memory id, so
+`memory.history` judges a page over every memory the page lists, and a rollback, which reads
+one version a key, over that version's memory alone: a lost version of a key written over a
+deleted memory, with no earlier revision of its own memory above the floor, is served as one
+a drop took. Migration 054 starts each namespace's floor at its generation, so every
+revision committed before the journal counts as one the journal may lack, and copies the
+redaction of every revision into `memory_redactions`. A server's boot then points each
+delivery that has no `committed_at`, one written before the journal, at a journal copy of
+its revision taken at the boot's time (`pg_memory.point_old_deliveries`), after it adds the
+current hour's partition the copy needs, a batch at a time so a large backlog stays within
+the statement timeout.
 
 The journal holds each commit's payload, which only a redaction rewrites, partitioned by
 the hour of `committed_at` (`memory_journal_YYYYMMDDHH`, UTC) with no default partition,
@@ -461,20 +466,25 @@ that long ago, oldest first (`pg_journal.drop_past`):
    second statement copies each row they point at into the current hour and points them at
    the copies. The copy is read after any wait for those locks, so a redaction that held one
    has scrubbed the row it copies, and a redaction that waits behind the carry-forward finds
-   the delivery by its seq and scrubs the copy. A partition a delivery points at after that
-   is kept.
+   the delivery by its seq and scrubs the copy. The same statement copies the newest row of
+   each revision an unconfirmed marker names ([confirmed
+   publication](#confirmed-publication)) that no later hour holds: the journal keeps a
+   marker's revision while the marker lasts (`pg_journal._marked`). A partition a delivery
+   points at after that, or that alone holds a marked revision, is kept.
 2. It raises each namespace's floor (`loom.memory_journal_floor`) to the partition's
    highest seq, before the rows leave: every seq the journal lacks is at or below its
    namespace's floor.
 3. It detaches the partition with `DETACH PARTITION ... CONCURRENTLY`, which takes no
    lock a read or a write of the journal waits on, then waits for every transaction that
    could still see the partition.
-4. In one transaction it checks that no delivery points into the partition, raises the
-   floor again and drops it; a partition a delivery points at again is attached again.
+4. In one transaction it checks that no delivery points into the partition and that it holds
+   no marked revision alone, raises the floor again and drops it; a partition the check
+   finds needed again is attached again.
 
 Every statement that points a delivery at a commit time writes that journal row in its
 own transaction (a commit, a hold, the carry-forward, the boot's pointing;
-`tests/unit/test_journal_readers.py`), so nothing new points into a partition past the
+`tests/unit/test_journal_readers.py`), and a marker names the revision of the row its
+delivery points at (`pg_memory._mark_sql`), so nothing new points into a partition past the
 horizon. A detach whose wait timed out is finished by `DETACH PARTITION ... FINALIZE` at
 a later pass, before any other detach begins, since Postgres refuses a second detach while
 one is pending. The finish waits for every snapshot older than it, so it is retried each
@@ -489,16 +499,17 @@ reaches its verdict again on peers read anew ([admission](#admission-under-concu
 
 A statement on the journal that does not name `committed_at` as a constant plans and locks
 every partition and its three indexes, four locks a partition; one that also reads a content
-key locks the 64 partitions of `loom.content_keys` and their indexes, two locks each. With P
-journal partitions (the horizon's hours, the current hour and the 48 ahead: about 100 with
-the default settings), such a statement takes up to 4 × P + 160 locks, about 560 by default.
-Postgres's lock table holds about `max_locks_per_transaction` times `max_connections` locks
-across all sessions, 6,400 by default, so about a dozen such statements at once fill it and
-the next refuses with `out of shared memory`. A deployment sizes it for one such statement
-on each connection Loom holds, beside the locks the session already holds:
-`max_locks_per_transaction` above 4 × P + 160, 1,024 for the default settings, or a
-`max_connections` large enough that the product covers it
-([requirements](../operations/postgres.md#requirements)).
+key locks the 64 partitions of `loom.content_keys` and their indexes, two locks each. A
+transaction holds every lock it took until it ends: a redaction, which runs both kinds and
+also locks the heads and the vector stage, holds the most. With P journal partitions (the
+horizon's hours, the current hour and the 48 ahead: about 100 with the default settings),
+such a transaction holds up to 4 × P + 190 locks, about 590 by default. Postgres's lock
+table holds about `max_locks_per_transaction` times `max_connections` locks across all
+sessions, 6,400 by default, so about a dozen such transactions at once fill it and the next
+statement refuses with `out of shared memory`. A deployment sizes it for one such
+transaction on each connection Loom holds: `max_locks_per_transaction` above 4 × P + 190,
+1,024 for the default settings, or a `max_connections` large enough that the product covers
+it ([requirements](../operations/postgres.md#requirements)).
 
 The stage is UNLOGGED: no WAL and no standby copy, so it is empty after a crash or a
 failover, and a lane sends a stub for each document it lost ([delivery](#delivery)). It
@@ -1154,17 +1165,19 @@ ClickHouse retrieves and ranks; Postgres says what is current
   (`041_memory_deliveries_parked.sql`). A parked delivery is in no watermark, so nothing
   waits for it. Without a time field, one counts while it owes a searched target and its
   revision is still its key's live head (`memory_current`): ClickHouse lacks that key's
-  current row. A superseded revision or a delete does not count, since the validation below
-  drops a hit its key's head replaced or deleted. With a time field, any revision owing its
-  memory row counts, except one parked with nothing to send (`payload cleared, nothing to
-  send`): its revision's payload was cleared once ClickHouse's history held it. The answer
-  names such a write in `degraded` as `memory.search: writes_parked`, where a 503 would
-  refuse the whole namespace until an operator retries the delivery or a restore reconcile
-  releases its hold. The probe is namespace-wide, so a search narrowed to one `user_id` or
-  agent is flagged by another identity's parked write. A delivery the barrier waits for can
-  park during the wait, when a claim finds it out of attempts, and the wait then ends
-  without it: the namespaces waited for are probed again once it ends, a statement only a
-  wait sends. A statement Postgres does not answer fails the search with 503
+  current row. That check reads the journal row the delivery points at, and a statement on
+  the journal plans every partition, so it is a second statement, sent only once the first
+  found a parked delivery. A superseded revision or a delete does not count, since the
+  validation below drops a hit its key's head replaced or deleted. With a time field, any
+  revision owing its memory row counts, except one parked with nothing to send
+  (`payload cleared, nothing to send`): its revision's payload was cleared once
+  ClickHouse's history held it. The answer names such a write in `degraded` as
+  `memory.search: writes_parked`, where a 503 would refuse the whole namespace until an
+  operator retries the delivery or a restore reconcile releases its hold. The probe is
+  namespace-wide, so a search narrowed to one `user_id` or agent is flagged by another
+  identity's parked write. A delivery the barrier waits for can park during the wait, when
+  a claim finds it out of attempts, and the wait then ends without it: the namespaces
+  waited for are probed again once it ends, a statement only a wait sends. A statement Postgres does not answer fails the search with 503
   `POSTGRES_UNAVAILABLE`, with no plain read in its place. On a replicated ClickHouse the
   statement also captures the namespaces' newest unconfirmed marker ([confirmed
   publication](#confirmed-publication)). A stamp read in a statement of its own could miss
