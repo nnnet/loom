@@ -30,10 +30,11 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final, Literal, NamedTuple
 
 from server.auth import aliases, machines
-from server.auth.authz import row_in_scope
+from server.auth.authz import row_reach
+from server.auth.fail_closed import note_answered_unverified
 from server.core import ch, leases, org_registry
 from server.core.ch import own_write_reads
-from server.core.datetimes import naive_utc_now, parse_iso_dt, to_naive_utc, utc_now
+from server.core.datetimes import parse_iso_dt, to_naive_utc, utc_now
 from server.core.errors import (
     AuthInsufficientError,
     NotFoundError,
@@ -55,8 +56,9 @@ from server.memory.app.decision_trust import (
     own_edge,
     review_offer,
     row_facts,
+    skipped,
 )
-from server.memory.app.id_namespace import namespace_for_id
+from server.memory.app.id_namespace import live_head_by_id, namespace_for_id
 from server.memory.app.log_once import LogOnce
 from server.memory.app.provenance import deciding_actor
 from server.memory.domain import trust
@@ -566,14 +568,14 @@ class _ReviewReads(NamedTuple):
     cite: tuple[str, list[str]] | None  # its citation: (doc_namespace, candidate uris)
     document: ItemFacts | None  # the cited document's facts, for the participant match
     aliases: list[str]  # the caller's lower-cased spellings
-    can_write: bool
+    may_write: bool | None  # the caller's write grant on the namespace; None: unread
 
 
 async def handle_decision_review(input: DecisionReviewInput) -> DecisionReviewOutput:
-    """decision.review: confirm a decision, or withdraw your own confirmation. The records
-    are the source of truth; `verified_by` is their projection, rewritten through the
-    memory write path. The action runs under the decision's review lease, so two reviews
-    of one decision are ordered, and decides on the head read under it."""
+    """Confirm a decision, or withdraw your own confirmation. The records are the source
+    of truth; `verified_by` is their projection, rewritten through the memory write path.
+    The action runs under the decision's review lease, so two reviews of one decision are
+    ordered, and decides on the head read under it."""
     if not await review_fleet_ready():
         raise OverloadedError(_ROLLOUT, retry_after_s=30)
     row = await _reviewed_row(input.org, input.memory_id)
@@ -593,24 +595,13 @@ async def _reviewed_row(org: str, memory_id: str) -> MemoryRow:
     """The decision `memory_id` names, in the one namespace holding it that the caller
     reads: a row the caller cannot read answers as a missing one."""
     ns = await namespace_for_id(org, memory_id, Role.VIEWER, strong=True)
-    row = await _live_head(org, ns, memory_id) if ns is not None else None
+    row = await live_head_by_id(org, ns, memory_id) if ns is not None else None
     if row is None:
         raise NotFoundError(_NOT_FOUND, memory_id=memory_id)
     if row.memory_type != "decision":
         message = ERROR_COPY[NOT_A_DECISION].format(memory_type=row.memory_type)
         raise ValidationError(message, reason=NOT_A_DECISION)
     return row
-
-
-async def _live_head(org: str, namespace: str, memory_id: str) -> MemoryRow | None:
-    """The decision's head (`_head`); None when gone or past its expiry."""
-    head = await _head(org, namespace, memory_id)
-    expired = (
-        head is not None
-        and head.expires_at is not None
-        and to_naive_utc(head.expires_at) <= naive_utc_now()
-    )
-    return None if expired else head
 
 
 def _check_hash(row: MemoryRow, if_match: str) -> str:
@@ -647,7 +638,7 @@ async def _review(input: DecisionReviewInput, row: MemoryRow, actor: str) -> Dec
     offer = review_offer(
         caller=actor,
         aliases=reads.aliases,
-        can_write=reads.can_write,
+        can_write=bool(reads.may_write),
         origin=origin,
         facts=reads.document,
         row=facts,
@@ -661,6 +652,8 @@ async def _review(input: DecisionReviewInput, row: MemoryRow, actor: str) -> Dec
     changed = record is None
     if record is None:
         if reason:  # after the repeats: a retry is not refused by what changed since
+            if action == "confirm" and reads.may_write is None:
+                note_answered_unverified()  # the write grant decides a confirm's refusal
             raise AuthInsufficientError(refusal_text(action, reason, origin=origin), reason=reason)
         if action not in offer.actions:
             why = MARKED_WRONG if head.status == "rejected" else NOTHING_TO_WITHDRAW
@@ -681,28 +674,25 @@ async def _review_reads(row: MemoryRow) -> _ReviewReads:
     """The head, the records, the row's own edge, the cited document's facts, the
     caller's spellings and whether they may write the decision's namespace, side by side,
     each read where the decision's last write went. A document in a namespace the caller
-    cannot read is read for its participant emails only."""
+    cannot read is read for its participant emails only. A write grant that could not be
+    read is no grant, and marks only a refusal it decided as the server's (`_review`)."""
     org, ns, mid = row.org, row.namespace, str(row.memory_id)
     key: MemoryKey = (ns, row.agent, row.user_id, row.session_id, row.memory_key)
     mined = is_mined(row)
     cite = parse_citation(row.source_resource_id or "") if mined else None
     with own_write_reads():
-        head, read, edges, docs, spellings, can_write = await asyncio.gather(
-            _live_head(org, ns, mid),
+        head, read, edges, docs, spellings, may_write = await asyncio.gather(
+            live_head_by_id(org, ns, mid),
             store.records_of(org, [(ns, mid)]),
-            decision_sources.edges_of_decisions(org, [key]) if mined else _none(),
-            discussion_reads.item_facts(org, cite[0], cite[1]) if cite else _none(),
+            decision_sources.edges_of_decisions(org, [key]) if mined else skipped({}),
+            discussion_reads.item_facts(org, cite[0], cite[1]) if cite else skipped({}),
             caller_aliases(org, deciding_actor()),
-            row_in_scope(org, ns, Role.WRITER),
+            row_reach(org, ns, Role.WRITER),
         )
     edge = own_edge(mid, edges.get(key, []))
     by_address = {(cite[0], uri): f for uri, f in docs.items()} if cite else {}
     document = cited_facts(edge, cite, by_address)
-    return _ReviewReads(head, read, edge, cite, document, spellings, can_write)
-
-
-async def _none() -> dict[Any, Any]:
-    return {}
+    return _ReviewReads(head, read, edge, cite, document, spellings, may_write)
 
 
 async def _origin(head: MemoryRow, reads: _ReviewReads) -> str:

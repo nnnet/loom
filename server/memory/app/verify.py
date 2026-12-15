@@ -59,7 +59,7 @@ from server.core.errors import AuthInsufficientError, PreconditionFailedError
 from server.core.hashing import served_content_sha256
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_crud import MemoryVerifyInput, MemoryVerifyOutput
-from server.memory.app import decision_review
+from server.memory.app import decision_review, id_namespace
 from server.memory.app.provenance import deciding_actor
 from server.memory.domain import trust
 from server.memory.store.rows import identity_key, version_over
@@ -103,34 +103,18 @@ def _actor_for_caller(requested: str) -> str:
     return actor
 
 
-async def _head_by_id(org: str, namespace: str, memory_id: str) -> MemoryRow | None:
-    """The id's head in `namespace`, read current. A read by id has no expiry filter: a
-    row past its expiry is dropped here."""
-    import server.memory.store as memory_repo
-
-    row = await memory_repo.get_by_id(
-        memory_id, org=org, namespace=namespace, fresh=True, strong=True, scope=WHOLE_NAMESPACE
-    )
-    expired = (
-        row is not None
-        and row.expires_at is not None
-        and to_naive_utc(row.expires_at) <= naive_utc_now()
-    )
-    return None if expired else row
-
-
 async def _resolve_row(input: MemoryVerifyInput) -> MemoryRow | None:
     import server.memory.store as memory_repo
 
     if input.memory_id:
-        from server.memory.app.id_namespace import namespace_for_id
-
         # By id the row's own namespace decides: MCP fills `namespace` with the caller's
         # default. A namespace the caller cannot write reads as not found.
-        namespace = await namespace_for_id(input.org, input.memory_id, Role.WRITER, strong=True)
+        namespace = await id_namespace.namespace_for_id(
+            input.org, input.memory_id, Role.WRITER, strong=True
+        )
         if namespace is None:
             return None
-        return await _head_by_id(input.org, namespace, input.memory_id)
+        return await id_namespace.live_head_by_id(input.org, namespace, input.memory_id)
     if not (input.namespace and input.memory_key):
         raise HTTPException(
             status_code=422,
@@ -231,7 +215,7 @@ async def handle_memory_verify(input: MemoryVerifyInput) -> MemoryVerifyOutput:
             # Another review of this decision may have written a version while this call
             # waited for the lease: the record and the attestation go over the head read
             # under it.
-            row = await _head_by_id(row.org, row.namespace, str(row.memory_id))
+            row = await id_namespace.live_head_by_id(row.org, row.namespace, str(row.memory_id))
             if row is None:
                 return MemoryVerifyOutput(found=False)
             sha = _matched_sha(row, input.if_match_sha256)

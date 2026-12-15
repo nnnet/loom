@@ -121,7 +121,7 @@ Record a DECISION as a first-class object — call it whenever you choose betwee
 
 ## `decision.review`
 
-decision.review: confirm a decision, or withdraw your own confirmation.
+Confirm a decision, or withdraw your own confirmation.
 
 `POST /v1/decision.review` · not served over MCP · role `viewer` · idempotent · audited
 

@@ -132,8 +132,16 @@ describe("DecisionReviewActions", () => {
     await waitFor(() => expect(toast).toHaveBeenLastCalledWith("Confirmation withdrawn.", "ok"));
   });
 
-  it("names no participation the newest confirmation lacks", async () => {
-    vi.mocked(reviewDecision).mockResolvedValue(result(false));
+  // The caller's own record decides "(participant)": the newest confirmation may be another
+  // person's, as after a repeat confirm by Ana once Ben, who attended, confirmed.
+  it("names no participation the caller's own record lacks", async () => {
+    const ben = { actor: "human:ben@acme.com", at: "2026-11-03T15:00:00Z", participant: true };
+    const mine = result(false);
+    vi.mocked(reviewDecision).mockResolvedValue({
+      ...mine,
+      changed: false,
+      confirmation: { ...mine.confirmation, by: [ben, ...mine.confirmation.by] },
+    });
     show({ review_actions: ["confirm"] }, "document");
     await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() =>

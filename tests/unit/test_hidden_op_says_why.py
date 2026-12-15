@@ -196,7 +196,7 @@ def test_mcp_sends_a_decisions_confirmation_to_the_person() -> None:
     body = res["structuredContent"]
     assert res["isError"] is True and body["code"] == "OP_NOT_ON_MCP"
     assert body["instead"].startswith("this needs the user")
-    assert "Unconfirmed label" in body["instead"]
+    assert "where its panel offers Confirm" in body["instead"]
     assert "`loom review show <memory_id>`" in body["instead"]
     direct = asyncio.run(mcp_call._resolve_tool(9, op.mcp_tool_name, None, None, "all"))
     assert direct["result"]["structuredContent"]["code"] == "OP_NOT_ON_MCP"

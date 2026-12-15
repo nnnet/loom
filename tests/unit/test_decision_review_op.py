@@ -11,7 +11,9 @@ from typing import Any
 import pydantic
 import pytest
 
+from server.auth import fail_closed
 from server.auth.context import set_current_auth
+from server.core import request_work
 from server.core.errors import (
     AuthInsufficientError,
     NotFoundError,
@@ -102,6 +104,7 @@ class _Op:
         self.edge: LineageEdge | None = _edge()
         self.facts: ItemFacts | None = _facts("ana@acme.com")
         self.writers: set[str] = {BEN, CARL, BOT}
+        self.grant_unread = False  # the write grant read fails
         self.writes: list[dict[str, Any]] = []
         self.fail_writes: list[Exception] = []
         self.under_lease: list[MemoryRow] = []  # heads the reads under the lease answer first
@@ -123,7 +126,9 @@ class _Op:
             subject = trust.subject_of(actor) if actor.startswith(trust.HUMAN_PREFIX) else ""
             return [subject, subject.split("@")[0]] if subject else []
 
-        async def row_in_scope(org: str, ns: str, role: Any) -> bool:
+        async def row_reach(org: str, ns: str, role: Any) -> bool | None:
+            if op.grant_unread:
+                return None
             return trust.fold_principal(dr.deciding_actor()) in op.writers
 
         async def fallback_origins(org: str, cites: Any) -> dict[str, str]:
@@ -144,12 +149,10 @@ class _Op:
             )
             return version
 
-        heads_by_ids = dr.heads_by_ids
-
-        async def heads(org: str, ns: str, ids: Any, **kw: Any) -> dict[str, MemoryRow]:
+        async def live_head(org: str, ns: str, mid: str) -> MemoryRow | None:
             if op.under_lease and world.leases and world.leases[-1].startswith("take"):
-                return {MID: op.under_lease.pop(0)}
-            return await heads_by_ids(org, ns, ids, **kw)
+                return op.under_lease.pop(0)
+            return world.heads.get(mid)
 
         def now() -> datetime:
             op.clock += timedelta(seconds=10)
@@ -159,10 +162,10 @@ class _Op:
         monkeypatch.setattr(dr.decision_sources, "edges_of_decisions", edges)
         monkeypatch.setattr(dr.discussion_reads, "item_facts", item_facts)
         monkeypatch.setattr(dr, "caller_aliases", caller_aliases)
-        monkeypatch.setattr(dr, "row_in_scope", row_in_scope)
+        monkeypatch.setattr(dr, "row_reach", row_reach)
         monkeypatch.setattr(dr, "fallback_origins", fallback_origins)
         monkeypatch.setattr(mv, "write_attestation", write)
-        monkeypatch.setattr(dr, "heads_by_ids", heads)
+        monkeypatch.setattr(dr, "live_head_by_id", live_head)
         monkeypatch.setattr(dr, "_now", now)
 
     @property
@@ -346,6 +349,29 @@ async def test_a_recorded_decision_takes_a_writers_confirm_only(op: _Op) -> None
     assert str(e.value) == REFUSAL_COPY[("confirm", "writer_required")]
     op.writers.add(ANA)
     assert (await _review(ANA)).confirmation.state == "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("actor", "action", "refused", "marked"),
+    [
+        (BEN, "confirm", True, True),  # the unread grant decided the refusal
+        (ANA, "confirm", False, False),  # her attendance admits her: the grant decided nothing
+        (CARL, "withdraw", True, False),  # nothing to withdraw, whatever the grant
+    ],
+)
+async def test_an_unread_write_grant_marks_only_the_confirm_it_refuses(
+    op: _Op, actor: str, action: str, refused: bool, marked: bool
+) -> None:
+    """Fails when a confirm refused while the write grant could not be read counts as the
+    caller's error, or when a review the grant did not decide counts as the server's."""
+    op.grant_unread = True
+    request_work.begin()
+    if refused:
+        with pytest.raises((AuthInsufficientError, ValidationError)):
+            await _review(actor, action)
+    else:
+        await _review(actor, action)
+    assert fail_closed.answered_unverified() is marked
 
 
 async def test_a_service_account_checks_and_never_withdraws(op: _Op) -> None:

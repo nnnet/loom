@@ -184,17 +184,20 @@ class DecisionClient:
         if_match_sha256: str = "",
         note: str = "",
     ) -> dict[str, Any]:
-        """Confirm the decision `memory_id` in the agent's namespace, or withdraw your own
-        confirmation of it. Only a person confirms; a service account's confirm is
-        recorded as checked by a process. A confirm names the `content_sha256` you read
-        (`memory.get_by_id`) in `if_match_sha256` and is refused with 409 when the text
-        changed since. Writers of the namespace confirm any decision; a person whose
-        verified email is on the meeting's or Slack conversation's participant list
-        confirms with read access. `note`: up to 500 characters, kept on the record.
+        """Confirm the decision `memory_id`, or withdraw your own confirmation of it. The
+        decision is found by its id in whichever namespace you read that holds it; the
+        agent's namespace is only where you work. Only a person confirms; a service
+        account's confirm is recorded as checked by a process. A confirm names the
+        `content_sha256` you read (`memory.get_by_id`) in `if_match_sha256` and is refused
+        with 409 when the text changed since. Writers of the decision's namespace confirm
+        any decision; a person whose verified email is on the meeting's or Slack
+        conversation's participant list confirms with read access. `note`: up to 500
+        characters, kept on the record.
 
         Returns {changed, memory_id, namespace, version, content_sha256, status,
-        confirmation, review_id, check_flags_reviewed, sha256_before, participant};
-        `changed` is false for a repeat, which writes no record."""
+        confirmation, review_id, actor, check_flags_reviewed, sha256_before,
+        participant}; `changed` is false for a repeat, which writes no record, and
+        `actor` is who the record names."""
         if action not in ("confirm", "withdraw"):
             raise ValueError(f"action is 'confirm' or 'withdraw', not {action!r}")
         payload: dict[str, Any] = {

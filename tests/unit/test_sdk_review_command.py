@@ -114,7 +114,8 @@ class _Server:
     def __init__(self) -> None:
         self.answer: dict[str, Any] = _decision()
         self.reviewed: dict[str, Any] = _reviewed()
-        self.refusal: dict[str, Any] | None = None
+        self.refusal: dict[str, Any] | None = None  # decision.review's
+        self.read_refusal: dict[str, Any] | None = None  # memory.get_by_id's
         self.calls: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
         self.requests: list[str] = []
@@ -137,6 +138,8 @@ class _Server:
             return httpx.Response(200, json=self.reviewed)
         assert op == "memory.get_by_id", op
         self.calls.append(json.loads(request.content))
+        if self.read_refusal is not None:
+            return httpx.Response(403, json={"detail": self.read_refusal})
         return httpx.Response(200, json=self.answer)
 
 
@@ -459,6 +462,22 @@ def test_at_a_terminal_anything_but_yes_sends_nothing(
     assert _act("confirm", "--apply") == 1
     assert "Nothing was sent." in capsys.readouterr().err
     assert server.reviews == [] and len(server.calls) == 1
+
+
+def test_at_a_terminal_a_refused_read_exits_2_and_sends_nothing(
+    server: _Server, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read before the question fails as `show`'s does: exit 2, not the 1 of a review
+    the server refused."""
+    monkeypatch.setattr("sys.stdin", _Stdin("y\n"))
+    server.read_refusal = {
+        "code": "AUTH_INSUFFICIENT",
+        "message": "Needs viewer on eng.",
+        "reason": "role",
+    }
+    assert _act("confirm") == 2
+    assert "Needs viewer on eng. (role)" in capsys.readouterr().err
+    assert server.reviews == []
 
 
 def test_a_given_hash_at_a_terminal_reads_nothing_and_asks_nothing(

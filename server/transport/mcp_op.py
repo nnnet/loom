@@ -313,8 +313,8 @@ _INSTEAD: dict[str, str] = {
     "knowledge.legal_hold.release": _LEGAL_HOLD_PERSON,
     "decision.review": (
         "this needs the user: only a person confirms a decision or withdraws a confirmation. "
-        "Ask them to open the decision in the dashboard, where its Unconfirmed label offers "
-        "Confirm, or to run `loom review show <memory_id>`, naming its memory_id. "
+        "Ask them to open the decision in the dashboard, where its panel offers Confirm, or "
+        "to run `loom review show <memory_id>`, naming its memory_id. "
         f"{_NO_WORKAROUND}"
     ),
     "memory.search": "call loom_search (memory, profile, knowledge and conversations in one call)",

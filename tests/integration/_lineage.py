@@ -90,9 +90,12 @@ async def add(org: str, namespace: str, uri: str, content: str = DOC) -> int:
     return int(out.revision)
 
 
-async def add_meeting(org: str, namespace: str, participants: Sequence[Participant] = ()) -> str:
+async def add_meeting(
+    org: str, namespace: str, participants: Sequence[Participant] = (), topic: str = ""
+) -> str:
     """Write the meeting's transcript as a recording source's sync pass writes it, with
-    its turn map, recording link and the `participants` its store listed; its address."""
+    its turn map, recording link, `topic` and the `participants` its store listed; its
+    address."""
     from server.knowledge.app import discussion_writes
     from server.knowledge.app.source_sync_recording import listing_meta
     from server.knowledge.domain.discussion import DiscussionItem
@@ -118,6 +121,7 @@ async def add_meeting(org: str, namespace: str, participants: Sequence[Participa
         item_time=MEETING_START,
         participants=participants,
         recording_link=RECORDING_LINK,
+        topic=topic,
     )
     src = KnowledgeSource(
         org=org, namespace=namespace, name="calls", kind="recording", source_id=str(uuid.uuid4())
@@ -126,6 +130,71 @@ async def add_meeting(org: str, namespace: str, participants: Sequence[Participa
     with pipeline_actor(SYNC_WORKER_ACTOR):
         assert await discussion_writes.write_item(src, f, item, ingested_format="transcript")
     return str(f["uri"])
+
+
+async def add_thread(org: str, namespace: str, participants: Sequence[Participant] = ()) -> str:
+    """Write a Slack thread as a Slack source writes a chat item: Ben's message, then
+    Ana's, with its turn map and the `participants` the workspace listed; its address."""
+    from server.knowledge.app import discussion_writes
+    from server.knowledge.domain.discussion import DiscussionItem, ItemMeta, Turn, TurnMap
+    from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource
+    from server.memory.domain.provenance import pipeline_actor
+
+    thread = uuid.uuid4().hex[:10]
+    uri = f"https://acme.slack.com/archives/C0EXPORT/p{thread}"
+    text, turns = "", []
+    for n, words in enumerate((MEETING_OUTCOME, "Ana Ruiz: The customer demo is on Monday."), 1):
+        turns.append(
+            Turn(
+                turn_id=n,
+                speaker=words.partition(":")[0],
+                speaker_ref=-1,
+                offset_start_ms=None,
+                offset_end_ms=None,
+                said_at=MEETING_START + timedelta(minutes=n),
+                char_start=len(text),
+                char_end=len(text) + len(words),
+                permalink=f"{uri}?m={n}",
+                asr_confidence=None,
+            )
+        )
+        text += f"{words}\n\n"
+    turn_map = TurnMap(
+        kind="chat",
+        item_type="slack_thread",
+        item_time=MEETING_START,
+        time_precision="turn",
+        recording_start=None,
+        recording_link="",
+        topic="",
+        participants=tuple(participants),
+        turns=tuple(turns),
+        low_confidence=(),
+        confidence_available=False,
+    )
+    f = {"id": f"thread-{thread}", "name": "#export thread", "modifiedTime": "2026-11-03T14:00:00Z"}
+    meta = ItemMeta(f["id"], uri, "slack_thread", MEETING_START, f["name"])
+    item = DiscussionItem(meta, f["name"], text, turn_map, {"source_item_type": "slack_thread"})
+    src = KnowledgeSource(
+        org=org, namespace=namespace, name="slack", kind="slack", source_id=str(uuid.uuid4())
+    )
+    with pipeline_actor(SYNC_WORKER_ACTOR):
+        assert await discussion_writes.write_item(src, f, item, ingested_format="markdown")
+    return uri
+
+
+async def thread_decision(org: str, namespace: str, uri: str) -> str:
+    """The memory id of the decision the extractor holds from the thread `uri` in
+    `namespace`, with its edge: a scenario of its own per thread, so one thread's
+    decision is not another's."""
+    section = "Export: We ship the export on Friday."
+    scenario = f"export ship date in {uri.rsplit('/', 1)[-1]}"
+    key = await record_as_extractor(
+        org, namespace, f"knowledge:{namespace}/{uri}#{section}", scenario, MEETING_OUTCOME
+    )
+    slack = {"source_kind": "slack", "source_item_type": "slack_thread"}
+    await record_mined(org, namespace, key, namespace, uri, section, MEETING_OUTCOME, slack)
+    return str((await rows(org, namespace))[key]["memory_id"])
 
 
 async def delete(org: str, namespace: str, uri: str) -> None:

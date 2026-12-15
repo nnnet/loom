@@ -272,10 +272,10 @@ def ana(monkeypatch):
     from server.auth.jwt import AuthInfo
     from server.operations.base import Role
 
-    async def subject_aliases(org, subject, **kw):
+    async def aliases_of(org, subject, **kw):
         return [subject, "Ana@Acme.com"] if subject == "ana" else [subject]
 
-    monkeypatch.setattr(decision_trust.auth_aliases, "subject_aliases", subject_aliases)
+    monkeypatch.setattr(decision_trust.auth_aliases, "aliases_of", aliases_of)
     set_current_auth(
         AuthInfo(
             subject="ana",
@@ -360,4 +360,21 @@ async def test_a_failed_read_offers_nothing_and_says_so(reads, ana, monkeypatch)
     with degradations.scoped() as noted:
         t = await _one(_decision(), with_actions=True)
     assert (t.review_actions, t.review_refusals) == ([], {})
+    assert any("decision_trust: roles_unread" in n for n in noted)
+
+
+@pytest.mark.asyncio
+async def test_spellings_that_could_not_be_read_offer_nothing(reads, ana, monkeypatch):
+    """A directory read that fails is never read as a person with no verified email: an
+    attendee matched through her linked email would be refused `not_participant`."""
+
+    async def unreadable(org, subject, **kw):
+        raise RuntimeError("directory unreachable")
+
+    monkeypatch.setattr(decision_trust.auth_aliases, "aliases_of", unreadable)
+    reads.readable = False
+    with degradations.scoped() as noted:
+        t = await _one(_meeting(reads, "ana@acme.com"), with_actions=True)
+    assert (t.review_actions, t.review_refusals, t.review_refusal_text) == ([], {}, {})
+    assert t.caller_participant is False
     assert any("decision_trust: roles_unread" in n for n in noted)

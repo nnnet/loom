@@ -62,16 +62,8 @@ def lowered(subjects: Iterable[str]) -> list[str]:
 async def subject_aliases(org: str, subject: str, *, ch: object | None = None) -> list[str]:
     """`subject` first, then the other spelling(s) the directory ties to it;
     the subject alone when the read fails or nothing is tied to it."""
-    if not has_aliases(subject):
-        return [subject] if subject else []
-    key = (org, subject)
-    hit = _CACHE.get(key)
-    if hit is not None:
-        return list(hit)
-    started = time.monotonic()
-    generation = _GENERATION.get(org, 0)
     try:
-        out = await read_aliases(org, subject, ch)
+        return await aliases_of(org, subject, ch=ch)
     except Exception:
         log.warning(
             "aliases: lookup failed for %s in %s; subject stands alone",
@@ -81,9 +73,22 @@ async def subject_aliases(org: str, subject: str, *, ch: object | None = None) -
         )
         note_unreadable()
         return [subject]
-    if _GENERATION.get(org, 0) != generation:
-        return out  # the directory changed while this read ran
-    _CACHE.put(key, tuple(out), started=started)
+
+
+async def aliases_of(org: str, subject: str, *, ch: object | None = None) -> list[str]:
+    """`subject_aliases`, cached the same way, raising when the directory cannot be read:
+    for a caller that must not take a failed read for a subject nothing is tied to."""
+    if not has_aliases(subject):
+        return [subject] if subject else []
+    key = (org, subject)
+    hit = _CACHE.get(key)
+    if hit is not None:
+        return list(hit)
+    started = time.monotonic()
+    generation = _GENERATION.get(org, 0)
+    out = await read_aliases(org, subject, ch)
+    if _GENERATION.get(org, 0) == generation:  # else the directory changed while it ran
+        _CACHE.put(key, tuple(out), started=started)
     return out
 
 
@@ -237,6 +242,7 @@ async def verified_tie(
 
 
 __all__ = [
+    "aliases_of",
     "canonical_subject",
     "invalidate",
     "invalidate_org",

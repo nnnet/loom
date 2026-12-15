@@ -365,7 +365,7 @@ Fields for every `decision` op: [operations/decision.md](operations/decision.md)
 | [`decision.outcome`](operations/decision.md#decisionoutcome) | Close the loop on a decision once reality has answered: record what actually happened and whether it worked (success). | writer | write | no | yes |
 | [`decision.precedents`](operations/decision.md#decisionprecedents) | BEFORE deciding, ask what was decided in similar situations: semantic search over past decisions (optionally within a category), each with its reasoning, rejected alternatives, and — when known… | viewer | read | no |  |
 | [`decision.record`](operations/decision.md#decisionrecord) | Record a DECISION as a first-class object — call it whenever you choose between options that matter later (a vendor, a design, a fix, a rollback). | writer | idempotent | no | yes |
-| [`decision.review`](operations/decision.md#decisionreview) | decision.review: confirm a decision, or withdraw your own confirmation. | viewer | idempotent | hidden | yes |
+| [`decision.review`](operations/decision.md#decisionreview) | Confirm a decision, or withdraw your own confirmation. | viewer | idempotent | hidden | yes |
 
 ### entity
 

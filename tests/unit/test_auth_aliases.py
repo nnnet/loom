@@ -56,6 +56,19 @@ async def test_a_failed_read_leaves_the_subject_alone_and_is_not_cached() -> Non
 
 
 @pytest.mark.asyncio
+async def test_aliases_of_raises_on_a_failed_read_and_caches_a_good_one() -> None:
+    """A caller that matches a person by their verified emails is told the read failed,
+    never handed the subject alone as if nothing were tied to it."""
+    down = AsyncMock()
+    down.query_all.side_effect = RuntimeError("down")
+    with pytest.raises(RuntimeError):
+        await al.aliases_of("acme", "jdoe", ch=down)
+    up = _ch([{"owner_email": "jdoe", "contact_email": "avery@example.com"}])
+    assert await al.aliases_of("acme", "jdoe", ch=up) == ["jdoe", "avery@example.com"]
+    assert await al.aliases_of("acme", "jdoe", ch=down) == ["jdoe", "avery@example.com"]
+
+
+@pytest.mark.asyncio
 async def test_canonical_subject_is_the_login_handle() -> None:
     ch = _ch([{"owner_email": "jdoe", "contact_email": "avery@example.com"}])
     assert await al.canonical_subject("acme", "avery@example.com", ch=ch) == "jdoe"

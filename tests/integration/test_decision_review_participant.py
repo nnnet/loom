@@ -1,20 +1,23 @@
-"""A meeting's participant confirms its decision with read access, on the real schema: a
-person whose token's email is on the meeting's recorded participant list is offered
-confirm on `memory.get_by_id` and confirms through decision.review as a participant; a
-person not on the list is refused `not_participant`, and the read names the email they
-are signed in as; a meeting that recorded no emails refuses `no_participant_emails`. An
-error message never names an email.
+"""A meeting's or Slack thread's participant confirms its decision with read access, on
+the real schema: a person whose token's email is on the item's recorded participant list
+is offered confirm on `memory.get_by_id` and confirms through decision.review as a
+participant; a person not on the list is refused `not_participant`, and the read names
+the email they are signed in as; a name on the list never matches; an item that recorded
+no emails refuses `no_participant_emails`. A Slack thread's sentences name the Slack
+conversation, never a meeting. An error message never names an email.
 
 A defect these fail on: a participant matched on anything but the token's own spellings
-and the item's emails, a list served on a read, an email leaked into an error, a viewer
-admitted to confirm a decision whose item named nobody.
+and the item's emails (a display name), a list served on a read, an email leaked into an
+error, a viewer admitted to confirm a decision whose item named nobody, a chat decision
+refused in a meeting's words.
 
-The meetings are written and mined in-process; the reads and reviews go to the server.
-Skips without LOOM_BASE_URL and LOOM_CH_HOST.
+The meetings and threads are written (and the meetings mined) in-process; the reads and
+reviews go to the server. Skips without LOOM_BASE_URL and LOOM_CH_HOST.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +32,8 @@ pytestmark = pytest.mark.asyncio
 
 ANA = "ana@acme.com"
 CY = "cy@acme.com"
+# A token whose only spelling is the name a meeting listed: Loom finds no email of hers.
+CY_BY_NAME = "Cy Lee"
 
 
 @pytest.fixture
@@ -149,3 +154,85 @@ async def test_a_meeting_that_recorded_no_emails_leaves_confirming_to_writers(
     assert refused.status_code == 403, refused.text
     detail = refused.json()["detail"]
     assert detail["reason"] == "no_participant_emails" and "@" not in detail["message"]
+
+
+async def test_a_name_on_the_attendee_list_never_matches(
+    org: str, control_plane_url: str, mint_test_token: Callable[..., str]
+) -> None:
+    """Fails when a caller is matched to the meeting by a display name: Cy is listed by
+    name with no email. Signed in under that name she has no verified email, and the
+    read says so; signed in as cy@acme.com she is not on the list, and the read names
+    that email and no attendee's."""
+    ns = "review"
+    memory_id = await _meeting_decision(
+        org,
+        ns,
+        Participant("Ana Ruiz", ANA, "zoom-user-1"),
+        Participant(CY_BY_NAME, "", "zoom-user-2"),
+    )
+    people = _Viewers(control_plane_url, org, ns, mint_test_token)
+
+    by_name = await people.call(CY_BY_NAME, "memory.get_by_id", memory_id=memory_id)
+    assert by_name["review_refusals"] == {"confirm": "not_participant"}, by_name
+    assert by_name["caller_participant"] is False and by_name["review_actions"] == []
+    assert by_name["review_refusal_text"]["confirm"].startswith(
+        "You have no verified email in Loom, so Loom can't find you on this meeting's"
+        " attendee list."
+    ), by_name["review_refusal_text"]
+    by_email = await people.call(CY, "memory.get_by_id", memory_id=memory_id)
+    assert by_email["review_refusals"] == {"confirm": "not_participant"}, by_email
+    said = by_email["review_refusal_text"]["confirm"]
+    assert said.startswith(f"You aren't on this meeting's attendee list as {CY}."), said
+    assert ANA not in json.dumps(by_name) + json.dumps(by_email)
+    refused = await people.post(
+        CY_BY_NAME,
+        "decision.review",
+        memory_id=memory_id,
+        action="confirm",
+        if_match_sha256=by_name["content_sha256"],
+    )
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["detail"]["reason"] == "not_participant"
+
+
+async def test_a_slack_threads_participant_confirms_and_others_read_the_chat_words(
+    org: str, control_plane_url: str, mint_test_token: Callable[..., str]
+) -> None:
+    """Fails when a Slack thread's participant is not offered confirm, or when a refusal
+    of a chat decision names a meeting, an attendee or a thread instead of the Slack
+    conversation."""
+    ns = "eng-chat"
+    listed = await lineage.add_thread(org, ns, [Participant("Ana Ruiz", ANA, "U0ANA")])
+    unlisted = await lineage.add_thread(org, ns, [Participant("Ben", "", "U0BEN")])
+    memory_id = await lineage.thread_decision(org, ns, listed)
+    nameless_id = await lineage.thread_decision(org, ns, unlisted)
+    people = _Viewers(control_plane_url, org, ns, mint_test_token)
+
+    seen = await people.call(ANA, "memory.get_by_id", memory_id=memory_id)
+    assert seen["origin"] == "chat", seen
+    assert (seen["review_actions"], seen["caller_participant"]) == (["confirm"], True), seen
+    out = await people.call(
+        ANA,
+        "decision.review",
+        memory_id=memory_id,
+        action="confirm",
+        if_match_sha256=seen["content_sha256"],
+    )
+    assert (out["changed"], out["participant"]) == (True, True), out
+
+    other = await people.call(CY, "memory.get_by_id", memory_id=memory_id)
+    nameless = await people.call(CY, "memory.get_by_id", memory_id=nameless_id)
+    assert other["review_refusals"] == {"confirm": "not_participant"}, other
+    assert nameless["review_refusals"] == {"confirm": "no_participant_emails"}, nameless
+    assert other["review_refusal_text"]["confirm"].startswith(
+        f"You aren't among the people of this Slack conversation as {CY}."
+    ), other["review_refusal_text"]
+    assert nameless["review_refusal_text"]["confirm"].startswith(
+        "Loom has no emails for the people of this Slack conversation, so only people"
+    ), nameless["review_refusal_text"]
+    for said in (
+        other["review_refusal_text"]["confirm"],
+        nameless["review_refusal_text"]["confirm"],
+    ):
+        lowered = said.lower()
+        assert not any(w in lowered for w in ("meeting", "attend", "thread", "transcript")), said

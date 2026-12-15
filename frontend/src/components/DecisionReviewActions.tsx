@@ -66,7 +66,7 @@ export function DecisionReviewActions({
       if (action === "withdraw") toast(WITHDRAWN, "ok");
       else if (r.actor?.startsWith("process:")) toast("Checked by a process.", "ok");
       else {
-        const participant = r.confirmation.by[0]?.participant ? " (participant)" : "";
+        const participant = r.participant ? " (participant)" : "";
         toast(`Confirmed. Shown as confirmed by you${participant}.`, "ok", {
           action: { label: "Undo", run: () => void run("withdraw") },
         });

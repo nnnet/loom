@@ -27,9 +27,12 @@ Writers of the namespace confirm any decision; a person whose verified email is 
 meeting's attendee list, or among the people of the Slack conversation, confirms with
 read access.
 
-Exit 0 for a decision printed or a review sent, 1 when no decision with that id can be
-read, the server refused the review or nothing was sent, 2 when the server refused the
-read, could not be reached, or a confirm off a terminal names no hash.
+Exit codes of `show`: 0 for a decision printed, 1 when no decision with that id can be
+read, 2 when the server refused the read or could not be reached. Of `confirm` and
+`withdraw`: 0 for a review sent, or without --apply its arguments printed; 1 when the
+server answered the review with an error, nothing was sent, no decision with that id can
+be read at a terminal, or --from FILE holds no hash; 2 when the server refused the read
+or could not be reached, or a confirm off a terminal names no hash.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loom.cli_apply import APPLY_HINT, add_apply_flags
 from loom.cli_curator import _session_options
@@ -50,6 +53,9 @@ from loom.cli_output import print_notes
 from loom.cli_person import person_session, refusal, refused, require_op
 from loom.cli_text import actor_text
 from loom.errors import LoomError
+
+if TYPE_CHECKING:
+    from loom.agent import Agent
 
 OP = "memory.get_by_id"
 REVIEW = "decision.review"
@@ -279,10 +285,9 @@ async def _asked(args: argparse.Namespace, base_url: str | None, body: dict[str,
             if not _yes(f"Send {args.action} for this text? [y/N] "):
                 print(NOTHING_SENT, file=sys.stderr)
                 return 1
-            return _sent(args, await agent.call(REVIEW, {**body, "if_match_sha256": sha}))
+            return await _sent(args, agent, {**body, "if_match_sha256": sha})
     except LoomError as e:
-        print(refusal("review", e), file=sys.stderr)
-        return 1
+        return refused("review", e)
 
 
 def _yes(question: str) -> bool:
@@ -296,13 +301,19 @@ async def _send(args: argparse.Namespace, base_url: str | None, body: dict[str, 
         async with person_session(args, base_url) as agent:
             if (code := await require_op(agent, "review", REVIEW)) is not None:
                 return code
-            return _sent(args, await agent.call(REVIEW, body))
+            return await _sent(args, agent, body)
+    except LoomError as e:
+        return refused("review", e)
+
+
+async def _sent(args: argparse.Namespace, agent: Agent, body: dict[str, Any]) -> int:
+    """Send the review and print what it did; 1, with the server's message and reason
+    printed, when it answered with an error."""
+    try:
+        answer = await agent.call(REVIEW, body)
     except LoomError as e:
         print(refusal("review", e), file=sys.stderr)
         return 1
-
-
-def _sent(args: argparse.Namespace, answer: Mapping[str, Any]) -> int:
     if args.json:
         print(json.dumps(dict(answer), indent=2, default=str))
     else:

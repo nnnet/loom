@@ -7534,7 +7534,11 @@ OP_BUDGETS_P99_MS: dict[str, int] = {
     # review lease (three Keeper statements) one round of six reads side by side (the head,
     # its records, its edge, the cited document's facts, the caller's spellings, the
     # write grant), the record insert, the attestation write and its audit row, and the
-    # head and records read again for the answer. Not measured.
+    # head and records read again for the answer. Against a local server, timed over HTTP
+    # after 20 warm-up calls, a meeting attendee's 200 confirms, each of another decision
+    # mined from a meeting in a namespace of 1,000 decisions (500 mined from 50
+    # meetings), measured p50 287 ms and p99 330 ms; her 200 withdraws p50 297 ms and p99
+    # 363 ms; 200 repeat confirms, which write nothing, p50 139 ms and p99 176 ms.
     "decision.review": 2000,
     # A strict identity read of the names (150 ms), the preview counts in the 150 ms
     # left; a commit adds the audit row, the identity key and the decision's rows.
@@ -8452,12 +8456,17 @@ OP_SHAPE_BUDGETS_P99_MS: dict[str, dict[str, int]] = {
     # "definition": the namespace's claim around a definition's strong read and writes.
     "memory.demote": {"definition": 150},
     "memory.evidence": {"audited": 200},
-    # "decision": the row is a decision and its trust fields were read: its review records
-    # and, for one the extractor mined, the row's edges and the cited document's facts
-    # (two statements), side by side. 200 calls against a local server, timed over HTTP
-    # after 20 warm-up calls, on a namespace of 1,000 decisions (500 mined from 50
-    # transcripts, each with an edge holding a located quote) measured p99 53 ms for
-    # memory.get and 71 ms for memory.get_by_id before the review read joined them.
+    # "decision": the row is a decision and its trust fields were read side by side: its
+    # review records, the caller's spellings and write grant on its namespace (for the
+    # review actions) and, for one the extractor mined, the row's edges and the cited
+    # document's facts (two statements; a cited namespace the caller cannot read is read
+    # for its attendee emails alone). Against a local server, timed over HTTP after 20
+    # warm-up calls, 200 reads by a meeting's attendee with read access, each of another
+    # decision mined from a meeting in a namespace of 1,000 decisions (500 mined from 50
+    # transcripts, each with an edge holding a located quote), measured p50 39 ms and
+    # p99 52 ms for memory.get, p50 58 ms and p99 82 ms for memory.get_by_id. Without
+    # the review fields the same reads measured p50 39 ms and 56 ms: after a person's
+    # first read their spellings and grant come from the caches.
     # "audited_decision": both, the audit-row wait and the trust read: the "audited"
     # figure plus what "decision" adds to the base budget. Not measured.
     # "decision_reviews": `include_reviews` on a decision: the trust read, the caller's

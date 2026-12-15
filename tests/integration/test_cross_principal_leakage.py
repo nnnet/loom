@@ -2360,8 +2360,9 @@ def test_a_decision_of_another_namespace_is_reviewed_as_a_missing_one(
 ) -> None:
     """decision.review takes (org, memory_id) only. Every role of namespace B and a
     caller of another org confirm or withdraw A's decision and are answered as for a
-    missing row, never a 403 that confirms the id; nothing names its text, and A's
-    decision stays unconfirmed with no review recorded."""
+    missing row, never a 403 that confirms the id: the answer B gets for A's id is the
+    one it gets for an id nobody holds. Nothing names its text, and A's decision stays
+    unconfirmed with no review recorded."""
     n = _canary()
     ident = {"org": seed.org, "namespace": seed.ns_a, "agent": "a"}
     r = _post(
@@ -2395,6 +2396,14 @@ def test_a_decision_of_another_namespace_is_reviewed_as_a_missing_one(
                 expected = {403, 404} if who == "other_org" else {404}
                 assert r.status_code in expected, (who, ns, action, r.status_code, r.text[:300])
                 assert n not in r.text and sha not in r.text, (who, ns, action)
+                unknown = str(uuid.uuid4())
+                nobodys = _post(
+                    control_plane_url,
+                    tokens[who],
+                    "decision.review",
+                    {**body, "memory_id": unknown},
+                )
+                assert _missing(nobodys, unknown) == _missing(r, mid), (who, ns, action)
     after = _post(
         control_plane_url,
         tokens["a_writer"],
@@ -2403,6 +2412,14 @@ def test_a_decision_of_another_namespace_is_reviewed_as_a_missing_one(
     ).json()
     assert after["confirmation"]["state"] == "unconfirmed" and after["reviews"] == [], after
     assert after["verified_by"] == ""
+
+
+def _missing(r: httpx.Response, memory_id: str) -> tuple[int, str]:
+    """A refusal's status and body with the id it names and its request id blanked: what
+    two answers for two ids must share when neither confirms the id exists."""
+    body = r.text.replace(memory_id, "<id>")
+    rid = r.headers.get("X-Request-Id")
+    return r.status_code, body.replace(rid, "<request>") if rid else body
 
 
 _NO_TASK = {"found": False, "task": None}
@@ -2955,6 +2972,84 @@ async def test_a_decision_quoting_another_namespaces_meeting_links_it_only_for_i
             assert both[name]["origin"] == "meeting", both[name]
             assert both[name]["quote"]["link"] == lineage.RECORDING_LINK, both[name]["quote"]
         assert f"link={lineage.RECORDING_LINK}" in both["pack"]["rendered"], both["pack"]
+
+
+async def test_a_meetings_attendee_who_reads_only_the_decision_confirms_it_learning_nothing_of_x(
+    control_plane_url: str, mint_test_token: Any, ch_client: Any
+) -> None:
+    """A decision in Y mined from a meeting in X: X's attendee list decides whether a
+    viewer of Y alone took part, and serves nothing else of X. Ana, on the list, is
+    offered confirm and confirms as a participant; Cy, not on it, is refused
+    `not_participant` in words naming only his own email. Neither read nor answer holds
+    X's title, topic, recording link, the meeting's other turns, or the email of Dan, an
+    attendee who never calls; the event row of Cy's refused call holds no email."""
+    from server.core.ch import get_client
+    from server.knowledge.domain.discussion import Participant
+    from tests.integration import _lineage as lineage
+
+    await get_client().connect()
+    org = unique_org("leak-attendee")
+    ns_x, ns_y = f"x-{uuid.uuid4().hex[:6]}", f"y-{uuid.uuid4().hex[:6]}"
+    ana, cy, dan = "ana@acme.com", "cy@acme.com", "dan@acme.com"
+    topic = "Export launch, board only"
+    attendees = [Participant("Ana Ruiz", ana, "zoom-1"), Participant("Dan", dan, "zoom-2")]
+    uri = await lineage.add_meeting(org, ns_x, attendees, topic=topic)
+    section = "12:34–12:43: We ship the export on Friday."
+    key = await lineage.record_as_extractor(
+        org, ns_y, f"knowledge:{ns_x}/{uri}#{section}", "export ship date", lineage.MEETING_OUTCOME
+    )
+    transcript = {"ingested_format": "transcript"}
+    await lineage.record_mined(
+        org, ns_y, key, ns_x, uri, section, lineage.MEETING_QUOTE, transcript
+    )
+    memory_id = (await lineage.rows(org, ns_y))[key]["memory_id"]
+    of_x = (lineage.MEETING_TITLE, topic, lineage.RECORDING_LINK, "customer demo", dan)
+
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=120) as c:
+
+        async def post(who: str, op: str, body: dict[str, Any]) -> httpx.Response:
+            token = mint_test_token(
+                org=org, namespaces=[ns_y], roles=["viewer"], subject=who, is_service_account=False
+            )
+            r = await c.post(
+                f"/v1/{op}",
+                json={"org": org, "namespace": ns_y, **body},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            leaked = [fact for fact in of_x if fact in r.text]
+            assert not leaked, (who, op, leaked, r.text[:500])
+            return r
+
+        seen = (await post(ana, "memory.get_by_id", {"memory_id": memory_id})).json()
+        assert (seen["origin"], seen["caller_participant"]) == ("meeting", True), seen
+        assert seen["review_actions"] == ["confirm"] and seen["review_refusals"] == {}, seen
+        assert (seen["quote"]["link"], seen["quote"]["permalink"]) == ("", ""), seen["quote"]
+        confirm = {"memory_id": memory_id, "action": "confirm"}
+        confirm["if_match_sha256"] = seen["content_sha256"]
+        out = await post(ana, "decision.review", confirm)
+        assert out.status_code == 200, out.text
+        assert (out.json()["participant"], out.json()["namespace"]) == (True, ns_y), out.text
+
+        other = (await post(cy, "memory.get_by_id", {"memory_id": memory_id})).json()
+        assert other["review_refusals"] == {"confirm": "not_participant"}, other
+        said = other["review_refusal_text"]["confirm"]
+        assert cy in said and ana not in said, said  # Ana is named as the confirmer only
+        refused = await post(cy, "decision.review", confirm)
+        assert refused.status_code == 403, refused.text
+        detail = refused.json()["detail"]
+        assert detail["reason"] == "not_participant" and "@" not in refused.text, detail
+
+    def event_args() -> dict[str, str] | None:
+        rows = ch_client.query(
+            "SELECT args FROM loom.agent_events WHERE org = {org:String}"
+            " AND operation = 'decision.review' AND request_id = {rid:String}",
+            parameters={"org": org, "rid": refused.headers["X-Request-Id"]},
+        ).result_rows
+        return dict(rows[0][0]) if rows else None
+
+    args = wait_until(event_args, max_wait=30, description="the refused review's event row")
+    assert "attendee list" in args.get("error", ""), args  # the message is kept here
+    assert not [v for v in args.values() if "@" in str(v)], args
 
 
 def test_a_session_delete_without_reach_answers_as_for_an_unknown_session(

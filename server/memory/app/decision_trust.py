@@ -414,10 +414,11 @@ class _Reviews(NamedTuple):
 
 async def caller_aliases(org: str, actor: str) -> list[str]:
     """A person's lower-cased spellings, their handle and each verified email the directory
-    ties to their account, as a participant is matched; [] for any other actor."""
+    ties to their account, as a participant is matched; [] for any other actor. Raises
+    when the directory cannot be read: the handle alone would refuse a participant."""
     if not actor.startswith(trust.HUMAN_PREFIX):
         return []
-    return auth_aliases.lowered(await auth_aliases.subject_aliases(org, trust.subject_of(actor)))
+    return auth_aliases.lowered(await auth_aliases.aliases_of(org, trust.subject_of(actor)))
 
 
 async def trust_fields(
@@ -465,12 +466,12 @@ async def trust_fields(
             timeout_s=timeout_s,
         )
         if mined
-        else _nothing(({}, _Docs(set(), {}, set()))),
+        else skipped(({}, _Docs(set(), {}, set()))),
         _review_round(
             org, decisions, with_reviews=with_reviews, actions=actions, timeout_s=timeout_s
         )
         if reviewed
-        else _nothing(None),
+        else skipped(None),
     )
     own = {mid: own_edge(mid, edges.get(_key(r), [])) for mid, r in mined.items()}
     # A row whose citation was not read is left out rather than read as a document.
@@ -508,7 +509,8 @@ async def trust_fields(
     return out
 
 
-async def _nothing[T](value: T) -> T:
+async def skipped[T](value: T) -> T:
+    """The slot of a read a gather does not make: answers `value`."""
     return value
 
 
@@ -533,7 +535,7 @@ async def _review_round(
         _bounded(decision_reviews.records_of(org, pairs), timeout_s),
         _bounded(_writable(org, namespaces), timeout_s)
         if with_reviews or actions
-        else _nothing((set[str](), True)),
+        else skipped((set[str](), True)),
         _bounded(caller_aliases(org, actor), timeout_s),
         return_exceptions=True,
     )
@@ -866,6 +868,7 @@ __all__ = [
     "review_versions",
     "row_facts",
     "row_trust",
+    "skipped",
     "trust_fields",
     "unread_row_origins",
     "wanted_trust_fields",
