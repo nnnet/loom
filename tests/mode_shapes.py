@@ -445,7 +445,6 @@ P_KEPT: tuple[Kept, ...] = (
             "memory_chunks",
             "memory_code_links",
             "memory_embeddings",
-            "memory_extraction_queue",
             "memory_reinforcement",
             "session_summaries",
             "shared",

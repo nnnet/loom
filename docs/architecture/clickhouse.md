@@ -2495,6 +2495,12 @@ bundle and older versions.
   version could restore it after a concurrent erasure; this mutation changes no payload or
   version and cannot create a row. The request returns when the mutation is accepted, and
   a retry asked again while its mutation is unfinished in `system.mutations` submits none.
+- **A table moved to Postgres** is emptied once, by the first boot under the Postgres
+  authority (`server/core/mode_steps.py`): once the step's copy of the rows still owed
+  has committed, its clear submits `ALTER TABLE … DELETE WHERE 1` with
+  `mutations_sync = 0` and does not wait for it, since no path of that authority reads
+  the table again (`loom.memory_extraction_queue`, step
+  `queue_carried:memory_extraction_queue`).
 - **Provider lock recovery** takes over one `loom._migration_lock` Keeper key with a
   conditional `UPDATE` under strict mode, once the key expired and the previous
   owner's participant counts as stopped (retired, or no heartbeat for its

@@ -37,6 +37,7 @@ import yaml
 from server.core import pg
 from server.core.ch import get_client, set_query_tag
 from server.core.errors import AuthInsufficientError, OverloadedError
+from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_bulk import MemoryBulkSetInput, MemorySetFromMessagesInput
 from server.memory.api.models_crud import MemoryDeleteInput, MemoryRestoreInput, MemorySetInput
 from server.memory.app import extraction_queue, webhooks
@@ -1486,12 +1487,10 @@ async def _replay(space: _Space, *, times: int = 1) -> list[int]:
     return written
 
 
-async def _queue_states(ch: Any, org: str) -> list[str]:
-    rows = await ch.query_all(
-        f"SELECT toString(status) AS status FROM {extraction_queue.TABLE} FINAL "
-        "WHERE org = {org:String}",
-        params={"org": org},
-    )
+async def _queue_states(org: str) -> list[str]:
+    """The statuses of the org's queued extractions, as `memory.extraction_status` reads
+    them under either authority."""
+    rows = await extraction_queue.list_status(org=org, namespace=NS, scope=WHOLE_NAMESPACE)
     return sorted(str(r["status"]) for r in rows)
 
 
@@ -1566,7 +1565,7 @@ async def test_extraction_queued_by_a_service_account_leaves_proposals_and_no_er
     await asyncio.to_thread(_say, space, "bot", f"{SAID} {later}")
     # The second fact restates the proposal the inline call stored: one new row.
     assert await _replay(space) == [2]
-    assert await _queue_states(connected, space.org) == ["done"]
+    assert await _queue_states(space.org) == ["done"]
     await asyncio.to_thread(space.landed)
     for key in (NEW_KEY, "rollback_rule"):
         assert [r[0] for r in _rows(ch_client, space.org, key)] == ["proposed"], key
@@ -1597,7 +1596,7 @@ async def test_an_extraction_job_delivered_twice_leaves_one_proposal(
     space.turn("independent")
     await asyncio.to_thread(_say, space, "bot")
     assert await _replay(space, times=2) == [2, 2]
-    assert await _queue_states(connected, space.org) == ["done"]
+    assert await _queue_states(space.org) == ["done"]
     for key in (HELD_KEY, NEW_KEY):
         assert [r[0] for r in _rows(ch_client, space.org, key)] == ["proposed"], key
     listed = space.call("memory.proposals", {}, "alice")
@@ -1668,7 +1667,7 @@ async def test_an_extraction_over_a_thousand_candidates_under_the_policy_finishe
 
     written = await _replay(space, times=2)
     assert len(written) == 2 * jobs
-    assert await _queue_states(connected, space.org) == ["done"] * jobs
+    assert await _queue_states(space.org) == ["done"] * jobs
 
     await asyncio.to_thread(space.landed)
     after = await _versions(connected, space.org)

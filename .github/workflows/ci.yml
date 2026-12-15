@@ -1752,6 +1752,7 @@ jobs:
           tests/integration/test_jobs_pg.py
           tests/integration/test_jobs_kinds_pg.py
           tests/integration/test_mode_steps_pg.py
+          tests/integration/test_extraction_jobs_pg.py
           tests/integration/test_knowledge_job_leases_pg.py
           tests/integration/test_instance_transfers_pg.py
           tests/integration/test_instance_transfers_ch.py::test_an_org_exports_downloads_uploads_and_imports
@@ -1955,11 +1956,12 @@ jobs:
           tail -100 server-auth.log
           exit 1
       # The isolation part's files that write or read memory; the two tenant-isolation files
-      # run in the tenant-isolation job. The part's other files (run claims, the extraction
-      # queue, projection failures) hold no Postgres row: they run on the ClickHouse job. Of
-      # the copy rule runs, one test reads its proposal back through the Postgres read paths
-      # and one looks a `served_to` rule's receipts up by the authority's heads; the others
-      # read ClickHouse rows and run on that job.
+      # run in the tenant-isolation job. The part's other files (run claims, projection
+      # failures) hold no Postgres row: they run on the ClickHouse job. Of the copy rule
+      # runs, one test reads its proposal back through the Postgres read paths and one looks
+      # a `served_to` rule's receipts up by the authority's heads; the others read ClickHouse
+      # rows and run on that job. Of the extraction status cases, those that write a job run
+      # here and those that write the queue table run on that job.
       - name: pytest isolation gates (Postgres authority, auth on)
         if: ${{ !cancelled() && matrix.profile == 'isolation' && steps.auth_on.outcome == 'success' }}
         env:
@@ -1983,6 +1985,8 @@ jobs:
           tests/integration/test_copy_rule_runs_worker.py::test_a_scheduled_pass_proposes_under_the_postgres_authority
           tests/integration/test_copy_rule_runs_worker.py::test_a_pass_stopped_between_a_rules_writes_and_its_run_record_copies_nothing_twice
           tests/integration/test_copy_rule_preview.py::test_a_rule_with_served_to_runs_under_the_postgres_authority
+          tests/integration/test_extraction_status_mine.py::test_only_the_queuing_principal_requeues_its_failed_job
+          tests/integration/test_extraction_status_mine.py::test_a_held_job_is_reported_over_http_and_mcp
       # Last in each storage part: `loom reconcile` acts on the whole database, the
       # part's storage tests' rows included, so it runs after them in its files' order.
       # Every part runs it, so it reconciles what each storage file leaves behind.

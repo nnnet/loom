@@ -54,6 +54,9 @@ _EXPECTED_MUTATIONS = Counter(
         ("server/memory/app/projections.py", "entity_triples", "UPDATE"): 3,
         # In-place retries and refusal termination never copy an erased transcript.
         ("server/memory/app/extraction_queue.py", "memory_extraction_queue", "UPDATE"): 2,
+        # The first boot under the Postgres authority empties the queue once its open
+        # requests are jobs, not waited for: no path of that authority reads it.
+        ("server/memory/app/extraction_queue.py", "memory_extraction_queue", "DELETE"): 1,
         ("server/memory/store/blacklist.py", "blacklist", "UPDATE"): 1,
         ("server/memory/store/conflicts.py", "conflict_allowlist", "UPDATE"): 1,
         # conversation.compact's tombstone_messages.

@@ -1015,7 +1015,7 @@ async def _saga_session(
     verify: dict[str, Any],
 ) -> list[_ErasureStepResult]:
     """One session's raw turns: its steps, then the census. No external backend holds a
-    session's turns, and none is an authority's own step (`SESSION_STEPS`)."""
+    session's turns; its extraction jobs are the Postgres authority's (`SESSION_STEPS`)."""
     session = parse_session_scope(scope_value)
     results: list[_ErasureStepResult] = []
 
@@ -1024,7 +1024,7 @@ async def _saga_session(
             await _do_step(step_name=name, step_fn=lambda: fn(*args), completed=completed, row=row)
         )
 
-    for name, fn in SESSION_STEPS:
+    for name, fn in authority_steps(SESSION_STEPS):
         await _step(name, fn, org, session.namespace, session.session_id)
     await _step("verify.residue", _step_verify_residue, org, "session", scope_value, verify)
     return results

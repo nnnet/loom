@@ -47,7 +47,7 @@ from uuid import UUID
 
 from server.core import jobs, org_quota, pg, usage_counts
 from server.core.datetimes import to_naive_utc
-from server.erasure.domain.scopes import ERASED
+from server.erasure.domain.scopes import ERASED, parse_session_scope
 from server.erasure.store.predicates import PERSON_COLUMNS, PRINCIPAL_KINDS
 from server.knowledge.domain.suites import PG_TABLES
 from server.memory.domain.content_keys import key_sql, open_row
@@ -855,6 +855,35 @@ async def scrub_pg_document_people(
     return rewritten
 
 
+# A session's jobs: only an extraction job names a session, whose raw turns its request
+# holds (`jobs_by_session`).
+_SESSION_JOBS = (
+    "SELECT j.id FROM loom.jobs j WHERE j.org = $1 AND j.namespace = $2 AND j.session_id = $3 "
+    "AND j.kind = 'extraction'"
+)
+_SESSION_RESIDUE = (
+    "SELECT count(*) FROM loom.jobs j WHERE j.org = $1 AND j.namespace = $2 "
+    "AND j.session_id = $3 AND j.kind = 'extraction'"
+)
+
+
+async def delete_pg_cell_jobs_by_session(org: str, namespace: str, session_id: str) -> int:
+    """The session's extraction jobs out of `loom.jobs`, whatever their state: each
+    cancelled first, its token raised, so no run starts on it and a run in flight writes
+    nothing more; then, once those runs' leases have passed, deleted. A run of the step
+    after a crash between the two finds the rest and waits again."""
+    if pg.unstorable((org, namespace, session_id)):
+        return 0
+    rows = await pg.fetch(_SESSION_JOBS, org, namespace, session_id)
+    ids = [r["id"] for r in rows]
+    if ids:
+        await pg.wait_out(await jobs.fence_ids(org, "extraction", ids))
+    async with pg.transaction() as conn:
+        deleted = await jobs.delete_ids(org, "extraction", ids, conn=conn)
+        await _mark_step(conn, org)
+    return deleted
+
+
 async def delete_pg_idempotency(org: str) -> int:
     """The org's replay answers: as loom.idempotency's step, the scope is the org (no
     column names the namespace or the end user). A claim a request in flight holds is
@@ -919,12 +948,18 @@ PG_CENSUS: dict[str, str] = {
 }
 # Substrates of PG_CENSUS a user scope holds no row of, so counts only in a namespace's.
 PG_NAMESPACE_ONLY = frozenset("pg:" + t for t in (*_PG_WORKER_METADATA, *_PG_SUITES))
+# What a session scope counts: its extraction jobs alone, since its other rows are
+# ClickHouse's under either authority.
+PG_SESSION_CENSUS = {"pg:loom.jobs": PG_CENSUS["pg:loom.jobs"]}
 
 
 def pg_census(scope_type: str) -> dict[str, str]:
-    """PG_CENSUS's substrates a scope counts: a user scope leaves out PG_NAMESPACE_ONLY."""
+    """PG_CENSUS's substrates a scope counts: a user scope leaves out PG_NAMESPACE_ONLY,
+    and a session scope counts PG_SESSION_CENSUS."""
     if scope_type == "namespace":
         return PG_CENSUS
+    if scope_type == "session":
+        return PG_SESSION_CENSUS
     return {t: step for t, step in PG_CENSUS.items() if t not in PG_NAMESPACE_ONLY}
 
 
@@ -1115,6 +1150,12 @@ async def pg_residue(
     hidden-passage reviewer (`PERSON_COLUMNS`)."""
     if not pg.enabled():
         return {}
+    if scope_type == "session":
+        session = parse_session_scope(str(scope_value))
+        named = (org, session.namespace, session.session_id)
+        if pg.unstorable(named):
+            return {"pg:loom.jobs": 0}
+        return {"pg:loom.jobs": int(await pg.fetchval(_SESSION_RESIDUE, *named) or 0)}
     arg: Any
     if scope_type == "namespace":
         names = [scope_value] if isinstance(scope_value, str) else scope_value

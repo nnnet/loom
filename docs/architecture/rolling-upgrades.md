@@ -5893,7 +5893,8 @@ full stop covers it.
      Postgres migration `053_mode_step_passes.sql`): under the Postgres authority, before
      a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
      passed, and N's CLI refuses a command that runs an erasure saga until every one has
-     ([how a table moves](storage-layout.md#how-a-table-moves)). N names no step yet. A
+     ([how a table moves](storage-layout.md#how-a-table-moves)). N names one step,
+     `queue_carried:memory_extraction_queue`. A
      step may be added only by a release whose upgrade is a full stop: a process of the
      build before it would run sagas while the step copies. N is the first release after
      1.4, whose upgrade is a full stop, so no N-1 process runs beside N's first boot.
@@ -5901,6 +5902,26 @@ full stop covers it.
      full stop's restore; N-1 ignores the table. `tests/unit/test_mode_steps.py` and
      `tests/integration/test_mode_steps_pg.py` check the steps and the gate; the
      mixed-version gate does not check this rule.
+
+308. **Deferred extraction requests are jobs under the Postgres authority** (no
+     migration): N's `memory.set_from_messages` with `defer` inserts a job of kind
+     `extraction` in `loom.jobs`, its id the queue id it answers, in the transaction
+     that checks the request against the refusal policy; the extraction worker claims,
+     renews and ends jobs, `memory.extraction_status`, `memory.extraction_status_mine`,
+     `memory.extraction_retry_mine`, the pending count and `memory.ask`'s pending
+     evidence read and write them, and a session's erasure deletes its jobs (the step
+     `pg_cell_jobs.delete`, which a session saga now runs first). A held request is a
+     ready job due at the hold's end, and its hold defers its identity's other ready
+     jobs to then. N's first boot runs the step `queue_carried:memory_extraction_queue`,
+     which copies the requests not done from `loom.memory_extraction_queue` at their
+     ids, states, due times and enqueue times, and then deletes every row of the
+     ClickHouse table. N-1 enqueues and replays in ClickHouse alone, where N neither
+     reads nor claims: N is the first release after 1.4, whose upgrade is a full stop,
+     so no N-1 process runs beside N. Under the ClickHouse authority N queues in
+     ClickHouse with the statements N-1 runs. A rollback is the full stop's restore;
+     N-1 ignores the jobs, so a request queued on N is not replayed by N-1.
+     `tests/unit/test_extraction_jobs.py` and `tests/integration/test_extraction_jobs_pg.py`
+     check the paths; the mixed-version gate does not check this rule.
 
 ## What checks them
 
