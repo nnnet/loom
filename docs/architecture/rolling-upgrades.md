@@ -6013,12 +6013,15 @@ full stop covers it.
      `code_scip_batches` and applies it from there. Side by side, a batch whose parts
      reached both builds would complete on neither, and two applies could run in one
      namespace, so the full stop the first release after 1.4 needs covers this change: no
-     N-1 process serves beside N. N reads no `code_scip_batches` row under the Postgres
-     authority: a batch an earlier build staged and did not apply is not applied, and
-     `code.scip_status` answers 404 for it, as for a batch past its 30 days; upload it
-     again. Under the ClickHouse authority the tables, the statements and the worker are
-     N-1's. A rollback leaves the jobs, which N-1 does not read: batches uploaded to N are
-     uploaded again.
+     N-1 process serves beside N. Before a process of N serves under the Postgres authority,
+     its first boot's one-time step `queue_carried:code_scip_batches` (rule 291) makes a job
+     of each batch an earlier build left pending, with a hash row for each part it holds,
+     and of each batch that failed in the last 7 days, which `loom code scip-retry` can
+     still apply; their parts stay in `code_scip_parts`. An applied batch is not carried,
+     and `code.scip_status` answers 404 for it, as for a batch past its 30 days. After the
+     step N reads no `code_scip_batches` row. Under the ClickHouse authority the tables, the
+     statements and the worker are N-1's. A rollback leaves the jobs, which N-1 does not
+     read: batches uploaded to N are uploaded again.
 
 313. **The one-time steps of the first Postgres-mode boot** (`loom.mode_step_passes`,
      Postgres migration `053_mode_step_passes.sql`): under the Postgres authority, before

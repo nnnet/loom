@@ -409,7 +409,11 @@ them:
   times before they ended fails too. The batch's bytes are capped by
   `code_scip_max_batch_bytes`. `code_pg_retention_sweep` deletes the jobs 30 days after
   their enqueue, as the batches' TTL does under the ClickHouse authority, which keeps its
-  tables.
+  tables. The first boot under the Postgres authority carries the batches a ClickHouse-only
+  build left pending, and those that failed in the last 7 days, into jobs with their
+  creation time (`scip_boot.py`, a one-time step). The carry reads no payload, so their hash
+  rows have no size, and their apply sums those parts' bytes in ClickHouse before reading
+  any and fails a batch past the cap.
 
 `memory_code_link_queue` is not merged: in Postgres mode the journal already orders
 every write, so from wave 2 the code-link worker reads `memory_revisions` from its
@@ -1700,7 +1704,9 @@ process serves before every step passed, and the CLI refuses a command that runs
 until then (`check_mode_steps` in `server/cli/_ch.py`). A write that runs no saga is not
 held back: it reaches no table a step copies, and the chart's upgrade hooks write before
 any process of the new build boots. Under the ClickHouse authority the boot runs no step
-and the tables stay.
+and the tables stay. The compiler-tier step empties neither of its tables: its jobs read
+their parts from `code_scip_parts`, and `code_scip_batches` is not read again and expires
+by its TTL.
 
 ### Restores
 

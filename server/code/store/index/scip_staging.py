@@ -187,6 +187,68 @@ class ScipStagingMixin(CodeRepoBase):
         )
         return cast(list[ScipPart], rows)
 
+    async def scip_parts_bytes(
+        self, org: str, ns: str, batch_id: str, parts: dict[int, str]
+    ) -> int:
+        """The bytes of the batch's stored parts named by (seq, content hash), each counted
+        once; only their size is sent back."""
+        row = await self._ch.query_one(
+            """
+            SELECT sum(n) AS bytes FROM (
+                SELECT seq, payload_hash, length(payload) AS n FROM loom.code_scip_parts
+                WHERE org = {org:String} AND namespace = {ns:String}
+                  AND batch_id = {bid:UUID}
+                  AND (seq, payload_hash) IN {parts:Array(Tuple(UInt32, String))}
+                LIMIT 1 BY seq, payload_hash)
+            SETTINGS select_sequential_consistency = 1
+            """,
+            {"org": org, "ns": ns, "bid": batch_id, "parts": sorted(parts.items())},
+        )
+        return int(row["bytes"] or 0) if row else 0
+
+    async def scip_batches_to_carry(
+        self, after: Sequence[str] | None, limit: int, failed_days: int
+    ) -> list[dict[str, Any]]:
+        """The next `limit` batches past the key `after` (org, namespace, batch_id) in key
+        order that are pending, or failed within the last `failed_days`: the work the
+        first boot under the Postgres authority carries into its jobs."""
+        params: dict[str, Any] = {"lim": int(limit), "days": int(failed_days)}
+        past = ""
+        if after is not None:
+            past = "AND (org, namespace, batch_id) > ({org:String}, {ns:String}, {bid:UUID})"
+            params |= {"org": after[0], "ns": after[1], "bid": after[2]}
+        return await self._ch.query_all(
+            f"""
+            SELECT org, namespace, batch_id, commit_sha, base_sha, total_parts, status,
+                   error, producer, created_at
+            FROM loom.code_scip_batches FINAL
+            WHERE (status = 'pending'
+                   OR (status = 'failed' AND created_at > now() - toIntervalDay({{days:UInt32}})))
+              {past}
+            ORDER BY org, namespace, batch_id
+            LIMIT {{lim:UInt32}}
+            """,
+            params,
+        )
+
+    async def scip_part_hashes(
+        self, batches: Sequence[tuple[str, str, str]]
+    ) -> list[dict[str, Any]]:
+        """The newest content hash of each stored part of `batches` (org, namespace,
+        batch_id), by seq; reads no payload."""
+        if not batches:
+            return []
+        return await self._ch.query_all(
+            """
+            SELECT org, namespace, batch_id, seq,
+                   argMax(payload_hash, created_at) AS payload_hash
+            FROM loom.code_scip_parts
+            WHERE (org, namespace, batch_id) IN {keys:Array(Tuple(String, String, UUID))}
+            GROUP BY org, namespace, batch_id, seq
+            """,
+            {"keys": list(batches)},
+        )
+
     async def scip_parts_received(self, org: str, ns: str, batch_id: str) -> int:
         row = await self._ch.query_one(
             """

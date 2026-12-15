@@ -108,6 +108,33 @@ RETURNING 1
 """
 
 
+# The jobs of batches a ClickHouse-only build staged, as they were (`scip_boot`): a ready
+# one due at its creation once complete, a failed one ended now. A job already there is
+# kept as it is; the hash rows are written for the new ones only.
+_CARRY = """
+INSERT INTO loom.jobs (org, id, kind, namespace, fair_key, serial_key, state, payload,
+    lease_until, last_error, created_at, finished_at)
+SELECT c.org, c.id, $1, c.namespace, c.namespace, c.namespace, c.state, c.payload,
+    CASE WHEN c.state = 'failed' THEN clock_timestamp()
+        WHEN (c.payload->>'received')::int >= (c.payload->>'total_parts')::int
+        THEN c.created_at ELSE 'infinity' END,
+    c.last_error, c.created_at,
+    CASE WHEN c.state = 'failed' THEN clock_timestamp() END
+FROM unnest($2::text[], $3::uuid[], $4::text[], $5::text[], $6::jsonb[], $7::text[],
+    $8::timestamptz[]) AS c(org, id, namespace, state, payload, last_error, created_at)
+ON CONFLICT (org, id) DO NOTHING
+RETURNING org, id
+"""
+_CARRY_HASHES = """
+INSERT INTO loom.job_part_hashes (org, job_id, seq, payload_hash)
+SELECT * FROM unnest($1::text[], $2::uuid[], $3::int[], $4::text[])
+"""
+_UNSIZED = (
+    "SELECT seq, payload_hash FROM loom.job_part_hashes "
+    "WHERE org = $1 AND job_id = $2 AND seq < $3 AND bytes IS NULL"
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class Batch:
     """An upload's batch fields, as its part carries them."""
@@ -128,6 +155,20 @@ class Status:
     payload: dict[str, Any]
     error: str
     finished_at: datetime | None
+
+
+@dataclasses.dataclass(frozen=True)
+class Carried:
+    """A batch a ClickHouse-only build staged, as its job takes it: `ready` (it was
+    pending) or `failed`, and the content hash of each part it holds, by seq."""
+
+    org: str
+    namespace: str
+    state: str
+    batch: Batch
+    error: str
+    created_at: datetime
+    parts: dict[int, str]
 
 
 class OverCap(Exception):
@@ -206,6 +247,52 @@ async def recorded_parts(job: jobs.Job) -> dict[int, str]:
     total = int(job.payload["total_parts"])
     rows = await pg.fetch(_PARTS, job.org, job.id, total)
     return {int(r["seq"]): str(r["payload_hash"]) for r in rows}
+
+
+async def unsized_parts(job: jobs.Job) -> dict[int, str]:
+    """The parts of a claimed job's batch recorded with no size (the boot carried them),
+    by seq."""
+    total = int(job.payload["total_parts"])
+    rows = await pg.fetch(_UNSIZED, job.org, job.id, total)
+    return {int(r["seq"]): str(r["payload_hash"]) for r in rows}
+
+
+async def carry(conn: Any, batches: list[Carried]) -> int:
+    """Insert on `conn`'s transaction the jobs of `batches`, with a hash row per part and
+    no sizes, keeping each batch's creation; a job already there is left as it is. How
+    many jobs were new."""
+    if not batches:
+        return 0
+    jobs_of = {(b.org, _id(b.batch.batch_id, b.namespace)): b for b in batches}
+    payloads = [
+        b.batch.fields()
+        | {
+            "parts_in": "clickhouse",
+            "received": len(b.parts),
+            "bytes": 0,
+            "handed_back": 0,
+            "carried": True,
+        }
+        for b in jobs_of.values()
+    ]
+    columns = (
+        [org for org, _ in jobs_of],
+        [job for _, job in jobs_of],
+        [b.namespace for b in jobs_of.values()],
+        [b.state for b in jobs_of.values()],
+        payloads,
+        [b.error for b in jobs_of.values()],
+        [b.created_at for b in jobs_of.values()],
+    )
+    new = await conn.fetch(_CARRY, KIND, *columns)
+    hashes = [
+        (org, job, seq, digest)
+        for org, job in ((r["org"], r["id"]) for r in new)
+        for seq, digest in sorted(jobs_of[(org, job)].parts.items())
+    ]
+    if hashes:
+        await conn.execute(_CARRY_HASHES, *(list(c) for c in zip(*hashes, strict=True)))
+    return len(new)
 
 
 async def hand_back(job: jobs.Job, reason: str, *, spared: bool) -> None:

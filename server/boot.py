@@ -448,11 +448,20 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await carry_moved_queues(ch)
 
 
+def _code_scip_batches(ch: Any, left_out: Unfinished) -> Step:
+    from server.code.app import scip_boot
+
+    return scip_boot.mode_step(ch, left_out)
+
+
 # The one-time steps of the first boot under the Postgres authority, in the order they run:
 # each step's name and the function that makes its `mode_steps.Step` from the ClickHouse
 # client and the scopes it leaves out, importing its plane's module itself. The CLI refuses
 # to run a saga until each has passed (`server.cli._ch.check_mode_steps`).
-MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {}
+MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {
+    # The compiler-tier batches still to apply or to retry become `code_scip` jobs.
+    "queue_carried:code_scip_batches": _code_scip_batches,
+}
 
 
 async def carry_moved_queues(ch: Any) -> None:

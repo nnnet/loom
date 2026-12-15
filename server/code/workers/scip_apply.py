@@ -36,6 +36,7 @@ from server.core import jobs, org_registry, pg, rmt_carry
 from server.core.datetimes import naive_utc_now
 from server.core.errors import BACKEND_NOT_NOW, ValidationError, caller_text
 from server.core.pg import PostgresUnavailableError
+from server.settings import settings
 from server.workers import pass_context
 from server.workers.status import record_pass
 
@@ -344,6 +345,8 @@ async def _apply_held(repo: CodeRepo, held: jobs.Held, pass_ends: float) -> Scip
     job = held.job
     org, ns, batch = job.org, job.namespace, job.payload
     batch_id, producer = str(batch["batch_id"]), str(batch.get("producer") or "")
+    if batch.get("carried"):
+        await _require_under_cap(repo, job)
     recorded = await pg_scip_jobs.recorded_parts(job)
     stored = await repo.scip_parts_named(org, ns, batch_id, list(recorded.values()))
     named = {
@@ -377,6 +380,27 @@ async def _apply_held(repo: CodeRepo, held: jobs.Held, pass_ends: float) -> Scip
         commit = str(batch.get("commit_sha") or "")
         await repo.set_state(org, ns, watermark_key_for(producer), commit, detail=batch_id)
     return stats
+
+
+async def _require_under_cap(repo: CodeRepo, job: jobs.Job) -> None:
+    """A batch the boot carried from a ClickHouse-only build has parts recorded with no
+    size. Their bytes are summed in ClickHouse before any payload is read, so a batch
+    past `code_scip_max_batch_bytes` fails naming it rather than taking the worker's
+    memory."""
+    from server.code.store.index import pg_scip_jobs
+
+    unsized = await pg_scip_jobs.unsized_parts(job)
+    if not unsized:
+        return
+    batch_id = str(job.payload["batch_id"])
+    stored = await repo.scip_parts_bytes(job.org, job.namespace, batch_id, unsized)
+    size = int(job.payload.get("bytes") or 0) + stored
+    cap = settings.code_scip_max_batch_bytes
+    if size > cap:
+        raise ValidationError(
+            f"the batch's parts are {size} bytes, past {cap} (code_scip_max_batch_bytes); "
+            "split the delta into smaller batches"
+        )
 
 
 def _fixed_str(v: object) -> str:
