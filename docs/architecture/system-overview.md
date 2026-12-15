@@ -350,9 +350,10 @@ holder; when the holder dies, another `auto` process takes the lease after
 recovery](failure-and-recovery.md#background-workers). A graceful stop releases it at once,
 which is how the new colour of a blue/green pair takes over.
 
-**Why ClickHouse:** the processes that may run the workers span containers and hosts,
-and ClickHouse is the one thing they all share. Several hosts can run `auto`; one runs the
-workers ([capacity](failure-and-recovery.md#background-workers)).
+**Why the deployment's store:** the processes that may run the workers span containers and
+hosts, and its store (ClickHouse, or Postgres under that authority) is the one thing they
+all share. Several hosts can run `auto`; one runs the workers
+([capacity](failure-and-recovery.md#background-workers)).
 
 ## Boot
 
