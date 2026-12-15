@@ -483,11 +483,11 @@ written since the last pass.
    starts, whatever is granted to it later: an admin who runs `loom ch-setup --print-sql`'s
    grants during the move changes nothing, and `loom ch-setup` itself refuses while
    ClickHouse records `migrating`, as it would change users and grants under the lock; a
-   pre-copy writes no record, so `loom ch-setup` still runs during one. The mover checks on
-   every replica, through `system.users`, that the user has no host left, then records
-   ClickHouse's time on the copy's row (`fenced_at`). A statement that was running at the
-   lock, or a native-protocol session opened before it, is what the wait and the switch's
-   checks cover. Then:
+   pre-copy leaves ClickHouse's record at `clickhouse`, so `loom ch-setup` still runs during
+   one. The mover checks on every replica, through `system.users`, that the user has no host
+   left, then records ClickHouse's time on the copy's row (`fenced_at`). A statement that was
+   running at the lock, or a native-protocol session opened before it, is what the wait and
+   the switch's checks cover. Then:
    - wait out a write lease, then until no statement of the old user runs on any replica
      (`system.processes`, by `user` or `initial_user`); past a bound it refuses, naming the
      replica and the query id, and never kills one;

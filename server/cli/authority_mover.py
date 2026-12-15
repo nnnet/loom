@@ -1,6 +1,6 @@
-"""`loom authority migrate`'s pre-copy: the preconditions, the scope fingerprint and the
-copy of a deployment's memory from ClickHouse into Postgres
-(docs/architecture/authority-migration.md).
+"""`loom authority migrate`'s pre-copy and its abort: the preconditions, the scope
+fingerprint, the copy of a deployment's memory from ClickHouse into Postgres, and the
+`--abort` that undoes the copy (docs/architecture/authority-migration.md).
 
 A scope, one `(org, namespace)`, is the copy unit of the memory heads and revisions, the
 document heads and the dataset catalog. Copying it deletes its Postgres rows and inserts
@@ -145,8 +145,8 @@ Scope = tuple[str, str]
 
 
 async def ch_record(ch: Any, *, migrating: bool = False) -> dict[str, Any]:
-    """ClickHouse's recorded authority, which must be `clickhouse` for a pre-copy, and may
-    be `migrating` too with `migrating` (`--abort`, which undoes the freeze)."""
+    """ClickHouse's recorded authority, which must be `clickhouse` for a pre-copy and its
+    status, and may be `migrating` too with `migrating` (`--abort`, which undoes the freeze)."""
     from server.core import pg_profile
 
     ch_authority = await pg_profile.ch_record_if_migrated(ch, warn=False)
@@ -2703,7 +2703,7 @@ async def abort(ch: Any, ch_authority: Mapping[str, Any]) -> Aborted | None:
         # Replicated database's cluster credentials), refuses here, with nothing changed.
         sql, params = _unmarked_read(held_copy, cluster)
         await ch.query_all(sql, params=params)
-        # Step 2's delete itself, of a copy id no row holds: a profile or a replica that
+        # The marker's delete itself, of a copy id no row holds: a profile or a replica that
         # would refuse it (read-only, without its Keeper session) refuses here, with nothing
         # changed, not after the copy emptied.
         await authority_copy.unmark(ch, "")
