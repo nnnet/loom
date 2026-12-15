@@ -33,6 +33,7 @@ class _CHClient(Protocol):
         params: dict[str, Any] | None = ...,
         *,
         settings: dict[str, Any] | None = ...,
+        external_data: ExternalData | None = ...,
     ) -> list[dict[str, Any]]: ...
     async def execute(
         self,

@@ -174,7 +174,7 @@ async def test_without_an_overlay_no_gap_statement_is_sent() -> None:
             return []
 
     await vector_search(_query(None, "semantic", False), ch=_CH())
-    await vector_search(_query(Overlay(), "semantic", False), ch=_CH())
+    await vector_search(_query(gap_leg.overlay((), {}), "semantic", False), ch=_CH())
     assert sent and not any("gap_rows" in sql for sql in sent)
 
 
@@ -193,7 +193,7 @@ def _row(key: str, version: int, distance: float, rank: float) -> dict[str, Any]
 
 @pytest.mark.parametrize("mode", ["semantic", "lexical"])
 def test_the_merge_keeps_the_legs_order_and_limit(mode: str) -> None:
-    overlay = Overlay((), {("a", "u", "-", "old"): 4})
+    overlay = gap_leg.overlay((), {("a", "u", "-", "old"): 4})
     q = _query(overlay, mode, False)
     fact = [_row("old", 4, 0.1, 0.9), _row("far", 1, 0.5, 0.2), _row("near", 2, 0.3, 0.6)]
     # "near" was published at 2 after the overlay's revision 1 of it was read

@@ -2097,15 +2097,17 @@ def _gap_leg(which: str) -> str:
 
 # Each namespace's gap: its deliveries not settled, the owed ones (memory_deliveries_owed)
 # and the parked ones (memory_deliveries_parked) merged by seq, each with what a lane would
-# send for it (`_SENT_ROW`), its key's head (one probe of the primary key), whole only when
-# it is another revision, and its staged vectors (`_STAGED`). A namespace with none still
-# gives one row, so the stamp test (`{fresh}`) always comes back.
+# send for it (`_SENT_ROW`), its key's head (one probe of the primary key), whole and with
+# its own content key only when it is another revision, and its staged vectors (`_STAGED`).
+# A namespace with none still gives one row, so the stamp test (`{fresh}`) always returns.
 _GAP = f"""
 SELECT n.namespace, x.seq, x.targets, x.parked, {_SENT_ROW} AS row,
     {key_sql("r")} AS content_key, r.row IS NULL AS from_head, h.seq AS head_seq,
-    CASE WHEN h.seq <> x.seq THEN h.head END AS head, st.agent AS staged_agent,
-    st.user_id AS staged_user_id, st.session_id AS staged_session_id, st.embedding_model,
-    st.embedding, st.key_embedding, st.conflict_checked_at, {{fresh}} AS fresh
+    CASE WHEN h.seq <> x.seq THEN h.head END AS head,
+    CASE WHEN h.seq <> x.seq THEN h.content_key END AS head_content_key,
+    st.agent AS staged_agent, st.user_id AS staged_user_id, st.session_id AS staged_session_id,
+    st.embedding_model, st.embedding, st.key_embedding, st.conflict_checked_at,
+    {{fresh}} AS fresh
 FROM unnest($2::text[]) AS n(namespace)
 LEFT JOIN loom.scope_generations g ON g.org = $1 AND g.scope = n.namespace
 LEFT JOIN LATERAL (
@@ -2115,7 +2117,8 @@ LEFT JOIN LATERAL (
 ) x ON true
 LEFT JOIN loom.memory_revisions r ON (r.org, r.namespace, r.seq) = ($1, n.namespace, x.seq)
 LEFT JOIN LATERAL (
-    SELECT c.seq, {_HEAD_OBJECT} AS head FROM loom.memory_current c
+    SELECT c.seq, {_HEAD_OBJECT} AS head, {key_sql("c")} AS content_key
+    FROM loom.memory_current c
     WHERE c.org = $1 AND c.namespace = n.namespace AND c.agent = {_meta("agent", "r")}
     AND c.user_id = r.user_id AND c.session_id = {_meta("session_id", "r")}
     AND c.memory_key = {_meta("memory_key", "r")}
@@ -2169,11 +2172,10 @@ def _gap_row(r: Mapping[str, Any]) -> GapRow | None:
         row = decode_head({**r["row"], "content_key": r["content_key"]})
     else:
         row = decode_row(r["row"], r["content_key"])
-    # A cleared payload is sent from its head, so that revision is its key's head; a key's
-    # revisions share its content key.
+    # A cleared payload is sent from its head, so that revision is its key's head.
     head = row if r["from_head"] or r["head_seq"] is not None else None
     if r["head"] is not None:
-        head = decode_head({**r["head"], "content_key": r["content_key"]})
+        head = decode_head({**r["head"], "content_key": r["head_content_key"]})
     return GapRow(int(r["seq"]), int(r["targets"]), bool(r["parked"]), row, _staged(r, row), head)
 
 

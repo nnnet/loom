@@ -301,9 +301,7 @@ class FieldBoundCH(KeptCH):
         external_data: Any = None,
     ) -> list[Any]:
         self._bound(params)
-        return await super().query_all(
-            sql, params, settings=settings, external_data=external_data
-        )
+        return await super().query_all(sql, params, settings=settings, external_data=external_data)
 
     async def raw_bytes(
         self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None

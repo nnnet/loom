@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+
+if TYPE_CHECKING:
+    from clickhouse_connect.driver.external import ExternalData
 
 # The agent of a promoted row's embedding: shared rows are not agent-scoped.
 SHARED_AGENT = "_shared"
@@ -23,6 +26,8 @@ class _CHClient(Protocol):
         self,
         sql: str,
         params: dict[str, Any] | None = ...,
+        *,
+        external_data: ExternalData | None = ...,
     ) -> list[dict[str, Any]]: ...
 
 
@@ -32,9 +37,9 @@ class OverlayTables(NamedTuple):
     vectors as one JSONEachRow line numbered `i`, and its value and key vectors as
     RowBinary rows of that number."""
 
-    rows: bytes = b""
-    vectors: bytes = b""
-    keys: bytes = b""
+    rows: bytes
+    vectors: bytes
+    keys: bytes
 
 
 @dataclass(frozen=True)
@@ -44,11 +49,11 @@ class Overlay:
     publication lanes will send, scored beside the fact leg and encoded once for every leg
     of the pass (`tables`), and for each key, (agent, user_id, session_id, memory_key) as
     `rows.key_in_namespace` reads it, the version through which the fact leg's rows of the
-    key are replaced. Built by `gap_leg.overlay`."""
+    key are replaced. Built by `gap_leg.overlay`, which encodes `tables` from `documents`."""
 
-    documents: tuple[dict[str, Any], ...] = ()
-    replaced: Mapping[tuple[str, str, str, str], int] = field(default_factory=dict)
-    tables: OverlayTables = OverlayTables()
+    documents: tuple[dict[str, Any], ...]
+    replaced: Mapping[tuple[str, str, str, str], int]
+    tables: OverlayTables
 
 
 @dataclass(frozen=True)

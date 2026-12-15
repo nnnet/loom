@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
@@ -652,11 +653,13 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
     # Fails when the gap read misses an owed or a parked delivery owing a searched target,
     # counts one settled, owing no searched target, past the namespace's generation or of
     # another namespace or org, comes back out of seq order or past its bound, reads a
-    # revision's head other than its key's, or reads memory_deliveries other than through
-    # memory_deliveries_owed and memory_deliveries_parked (without the parked index the
-    # parked leg reads the queue's memory_deliveries_due).
+    # revision's head other than its key's or opens it with a content key other than its
+    # own, or reads memory_deliveries other than through memory_deliveries_owed and
+    # memory_deliveries_parked (without the parked index the parked leg reads the queue's
+    # memory_deliveries_due).
     import asyncpg
 
+    from server.memory.domain.content_keys import seal_row
     from server.memory.store.rows import MemoryRow, build_memory_version_row
 
     async with own_database() as dsn:
@@ -681,7 +684,7 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
 
             def version_row(
                 org: str, namespace: str, key: str, version: int, memory_id: str
-            ) -> str:
+            ) -> dict[str, Any]:
                 head = MemoryRow(
                     memory_id=memory_id,
                     org=org,
@@ -700,8 +703,23 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
                 )
                 return pg_memory.encode_row(build_memory_version_row(head))
 
-            async def current(namespace: str, key: str, seq: int, memory_id: str) -> None:
-                # The key's head at `seq`: version `seq`, as `owe` numbers them.
+            async def current(
+                namespace: str, key: str, seq: int, memory_id: str, *, sealed: bool = False
+            ) -> None:
+                # The key's head at `seq`: version `seq`, as `owe` numbers them; `sealed`
+                # under its memory's own content key.
+                row = version_row(ORG, namespace, key, seq, memory_id)
+                if sealed:
+                    content_key = os.urandom(32)
+                    await conn.execute(
+                        "INSERT INTO loom.content_keys (org, namespace, key_id, key) "
+                        "VALUES ($1, $2, $3::uuid, $4)",
+                        ORG,
+                        namespace,
+                        memory_id,
+                        content_key,
+                    )
+                    row = seal_row(row, content_key)
                 await conn.execute(
                     "INSERT INTO loom.memory_current (org, namespace, agent, user_id, "
                     "session_id, memory_key, memory_id, version, seq, content_sha256, row) "
@@ -711,7 +729,7 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
                     key,
                     memory_id,
                     seq,
-                    version_row(ORG, namespace, key, seq, memory_id),
+                    row,
                 )
 
             ids: dict[int, str] = {}
@@ -751,13 +769,14 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
             await owe(ORG, "n1", 40, doc, leased)  # past the generation
             await owe(ORG, "n2", 21, doc, parked)
             await owe(OTHER, "n1", 28, doc, leased)
-            # k21 and k22 are their own heads; k25's head is a newer revision of its key;
+            # k21 and k22 are their own heads; k25's head is a newer revision of its key,
+            # of another id (a delete and a bulk set since), sealed under that id's key;
             # the id of k26 is also under another key, with a newer version there (a
             # namespace restored into itself), which is not k26's head; k27 has no head
             # (erased).
             await current("n1", "k21", 21, ids[21])
             await current("n1", "k22", 22, ids[22])
-            await current("n1", "k25", 30, ids[25])
+            await current("n1", "k25", 30, str(uuid.uuid4()), sealed=True)
             await current("n1", "k26", 26, ids[26])
             await current("n1", "k26-restored", 31, ids[26])
             await conn.execute(
@@ -794,6 +813,7 @@ async def test_a_search_reads_its_namespaces_gap_through_the_two_partial_indexes
                 "k26",
                 "k27",
             ]
+            assert gap.rows["n1"][2].head["value"] == json.dumps("value k25")
             # Past the cap: the read stops at its bound, in seq order.
             gap = await pg_memory.gap(ORG, ["n1", "n2"], 2, 0.0)
             assert gap.over == {"n1"} and [g.seq for g in gap.rows["n2"]] == [21]

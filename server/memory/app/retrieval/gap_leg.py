@@ -166,16 +166,6 @@ def gap_leg_sql(
     return sql, data
 
 
-async def gap_rows(
-    ch: Any, gap: tuple[str, ExternalData], params: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """The gap leg's rows: its statement under the fact leg's parameters, with its
-    tables."""
-    sql, data = gap
-    rows: list[dict[str, Any]] = await ch.query_all(sql, params, external_data=data)
-    return rows
-
-
 def overlaid(
     overlay: Overlay,
     fact_rows: list[dict[str, Any]],

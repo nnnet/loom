@@ -24,7 +24,7 @@ from server.memory.app.retrieval.fact_rank import (
 )
 from server.memory.app.retrieval.fact_sql import _fact_leg_sql
 from server.memory.app.retrieval.fusion import _rerank_fact_pool
-from server.memory.app.retrieval.gap_leg import gap_leg_sql, gap_rows, overlaid
+from server.memory.app.retrieval.gap_leg import gap_leg_sql, overlaid
 from server.memory.app.retrieval.key_axis import resolve_key_axis
 from server.memory.app.retrieval.lexical import _bm25_precursor, compound_match
 from server.memory.app.retrieval.pool import _finish_pool
@@ -164,7 +164,10 @@ def _fact_rows_task(
         if gap is None:
             fact_rows: list[dict[str, Any]] = await fact_rows_task
         else:
-            gap_task = _spanned("ch.query.memory_gap", gap_rows(ch, gap, params))
+            sql, data = gap
+            gap_task = _spanned(
+                "ch.query.memory_gap", ch.query_all(sql, params, external_data=data)
+            )
             fact_rows, found = await gather_or_cancel(fact_rows_task, gap_task)
         if q.overlay is None:
             return fact_rows

@@ -5,6 +5,7 @@ them (`server.memory.app.search.overlay`)."""
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ import server.embedding
 from server.core import pg, write_stamps
 from server.memory.app.retrieval import vector_search
 from server.memory.app.search import overlay, pg_validation
+from server.memory.domain.content_keys import seal_row
 from server.memory.domain.head_row import TYPED_HEAD_FIELDS
 from server.memory.domain.search_types import SearchQuery
 from server.memory.store import pg_memory
@@ -191,6 +193,7 @@ def _record(namespace: str, seq: int | None, row: dict[str, Any] | None, **over:
         "from_head": False,
         "head_seq": seq,
         "head": None,
+        "head_content_key": None,
         "staged_agent": "a",
         "staged_user_id": "u",
         "staged_session_id": "-",
@@ -279,6 +282,27 @@ def _head(row: dict[str, Any]) -> dict[str, Any]:
 async def test_the_gap_reads_each_keys_head_when_it_is_a_newer_revision(postgres: _PG) -> None:
     tagged = _row("k", 11, tags=["ops"])
     postgres.records = [_record("n", 3, _row("k", 10), head_seq=4, head=_head(tagged))]
+    overlays, _ = await overlay.admit("o", ["n"], None)
+    (document,) = overlays["n"].documents
+    assert (document["version"], document["tags"]) == (11, ["ops"])
+
+
+async def test_a_newer_head_under_another_memory_id_opens_with_its_own_key(postgres: _PG) -> None:
+    """A delete and a bulk set since give the key a new memory id, so a new content key:
+    the newer head is opened with its own key, not the revision's."""
+    old_key, new_key = os.urandom(32), os.urandom(32)
+    tagged = {**_row("k", 11, tags=["ops"]), "memory_id": "22222222-2222-2222-2222-222222222222"}
+    postgres.records = [
+        _record(
+            "n",
+            3,
+            seal_row(_row("k", 10), old_key),
+            content_key=old_key,
+            head_seq=4,
+            head=_head(seal_row(tagged, new_key)),
+            head_content_key=new_key,
+        )
+    ]
     overlays, _ = await overlay.admit("o", ["n"], None)
     (document,) = overlays["n"].documents
     assert (document["version"], document["tags"]) == (11, ["ops"])
