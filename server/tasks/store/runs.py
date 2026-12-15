@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from server.core import pg
 from server.core.ch import caller_shaped, sequential_reads
 from server.core.datetimes import as_aware_utc
 from server.core.leases import key_exists
@@ -28,6 +29,7 @@ from server.observability.store.event_reads import MASKED_EVENTS
 from server.tasks.domain.reliance import Reported, Served
 from server.tasks.domain.revision_outcomes import RUNS_NARROW
 from server.tasks.domain.session_runs import PASS_VERSION_BASE, pass_run_id, request_run_id
+from server.tasks.store import pg_run_claims
 from server.tasks.store.rows import RunLedgerRow
 
 log = logging.getLogger(__name__)
@@ -247,9 +249,10 @@ class RunClaim:
 
 
 class NoClaim(enum.Enum):
-    """Why claim_run holds no claim. UNAVAILABLE: Keeper failed, so nothing keeps
-    two users' first begins apart. RELEASED: the key was
-    taken and dropped again, so its holder's row is already written."""
+    """Why claim_run holds no claim, in ClickHouse-only. UNAVAILABLE: Keeper failed, so
+    nothing keeps two users' first begins apart. RELEASED: the key was taken and dropped
+    again, so its holder's row is already written. A Postgres claim is never either: its
+    one statement answers the holder, or its failure answers 503."""
 
     UNAVAILABLE = "unavailable"
     RELEASED = "released"
@@ -269,6 +272,11 @@ async def claim_run(
 ) -> RunClaim | NoClaim:
     """Claim (org, ns, run_id) for this user and session, or read the claim that
     already holds it. NoClaim says why there is none."""
+    if pg.enabled():
+        won, holder, holder_session = await pg_run_claims.claim(
+            org, ns, run_id, user_id, session_id
+        )
+        return RunClaim(won=won, user_id=holder, session_id=holder_session)
     key = json.dumps([org, ns, run_id])
     try:
         await ch.execute(
@@ -314,15 +322,49 @@ async def _claim_holder(ch: Any, key: str) -> RunClaim | NoClaim:
 
 async def delete_claim(ch: Any, org: str, ns: str, run_id: str) -> None:
     """Drop the run id's claim once its run row is written: from then on the row
-    itself keeps other users off the id. A Keeper key drop, not a part mutation.
-    Best effort: a claim left behind only sends other users to a fresh id."""
+    itself keeps other users off the id. A Keeper key drop, not a part mutation, or a
+    Postgres row's delete. Best effort: a claim left behind only sends other users to a
+    fresh id."""
     try:
+        if pg.enabled():
+            await pg_run_claims.release(org, ns, run_id)
+            return
         await ch.execute(
             "ALTER TABLE loom.agent_run_claims DELETE WHERE claim_key = {k:String}",
             params={"k": json.dumps([org, ns, run_id])},
         )
     except Exception as e:  # noqa: BLE001 — a claim left behind never fails the caller
         log.debug("run claim for %s not dropped: %s", run_id, e)
+
+
+# The first boot under the Postgres authority copies the claims the KeeperMap holds into
+# Postgres, then empties it (`server/tasks/app/run_claims_boot.py`).
+_KEEPER_CLAIMS = (
+    "SELECT claim_key, org, namespace, run_id, user_id, session_id, claimed_at "
+    "FROM loom.agent_run_claims WHERE claim_key > {after:String} "
+    "ORDER BY claim_key LIMIT {limit:UInt32}"
+)
+
+
+async def keeper_claims_exist(ch: Any) -> bool:
+    """Whether the KeeperMap exists: migration 025 records itself applied on a server
+    whose Keeper refused its CREATE."""
+    row = await ch.query_one("EXISTS TABLE loom.agent_run_claims")
+    return bool(row and int(row["result"]))
+
+
+async def keeper_claims(ch: Any, after: str, limit: int) -> list[dict[str, Any]]:
+    """Up to `limit` of the KeeperMap's claims past the key `after`, in key order."""
+    rows: list[dict[str, Any]] = await ch.query_all(
+        _KEEPER_CLAIMS, params={"after": after, "limit": limit}
+    )
+    return rows
+
+
+async def truncate_keeper_claims(ch: Any) -> None:
+    """Every key of the KeeperMap dropped, in one statement; nothing when it does not
+    exist. Not an `ALTER` mutation: Keeper deletes the keys."""
+    await ch.execute("TRUNCATE TABLE IF EXISTS loom.agent_run_claims")
 
 
 async def runs_to_grade(

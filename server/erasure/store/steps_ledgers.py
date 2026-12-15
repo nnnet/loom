@@ -1245,7 +1245,12 @@ async def _delete_run_claims(
     org: str, scope_where: str, params: dict[str, Any], ch: _CHClient | None
 ) -> None:
     """agent_run_claims: the run ids and user ids of runs not yet closed. KeeperMap,
-    so a key drop rather than a part mutation (never in system.mutations)."""
+    so a key drop rather than a part mutation (never in system.mutations). Under the
+    Postgres authority, nothing: the first boot emptied the KeeperMap before its step
+    `run_claims_copied` passed, and the claims are Postgres rows
+    (`pg_run_claims.delete`)."""
+    if pg.enabled():
+        return
     ch = ch or _default_client()
     await erasure_mutations.run_keeper_delete(
         "loom.agent_run_claims",

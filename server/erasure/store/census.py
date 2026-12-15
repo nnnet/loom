@@ -803,7 +803,8 @@ STEP_ONLY_TABLES: dict[str, tuple[str, ...]] = {
     "term_aggregates.delete": tuple(t for t in TERM_AGGREGATE_TABLES if t != SPELLING_TABLE),
     "code_index.purge": CODE_INDEX_STEP_ONLY_TABLES,
     # Who began each still-open run (KeeperMap: ids and user ids, no run text);
-    # dropped beside the runs, not counted.
+    # dropped beside the runs, not counted. Under the Postgres authority the first boot
+    # empties it, and `pg_run_claims.delete` deletes the claims' rows.
     "agent_runs.delete": ("loom.agent_run_claims",),
     # What a grant, an invitation, a group and the collection tree say about a user
     # as a principal: identifiers, no memory content; rewritten, not counted.

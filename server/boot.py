@@ -445,7 +445,10 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
 # run: each step's name and the module whose `mode_step(ch, unfinished)` returns its
 # `mode_steps.Step`. The CLI refuses to run a saga until each has passed
 # (`server.cli._ch.check_mode_steps`).
-MODE_STEPS: dict[str, str] = {}
+MODE_STEPS: dict[str, str] = {
+    # The run-id claims Keeper holds, then the KeeperMap emptied.
+    "run_claims_copied": "server.tasks.app.run_claims_boot",
+}
 
 
 async def carry_moved_queues(ch: Any) -> None:

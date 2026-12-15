@@ -99,6 +99,7 @@ WRITES = [
     "knowledge.add",
     "knowledge.delete",
     "knowledge.restore",
+    "run.begin",
 ]
 # A snapshot named for one case of an op, and the op it sends.
 _WIRE_OP = {
@@ -383,6 +384,12 @@ async def _knowledge_search(call: Call, ident: dict[str, str]) -> list[dict[str,
     return [{**scope, "query": _text(3, 4)}] * 2
 
 
+async def _run_begin(call: Call, ident: dict[str, str]) -> list[dict[str, Any]]:
+    """Each body begins a run under an id it supplies, which no run holds yet: the
+    begin claims the id, writes the run row and releases the claim."""
+    return [{**ident, "run_id": f"shapes-run-{n}", "goal": _text(n, 4)} for n in range(2)]
+
+
 # What each op needs stored, then its two request bodies: the one that fills the
 # caches and the one whose statements are read.
 _BODIES: dict[str, Bodies] = {
@@ -405,6 +412,7 @@ _BODIES: dict[str, Bodies] = {
     "knowledge.add": _knowledge_add,
     "knowledge.delete": _knowledge_delete,
     "knowledge.restore": _knowledge_restore,
+    "run.begin": _run_begin,
     "memory.get": _same_read({"memory_key": _KEYS[0]}),
     "memory.list": _same_read({}),
     "memory.search": _same_read({"query": _text(100, 4)}),

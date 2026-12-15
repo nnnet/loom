@@ -685,7 +685,9 @@ _LATE_STEPS_USER: tuple[UserStep, ...] = (
 
 
 # The Postgres authority's own steps, each marking itself in `erasure_ledger.pg_steps`.
-PG_ONLY_STEPS = frozenset({"pg_memory.delete", "pg_knowledge.delete", "pg_cell_jobs.delete"})
+PG_ONLY_STEPS = frozenset(
+    {"pg_memory.delete", "pg_knowledge.delete", "pg_cell_jobs.delete", "pg_run_claims.delete"}
+)
 
 # The steps only a Postgres-authority saga runs: those, the capture of what the
 # deliveries `pg_memory.delete` removed landed, and the revocation of the worker
@@ -721,6 +723,8 @@ USER_STEPS: tuple[UserStep, ...] = (
     # The jobs carrying the user's content, before any ClickHouse step: it waits out the
     # leases of the runs it fences.
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_user),
+    # The run ids the user's begins claimed and have not released.
+    ("pg_run_claims.delete", pg_steps.delete_pg_run_claims_by_user),
     ("memory.tombstone", memory_steps.tombstone_memory_by_user),
     # The summaries built from the user's memories, under another identity: retired
     # with the user's rows, before the steps that remove what was derived from either.
@@ -826,6 +830,7 @@ NAMESPACE_STEPS: tuple[NamespaceStep, ...] = (
     ("worker_credentials.revoke", _step_revoke_worker_credentials_by_ns),
     ("pg_knowledge.delete", pg_steps.delete_pg_knowledge_by_namespace),
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_namespace),
+    ("pg_run_claims.delete", pg_steps.delete_pg_run_claims_by_namespace),
     ("query_history_sources.delete", ledger_steps.delete_query_history_by_namespace),
     ("memory.tombstone", memory_steps.delete_memory_by_namespace),
     ("memory_embeddings.tombstone", memory_steps.delete_embeddings_by_namespace),

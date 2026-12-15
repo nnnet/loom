@@ -208,6 +208,7 @@ PG_ORG_BATCHES: tuple[Batch, ...] = (
     Batch("loom.graph_writes", (("namespace", "text"),)),
     Batch("loom.org_scan_slots", (("slot", "integer"),)),
     Batch("loom.budget_warning_claims", (("day", "date"), ("event_id", "uuid"))),
+    Batch("loom.run_claims", (("namespace", "text"), ("run_id", "text"))),
     Batch(
         "loom.suite_revisions", (("namespace", "text"), ("suite", "text"), ("revision", "integer"))
     ),

@@ -5594,7 +5594,7 @@ full stop covers it.
      `tests/unit/test_code_repo_remove.py` checks N's side; the mixed-version gate does
      not check this rule.
 
-286. **Decision provenance is stored by N only** (no migration; three optional fields of
+287. **Decision provenance is stored by N only** (no migration; three optional fields of
      the built-in `decision` record schema): N-1 names `answered_via` on
      `decision.record` in `ignored_args` and stores the decision without it, so an
      in-session decision a client sends to N-1 is a plain decision. It names
@@ -5635,14 +5635,35 @@ full stop covers it.
      a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
      passed, and N's CLI refuses a command that runs an erasure saga until every one has
      (`loom namespaces-gc --erase`, `loom erasure-re-verify --resume` or `--erase`); a
-     write that runs no saga, such as the chart's upgrade hooks, is not held back. N
-     names no step yet: each release that moves a table adds its own. N-1 neither reads
+     write that runs no saga, such as the chart's upgrade hooks, is not held back. Each
+     change that moves a table adds its own step, which its rule names. N-1 neither reads
      nor writes the table, and its CLI would run a saga while a step is open: N is the
      first release after 1.4, whose upgrade is a full stop, so no N-1 process runs beside
      N's first boot. Under the ClickHouse authority N runs no step and reads no record. A
      rollback is the full stop's restore; N-1 ignores the table.
      `tests/unit/test_mode_steps.py` and `tests/integration/test_mode_steps_pg.py` check
      the steps and the gate; the mixed-version gate does not check this rule.
+
+290. **Run id claims in Postgres** (`loom.run_claims`, Postgres migration
+     `051_run_claims.sql`; the one-time step `run_claims_copied`): under the Postgres
+     authority, a `run.begin` that supplies its run id claims it with one `INSERT … ON
+CONFLICT` into `loom.run_claims`, which returns the holder, and deletes the row once
+     its run row is written; no begin sends a KeeperMap statement, and a Postgres failure
+     answers 503 `POSTGRES_UNAVAILABLE`. Before a process of N serves under the Postgres
+     authority, its boot copies the claims the KeeperMap `loom.agent_run_claims` holds into
+     `loom.run_claims` once, then empties the KeeperMap with `TRUNCATE TABLE IF EXISTS`
+     before it records the step (`server/tasks/app/run_claims_boot.py`); a ClickHouse with
+     no such table copies nothing. N-1 claims in the KeeperMap alone, so the two builds
+     could each give one id to a different user: N is the first release after 1.4, whose
+     upgrade is a full stop, so no N-1 process serves beside it. N's erasure deletes the
+     claims of a user or a namespace with the step `pg_run_claims.delete`. Under the
+     ClickHouse authority N claims in the KeeperMap, as N-1 does, and runs no step. A
+     rollback is the full stop's restore; N-1 ignores the table.
+     `tests/unit/test_run_claims_pg.py`, `tests/unit/test_run_claims_boot.py` and
+     `tests/unit/test_run_claims_model.py` check the claims, the copy and its order, and
+     `tests/integration/test_run_claims_pg.py` and
+     `tests/integration/test_run_begin_claims.py` check them on a live Postgres; the
+     mixed-version gate does not check this rule.
 
 ## What checks them
 
