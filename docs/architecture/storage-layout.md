@@ -404,8 +404,9 @@ them:
   lease. The run renews its lease before each write phase and sends the phase's inserts
   under the renewed lease, and hands the job back first in its org when the pass's deadline
   is near. A run that Postgres or ClickHouse did not answer leaves the job running, so the
-  namespace's later batches still wait for it, under a lease of 2, 4, then 6 minutes, and a
-  batch whose runs stopped three times fails. The batch's bytes are capped by
+  namespace's later batches still wait for it, under a lease of 2, then 4 minutes, and the
+  third such run fails the batch with the store's answer. A batch whose runs stopped three
+  times before they ended fails too. The batch's bytes are capped by
   `code_scip_max_batch_bytes`. `code_pg_retention_sweep` deletes the jobs 30 days after
   their enqueue, as the batches' TTL does under the ClickHouse authority, which keeps its
   tables.

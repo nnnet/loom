@@ -135,11 +135,10 @@ _COMPLETE = (
     f"WHERE {_HELD} RETURNING 1"
 )
 # A retry: the run's failed send started before now, so an erasure waits out the insert
-# bound from now (`fenced_until`), or from a later upload lease's end; `lease_until`
-# becomes the job's next due time.
+# bound from now (`fenced_until`); `lease_until` becomes the job's next due time.
 _RETRY = (
     "UPDATE loom.jobs j SET state = 'ready', last_error = $4, "
-    "fenced_until = GREATEST(j.fenced_until, LEAST(j.lease_until, clock_timestamp())), "
+    "fenced_until = LEAST(j.lease_until, clock_timestamp()), "
     "lease_until = clock_timestamp() + make_interval(secs => $5), "
     f"updated_at = clock_timestamp() WHERE {_HELD} RETURNING 1"
 )
