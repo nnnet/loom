@@ -2364,7 +2364,12 @@ async def freeze(ch: Any, copy: authority_copy.Marker) -> dict[str, Any]:
             await pg_profile.write_ch_record(ch, "migrating", epoch, deployment, quorum=True)
     with _answered("the read of `migrating`"):
         frozen = await pg_profile.ch_record_if_migrated(ch, warn=False)
-    if frozen is None or frozen["authority"] != "migrating":
+    if (
+        frozen is None
+        or frozen["authority"] != "migrating"
+        or int(frozen["epoch"]) != epoch
+        or str(frozen["deployment_id"]) != deployment
+    ):
         raise Refused(
             "ClickHouse does not read back the `migrating` record just written: run the "
             "command again"
@@ -2663,8 +2668,6 @@ async def abort(ch: Any, ch_authority: Mapping[str, Any]) -> Aborted | None:
     in ClickHouse is the marker rows naming the copy's id, a random one, which only the copy
     this Postgres held can have written; the run again deletes those whatever else
     ClickHouse marks by then. The caller holds `pass_lock`."""
-    import asyncpg
-
     set_query_tag("authority.migrate.abort")
     deployment = str(ch_authority["deployment_id"])
     held = None
@@ -2715,46 +2718,7 @@ async def abort(ch: Any, ch_authority: Mapping[str, Any]) -> Aborted | None:
         ) from e
     # With no statement timeout: it waits for a removal from the copy (an erasure's, a
     # redaction's or an org deletion's) to commit.
-    try:
-        async with pg.dedicated() as conn, conn.transaction():
-            # Whatever the role sets: only the TRUNCATE's wait below is bounded.
-            await conn.execute("SET LOCAL lock_timeout = 0")
-            # The record first, as a removal from the copy and a pass's transaction take it
-            # FOR SHARE before the tables: neither waits on the other's locks, and a pass
-            # that lost its lock finds no `migrating` record once this commits.
-            _check_abortable(await conn.fetchrow(_HELD + " FOR UPDATE"), deployment)
-            # An `--abort` beside this one, its lock gone with its session, may have
-            # finished this copy since the read above, and a `--precopy` bound another.
-            if (now := await authority_copy.copy_id(conn)) != held_copy:
-                raise Refused(
-                    f"this Postgres holds the pre-copy {now or 'none'} now, not {held_copy}: "
-                    "another `loom authority migrate` ran beside this one; run --abort again"
-                )
-            # Under the record's lock: the grant check and the thaw were judged from the
-            # read above, so a freeze or a fence `--apply` recorded since refuses.
-            locked = await _copy_row(conn, held_copy)
-            if (_fence_of(locked), locked.get("frozen_epoch")) != (
-                _fence_of(row),
-                row.get("frozen_epoch"),
-            ):
-                raise Refused(
-                    f"`--apply` froze or fenced the pre-copy {held_copy} while this run read "
-                    "it, and nothing was changed: run --abort again"
-                )
-            fenced = _fence_of(row)
-            # The tables that exist: a Postgres an earlier build bound lacks the later ones,
-            # which hold nothing to undo. No migration runs here, which could build an index
-            # on a full copy, or fail on a full disk, before the copy empties.
-            tables = await conn.fetchval(_EXISTING, list(ABORT_TABLES))
-            await conn.execute(f"SET LOCAL lock_timeout = '{EMPTY_LOCK_WAIT_S}s'")
-            await conn.execute("TRUNCATE " + ", ".join(f"loom.{t}" for t in tables))
-            await conn.execute(f"UPDATE loom.authority SET authority = '{authority_copy.ABORTING}'")
-    except asyncpg.exceptions.LockNotAvailableError as e:
-        raise Refused(
-            f"another session (a dump, an open query) held a table of the pre-copy "
-            f"{held_copy} past {EMPTY_LOCK_WAIT_S} s ({error_line(e)}), and nothing was changed: "
-            "end it and run --abort again"
-        ) from e
+    fenced = await _empty_copy(ch, ch_authority, deployment, held_copy, row)
     # Whether or not the read above saw it: a pass that lost its lock may have marked the
     # copy since (`mark` holds the record until it has), and on several replicas a row short
     # of its quorum is one the wait reads and `marker` does not.
@@ -2781,6 +2745,70 @@ async def abort(ch: Any, ch_authority: Mapping[str, Any]) -> Aborted | None:
             f"DELETE FROM loom.authority WHERE authority = '{authority_copy.ABORTING}'"
         )
     return Aborted(held_copy, fenced.user if fenced else None, thawed_at)
+
+
+async def _empty_copy(
+    ch: Any,
+    ch_authority: Mapping[str, Any],
+    deployment: str,
+    held_copy: str,
+    row: Mapping[str, Any],
+) -> Fence | None:
+    """Empty `held_copy` and record `aborting`, or refuse with nothing changed. The fence
+    the row recorded, for the lift after the marker is gone."""
+    import asyncpg
+
+    fenced = _fence_of(row)
+    try:
+        async with pg.dedicated() as conn, conn.transaction():
+            # Whatever the role sets: only the TRUNCATE's wait below is bounded.
+            await conn.execute("SET LOCAL lock_timeout = 0")
+            # The record first, as a removal from the copy and a pass's transaction take it
+            # FOR SHARE before the tables: neither waits on the other's locks, and a pass
+            # that lost its lock finds no `migrating` record once this commits.
+            _check_abortable(await conn.fetchrow(_HELD + " FOR UPDATE"), deployment)
+            # An `--abort` beside this one, its lock gone with its session, may have
+            # finished this copy since the read above, and a `--precopy` bound another.
+            if (now := await authority_copy.copy_id(conn)) != held_copy:
+                raise Refused(
+                    f"this Postgres holds the pre-copy {now or 'none'} now, not {held_copy}: "
+                    "another `loom authority migrate` ran beside this one; run --abort again"
+                )
+            # Under the record's lock: the grant check and the thaw were judged from the
+            # read above, so a freeze or a fence `--apply` recorded since refuses.
+            locked = await _copy_row(conn, held_copy)
+            if (_fence_of(locked), locked.get("frozen_epoch")) != (
+                _fence_of(row),
+                row.get("frozen_epoch"),
+            ):
+                raise Refused(
+                    f"`--apply` froze or fenced the pre-copy {held_copy} while this run read "
+                    "it, and nothing was changed: run --abort again"
+                )
+            # The snapshot was taken before the pass lock. When it was not already
+            # `migrating`, a freeze on another Postgres can land while this run waits
+            # for the record; that freeze is not this copy's row.
+            if ch_authority["authority"] != "migrating":
+                from server.core import pg_profile
+
+                with _answered("the read of its authority record"):
+                    live = await pg_profile.ch_record_if_migrated(ch, warn=False)
+                if live is not None and live["authority"] == "migrating":
+                    _check_own_freeze(locked.get("frozen_epoch"), live)
+            # The tables that exist: a Postgres an earlier build bound lacks the later ones,
+            # which hold nothing to undo. No migration runs here, which could build an index
+            # on a full copy, or fail on a full disk, before the copy empties.
+            tables = await conn.fetchval(_EXISTING, list(ABORT_TABLES))
+            await conn.execute(f"SET LOCAL lock_timeout = '{EMPTY_LOCK_WAIT_S}s'")
+            await conn.execute("TRUNCATE " + ", ".join(f"loom.{t}" for t in tables))
+            await conn.execute(f"UPDATE loom.authority SET authority = '{authority_copy.ABORTING}'")
+    except asyncpg.exceptions.LockNotAvailableError as e:
+        raise Refused(
+            f"another session (a dump, an open query) held a table of the pre-copy "
+            f"{held_copy} past {EMPTY_LOCK_WAIT_S} s ({error_line(e)}), and nothing was changed: "
+            "end it and run --abort again"
+        ) from e
+    return fenced
 
 
 async def _thaw(ch: Any, deployment: str, frozen_epoch: int | None) -> int | None:

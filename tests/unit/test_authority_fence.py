@@ -41,6 +41,7 @@ class _RecordCH:
         self.unread: Exception | None = None  # what a read of the record raises, if set
         self.unwritten: Exception | None = None  # what a write of it raises, if set
         self.lost = False  # a write it acknowledges and does not read back
+        self.other: dict[str, Any] | None = None  # what a read after the write returns instead
         self.denied: set[str] = set()  # the grants the mover's user lacks
         self.reread: Exception | None = None  # what a read raises once a write landed
 
@@ -57,6 +58,8 @@ class _RecordCH:
             raise self.unread
         if self.reread and self.writes:
             raise self.reread
+        if self.writes and self.other is not None:
+            return self.other
         return self.record
 
     async def insert(self, table: str, rows: list[dict[str, Any]], settings: Any = None) -> None:
@@ -256,6 +259,23 @@ async def test_the_freeze_refuses_a_record_it_does_not_read_back(
         await mover.freeze(ch, _COPY)
     ch.lost = False
     assert (await mover.freeze(ch, _COPY))["epoch"] == 5
+
+
+@pytest.mark.asyncio
+async def test_the_freeze_refuses_a_read_back_at_another_epoch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the freeze accepts a `migrating` record at another epoch as its own write:
+    a later step would lock Loom's user for a freeze this copy did not record."""
+    _deployment(monkeypatch, _FencePG([]))
+    ch = _RecordCH(dict(_CLICKHOUSE))
+    ch.other = {"authority": "migrating", "epoch": 9, "deployment_id": "d1"}
+    with pytest.raises(
+        mover.Refused,
+        match="^ClickHouse does not read back the `migrating` record just written: run the "
+        "command again$",
+    ):
+        await mover.freeze(ch, _COPY)
 
 
 # ---- the fence and the lift ------------------------------------------------------------

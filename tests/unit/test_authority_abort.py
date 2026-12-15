@@ -1023,6 +1023,28 @@ async def test_an_abort_refuses_a_freeze_its_copy_did_not_write_before_it_change
 
 
 @pytest.mark.asyncio
+async def test_an_abort_refuses_a_freeze_that_lands_after_its_first_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an abort whose first read saw `clickhouse` empties the copy after another
+    Postgres records `migrating` while this run waits for the record: the deployment would
+    stay `migrating` with no copy of that freeze left to undo."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    with pytest.raises(
+        mover.Refused,
+        match="^ClickHouse records `migrating` at epoch 5, which this Postgres's copy did not "
+        "write: point LOOM_PG_DSN at the Postgres whose `--apply` froze the deployment$",
+    ):
+        await mover.abort(ch, _RECORD)
+    assert store.copy == "c1" and ch.record == _FROZEN
+    assert not any(str(step).startswith("TRUNCATE") for step in _steps(events))
+
+
+@pytest.mark.asyncio
 async def test_an_abort_thaws_a_freeze_clickhouse_does_not_read_yet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
