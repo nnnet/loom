@@ -9686,10 +9686,10 @@ async def test_a_refusal_step_does_not_wait_for_a_digest_send_and_the_next_captu
 ) -> None:
     """A verified session digest of the user's memories, held inside its insert, does not
     hold up the refusal step: its checks committed a delivery row, and it takes no fence for
-    the step's drain to wait out. While it is held, the user's erasure pages read its lease
-    and another user's do not. Once it has landed, `memory.refusals.delivered` pages it
-    beside the user's memory rows and search documents: its text and each of its two facts.
-    Its text is refused."""
+    the step's drain to wait out. While it is held, a read of the user's digest sends finds
+    its lease and a read of another user's finds none. Once it has landed,
+    `memory.refusals.delivered` pages it beside the user's memory rows and search
+    documents: its text and each of its two facts. Its text is refused."""
     from server.core import pg
     from server.core.ch import get_client
     from server.erasure.app.saga_steps import USER_STEPS, authority_steps

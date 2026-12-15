@@ -331,27 +331,30 @@ async def _erase_page(
     return int(removed["n"] or 0) + int(heads["n"]) + int(follow), leases, last
 
 
-# The latest lease of the verified digest sends in flight in a scope (`summary_sources`).
-_SUMMARY_SENDS = (
+# The latest lease of the verified digest sends in flight (`summary_sources`) in the
+# namespaces ($2), or of the user ($2) in every namespace.
+_NAMESPACE_SENDS = (
     "SELECT extract(epoch FROM max(lease_until) - now()) FROM loom.summary_deliveries "
-    "WHERE org = $1 AND "
+    "WHERE org = $1 AND namespace = ANY($2::text[])"
+)
+_USER_SENDS = (
+    "SELECT extract(epoch FROM max(lease_until) - now()) FROM loom.summary_deliveries "
+    "WHERE org = $1 AND user_id = $2"
 )
 
 
-async def _summary_sends(
-    conn: Any, org: str, namespaces: list[str], user_id: str | None
-) -> list[float]:
-    """The lease left on the digest sends in flight in the page's scope, as one lease: the
-    user's rows, or the namespaces'. Read under the lock a digest's checking transaction
-    shares (the user's `user_erasure` lock, or each namespace's), so a delivery committed
-    before it is found and none commits after (the open ledger row refuses it). Read, not
-    deleted: a send has one lease, and a run of the step after a crash reads it again."""
+async def _summary_sends(conn: Any, org: str, names: list[str], user_id: str | None) -> list[float]:
+    """The lease left on the digest sends in flight in the page's scope, as one lease. As in
+    `_candidates`, `user_id` picks the scope: the user's rows in every namespace, with
+    `names` unread, or else the rows of `names`. Read under the lock a digest's checking
+    transaction shares (the user's `user_erasure` lock, or each namespace's), so a delivery
+    committed before it is found and none commits after (the open ledger row refuses it).
+    Read, not deleted: a send has one lease, and a run of the step after a crash reads it
+    again."""
     if user_id is None:
-        left_s = await conn.fetchval(
-            _SUMMARY_SENDS + "namespace = ANY($2::text[])", org, namespaces
-        )
+        left_s = await conn.fetchval(_NAMESPACE_SENDS, org, names)
     else:
-        left_s = await conn.fetchval(_SUMMARY_SENDS + "user_id = $2", org, user_id)
+        left_s = await conn.fetchval(_USER_SENDS, org, user_id)
     return [] if left_s is None else [float(left_s)]
 
 

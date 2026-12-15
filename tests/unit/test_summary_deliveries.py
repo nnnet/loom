@@ -203,7 +203,7 @@ async def test_an_open_erasure_refuses_a_digest_before_its_delivery(
 
 
 @pytest.mark.usefixtures("postgres", "admitted")
-async def test_a_failed_send_leaves_its_delivery_until_its_lease_and_the_insert_bound_pass(
+async def test_a_failed_send_leaves_its_delivery_rows(
     log: list[tuple[str, Any]], fences: list[Any]
 ) -> None:
     """An insert with no answer may still land, so its delivery row stays for an erasure to
@@ -329,9 +329,9 @@ async def test_an_erasure_page_waits_out_the_digest_sends_of_its_scope(
     assert leases == [2.0] + ([12.5] if left_s is not None else [])
     sql, args = _args(log, "sends")
     if user_id is None:
-        assert args == ("o", ["n"]) and "namespace = ANY($2::text[])" in sql
+        assert (sql, args) == (steps_pg._NAMESPACE_SENDS, ("o", ["n"]))
     else:
-        assert args == ("o", "u") and sql.endswith("user_id = $2")
+        assert (sql, args) == (steps_pg._USER_SENDS, ("o", "u"))
     kinds = _kinds(log)
     held = "namespace-lock" if user_id is None else "erasure-lock"
     assert kinds.index("sends") > kinds.index(held)
