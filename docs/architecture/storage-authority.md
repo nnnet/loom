@@ -1571,11 +1571,12 @@ moves, so the rows ClickHouse holds below it are read again. A cursor is moved s
   TTL;
 - a rewind, for a cursor above its generation.
 
-A rescan page is one ClickHouse read of up to a batch of identities: of the next entries not
-started, up to a batch of them, as one range, or of a started entry alone, from where it
-got. Before the next page it deletes each entry read to its end and notes where it stopped
-in the entries that hold its last identity, so however many entries are owed, a page costs
-one read and a pass past its deadline runs one page.
+A rescan page reads up to a batch of identities in a fixed number of ClickHouse statements:
+of the next entries not started, up to a batch of them, as one range, or of a started entry
+alone, from where it got. Before the next page it deletes each entry read to its end and
+notes where it stopped in the entries that hold its last identity, so however many entries
+are owed, a page costs a fixed number of statements and a pass past its deadline runs one
+page.
 
 A refused org's cursors and entries hold, and are read once the org is active again. The
 keys of an org the generation read returns no namespace of, a deleted org's, are deleted. A

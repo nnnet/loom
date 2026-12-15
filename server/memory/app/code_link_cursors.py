@@ -401,8 +401,8 @@ class _RevisionPass:
 
     async def rescans(self, deadline: float) -> None:
         """Rescan pages over the entries in (org, namespace) order, at least one a pass,
-        each one ClickHouse read that saves its progress; a refused org's entries are passed
-        over and kept."""
+        each a fixed number of statements that saves its progress; a refused org's entries
+        are passed over and kept."""
         todo = sorted(
             (k for k in self.state.entries if self.takes(scope_of(k, RESCAN_PREFIX)[0])),
             key=lambda k: scope_of(k, RESCAN_PREFIX),
@@ -412,27 +412,27 @@ class _RevisionPass:
             once = False
             todo = await self._rescan_page(todo)
 
-    def _next_ranges(self, keys: list[str]) -> list[str]:
-        """The entries the next rescan page reads: the first alone when its read has
-        started, else it and the next entries not started, up to `batch` of them and as many
-        as one parameter carries, read as one range."""
-        if rescan_after(self.state.entries[keys[0]]) is not None:
-            return keys[:1]
+    def _next_group(self, keys: list[str]) -> tuple[list[str], tuple[str, ...] | None]:
+        """The entries the next rescan page reads, and the identity they were read to: the
+        first alone when its read has started, else it and the next entries not started, up
+        to `batch` of them and as many as one parameter carries, read as one range."""
+        after = rescan_after(self.state.entries[keys[0]])
+        if after is not None:
+            return keys[:1], after
         group = []
         for key in keys[: self.batch]:
             if rescan_after(self.state.entries[key]) is not None:
                 break
             group.append(key)
-        return group[: len(fitting([scope_of(k, RESCAN_PREFIX) for k in group]))]
+        return group[: len(fitting([scope_of(k, RESCAN_PREFIX) for k in group]))], None
 
     async def _rescan_page(self, keys: list[str]) -> list[str]:
         """Read up to `batch` identities, in identity order, of the next entries of `keys`
-        (`_next_ranges`), from where they were read to, in one statement; link them, then
-        delete each entry read to its end and note where the page stopped in the entries
-        that hold its last identity. Returns the entries still to read."""
-        group = self._next_ranges(keys)
+        (`_next_group`), from where they were read to, in a fixed number of statements; link
+        them, then delete each entry read to its end and note where the page stopped in the
+        entries that hold its last identity. Returns the entries still to read."""
+        group, after = self._next_group(keys)
         scopes = [scope_of(k, RESCAN_PREFIX) for k in group]
-        after = rescan_after(self.state.entries[group[0]])
         with sequential_reads():  # sees every row published before the watermarks
             idents, heads = await store.rescan_page(
                 scopes, after, self.batch, code.code_namespaces()
@@ -441,12 +441,13 @@ class _RevisionPass:
             await code_links.link_identities(idents, heads, self.result, refused=self.refused)
         # a full page stopped at its last identity: the ranges before it are read
         last = idents[-1] if len(idents) == self.batch else None
-        done = {k for k, s in zip(group, scopes, strict=True) if last is None or _before(s, last)}
-        reached = {
-            k: rescan_value(last)
-            for k, s in zip(group, scopes, strict=True)
-            if last is not None and _holds(s, last)
-        }
+        done: set[str] = set()
+        reached: dict[str, str] = {}
+        for k, s in zip(group, scopes, strict=True):
+            if last is None or _before(s, last):
+                done.add(k)
+            elif _holds(s, last):
+                reached[k] = rescan_value(last)
         await self.state.write_entries(reached)
         if done:
             await self.state.delete(done)
