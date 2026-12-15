@@ -6263,16 +6263,18 @@ class RuntimeSettings(BaseModel):
     # scripts/serve.sh sets it once, before the workers start, so all of them
     # name the same files.
     runtime_dir: str = ""
-    # Which processes run the WorkerSupervisor: auto = the one process of the
-    # deployment holding the `workers_supervisor` lease in ClickHouse
-    # (server/workers/leader.py), and none outside the deployment (no
-    # LOOM_DEPLOYMENT); on = always (under the Postgres authority, only while the cell
-    # gate lets the process serve); off = never (a pure web replica).
+    # Which processes run the WorkerSupervisor: auto = the one process of the deployment
+    # holding the `workers_supervisor` lease (a KeeperMap key under ClickHouse-only, a
+    # loom.leases row under the Postgres authority; server/workers/leader.py), and none
+    # outside the deployment (no LOOM_DEPLOYMENT); on = always (under the Postgres
+    # authority, only while the cell gate lets the process serve); off = never (a pure web
+    # replica).
     background_workers: Literal["auto", "on", "off"] = "auto"
-    # auto mode: seconds a lease holder that stops renewing keeps the workers
-    # before another process takes them over (failover time). At least 24: below
-    # that a renewal blocked for its 2 s timeout leaves no retry before the
-    # holder must give up (server/workers/leader.py has the timings).
+    # auto mode: seconds a lease holder that stops renewing keeps the workers before another
+    # process takes them over (failover time). At least 24: below that a ClickHouse renewal
+    # blocked for its 2 s timeout leaves no retry before the holder must give up. Under the
+    # Postgres authority each call is cut at a twelfth of it, and a synchronous standby that
+    # lags more than that stops the workers (server/workers/leader.py has the timings).
     supervisor_lease_ttl_s: int = Field(default=30, ge=24)
     # Seconds between passes of the always-on sweep that deletes the KeeperMap
     # keys (leases, claims, graph slots) a stopped process left behind.

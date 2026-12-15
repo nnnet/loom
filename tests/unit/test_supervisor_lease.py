@@ -1,5 +1,6 @@
-"""One supervisor per deployment: the ClickHouse lease every Loom process
-contends for, and the rate limiter's awareness that N workers are N replicas."""
+"""One supervisor per deployment: the lease every Loom process contends for (a
+KeeperMap key under ClickHouse-only, a loom.leases row under the Postgres authority),
+and the rate limiter's awareness that N workers are N replicas."""
 
 from __future__ import annotations
 
@@ -13,15 +14,17 @@ import pytest
 from server.core.schema.migrate_lease import KeeperLock, LeaseConfig
 from server.workers import leader
 from server.workers.leader import SupervisorLease, keep_lease
+from tests.unit.claims_fake import FakeLeaseRows, lease_rows
 from tests.unit.test_migrate_keeper_lock import Clock, FakeKeeper
 
 
 class _Lock:
-    """KeeperLock's shape: acquire / renew_if_due / release / held / holder /
-    kind / cfg / clock / last_renew. Renewals land unless `lost`."""
+    """KeeperLock's shape: acquire / renew_if_due / release / close / held / holder /
+    kind / cfg / clock / last_renew / token. Renewals land unless `lost`."""
 
     kind = "keeper"
     error = ""
+    token = None
 
     def __init__(self, free: list[bool], cfg: LeaseConfig | None = None) -> None:
         self.free = free  # shared between contenders: [True] while nobody holds it
@@ -31,7 +34,6 @@ class _Lock:
         self.cfg = cfg or leader.lease_config(30)
         self.clock = time.monotonic
         self.last_renew = 0.0
-        self.ch = type("C", (), {"close": lambda self: None})()
 
     def acquire(self) -> str:
         if self.free[0]:
@@ -48,6 +50,9 @@ class _Lock:
     def release(self) -> None:
         if self.held:
             self.free[0], self.held = True, False
+
+    def close(self) -> None:
+        pass
 
 
 def _auto(lock: _Lock) -> SupervisorLease:
@@ -1028,3 +1033,361 @@ def test_a_lease_read_older_than_a_live_instance_row_answers_nothing(
     old = time.monotonic() - instances.live_window_s() - 1
     monkeypatch.setattr(leader, "_holder_read", (old, True))
     assert leader.holder_live() is None
+
+
+# -- under the Postgres authority: the election is a loom.leases row --------------------
+
+TTL = 30
+
+
+class _Session:
+    """The election's own session: renewals and releases on the lease table, logged in
+    `sent`; `stall` makes its next statement hang, `fail` makes it raise."""
+
+    def __init__(self, rows: FakeLeaseRows) -> None:
+        self.rows = rows
+        self.sent: list[str] = []
+        self.ended = ""
+        self.stall = False
+        self.fail = False
+
+    async def _go(self, kind: str) -> None:
+        self.sent.append(kind)
+        if self.stall:
+            await asyncio.sleep(60)
+        if self.fail:
+            raise ConnectionError("the session's connection closed")
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        await self._go("renew")
+        return await self.rows.fetchrow(sql, *args)
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        await self._go("release")
+        return await self.rows.execute(sql, *args)
+
+
+class _Postgres:
+    """Postgres mode: `rows` plays loom.leases, `pooled` logs the statements sent on the
+    pool (refused while `pool_busy`), `sessions` the election sessions opened (an open
+    hangs while `open_stalls`), and `now` is the clock of the holders and of the rows."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.core import leases, pg
+
+        self.rows = lease_rows(monkeypatch)
+        self.pooled: list[str] = []
+        self.sessions: list[_Session] = []
+        self.pool_busy = False
+        self.open_stalls = False
+        self.timeouts: list[int] = []
+        fake = leases.pg
+        for call in ("fetch", "fetchrow", "fetchval", "execute"):
+            setattr(fake, call, self._pooled(getattr(fake, call)))
+
+        async def open_election(*, statement_timeout_ms: int) -> _Session:
+            self.timeouts.append(statement_timeout_ms)
+            if self.open_stalls:
+                await asyncio.sleep(60)
+            session = _Session(self.rows)
+            self.sessions.append(session)
+            return session
+
+        async def close_election(conn: _Session, *, abort: bool = False) -> None:
+            conn.ended = "aborted" if abort else "closed"
+
+        monkeypatch.setattr(pg, "open_election", open_election)
+        monkeypatch.setattr(pg, "close_election", close_election)
+        monkeypatch.setattr(leader, "_stand_aside_reason", lambda: "")
+        monkeypatch.setattr(leader, "newer_build", lambda _name: 0)
+
+        def no_keeper(_name: str) -> Any:
+            raise AssertionError("Postgres mode built the KeeperMap lock")
+
+        monkeypatch.setattr(leader, "_lock", no_keeper)
+
+    def _pooled(self, call: Any) -> Any:
+        from server.core.pg import PgPoolBusyError
+
+        async def pooled(sql: str, *args: Any) -> Any:
+            if self.pool_busy:
+                raise PgPoolBusyError("every pooled Postgres connection is in use")
+            before = len(self.rows.sent)
+            try:
+                return await call(sql, *args)
+            finally:
+                self.pooled += self.rows.sent[before:]
+
+        return pooled
+
+    def now(self) -> float:
+        return time.monotonic() + self.rows.offset
+
+    def lease(self) -> SupervisorLease:
+        """An `auto` lease on the running loop, its election on this clock."""
+        lease = SupervisorLease("auto")
+        lease.loop = asyncio.get_running_loop()
+        election = leader.RowElection(leader.LEASE_NAME, lease.loop, ttl_s=TTL)
+        election.clock = self.now
+        lease._lock = election
+        return lease
+
+    async def step(self, lease: SupervisorLease, after_s: float = 0.0) -> None:
+        self.rows.advance(after_s)
+        await asyncio.to_thread(lease.step)
+
+
+@pytest.fixture
+def postgres(monkeypatch: pytest.MonkeyPatch) -> _Postgres:
+    return _Postgres(monkeypatch)
+
+
+def _election(lease: SupervisorLease) -> leader.RowElection:
+    assert isinstance(lease._lock, leader.RowElection)
+    return lease._lock
+
+
+async def test_under_postgres_the_election_takes_a_lease_row(postgres: _Postgres) -> None:
+    lease = await leader.decide_supervisor("auto")
+    assert lease.held and lease.token == postgres.rows.token(leader.LEASE_NAME)
+    assert postgres.pooled == ["take"] and postgres.sessions == []
+    assert lease.reason.endswith("(row)") and _election(lease).kind == "row"
+    await asyncio.to_thread(lease.release)  # from a thread, as shutdown releases
+    assert postgres.rows.rows == {} and lease.token is None
+
+
+async def test_the_first_renewal_opens_the_session_and_renewals_stay_on_it(
+    postgres: _Postgres,
+) -> None:
+    lease = postgres.lease()
+    await postgres.step(lease)
+    assert lease.held and postgres.sessions == []  # the take landed with no session
+    await postgres.step(lease, TTL / 6)
+    (session,) = postgres.sessions
+    assert session.sent == ["renew"] and postgres.pooled == ["take"]
+    assert postgres.timeouts == [leader.row_call_timeout_s(TTL) * 1000] == [2500]
+    # A pool every request holds costs the holder nothing.
+    postgres.pool_busy = True
+    for _ in range(6):
+        await postgres.step(lease, TTL / 6)
+    assert lease.held and lease.fresh() and session.sent == ["renew"] * 7
+    assert postgres.sessions == [session] and not session.ended
+
+
+async def test_a_renewal_cut_at_its_bound_ends_the_session_and_the_next_opens_one(
+    postgres: _Postgres,
+) -> None:
+    lease = postgres.lease()
+    election = _election(lease)
+    election.bound_s = 0.05
+    await postgres.step(lease)
+    await postgres.step(lease, TTL / 6)
+    (first,) = postgres.sessions
+    first.stall = True
+    await postgres.step(lease, TTL / 6)  # cut: a failed renewal, still before lose_after
+    await _until(lambda: first.ended == "aborted")
+    assert lease.held and lease.fresh()
+    await postgres.step(lease, TTL / 12)  # the retry opens a new session and lands
+    assert len(postgres.sessions) == 2 and postgres.sessions[1].sent == ["renew"]
+    assert lease.held and lease.remaining_s() == pytest.approx(TTL / 2, abs=0.5)
+
+
+async def test_an_open_cut_at_its_bound_is_a_failed_renewal(postgres: _Postgres) -> None:
+    lease = postgres.lease()
+    _election(lease).bound_s = 0.05
+    await postgres.step(lease)
+    token = lease.token
+    postgres.open_stalls = True
+    await postgres.step(lease, TTL / 6)
+    assert lease.held and postgres.sessions == []
+    postgres.open_stalls = False
+    await postgres.step(lease, TTL / 12)
+    assert lease.held and lease.token == token and postgres.sessions[0].sent == ["renew"]
+
+
+async def test_a_hand_over_before_the_first_renewal_releases_on_the_pool(
+    postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease = postgres.lease()
+    await postgres.step(lease)
+    monkeypatch.setattr(leader, "_stand_aside_reason", lambda: "this process is draining")
+    await postgres.step(lease)  # stops the workers
+    assert not lease.held and lease.token is None and postgres.rows.rows
+    await postgres.step(lease)  # then gives the row up
+    assert postgres.rows.rows == {} and postgres.pooled == ["take", "release"]
+
+
+async def test_a_second_contender_takes_the_row_only_after_expiry_with_a_larger_token(
+    postgres: _Postgres,
+) -> None:
+    first, second = postgres.lease(), postgres.lease()
+    await postgres.step(first)
+    await postgres.step(second)
+    assert first.held and not second.held
+    assert "held by another process (row)" in second.reason and not second.error
+    await postgres.step(second, TTL + 1)  # the first stopped renewing
+    assert second.held and second.token is not None and first.token is not None
+    assert second.token > first.token
+
+
+async def test_a_renewal_that_finds_no_row_ends_the_term_and_takes_none_that_round(
+    postgres: _Postgres,
+) -> None:
+    lease = postgres.lease()
+    await postgres.step(lease)
+    first = lease.token
+    postgres.rows.rows.clear()  # loom reconcile --restored postgres
+    await postgres.step(lease, TTL / 6)
+    assert not lease.held and lease.token is None and postgres.pooled == ["take"]
+    assert postgres.sessions[0].ended == "closed"
+    await postgres.step(lease, TTL / 6)  # a later round takes a new term
+    assert lease.held and lease.token is not None and first is not None
+    assert lease.token > first
+
+
+async def test_the_lease_loop_stops_the_workers_when_a_restore_ends_the_term(
+    postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "supervisor_lease_ttl_s", TTL)
+    monkeypatch.setattr(leader.asyncio, "sleep", _fast_sleep)
+    lease = postgres.lease()
+    await postgres.step(lease)
+    first = lease.token
+    events: list[str] = []
+
+    async def lost() -> None:
+        events.append(f"stop {lease.token}")
+
+    task = asyncio.create_task(keep_lease(lease, lambda: events.append("start"), lost))
+    postgres.rows.rows.clear()
+    postgres.rows.advance(TTL / 6)
+    await _until(lambda: events[-1:] == ["start"])
+    task.cancel()
+    assert events == ["stop None", "start"]
+    assert lease.token is not None and first is not None and lease.token > first
+
+
+async def test_a_holder_that_counted_its_row_lost_takes_it_back_with_its_token(
+    postgres: _Postgres,
+) -> None:
+    lease = postgres.lease()
+    await postgres.step(lease)
+    token = lease.token
+    await postgres.step(lease, TTL / 6)  # renewed at T/6
+    postgres.sessions[0].fail = True
+    postgres.pool_busy = True  # the retakes below fail too
+    await postgres.step(lease, TTL / 6)  # fails, and every retry's open stalls
+    postgres.open_stalls = True
+    _election(lease).bound_s = 0.05
+    for _ in range(4):
+        await postgres.step(lease, TTL / 12)
+    # T/2 past the last renewal: lost, the workers stop, and the retake failed.
+    assert not lease.held and lease.token is None and lease.error
+    postgres.pool_busy = postgres.open_stalls = False
+    await postgres.step(lease, 0.1)  # its nonce still owns the row: renewed on the pool
+    assert lease.held and lease.token == token
+    assert postgres.pooled == ["take", "renew"]
+
+
+async def test_a_take_whose_answer_was_lost_is_released_by_nonce(postgres: _Postgres) -> None:
+    lease = postgres.lease()
+    postgres.rows.lose_answer = True  # the take lands; its standby wait was cut
+    await postgres.step(lease)
+    assert not lease.held and lease.token is None and lease.error == "POSTGRES_UNAVAILABLE"
+    assert postgres.pooled == ["take", "release"] and postgres.rows.rows == {}
+
+
+async def test_give_up_and_shutdown_release_by_nonce_and_close_the_session(
+    postgres: _Postgres,
+) -> None:
+    for end in ("give_up", "shutdown"):
+        lease = postgres.lease()
+        await postgres.step(lease)
+        await postgres.step(lease, TTL / 6)
+        session = postgres.sessions[-1]
+        if end == "give_up":
+            await asyncio.to_thread(lease.give_up, "the child keeps failing")
+        else:
+            supervisor = type("S", (), {"stop_all": staticmethod(_drained)})()
+            await leader.shutdown(lease, supervisor)
+        assert session.sent == ["renew", "release"] and session.ended == "closed", end
+        assert postgres.rows.rows == {} and lease.token is None and lease._lock is None
+
+
+async def _drained(drain_timeout_s: float) -> None:
+    return None
+
+
+async def test_a_call_cut_at_its_bound_names_the_bound_for_health(
+    postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.core import leases
+    from server.observability.problems import HealthState, collect_problems
+    from server.settings import Settings
+
+    lease = postgres.lease()
+    _election(lease).bound_s = 0.05
+    postgres.pool_busy = False
+    postgres.rows.lose_answer = False
+
+    async def stalled(*_a: Any) -> Any:
+        await asyncio.sleep(60)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(leases.pg, "fetchrow", stalled)
+        await postgres.step(lease)
+    assert not lease.held and lease.error == "call cut at its 0.05 s bound"
+    assert "workers_supervisor not acquired: call cut at its 0.05 s bound (row)" == lease.reason
+    problem = {
+        p.code: p
+        for p in collect_problems(
+            Settings(background_workers="auto"),
+            HealthState(worker_lease_held=False, worker_lease_error=lease.error, env={}),
+        )
+    }["workers_lease_unreachable"]
+    assert "cut at its 0.05 s bound" in problem.message
+    assert "LOOM_PG_DSN" in problem.fix and "loom.leases" in problem.fix
+    assert "synchronous standby" in problem.fix and "ClickHouse" not in problem.fix
+
+
+async def test_an_absent_table_and_an_unreachable_postgres_name_postgres(
+    postgres: _Postgres,
+) -> None:
+    import asyncpg
+
+    from server.core import leases
+
+    lease = postgres.lease()
+
+    async def absent(*_a: Any) -> Any:
+        raise asyncpg.exceptions.UndefinedTableError('relation "loom.leases" does not exist')
+
+    real = leases.pg.fetchrow
+    leases.pg.fetchrow = absent
+    await postgres.step(lease)
+    leases.pg.fetchrow = real
+    assert lease.error == "table loom.leases absent" and lease.reason.endswith("(row)")
+    # No serving loop recorded: the step raises, and the reason names Postgres.
+    broken = SupervisorLease("auto")
+    with pytest.raises(RuntimeError):
+        await asyncio.to_thread(broken.step)
+    assert broken.reason == "workers_supervisor: Postgres unreachable (RuntimeError)"
+
+
+def test_a_row_call_cut_at_its_bound_still_leaves_a_retry_before_lose_after() -> None:
+    """A renewal due at T/6 is sent by the next step (T/12 later) and cut T/12 after; its
+    retry is sent by the step after that and cut by T/2."""
+    for ttl in (24, 30, 60, 600):
+        cfg, bound = leader.lease_config(ttl), leader.row_call_timeout_s(ttl)
+        step = ttl / 12
+        assert cfg.renew_after + 2 * (step + bound) <= cfg.lose_after
+
+
+def test_under_clickhouse_the_lease_keeps_its_keeper_key_and_no_token() -> None:
+    clock = Clock()
+    lease, ch = _keeper_lease(clock)
+    lease.step()
+    assert lease.held and lease.token is None and lease.reason.endswith("(keeper)")
+    assert any("_migration_lock" in sql for sql, _p in ch.commands)

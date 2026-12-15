@@ -20995,7 +20995,7 @@
        "nargs": 0,
        "type": null,
        "required": false,
-       "help": "run although a worker reported a pass within two workers-lease terms (LOOM_SUPERVISOR_LEASE_TTL_S, a minute by default); refused on a cell (LOOM_CELL), where the org stop wait does not cover this command's publishes",
+       "help": "run although a worker reported a pass within two workers-lease terms (LOOM_SUPERVISOR_LEASE_TTL_S, a minute by default); refused on a cell (LOOM_CELL), where the org stop wait does not cover this command's publishes. With --restored postgres the emptied lease rows let a second process run the workers beside the holder until its next renewal",
        "metavar": null
       },
       {

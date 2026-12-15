@@ -209,15 +209,15 @@ containers from it against the ClickHouse in `.env` (run `loom ch-setup` against
 | `loom-server`  | web tier on `:7777`: HTTP, MCP, the dashboard        | `LOOM_BACKGROUND_WORKERS=off`                                                     |
 | `loom-workers` | background workers; `/v1/health` on internal `:7778` | `LOOM_BACKGROUND_WORKERS=auto`, `LOOM_WEB_WORKERS=1`, `LOOM_SERVES_TRAFFIC=false` |
 
-A long worker pass never shares an event loop with client requests, so it cannot show up
-as request latency. A single container gets the same: its lease holder runs the workers
-in a child process ([N identical replicas](#n-identical-replicas)). Both containers read
-the same `.env` and mount the same `var/code_repos` directory, so on one host they share
-the git mirrors. Documents, keys and the workers lease are in ClickHouse, so replicas on
-other hosts need not share that directory: each keeps its own mirrors, and the mount
-only keeps them across a restart. `LOOM_SERVES_TRAFFIC=false` keeps the workers
-container out of the replica count the rate limits are divided by. Whichever boots
-first applies pending migrations ([upgrades](./upgrades.md#how-migrations-run)).
+A long worker pass never shares an event loop with client requests, so it cannot show up as
+request latency. A single container gets the same: its lease holder runs the workers in a
+child process ([N identical replicas](#n-identical-replicas)). Both containers read the same
+`.env` and mount the same `var/code_repos` directory, so on one host they share the git
+mirrors. Documents, keys and the workers lease are in the deployment's stores, so replicas
+on other hosts need not share that directory: each keeps its own mirrors, and the mount only
+keeps them across a restart. `LOOM_SERVES_TRAFFIC=false` keeps the workers container out of
+the replica count the rate limits are divided by. Whichever boots first applies pending
+migrations ([upgrades](./upgrades.md#how-migrations-run)).
 
 ## How settings are read
 
@@ -375,7 +375,7 @@ walks through it.
 
 | Variable                         | Default                     | Set it when                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | -------------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LOOM_BACKGROUND_WORKERS`        | `auto`                      | Leave it `auto` on every replica: one process per deployment, elected through ClickHouse, runs the workers. `on` skips the election and writes no lease row: the others report `workers_lease_absent` unless an `auto` process holds the lease. `off` never runs them.                                                                                                                                                                              |
+| `LOOM_BACKGROUND_WORKERS`        | `auto`                      | Leave it `auto` on every replica: one process per deployment, elected through a lease (a KeeperMap key, or a `loom.leases` row under the Postgres authority), runs the workers. `on` skips the election and writes no lease row: the others report `workers_lease_absent` unless an `auto` process holds the lease. `off` never runs them.                                                                                                          |
 | `LOOM_WORKERS_PROCESS`           | `child`                     | `inline` runs the workers on the serving event loop (a container that serves no traffic).                                                                                                                                                                                                                                                                                                                                                           |
 | `LOOM_SHUTDOWN_READY_DELAY_S`    | `15`                        | Your load balancer needs longer than 15 s (probe interval × failure threshold) to take a replica out after `/v1/health/ready` turns 503.                                                                                                                                                                                                                                                                                                            |
 | `LOOM_READY_REQUIRES_MIRRORS`    | `false`                     | `true` keeps a replica unready until the mirror warm-up has queued its clones and while a clone runs or waits (a failed clone does not hold it; doctor names it). Needs `LOOM_CODE_MIRROR_WARMUP` on: without it nothing is cloned at boot.                                                                                                                                                                                                         |
@@ -399,7 +399,7 @@ Loom sets the table settings it relies on in `032_table_settings.sql`. By defaul
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Version 26.4 or later     | the oldest server that applies every migration (26.3 still gates `stem()`); boot refuses an older one                                                                                                                                                                      | the service's version; the oldest replica counts                                            | upgrade the server. CI tests the latest release and the release-dependent integration cases on this one (`dev/clickhouse_release.sh`); a release bundle names the one that was latest when it was built |
 | Grants                    | everything on `loom.*` and `loom_telemetry.*` (`GRANT ALL`, or `GRANT CURRENT GRANTS` on Cloud): the migrations create, alter and drop tables and views, and Loom rebuilds tables and refreshes views at runtime; `SELECT` on the system tables it reads; `READ ON REMOTE` | the user `ch-setup --print-sql` grants                                                      | an admin, or the same SQL                                                                                                                                                                               |
-| Keeper                    | required: it holds Loom's KeeperMap tables, the migration lock and the workers lease among them, and under ClickHouse-only every lease and claim ([leases](../architecture/storage-layout.md#leases)); Loom refuses to start without one                                   | present                                                                                     | the bundled stack runs an embedded Keeper (`deploy/clickhouse-config/keeper.xml`); for your own server, add that file to its `config.d/` (or a `<zookeeper>` section naming your Keeper) and restart it |
+| Keeper                    | required: it holds Loom's KeeperMap tables, the migration lock among them, and under ClickHouse-only the workers lease and every lease and claim ([leases](../architecture/storage-layout.md#leases)); Loom refuses to start without one                                   | present                                                                                     | the bundled stack runs an embedded Keeper (`deploy/clickhouse-config/keeper.xml`); for your own server, add that file to its `config.d/` (or a `<zookeeper>` section naming your Keeper) and restart it |
 | `Quantized` codec (26.8+) | codes-first vector search: a fresh install creates its vector columns coded when `LOOM_EMBEDDING_DIM` is a multiple of 8                                                                                                                                                   | with `enable_quantized_codec` on ([recommended settings](#recommended-clickhouse-settings)) | nothing to configure; an older server gets plain vectors and full-precision scans                                                                                                                       |
 | `aiEmbed` (26.7+)         | only `loom reembed --in-database`                                                                                                                                                                                                                                          | where the service version has it                                                            | needs a named collection (`named_collections.xml.template`)                                                                                                                                             |
 
@@ -991,23 +991,25 @@ Several workers are off by default because they spend on the LLM
    namespace settings): `consolidation_enabled` for `profile_consolidation` and
    `entity_communities`.
 
-Any number of Looms can share one ClickHouse service behind one URL: every one
-is a full replica serving the same data and ops and accepting the same tokens,
-and the once-per-deployment work follows the ClickHouse leases
-([running N replicas](replicas.md)).
+Any number of Looms can share one ClickHouse service behind one URL: every one is a full
+replica serving the same data and ops and accepting the same tokens, and the
+once-per-deployment work follows the deployment's leases ([running N
+replicas](replicas.md)).
 
-**One workers process per deployment.** In `auto` mode the processes of every host
-contend for one supervisor lease in ClickHouse (key `workers_supervisor`), so exactly one
-runs the workers. Only `LOOM_DEPLOYMENT=1` processes contend for that key: outside the
-deployment (an iso or branch server on the same ClickHouse) `auto` runs no workers, and
-the boot log says so. `on` runs them there too, as a second copy beside the deployment's,
-but never the leader's work (retention ALTERs, tracker namespace rows, the published
-configuration). A replica whose configuration differs from the deployment's published one
-is not ready and does not contend either. The holder renews it every `LOOM_SUPERVISOR_LEASE_TTL_S / 6` and stops
-its workers once half the TTL passes without a renewal; when it dies, another `auto`
-process takes over after `LOOM_SUPERVISOR_LEASE_TTL_S` (default 30 s; the timings are in
-[failure and recovery](../architecture/failure-and-recovery.md#background-workers)). `LOOM_BACKGROUND_WORKERS=on` skips the election: a second `on` process doubles the
-LLM workers' scans and their spend.
+**One workers process per deployment.** In `auto` mode the processes of every host contend
+for one supervisor lease, `workers_supervisor` (a KeeperMap key, or a `loom.leases` row
+under the Postgres authority), so exactly one runs the workers. Only `LOOM_DEPLOYMENT=1`
+processes contend for it: outside the deployment (an iso or branch server on the same
+ClickHouse) `auto` runs no workers, and the boot log says so. `on` runs them there too, as a
+second copy beside the deployment's, but never the leader's work (retention ALTERs, tracker
+namespace rows, the published configuration). A replica whose configuration differs from the
+deployment's published one is not ready and does not contend either. The holder renews it
+every `LOOM_SUPERVISOR_LEASE_TTL_S / 6` and stops its workers once half the TTL passes
+without a renewal; when it dies, another `auto` process takes over after
+`LOOM_SUPERVISOR_LEASE_TTL_S` (default 30 s; the timings are in [failure and
+recovery](../architecture/failure-and-recovery.md#background-workers)).
+`LOOM_BACKGROUND_WORKERS=on` skips the election: a second `on` process doubles the LLM
+workers' scans and their spend.
 
 ### Optional planes and integrations
 
@@ -1520,9 +1522,9 @@ flowchart LR
 - `dev/docker-compose.colour.yml`, started once per colour as its own compose project
   (`LOOM_COLOUR=blue|green`, `LOOM_COLOUR_PORT=7781|7782`), gives each colour a web
   container (`loom-<colour>`, workers `off`) and a workers container
-  (`loom-<colour>-workers`, workers `auto`, no published port). The colours share
-  `.env`, the code mirrors and a `loom-shared` volume with
-  the rate-limit table. The supervisor lease is in ClickHouse.
+  (`loom-<colour>-workers`, workers `auto`, no published port). The colours share `.env`,
+  the code mirrors and a `loom-shared` volume with the rate-limit table. The supervisor
+  lease is in the deployment's stores.
 - `dev/docker-compose.proxy.yml` runs nginx (`loom-proxy`) on host `:7777` with
   `deploy/proxy/nginx.conf`. It forwards to the colour named in
   `var/proxy/upstream.conf` (template: `deploy/proxy/upstream.conf.example`). A swap is

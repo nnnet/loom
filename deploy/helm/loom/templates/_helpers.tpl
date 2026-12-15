@@ -425,7 +425,9 @@ runs the workers child. `web` and `workers` are each Deployment's figure with on
 ReplicaSet running, `webPod` and `workersPod` one pod's, `jobs` the chart's Job pods (a
 hook at a time, and the analytics export), all at the web values without the reserved
 connections, which only a process serving requests opens. Only the lease holder
-runs the child, so `webPod` leaves it out and `web` counts it once (`child`). `pods` is
+runs the child, so `webPod` leaves it out and `web` counts it once (`child`). `election`
+is the workers election's session, which the lease holder alone opens, so no pod's
+figure counts it and the budget counts it once. `pods` is
 the web pods `web` counts. Beside
 postgres.host the sizes are rendered, so they are refused below the floors boot
 refuses (server/settings/catalog.py), which the figures would otherwise miscount. */}}
@@ -453,6 +455,7 @@ workers: {{ ternary (mul (int $w.replicaCount) $worker) 0 $w.enabled }}
 webPod: {{ mul $processes $web }}
 workersPod: {{ $worker }}
 jobs: {{ mul (ternary 2 1 .Values.analyticsExport.enabled) $job }}
+election: {{ ternary 1 0 (not (empty (dig "host" "" (.Values.postgres | default dict)))) }}
 {{- end }}
 
 {{/* The most web pods, old and new, a rollout of `pods` holds (dict "root" . "pods" N)
@@ -580,8 +583,8 @@ through the next rollout and through this one
 {{- $rollout := add (mul $rolloutPods $webPod) (mul 2 $child) -}}
 {{- $workers := int $f.workers -}}
 {{- $reserve := int (include "loom.pgSizes" $ | fromYaml).operatorReserve -}}
-{{- $fixed := add (int $f.jobs) $reserve -}}
-{{- $rest := printf "jobs %d + operator %d" (int $f.jobs) $reserve -}}
+{{- $fixed := add (int $f.jobs) (int $f.election) $reserve -}}
+{{- $rest := printf "jobs %d + election %d + operator %d" (int $f.jobs) (int $f.election) $reserve -}}
 {{- $next := add $rollout $workers $fixed -}}
 {{- if gt $next $budget }}{{ fail (printf "postgres.connectionBudget %d is below %d: web %d through a rollout + workers %d + %s: docs/operations/postgres.md#connection-budget" $budget $next $rollout $workers $rest) }}{{ end -}}
 {{- $live := include "loom.pgLive" $ | fromYaml -}}

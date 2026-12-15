@@ -122,7 +122,7 @@ That is `server/tracker/workers/embed.py`'s declaration. The check is one statem
 
 ## 5. Understand where it runs
 
-**One supervisor per deployment.** `server/workers/leader.py` elects one process across every container and host through ClickHouse: the `workers_supervisor` key in the Keeper lock table `loom._migration_lock`. The holder renews every `LOOM_SUPERVISOR_LEASE_TTL_S / 6`; a holder that loses the lease stops its workers; when the holder dies, another process takes over after `LOOM_SUPERVISOR_LEASE_TTL_S` (default 30 s).
+**One supervisor per deployment.** `server/workers/leader.py` elects one process across every container and host through the `workers_supervisor` lease: a key of the Keeper lock table `loom._migration_lock` under ClickHouse-only, a row of `loom.leases` under the Postgres authority. The holder renews every `LOOM_SUPERVISOR_LEASE_TTL_S / 6`; a holder that loses the lease stops its workers; when the holder dies, another process takes over after `LOOM_SUPERVISOR_LEASE_TTL_S` (default 30 s).
 
 | `LOOM_BACKGROUND_WORKERS` | Effect                                                                                                      |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------- |

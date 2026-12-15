@@ -3,9 +3,8 @@
 The module's calls address the store `_store` picks for the mode. In Postgres mode (`_Rows`)
 every lease it takes is a `RowLease`, a row of `loom.leases` with a fencing token, judged on
 the Postgres clock, and a name Postgres cannot store is refused before any statement; only
-`keeper_holding` (the storage authority's first-boot record) and `keeper_has_live_holder`
-(the workers supervisor's) address a KeeperMap key there. ClickHouse-only (`_Keys`) holds
-the keys below.
+`keeper_holding` (the storage authority's first-boot record) addresses a KeeperMap key
+there. ClickHouse-only (`_Keys`) holds the keys below.
 
 A lease is one key of the KeeperMap table `loom._migration_lock` under
 `keeper_map_strict_mode = 1`: of two INSERTs of a key one lands, and an UPDATE
@@ -25,10 +24,11 @@ already sent still lands.
 lost, `cluster_leases` several names; `take` returns a `Lease` to release yourself.
 `holding` is a claim: a check-then-insert (a sign-up's "is the name free", an OAuth
 code's "not consumed yet") runs under it, so two replicas inside ClickHouse's
-visibility lag cannot both pass the check. The boot migrator and the
-supervisor's lease thread block, and use `server.core.schema.migrate_lease`, which
-runs the same statements on a synchronous client and keeps its KeeperMap keys in both
-modes.
+visibility lag cannot both pass the check. The boot migrator blocks, and uses
+`server.core.schema.migrate_lease`, which runs the same statements on a synchronous client
+and keeps its KeeperMap key in both modes; so does the workers supervisor's lease thread
+under ClickHouse-only, while under Postgres it steps a `RowLease` of its own
+(`server.workers.leader.RowElection`).
 """
 
 from __future__ import annotations
@@ -564,7 +564,9 @@ class RowLease(Lease):
     hour past their expiry. After a Postgres restore, `forget_rows_after_restore` empties
     the table and moves the sequence up to the microseconds since the epoch: above every
     token drawn before the restore, since takes draw fewer than one a microsecond. A name
-    Postgres cannot store is refused (ValidationError) before any statement."""
+    Postgres cannot store is refused (ValidationError) before any statement. `conn`, when
+    set, is a session of the holder's own that renewals and the release use instead of the
+    pool (the workers election's)."""
 
     def __init__(
         self,
@@ -578,6 +580,7 @@ class RowLease(Lease):
         _storable([name])
         super().__init__(name, ttl_s=ttl_s, holder=holder, may_take_over=may_take_over)
         self.nonce = nonce or uuid.uuid4()
+        self.conn: Any = None
 
     async def _try_take(self) -> bool:
         if self.may_take_over is not None:
@@ -624,10 +627,12 @@ class RowLease(Lease):
         return True
 
     async def _try_renew(self) -> bool:
-        return await pg.fetchrow(ROW_RENEW, self.name, self.nonce) is not None
+        on = self.conn if self.conn is not None else pg
+        return await on.fetchrow(ROW_RENEW, self.name, self.nonce) is not None
 
     async def _delete(self) -> None:
-        await pg.execute(ROW_RELEASE, self.name, self.nonce)
+        on = self.conn if self.conn is not None else pg
+        await on.execute(ROW_RELEASE, self.name, self.nonce)
 
     async def _delete_wave(self, names: list[str]) -> None:
         await pg.execute(ROW_RELEASE_WAVE, names, self.nonce)
@@ -755,8 +760,8 @@ async def any_live(names: list[str], *, ch: Any = None) -> str | None:
 
 
 class _Keys:
-    """The module's calls on KeeperMap keys: ClickHouse-only, and in both modes the keys
-    `keeper_holding` and `keeper_has_live_holder` address."""
+    """The module's calls on KeeperMap keys: ClickHouse-only, and in both modes the key
+    `keeper_holding` addresses."""
 
     def __init__(self, ch: Any) -> None:
         self.ch = _client(ch)
@@ -1009,12 +1014,6 @@ async def has_live_holder(name: str, *, ch: Any = None) -> bool:
     """Whether some holder keeps `name` with a renewal that has not lapsed, on
     the store's clock. The driver's error goes to the caller, which logs it."""
     return await _store(ch).live_holder(name) is not None
-
-
-async def keeper_has_live_holder(name: str, *, ch: Any = None) -> bool:
-    """`has_live_holder` on the KeeperMap key in both modes, for a lease that
-    `server.core.schema.migrate_lease` keeps there (the workers supervisor's)."""
-    return await _Keys(ch).live_holder(name) is not None
 
 
 @dataclass(frozen=True)
@@ -1603,7 +1602,6 @@ __all__ = [
     "holder_row",
     "holding",
     "holding_all",
-    "keeper_has_live_holder",
     "keeper_holding",
     "key_exists",
     "lost_race",

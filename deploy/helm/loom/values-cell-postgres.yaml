@@ -42,6 +42,6 @@ postgres:
   poolMaxSize: 2
   dedicatedMax: 1
   dedicatedLongMax: 1
-  # 1.25 x 422 web processes x 7 + 50 for the workers pods, a hook Job and operator
-  # commands, under max_connections 4000.
+  # 1.25 x 422 web processes x 7 + 50 for the workers pods, a hook Job, the workers
+  # election's session and operator commands, under max_connections 4000.
   connectionBudget: 3743

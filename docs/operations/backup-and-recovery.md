@@ -573,20 +573,21 @@ restore pending"; run `loom reconcile` again until it exits 0 before starting th
 deployment, and before rolling back to a build that predates the reconcile, whose
 recovery worker would resume that row with a census.
 
-It refuses before writing anything when the point is later than now, when a worker
-reported a pass within two workers-lease terms (`LOOM_SUPERVISOR_LEASE_TTL_S`, a minute
-by default), when the point is older than `LOOM_ERASURE_LEDGER_DAYS` (ClickHouse's
-ledger reads keep 89 days), when a source worker row cannot be verified or read
-([above](#connected-account-authority-after-a-restore)), and for
-`--restored both`: erasures and redactions made after both restore points are in neither
-store, and must be issued again from the audit export. Both ledgers keep an erasure by
-when it was requested, so a point within the longest an erasure runs of that edge can
-miss one requested before the edge and completed after the point: keep backups younger
-than the ledger's days by that much. It reads the code repository registry before it
-writes, and refuses when that read fails. Every step it runs is idempotent, so a
-reconcile cut off, or one that exits 1, is run again whole before the deployment starts;
-deliveries it held are listed as parked by `GET /v1/health?include=postgres` until a run
-completes.
+It refuses before writing anything when the point is later than now, when a worker reported
+a pass within two workers-lease terms (`LOOM_SUPERVISOR_LEASE_TTL_S`, a minute by default;
+`--allow-live` runs anyway, and after a Postgres restore it then empties `loom.leases` under
+live processes, so a second process can take the workers election and run the workers beside
+its holder until the holder's next renewal finds no row), when the point is older than
+`LOOM_ERASURE_LEDGER_DAYS` (ClickHouse's ledger reads keep 89 days), when a source worker
+row cannot be verified or read ([above](#connected-account-authority-after-a-restore)), and
+for `--restored both`: erasures and redactions made after both restore points are in neither
+store, and must be issued again from the audit export. Both ledgers keep an erasure by when
+it was requested, so a point within the longest an erasure runs of that edge can miss one
+requested before the edge and completed after the point: keep backups younger than the
+ledger's days by that much. It reads the code repository registry before it writes, and
+refuses when that read fails. Every step it runs is idempotent, so a reconcile cut off, or
+one that exits 1, is run again whole before the deployment starts; deliveries it held are
+listed as parked by `GET /v1/health?include=postgres` until a run completes.
 
 ## What is and is not recoverable
 
@@ -785,9 +786,10 @@ another time is a [one-store restore](#restoring-one-store). Carry these:
   name leaves every download and erasure pointed at the old one.
 
 Everything else comes back from ClickHouse: document originals stored in it, signing keys,
-runtime overrides, the supervisor lease, revocations, sign-in attempt counts and
-graph-walk invalidation marks. Git mirrors re-clone from their recorded remotes on the
-next ingest pass, or on the first history read on the new host.
+runtime overrides, the supervisor lease (in Postgres under the Postgres authority),
+revocations, sign-in attempt counts and graph-walk invalidation marks. Git mirrors re-clone
+from their recorded remotes on the next ingest pass, or on the first history read on the new
+host.
 
 Bounded exceptions:
 

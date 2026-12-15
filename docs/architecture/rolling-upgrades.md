@@ -163,12 +163,13 @@ full stop covers it.
 5. **Signing keys:** rotate with `--activate-in` of at least twice the slowest keyring
    refresh interval (the command refuses less), so no process signs with a kid an N-1
    replica cannot verify yet.
-6. **Workers:** one leader runs them, elected by a ClickHouse lease. Workers stay
-   idempotent under one overlapping in-flight statement, since there are no fencing
-   tokens. An older build leaves the lease to a newer one only when their schema
-   versions differ (each build's last migration number): a code-only release never
-   hands over, and the old leader keeps the workers until it stops. Either way the
-   order replicas are replaced in does not matter.
+6. **Workers:** one leader runs them, elected by a lease: a KeeperMap key under
+   ClickHouse-only, a `loom.leases` row under the Postgres authority. Workers stay
+   idempotent under one overlapping in-flight statement, since no write checks a fencing
+   token. An older build leaves the lease to a newer one only when their schema versions
+   differ (each build's last migration number): a code-only release never hands over, and
+   the old leader keeps the workers until it stops. Either way the order replicas are
+   replaced in does not matter.
 7. **Settings:** a removed setting warns at boot rather than refusing to start. A new
    setting's default accepts what N-1 is configured with.
 8. **Retiring a column or table:** stop using it in N, drop it in N+1 or later.

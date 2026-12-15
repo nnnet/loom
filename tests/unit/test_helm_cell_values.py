@@ -29,7 +29,8 @@ def test_a_postgres_cell_web_process_opens_the_7_connections_the_chart_counts(
 ) -> None:
     """The Postgres cell's sizes, loaded as its web pods load them, give a serving process
     the caps server/core/pg.py keeps: its pool with the tenant reserve's connections, and
-    its short, long and proof sessions. They add up to 7, the chart's figure a process."""
+    its short, long and proof sessions. They add up to 7, the chart's figure a process. The
+    election's session is counted once for the release: the lease holder alone opens it."""
     overlays = helm_cell_values.POSTGRES_CELL
     cell = helm_cell_values.postgres_cell(render(*overlays, *sets(helm_cell_values.bucket_set())))
     path = tmp_path / "loom.yaml"
@@ -51,8 +52,10 @@ def test_a_postgres_cell_web_process_opens_the_7_connections_the_chart_counts(
         monkeypatch.setattr(settings, field, getattr(loaded, field))
     monkeypatch.setattr(retirement.get_gate(), "role", "server")
     reading = pg.pool_reading()
+    election = reading["dedicated"].pop("election")
     connections = reading["max"] + sum(c["max"] for c in reading["dedicated"].values())
     assert connections == helm_cell_values.PROCESS_CONNECTIONS == 7
+    assert election["max"] == helm_cell_values.ELECTION == 1
     assert cell.pod_figure == connections * int(cell.env["LOOM_WEB_WORKERS"])
 
 

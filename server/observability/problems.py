@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
+from server.core import pg
 from server.core.ch_errors import error_code
 from server.core.provider_keys import saved_key_presence
 
@@ -651,8 +652,7 @@ def _deployment_problems(settings: Any, state: HealthState) -> list[Problem]:
                 "warn",
                 f"This process could not ask for the workers lease: {state.worker_lease_error}. "
                 "If every process sees this, no process runs the background workers.",
-                "Check that this host reaches ClickHouse and its Keeper (LOOM_CH_HOST) and "
-                "that its user may write loom._migration_lock.",
+                _LEASE_FIX_POSTGRES if pg.enabled() else _LEASE_FIX_CLICKHOUSE,
                 source="workers",
             )
         )
@@ -662,6 +662,17 @@ def _deployment_problems(settings: Any, state: HealthState) -> list[Problem]:
     return out
 
 
+_LEASE_FIX_CLICKHOUSE = (
+    "Check that this host reaches ClickHouse and its Keeper (LOOM_CH_HOST) and that its "
+    "user may write loom._migration_lock."
+)
+_LEASE_FIX_POSTGRES = (
+    "Check that this host reaches Postgres (LOOM_PG_DSN) and that its user may write "
+    "loom.leases. A call cut at its bound (a twelfth of LOOM_SUPERVISOR_LEASE_TTL_S) is a "
+    "slow answer, most often a commit waiting for a synchronous standby whose flush lags "
+    "(pg_stat_replication): until the lag drops below the bound no process can hold the "
+    "lease, and the background workers stop in every process."
+)
 _RUN_HERE = "On a ClickHouse no deployment uses, set LOOM_BACKGROUND_WORKERS=on to run them here."
 _ON_NOT_COUNTED = (
     "A process with LOOM_BACKGROUND_WORKERS=on takes no lease, so this check cannot see it."
