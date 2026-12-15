@@ -6123,16 +6123,17 @@ full stop covers it.
      a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
      passed, and N's CLI refuses a command that runs an erasure saga until every one has
      ([how a table moves](storage-layout.md#how-a-table-moves)). N names one step, the
-     knowledge uploads' copy (rule 305). A step may be added only by a release whose
-     upgrade is a full stop: a process of the build before it would run sagas while the
-     step copies. N is the first release after 1.4, whose upgrade is a full stop, so no
-     N-1 process runs beside N's first boot. Under the ClickHouse authority N runs no
-     step and reads no record. A rollback is the full stop's restore; N-1 ignores the
-     table. `tests/unit/test_mode_steps.py` and `tests/integration/test_mode_steps_pg.py`
-     check the steps and the gate; the mixed-version gate does not check this rule.
+     knowledge uploads' copy, which the rule on `loom.knowledge_uploads` describes. A
+     step may be added only by a release whose upgrade is a full stop: a process of the
+     build before it would run sagas while the step copies. N is the first release after
+     1.4, whose upgrade is a full stop, so no N-1 process runs beside N's first boot.
+     Under the ClickHouse authority N runs no step and reads no record. A rollback is the
+     full stop's restore; N-1 ignores the table. `tests/unit/test_mode_steps.py` and
+     `tests/integration/test_mode_steps_pg.py` check the steps and the gate; the
+     mixed-version gate does not check this rule.
 
-305. **Knowledge uploads live in Postgres under the Postgres authority**
-     (`loom.knowledge_uploads`, Postgres migration `052_knowledge_uploads.sql`): N's
+318. **Knowledge uploads live in Postgres under the Postgres authority**
+     (`loom.knowledge_uploads`, Postgres migration `053_knowledge_uploads.sql`): N's
      `knowledge.upload` writes the upload row to Postgres and `knowledge.ingest` reads
      it there, so a replica reads the upload another replica just wrote. Blob garbage
      collection keeps a blob an unexpired Postgres upload names, user erasure deletes
