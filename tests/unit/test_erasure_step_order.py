@@ -701,22 +701,20 @@ def test_a_code_link_erasure_waits_longer_than_a_linking_pass_runs() -> None:
 
 
 @pytest.mark.parametrize("scope", ["user_id", "namespace"])
-def test_under_postgres_the_run_claims_step_runs_beside_the_jobs_step(
+def test_under_postgres_the_run_claims_step_runs_right_after_the_runs_step(
     scope: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The Postgres steps come before every ClickHouse step, and `agent_runs.delete`
-    sends Keeper no delete there (`test_erasure_late_steps.py`): the claims are Postgres
-    rows. A ClickHouse-only saga runs the KeeperMap delete in `agent_runs.delete`, as the
-    traces above pin."""
+    """Under Postgres the claims are deleted right after `agent_runs.delete`, where a
+    ClickHouse-only saga drops the KeeperMap's: in either mode, only a begin that claims
+    after that point and dies before its release leaves a claim behind.
+    `agent_runs.delete` sends Keeper no delete under Postgres (`test_erasure_late_steps.py`)."""
     from server.core import pg
     from server.erasure.app import saga_steps
 
     steps = saga_steps.USER_STEPS if scope == "user_id" else saga_steps.NAMESPACE_STEPS
     monkeypatch.setattr(pg, "enabled", lambda: True)
     names = [name for name, _ in saga_steps.authority_steps(steps)]
-    claims = names.index("pg_run_claims.delete")
-    assert names[claims - 1] == "pg_cell_jobs.delete"
-    assert claims < names.index("memory.tombstone") < names.index("agent_runs.delete")
+    assert names.index("pg_run_claims.delete") == names.index("agent_runs.delete") + 1
     assert "pg_run_claims.delete" in saga_steps.PG_ONLY_STEPS
     monkeypatch.setattr(pg, "enabled", lambda: False)
     assert "pg_run_claims.delete" not in [n for n, _ in saga_steps.authority_steps(steps)]

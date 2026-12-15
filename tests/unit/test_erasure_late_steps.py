@@ -612,8 +612,11 @@ def test_a_namespaces_read_receipts_leave_by_a_lightweight_delete_in_every_mode(
 
 
 def test_the_sagas_run_every_late_step_in_the_scope_that_owns_it() -> None:
-    ns_steps = {name for name, _ in saga_steps._LATE_STEPS_NS}
-    user_steps = {name for name, _ in saga_steps._LATE_STEPS_USER}
+    # `pg_run_claims.delete` deletes Postgres rows with no memory content, which no census
+    # counts (`steps_pg.PG_NO_MEMORY_CONTENT`).
+    pg_only = saga_steps.PG_ONLY_STEPS
+    ns_steps = {name for name, _ in saga_steps._LATE_STEPS_NS} - pg_only
+    user_steps = {name for name, _ in saga_steps._LATE_STEPS_USER} - pg_only
     owners_ns = set(erasure_census.step_owners("namespace"))
     owners_user = set(erasure_census.step_owners("user_id"))
     assert ns_steps <= owners_ns, ns_steps - owners_ns

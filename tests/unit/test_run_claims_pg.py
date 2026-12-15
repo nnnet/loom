@@ -35,7 +35,7 @@ from tests.unit.test_run_begin_claim_order import (
 
 class _RunRowsCH:
     """ClickHouse holding the run rows alone: any statement sent to it fails the case,
-    since the `ledger` fixture's fakes read and write the rows."""
+    since the `ledger` fixture's fakes read and write the rows, taking turns on `sched`."""
 
     def __init__(self, sched: _Schedule) -> None:
         self.sched = sched

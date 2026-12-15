@@ -16,7 +16,6 @@ from typing import Any
 
 from server.core import pg
 from server.core.datetimes import as_aware_utc
-from server.core.errors import ValidationError
 
 # The row the conflict meets is updated to itself, so RETURNING reads the holder that
 # committed, waiting for one still in flight. `xmax = 0` holds only for the row this
@@ -37,22 +36,13 @@ _COPY = (
 COLUMNS = ("org", "namespace", "run_id", "user_id", "session_id")
 
 
-def _refuse_unstorable(values: Mapping[str, str]) -> None:
-    """ValidationError (422) naming the first field that holds text Postgres cannot store."""
-    for name, value in values.items():
-        if pg.unstorable(value):
-            raise ValidationError(
-                f"{name} holds a NUL character or a lone surrogate, which Postgres cannot store"
-            )
-
-
 async def claim(
     org: str, namespace: str, run_id: str, user_id: str, session_id: str
 ) -> tuple[bool, str, str]:
     """Claim the run id for this user and session, or read who holds it: whether this
     call took it, and the holder's user and session."""
     values = dict(zip(COLUMNS, (org, namespace, run_id, user_id, session_id), strict=True))
-    _refuse_unstorable(values)
+    pg.refuse_unstorable(values)
     row = await pg.fetchrow(_CLAIM, *values.values())
     return bool(row["won"]), str(row["user_id"]), str(row["session_id"])
 

@@ -701,6 +701,8 @@ _LATE_STEPS_NS: tuple[NamespaceStep, ...] = (
     ("knowledge_suites.delete", ledger_steps.delete_knowledge_suites_by_namespace),
     ("tasks.delete", ledger_steps.delete_tasks_by_namespace),
     ("agent_runs.delete", ledger_steps.delete_agent_runs_by_namespace),
+    # Under the Postgres authority, the run ids claimed by begins that never released them.
+    ("pg_run_claims.delete", pg_steps.delete_pg_run_claims_by_namespace),
     ("run_ledger.delete", ledger_steps.delete_run_ledger_by_namespace),
     ("curation.tombstone", ledger_steps.delete_curation_by_namespace),
     ("consolidation_runs.delete", ledger_steps.delete_consolidation_runs_by_namespace),
@@ -724,6 +726,8 @@ _LATE_STEPS_USER: tuple[UserStep, ...] = (
     ("delete_version_checks.delete", ledger_steps.delete_delete_version_checks_by_user),
     ("memory_webhook_outbox.delete", ledger_steps.delete_memory_webhook_outbox_by_user),
     ("agent_runs.delete", ledger_steps.delete_agent_runs_by_user),
+    # Under the Postgres authority, the run ids the user's begins claimed and never released.
+    ("pg_run_claims.delete", pg_steps.delete_pg_run_claims_by_user),
     ("run_ledger.delete", _step_delete_run_ledger_by_user),
     ("learnings_queue.delete", ledger_steps.delete_learnings_queue_by_user),
     ("consolidation_runs.delete", ledger_steps.delete_consolidation_runs_by_user),
@@ -776,8 +780,6 @@ USER_STEPS: tuple[UserStep, ...] = (
     # The jobs carrying the user's content, before any ClickHouse step: it waits out the
     # leases of the runs it fences.
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_user),
-    # The run ids the user's begins claimed and have not released.
-    ("pg_run_claims.delete", pg_steps.delete_pg_run_claims_by_user),
     ("memory.tombstone", memory_steps.tombstone_memory_by_user),
     # The summaries built from the user's memories, under another identity: retired
     # with the user's rows, before the steps that remove what was derived from either.
@@ -893,7 +895,6 @@ NAMESPACE_STEPS: tuple[NamespaceStep, ...] = (
     ("worker_credentials.revoke", _step_revoke_worker_credentials_by_ns),
     ("pg_knowledge.delete", pg_steps.delete_pg_knowledge_by_namespace),
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_namespace),
-    ("pg_run_claims.delete", pg_steps.delete_pg_run_claims_by_namespace),
     ("query_history_sources.delete", ledger_steps.delete_query_history_by_namespace),
     ("memory.tombstone", memory_steps.delete_memory_by_namespace),
     ("memory_embeddings.tombstone", memory_steps.delete_embeddings_by_namespace),

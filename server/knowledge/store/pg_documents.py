@@ -19,7 +19,7 @@ from typing import Any, Literal, NamedTuple
 
 from server.core import org_quota, org_registry, pg, pg_lease, usage_counts
 from server.core.datetimes import to_naive_utc_second
-from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
+from server.core.errors import NotFoundError, PreconditionFailedError
 from server.knowledge.domain.owed_originals import NEEDS_ORIGINAL, OPEN_JOB, OWED_SHAS
 from server.knowledge.domain.serving import Serving
 from server.observability import pg_pipeline
@@ -78,11 +78,7 @@ _ENCODED = "$loom_base64"
 
 def refuse_unstorable_keys(row: Mapping[str, Any]) -> None:
     """ValidationError (422) when a key column of `row` holds text Postgres cannot store."""
-    for col in _KEY_COLUMNS:
-        if pg.unstorable(row.get(col)):
-            raise ValidationError(
-                f"{col} holds a NUL character or a lone surrogate, which Postgres cannot store"
-            )
+    pg.refuse_unstorable({col: row.get(col) for col in _KEY_COLUMNS})
 
 
 def encode_row(row: Mapping[str, Any]) -> dict[str, Any]:

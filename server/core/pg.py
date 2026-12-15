@@ -42,7 +42,7 @@ from server.core import (
     write_stamps,
 )
 from server.core.error_summary import error_summary
-from server.core.errors import LoomServerError, OverloadedError
+from server.core.errors import LoomServerError, OverloadedError, ValidationError
 from server.core.tenant_pool import TenantPool, no_reserve
 from server.settings import settings
 
@@ -337,6 +337,16 @@ def unstorable(val: Any) -> bool:
     if isinstance(val, dict):
         return any(unstorable(k) or unstorable(v) for k, v in val.items())
     return False
+
+
+def refuse_unstorable(values: Mapping[str, Any]) -> None:
+    """ValidationError (422) naming the first field of `values` that holds text Postgres
+    cannot store, before any statement."""
+    for name, val in values.items():
+        if unstorable(val):
+            raise ValidationError(
+                f"{name} holds a NUL character or a lone surrogate, which Postgres cannot store"
+            )
 
 
 async def init_connection(conn: Any) -> None:

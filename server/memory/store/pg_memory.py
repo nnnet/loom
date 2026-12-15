@@ -143,12 +143,9 @@ _FLOAT32_COLS = frozenset({"confidence", "temporal_confidence"})
 def encode_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """A loom.memory row as JSON, at ClickHouse's precision. Postgres text and jsonb
     hold no NUL character, so a row carrying one is refused here, before the commit."""
+    pg.refuse_unstorable(row)
     out: dict[str, Any] = {}
     for col, val in row.items():
-        if pg.unstorable(val):
-            raise ValidationError(
-                f"{col} holds a NUL character or a lone surrogate, which Postgres cannot store"
-            )
         if isinstance(val, datetime):
             val = to_naive_utc_second(val).isoformat()
         elif isinstance(val, UUID):

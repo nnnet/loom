@@ -488,14 +488,18 @@ async def _mark_step(conn: Any, org: str) -> None:
         await pg_ledger.mark_step(conn, org, saga, step)
 
 
+def _storable_names(org: str, namespace: str | Sequence[str]) -> list[str]:
+    """The namespaces of `namespace` Postgres can store, sorted; none for an org it cannot.
+    A name Postgres cannot store holds no row there."""
+    if pg.unstorable(org):
+        return []
+    names = [namespace] if isinstance(namespace, str) else namespace
+    return sorted({n for n in names if not pg.unstorable(n)})
+
+
 async def delete_pg_memory_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    # A name Postgres cannot store holds no row there.
-    names = [
-        n
-        for n in ([namespace] if isinstance(namespace, str) else namespace)
-        if not pg.unstorable(n)
-    ]
-    if pg.unstorable(org) or not names:
+    names = _storable_names(org, namespace)
+    if not names:
         return 0
     return await _erase(org, names, None)
 
@@ -730,12 +734,8 @@ async def _lock_user_knowledge(conn: Any, org: str, user_id: str) -> None:
 
 
 async def delete_pg_knowledge_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    names = [
-        n
-        for n in ([namespace] if isinstance(namespace, str) else namespace)
-        if not pg.unstorable(n)
-    ]
-    if pg.unstorable(org) or not names:
+    names = _storable_names(org, namespace)
+    if not names:
         return 0
     return await _erase_knowledge(org, names, None)
 
@@ -767,14 +767,10 @@ async def _erase_cell_jobs(org: str, namespaces: list[str] | None, user_id: str 
 
 
 async def delete_pg_cell_jobs_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    names = [
-        n
-        for n in ([namespace] if isinstance(namespace, str) else namespace)
-        if not pg.unstorable(n)
-    ]
-    if pg.unstorable(org) or not names:
+    names = _storable_names(org, namespace)
+    if not names:
         return 0
-    return await _erase_cell_jobs(org, sorted(set(names)), None)
+    return await _erase_cell_jobs(org, names, None)
 
 
 async def delete_pg_cell_jobs_by_user(org: str, user_id: str) -> int:
@@ -871,14 +867,10 @@ async def _erase_run_claims(org: str, namespaces: list[str] | None, user_id: str
 
 
 async def delete_pg_run_claims_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    names = [
-        n
-        for n in ([namespace] if isinstance(namespace, str) else namespace)
-        if not pg.unstorable(n)
-    ]
-    if pg.unstorable(org) or not names:
+    names = _storable_names(org, namespace)
+    if not names:
         return 0
-    return await _erase_run_claims(org, sorted(set(names)), None)
+    return await _erase_run_claims(org, names, None)
 
 
 async def delete_pg_run_claims_by_user(org: str, user_id: str) -> int:

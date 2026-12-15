@@ -11,6 +11,7 @@ Postgres-free.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -31,7 +32,8 @@ _AT = datetime(2026, 1, 2, 3, 4, 5, 678000)
 
 def _claim(run_id: str, user_id: str = "u", org: str = "o", namespace: str = "n") -> dict:
     return {
-        "claim_key": f'["{org}", "{namespace}", "{run_id}"]',
+        # As ClickHouse-only writes it (`runs.claim_run`).
+        "claim_key": json.dumps([org, namespace, run_id]),
         "org": org,
         "namespace": namespace,
         "run_id": run_id,
@@ -146,12 +148,8 @@ def stores(monkeypatch: pytest.MonkeyPatch) -> tuple[_Postgres, list[str]]:
 
 
 async def _boot(ch: _Keeper, left_out: Unfinished | None = None) -> int:
-    step = run_claims_boot.mode_step(ch, left_out or Unfinished())
-    return await mode_steps.run_once(STEP, step.page, step.clear)
-
-
-def test_the_step_is_one_of_the_boots(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert boot.MODE_STEPS[STEP] == run_claims_boot.__name__
+    """The step as the boot makes it (`boot.MODE_STEPS`), run once."""
+    return await mode_steps.run_once(STEP, boot.MODE_STEPS[STEP](ch, left_out or Unfinished()))
 
 
 def test_leftovers_are_copied_once_and_the_keepermap_truncated_before_the_pass(stores) -> None:

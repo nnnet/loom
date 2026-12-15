@@ -2505,9 +2505,10 @@ bundle and older versions.
   `agent_runs.delete` step also drop claims, for a key a process that died mid-begin left
   behind. All are Keeper key drops, not MergeTree mutations. Under the Postgres authority a
   claim is a `loom.run_claims` row, taken by one `INSERT … ON CONFLICT` that returns the
-  holder, and no begin sends a KeeperMap statement: the first boot copies the claims the
-  KeeperMap holds and then empties it with `TRUNCATE TABLE IF EXISTS loom.agent_run_claims`,
-  also a Keeper key drop.
+  holder, and the erasure step `pg_run_claims.delete`, right after `agent_runs.delete`,
+  deletes the ones left behind. No begin sends a KeeperMap statement: the first boot copies
+  the claims the KeeperMap holds and then empties it with
+  `TRUNCATE TABLE IF EXISTS loom.agent_run_claims`, also a Keeper key drop.
 - **Sign-in state** (`loom.oauth_signin_state`, KeeperMap) holds each code, device
   grant, finished IdP round trip and session's current refresh token. A value changes
   only by a strict-mode compare-and-set: an `INSERT` for a new key, otherwise an

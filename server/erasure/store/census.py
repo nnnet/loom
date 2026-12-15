@@ -870,7 +870,7 @@ STEP_ONLY_TABLES: dict[str, tuple[str, ...]] = {
     "code_index.purge": ("loom.code_term_df",),
     # Who began each still-open run (KeeperMap: ids and user ids, no run text);
     # dropped beside the runs, not counted. Under the Postgres authority the first boot
-    # empties it, and `pg_run_claims.delete` deletes the claims' rows.
+    # empties it, and `pg_run_claims.delete`, the step after the runs', deletes the claims.
     "agent_runs.delete": ("loom.agent_run_claims",),
     # What a grant, an invitation, a group and the collection tree say about a user
     # as a principal: identifiers, no memory content; rewritten, not counted.

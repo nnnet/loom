@@ -5868,22 +5868,22 @@ full stop covers it.
 
 295. **Run id claims in Postgres** (`loom.run_claims`, Postgres migration
      `052_run_claims.sql`; the one-time step `run_claims_copied`): under the Postgres
-     authority, a `run.begin` that supplies its run id claims it with one `INSERT … ON
-CONFLICT` into `loom.run_claims`, which returns the holder, and deletes the row once
-     its run row is written; no begin sends a KeeperMap statement, and a Postgres failure
-     answers 503 `POSTGRES_UNAVAILABLE`. Before a process of N serves under the Postgres
-     authority, its boot copies the claims the KeeperMap `loom.agent_run_claims` holds into
-     `loom.run_claims` once, then empties the KeeperMap with `TRUNCATE TABLE IF EXISTS`
-     before it records the step (`server/tasks/app/run_claims_boot.py`); a ClickHouse with
-     no such table copies nothing. N-1 claims in the KeeperMap alone, so the two builds
-     could each give one id to a different user: N is the first release after 1.4, whose
-     upgrade is a full stop, so no N-1 process serves beside it. N's erasure deletes the
-     claims of a user or a namespace with the step `pg_run_claims.delete`. Under the
-     ClickHouse authority N claims in the KeeperMap, as N-1 does, and runs no step. A
-     rollback is the full stop's restore; N-1 ignores the table.
-     `tests/unit/test_run_claims_pg.py`, `tests/unit/test_run_claims_boot.py` and
-     `tests/unit/test_run_claims_model.py` check the claims, the copy and its order, and
-     `tests/integration/test_run_claims_pg.py` and
+     authority, a `run.begin` that supplies its run id claims it with one
+     `INSERT … ON CONFLICT` into `loom.run_claims`, which returns the holder, and deletes
+     the row once its run row is written; no begin sends a KeeperMap statement, and a
+     Postgres failure answers 503 `POSTGRES_UNAVAILABLE`. Before a process of N serves under
+     the Postgres authority, its boot copies the claims the KeeperMap
+     `loom.agent_run_claims` holds into `loom.run_claims` once, then empties the KeeperMap
+     with `TRUNCATE TABLE IF EXISTS` before it records the step
+     (`server/tasks/app/run_claims_boot.py`); a ClickHouse with no such table copies
+     nothing. N-1 claims in the KeeperMap alone, so the two builds could each give one id to
+     a different user: N is the first release after 1.4, whose upgrade is a full stop, so no
+     N-1 process serves beside it. N's erasure deletes the claims of a user or a namespace
+     with the step `pg_run_claims.delete`. Under the ClickHouse authority N claims in the
+     KeeperMap, as N-1 does, and runs no step. A rollback is the full stop's restore; N-1
+     ignores the table. `tests/unit/test_run_claims_pg.py`,
+     `tests/unit/test_run_claims_boot.py` and `tests/unit/test_run_claims_model.py` check
+     the claims, the copy and its order, and `tests/integration/test_run_claims_pg.py` and
      `tests/integration/test_run_begin_claims.py` check them on a live Postgres; the
      mixed-version gate does not check this rule.
 
