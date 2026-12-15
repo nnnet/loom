@@ -1,5 +1,5 @@
 import { renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AuditEntry, ConflictRow } from "../../api";
 import { NO_RESTATES, RESTATES_EVENT, restateNoteOf, restateOf, restatesFrom, useRestates } from "./restates";
 
@@ -223,6 +223,26 @@ describe("useRestates", () => {
     vi.mocked(listAuditLog).mockReturnValueOnce(new Promise(() => {}));
     rerender({ ns: "dev", reload: 1 });
     expect(result.current).toBeNull();
+  });
+
+  it("releases the queue when the first audit read times out", async () => {
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    onTestFinished(() => {
+      timeout.mockRestore();
+    });
+    vi.mocked(listAuditLog).mockImplementation(
+      (_id, opts) =>
+        new Promise((_resolve, reject) => {
+          const signal = opts?.signal;
+          signal?.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
+    const { result } = renderHook(() => useRestates("acme", "ops", 0));
+    await waitFor(() => expect(listAuditLog).toHaveBeenCalledTimes(1));
+    expect(result.current).toBeNull();
+    deadline.abort(new DOMException("Timed out", "TimeoutError"));
+    await waitFor(() => expect(result.current).toBe(NO_RESTATES));
   });
 
   it("gives NO_RESTATES when the read fails", async () => {

@@ -4,7 +4,7 @@
 // (server/memory/app/restates.py). The flag is one-sided: the replacing row never names
 // the restater, so a resolve of the restater decides it alone.
 import { useState } from "react";
-import { listAuditLog, parseAuditSubject, type AuditEntry, type ConflictRow } from "../../api";
+import { boundedSignal, listAuditLog, parseAuditSubject, type AuditEntry, type ConflictRow } from "../../api";
 import { useAbortableEffect } from "../../lib/hooks";
 
 export const RESTATES_EVENT = "memory.restates_flagged";
@@ -111,7 +111,17 @@ export function useRestates(org: string, namespace: string, reload: number | nul
         setRestates(null);
         return;
       }
-      listAuditLog({ org, namespace }, { limit: 500, event_type: RESTATES_EVENT, fields: ["ts", "subject"], signal })
+      // The first page waits for these flags. Give the read the usual deadline as well as cancellation.
+      const deadline = boundedSignal();
+      listAuditLog(
+        { org, namespace },
+        {
+          limit: 500,
+          event_type: RESTATES_EVENT,
+          fields: ["ts", "subject"],
+          signal: deadline ? AbortSignal.any([signal, deadline]) : signal,
+        },
+      )
         .then((page) => {
           if (live()) setRestates({ scope, restates: restatesFrom(page.rows) });
         })
