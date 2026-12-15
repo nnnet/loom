@@ -76,8 +76,8 @@ One process opens at most
 pool + short sessions + long sessions + 1
 ```
 
-and a web process 3 more: the latch proof connection, a pooled connection that its mirror
-latch proofs take in turn and no request takes ([the session
+and a web process 3 more: the latch proof connection (a pooled connection its mirror latch
+proofs take in turn and no request takes, [the session
 rule](../architecture/document-sources.md#the-latch-under-the-postgres-authority)), and 2
 for the pool's [tenant reserve](../architecture/failure-and-recovery.md#tenant-reserve),
 which it opens only while `LOOM_TENANT_POOL_RESERVE` is above 0 and only for an org holding
