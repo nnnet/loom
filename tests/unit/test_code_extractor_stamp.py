@@ -156,12 +156,14 @@ NON_EXTRACTOR_MODULES: dict[str, str] = {
         "sites and chart dependencies; applied by a targeted backfill, never a heal"
     ),
     "java_annotations.py": (
-        "Java annotations and the string constants their values name, read for "
-        "java_routes.py; rows arrive by `loom code backfill --paths-file` over the Java files"
+        "Java annotations and the string constants their values and the functional routes' "
+        "arguments name, read for java_routes.py; rows arrive by `loom code backfill "
+        "--paths-file` over the Java files"
     ),
     "java_routes.py": (
-        "Spring, JAX-RS and Micronaut annotation routes as `http_route` facets of a Java "
-        "file; rows arrive by `loom code backfill --paths-file` over the Java files"
+        "Spring, JAX-RS and Micronaut annotation routes and Spring functional routes as "
+        "`http_route` facets of a Java file; rows arrive by `loom code backfill "
+        "--paths-file` over the Java files"
     ),
     "lang_java.py": (
         "Java parser: types, methods, constructors, imports resolved by jvm_imports, "

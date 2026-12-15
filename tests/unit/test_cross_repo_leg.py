@@ -11,6 +11,7 @@ ClickHouse client records how the real statements would be sent.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
@@ -27,13 +28,16 @@ from server.code.app.index.ingest_parse import parse_for_ingest
 from server.code.app.symbol import graph as graph_mod
 from server.code.app.symbol.diff import _parse_unified_diff_full
 from server.code.domain import contracts
+from server.code.domain.extract.java_routes import FUNCTIONAL_CONFIDENCE
 from server.code.domain.index.epistemic import Envelope
 from server.code.domain.index.grep_plan import GREP_FINAL_SETTINGS
 from server.code.domain.repo_groups import GroupRecord
 from server.code.store import repo_groups as group_store
 from server.code.store.index import CodeRepo
+from server.code.store.index.contracts import FACET_ROWS_LIMIT
 from server.core import ch as ch_mod
 from server.core.errors import AuthInsufficientError, NotFoundError, ValidationError
+from server.core.ttl_cache import clear_all
 from server.observability import degradations
 from server.observability.budget_shape import current_budget_shape
 from tests.unit import test_code_structural_verdicts as verdicts
@@ -84,8 +88,14 @@ ORDER_REQUEST = {
 ROUTE_KEY = "^GET /v1/orders/{}"
 
 
-def _route(path: str, line: int, name: str) -> dict[str, Any]:
-    return {"path": path, "facet_kind": "http_route", "name": name, "line": line}
+def _route(path: str, line: int, name: str, confidence: float = 1.0) -> dict[str, Any]:
+    return {
+        "path": path,
+        "facet_kind": "http_route",
+        "name": name,
+        "line": line,
+        "confidence": confidence,
+    }
 
 
 def _idl(path: str, line: int, name: str) -> dict[str, Any]:
@@ -116,8 +126,9 @@ def _chunk(path: str, start: int, lines: list[str], ns: str = "") -> dict[str, A
 
 class _Repo:
     """The leg's reads over fixed rows, recording each call; `route_sites` leaves out the
-    `.java` sites, as its statement does. `slow` delays and `fail` raises in the named
-    read."""
+    Java annotation routes (`.java` sites at confidence 1), as its statement does. `slow`
+    delays and `fail` raises in the named read. `types` are the type definitions
+    `name_candidates` answers by simple name."""
 
     def __init__(
         self,
@@ -129,6 +140,7 @@ class _Repo:
         matched: list[dict[str, Any]] | None = None,
         present: set[str] | None = None,
         site_chunks: list[dict[str, Any]] | None = None,
+        types: list[dict[str, Any]] | None = None,
         slow: str = "",
         fail: str = "",
     ) -> None:
@@ -139,6 +151,7 @@ class _Repo:
         self.matched = matched or []
         self.present = present
         self.site_chunks = site_chunks or []
+        self.types = types or []
         self.slow, self.fail = slow, fail
         self.definitions: list[dict[str, Any]] = []
         self.calls: list[tuple[Any, ...]] = []
@@ -160,13 +173,23 @@ class _Repo:
 
     async def route_sites(self, org: str, ns: str) -> list[dict[str, Any]]:
         await self._read("route_sites", ns)
-        return [s for s in self.sites if not s["path"].endswith(".java")]
+        return [s for s in self.sites if not (s["path"].endswith(".java") and s["confidence"] == 1)]
 
     async def lines_naming(
         self, org: str, ns: str, model: str, sites: list[tuple[str, int]], name: str
     ) -> list[dict[str, Any]]:
         await self._read("lines_naming", name, tuple(sites))
         return list(self.chunks)
+
+    async def name_candidates(
+        self, org: str, ns: str, names: list[str]
+    ) -> dict[str, list[tuple[str, str, str]]]:
+        await self._read("name_candidates", tuple(names))
+        out: dict[str, list[tuple[str, str, str]]] = {}
+        for i, t in enumerate(self.types):
+            if t["name"] in names:
+                out.setdefault(t["name"], []).append((f"s{i}", t["qualified_name"], t["kind"]))
+        return out
 
     async def match_contract_keys(
         self, org: str, members: list[str], keys: list[str]
@@ -446,7 +469,9 @@ def _indexed(
     pf, err = parse_for_ingest(path, src)
     assert pf is not None and not err
     chunks, _, facets = _chunks_for(pf, path, src, 6000)
-    routes = [_route(path, f.line, f.name) for f in facets if f.kind == contracts.HTTP_ROUTE]
+    routes = [
+        _route(path, f.line, f.name, f.confidence) for f in facets if f.kind == contracts.HTTP_ROUTE
+    ]
     return [asdict(s) for s in pf.symbols], routes, [asdict(c) for c in chunks]
 
 
@@ -549,8 +574,9 @@ USER_CONTROLLER = "src/main/java/com/acme/web/UserController.java"
 
 async def test_a_java_annotation_line_is_no_registration() -> None:
     """An annotation route keys its handler through the handler's span; a word on its line
-    (`method`, `value`) names no other target, in Java or in another language."""
-    site = {"path": USER_CONTROLLER, "line": 7, "name": "GET /u/{id}"}
+    (`method`, `value`) names no other target, in Java or in another language: `route_sites`
+    leaves the route out."""
+    site = _route(USER_CONTROLLER, 7, "GET /u/{id}")
     line = '    @RequestMapping(value = "/u/{id}", method = RequestMethod.GET)'
     chunk = _chunk(USER_CONTROLLER, 6, ["", line, "    User user() {"])
     repo = _Repo(route_sites=[site], chunks=[chunk])
@@ -587,6 +613,357 @@ async def test_a_given_up_java_route_says_the_index_holds_none() -> None:
     assert block.note.startswith("the index holds no HTTP route")
     assert "the index does not see a route it skipped" in block.note
     assert env.epistemic == "exact" and env.causes == []
+
+
+JAVA_WEB = "src/main/java/com/acme/web"
+ROUTER_HEAD = (
+    "package com.acme.web;\n\n"
+    "import static org.springframework.web.reactive.function.server.RequestPredicates.*;\n"
+    "import static org.springframework.web.reactive.function.server.RouterFunctions.*;\n\n"
+)
+USER_ROUTER = [
+    "@Bean",
+    "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+    '  return route().GET("/u/{id}", h::get).build();',
+    "}",
+]
+U_ID = contracts.route_query_keys("GET /u/{id}")
+
+
+def _router(members: list[str], cls: str = "UserRoutes") -> bytes:
+    lines = "".join(f"  {line}\n" for line in members)
+    return f"{ROUTER_HEAD}@Configuration\npublic class {cls} {{\n{lines}}}\n".encode()
+
+
+def _handler(cls: str, *methods: str, package: str = "com.acme.web") -> bytes:
+    body = "".join(
+        f"  Mono<ServerResponse> {m}(ServerRequest r) {{ return null; }}\n" for m in methods
+    )
+    return f"package {package};\n\npublic class {cls} {{\n{body}}}\n".encode()
+
+
+def _java_namespace(
+    files: dict[str, bytes], types: tuple[dict[str, Any], ...] = ()
+) -> tuple[_Repo, list[dict[str, Any]]]:
+    """A namespace of Java files as the index stores them, its chunks smallest first per
+    path as `lines_naming` returns them, and the definitions of its files; `name_candidates`
+    answers every type the files declare and `types`."""
+    defs: list[dict[str, Any]] = []
+    sites: list[dict[str, Any]] = []
+    chunks: list[dict[str, Any]] = []
+    for path, src in files.items():
+        d, r, c = _indexed(path, src)
+        defs, sites, chunks = defs + d, sites + r, chunks + c
+    chunks.sort(key=lambda c: (c["path"], c["end_line"] - c["start_line"]))
+    declared = [d for d in defs if d["kind"] == "class"]
+    return _Repo(route_sites=sites, chunks=chunks, types=declared + list(types)), defs
+
+
+def _defined(defs: list[dict[str, Any]], tail: str) -> dict[str, Any]:
+    (found,) = [d for d in defs if d["qualified_name"].endswith(tail)]
+    return found
+
+
+async def _java_keys(repo: _Repo, target: dict[str, Any]) -> list[str]:
+    clear_all()  # each read is of its own namespace: no route sites cached from another
+    repo.calls.clear()
+    return await cross_repo._registered_routes(repo, ORG, API, [target])
+
+
+PY_GET = {
+    "qualified_name": "app.cache::get",
+    "name": "get",
+    "kind": "function",
+    "path": "app/cache.py",
+    "start_line": 1,
+    "end_line": 2,
+}
+
+
+async def test_a_java_method_reference_links_only_its_own_type() -> None:
+    files = {
+        f"{JAVA_WEB}/UserRoutes.java": _router(USER_ROUTER),
+        f"{JAVA_WEB}/UserHandler.java": _handler("UserHandler", "get"),
+        f"{JAVA_WEB}/CacheService.java": _handler("CacheService", "get"),
+    }
+    repo, defs = _java_namespace(files)
+    assert await _java_keys(repo, _defined(defs, "CacheService.get")) == []
+    assert await _java_keys(repo, PY_GET) == []
+    assert not repo.called("name_candidates")  # a Python target reads no owner
+    assert await _java_keys(repo, _defined(defs, "UserHandler.get")) == U_ID
+    assert repo.called("name_candidates") == [("name_candidates", ("UserHandler",))]
+    for written, keys in (("UserHandler::get", U_ID), ("this::get", [])):
+        routes = [line.replace("h::get", written) for line in USER_ROUTER]
+        repo, defs = _java_namespace({**files, f"{JAVA_WEB}/UserRoutes.java": _router(routes)})
+        assert await _java_keys(repo, _defined(defs, "UserHandler.get")) == keys, written
+    # `this` is given up, not checked per file: the class may take `list` from an interface
+    own = [
+        '@Bean RouterFunction<ServerResponse> r() { return route(GET("/a"), this::list); }',
+        "Mono<ServerResponse> list(ServerRequest r) { return null; }",
+        "static class AdminHandler { Mono<ServerResponse> list(ServerRequest r) { return null; } }",
+    ]
+    repo, defs = _java_namespace({f"{JAVA_WEB}/Routes.java": _router(own, "Routes")})
+    assert await _java_keys(repo, _defined(defs, "Routes.AdminHandler.list")) == []
+    assert await _java_keys(repo, _defined(defs, "Routes.list")) == []
+
+
+async def test_a_java_handler_type_must_be_the_only_one_of_its_name() -> None:
+    routes = [line.replace('"/u/{id}", h::get', '"/v2/users", h::list') for line in USER_ROUTER]
+    files = {
+        f"{JAVA_WEB}/UserRoutes.java": _router(routes),
+        "src/main/java/com/acme/v1/UserHandler.java": _handler(
+            "UserHandler", "list", package="com.acme.v1"
+        ),
+    }
+    repo, defs = _java_namespace(files)
+    assert await _java_keys(repo, _defined(defs, "UserHandler.list")) == (
+        contracts.route_query_keys("GET /v2/users")
+    )
+    v2 = {
+        "src/main/java/com/acme/v2/UserHandler.java": _handler(
+            "UserHandler", "list", package="com.acme.v2"
+        )
+    }
+    repo, defs = _java_namespace({**files, **v2})
+    for target in ("v1.UserHandler::UserHandler.list", "v2.UserHandler::UserHandler.list"):
+        assert await _java_keys(repo, _defined(defs, target)) == []
+    kotlin = {
+        "name": "UserHandler",
+        "qualified_name": "src.main.kotlin.com.acme.v2::UserHandler",
+        "kind": "class",
+    }
+    repo, defs = _java_namespace(files, (kotlin,))
+    assert await _java_keys(repo, _defined(defs, "UserHandler.list")) == []
+
+
+@pytest.mark.parametrize(
+    ("members", "target", "want"),
+    [
+        # a field declared outside the method's chunk
+        (
+            ["private final UserHandler handler;", ""]
+            + [line.replace("h::get", "handler::get") for line in USER_ROUTER],
+            "UserHandler.get",
+            [],
+        ),
+        # type arguments one level deep, and two
+        (
+            [
+                line.replace("(UserHandler h)", "(UserHandler<Map<String, Long>> h)")
+                for line in USER_ROUTER
+            ],
+            "UserHandler.get",
+            U_ID,
+        ),
+        (
+            [
+                line.replace("(UserHandler h)", "(UserHandler<Map<String, List<Long>>> h)")
+                for line in USER_ROUTER
+            ],
+            "UserHandler.get",
+            [],
+        ),
+        # a variable declared twice before the reference
+        *(
+            (
+                [
+                    "@Bean",
+                    "RouterFunction<ServerResponse> r(UserHandler uh, OrderHandler oh) {",
+                    "  return route()",
+                    '      .path("/s", () -> { UserHandler h = uh;',
+                    '          return route(GET("/a"), h::a); })',
+                    '      .path("/t", () -> { OrderHandler h = oh;',
+                    '          return route(GET("/o"), h::list); })',
+                    "      .build();",
+                    "}",
+                ],
+                target,
+                [],
+            )
+            for target in ("UserHandler.list", "OrderHandler.list")
+        ),
+        # two route sites on one line
+        *(
+            (
+                [
+                    "@Bean",
+                    "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                    '  return nest(path("/v2"), route(GET("/users"), h::list).andRoute(POST("/users"), h::create));',
+                    "}",
+                ],
+                target,
+                [],
+            )
+            for target in ("UserHandler.list", "UserHandler.create")
+        ),
+        # two route sites and one reference on one line
+        (
+            [
+                "@Bean",
+                "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                '  return route(GET("/a"), h::list).andRoute(GET("/b"), req -> ok().build());',
+                "}",
+            ],
+            "UserHandler.list",
+            [],
+        ),
+        # one registration over two lines
+        *(
+            (
+                [
+                    "@Bean",
+                    "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                    '  return nest(path("/v2"),',
+                    '      route(GET("/users"), h::list)',
+                    '          .andRoute(POST("/users"), h::create));',
+                    "}",
+                ],
+                target,
+                contracts.route_query_keys(route),
+            )
+            for target, route in (
+                ("UserHandler.list", "GET /v2/users"),
+                ("UserHandler.create", "POST /v2/users"),
+            )
+        ),
+        # a reference that belongs to the line above
+        *(
+            (
+                [
+                    "@Bean",
+                    "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                    '  return route(GET("/users").and(accept(APPLICATION_JSON)),',
+                    '      h::list).andRoute(POST("/users"), h::create);',
+                    "}",
+                ],
+                target,
+                [],
+            )
+            for target in ("UserHandler.list", "UserHandler.create")
+        ),
+        # a route that deduplication hides
+        *(
+            (
+                [
+                    "@Bean",
+                    "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                    '  return route(GET("/u"), h::first).andRoute(GET("/u"), h::second);',
+                    "}",
+                ],
+                target,
+                [],
+            )
+            for target in ("UserHandler.first", "UserHandler.second")
+        ),
+        # a reference that is no handler, and one wrapped in another call
+        (
+            [
+                "@Bean",
+                "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                '  return route().GET("/u", req -> ok().build()).filter(Auth::check).build();',
+                "}",
+            ],
+            "Auth.check",
+            [],
+        ),
+        (
+            [
+                "@Bean",
+                "RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+                '  return route(GET("/u"), Handlers.wrap(h::show));',
+                "}",
+            ],
+            "UserHandler.show",
+            [],
+        ),
+    ],
+)
+async def test_a_java_registration_line_names_one_handler(
+    members: list[str], target: str, want: list[str]
+) -> None:
+    methods = ("get", "list", "create", "first", "second", "show")
+    files = {
+        f"{JAVA_WEB}/UserRoutes.java": _router(members),
+        f"{JAVA_WEB}/UserHandler.java": _handler("UserHandler", *methods),
+        f"{JAVA_WEB}/OrderHandler.java": _handler("OrderHandler", "list"),
+        f"{JAVA_WEB}/Auth.java": _handler("Auth", "check"),
+    }
+    repo, defs = _java_namespace(files)
+    assert repo.sites, "the router file carries its routes"
+    assert await _java_keys(repo, _defined(defs, target)) == want
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # two `@Bean` methods in one chunk, the site in the second
+        [
+            "  @Bean RouterFunction<ServerResponse> userRouter(UserHandler h) {",
+            '    return route().GET("/u", h::get).build(); }',
+            "  @Bean RouterFunction<ServerResponse> orderRouter(OrderHandler h) {",
+            '    return route().GET("/o", h::list).build(); }',
+        ],
+        # a Javadoc that names the variable: three matches of the count pattern
+        [
+            "  /** @param h the UserHandler h */",
+            "  @Bean RouterFunction<ServerResponse> r(OrderHandler h) {",
+            '    return route().GET("/o", h::list).build(); }',
+        ],
+    ],
+)
+async def test_a_java_variable_named_twice_in_its_chunk_links_nothing(lines: list[str]) -> None:
+    path = f"{JAVA_WEB}/UserRoutes.java"
+    files = {
+        f"{JAVA_WEB}/UserHandler.java": _handler("UserHandler", "list"),
+        f"{JAVA_WEB}/OrderHandler.java": _handler("OrderHandler", "list"),
+    }
+    repo, defs = _java_namespace(files)
+    repo.sites = [_route(path, len(lines), "GET /o", FUNCTIONAL_CONFIDENCE)]
+    repo.chunks = [_chunk(path, 1, lines)]
+    for target in ("UserHandler.list", "OrderHandler.list"):
+        assert await _java_keys(repo, _defined(defs, target)) == []
+    # the same site with the variable named once: linked
+    repo.chunks = [_chunk(path, 1, lines[-2:])]
+    repo.sites = [_route(path, 2, "GET /o", FUNCTIONAL_CONFIDENCE)]
+    assert await _java_keys(repo, _defined(defs, "OrderHandler.list")) == (
+        contracts.route_query_keys("GET /o")
+    )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["UserHandler<" * (2**20 // 12)],
+        ["UserHandler<" * (2**20 // 12), '    return route().GET("/u/{id}", h::get).build();'],
+        ["UserHandler h " * (2**20 // 14), '    return route().GET("/u/{id}", h::get).build();'],
+    ],
+    ids=["site-line", "type-run-above", "declarations-above"],
+)
+async def test_a_megabyte_java_chunk_reads_in_linear_time(lines: list[str]) -> None:
+    path = f"{JAVA_WEB}/UserRoutes.java"
+    repo, defs = _java_namespace({f"{JAVA_WEB}/UserHandler.java": _handler("UserHandler", "get")})
+    repo.sites = [_route(path, len(lines), "GET /u/{id}", FUNCTIONAL_CONFIDENCE)]
+    repo.chunks = [_chunk(path, 1, lines)]
+    started = time.perf_counter()
+    assert await _java_keys(repo, _defined(defs, "UserHandler.get")) == []
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    ("fillers", "keys"), [(FACET_ROWS_LIMIT - 1, []), (FACET_ROWS_LIMIT - 2, U_ID)]
+)
+async def test_a_java_site_on_the_last_line_of_a_full_list_links_nothing(
+    fillers: int, keys: list[str]
+) -> None:
+    """A full `route_sites` list may have cut the other sites of its last line."""
+    files = {
+        f"{JAVA_WEB}/UserRoutes.java": _router(USER_ROUTER),
+        f"{JAVA_WEB}/UserHandler.java": _handler("UserHandler", "get"),
+    }
+    repo, defs = _java_namespace(files)
+    (site,) = repo.sites
+    repo.sites = [_route("app/urls.py", i + 1, f"GET /x{i}") for i in range(fillers)] + [site]
+    assert await _java_keys(repo, _defined(defs, "UserHandler.get")) == keys
 
 
 async def test_a_name_too_short_for_the_ngram_index_reads_no_registration() -> None:

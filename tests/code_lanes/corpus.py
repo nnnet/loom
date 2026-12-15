@@ -150,8 +150,9 @@ LANES: tuple[Lane, ...] = (
         "java",
         "a record, a Spring / JDBC repository and the SQL it runs, a generic interface, a "
         "generic annotated class with a constructor and delegating calls, a class extending "
-        "it, two interfaces extending a library type, by name and by a `*` import, and "
-        "Spring, JAX-RS and Micronaut controllers whose annotation routes are facets",
+        "it, two interfaces extending a library type, by name and by a `*` import, Spring, "
+        "JAX-RS and Micronaut controllers whose annotation routes are facets, and a Spring "
+        "functional router whose routes are facets",
         limits="a base binds only to a type in a file its name can come from: its import's "
         "file, or a file named after it in the file's own package or a package it imports "
         "with `*`; a library or `java.lang` base and a base qualified by a package are no "

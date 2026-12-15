@@ -282,6 +282,22 @@ FROZEN: dict[str, list[tuple[str, str, str, int, int]]] = {
             22,
         ),
     ],
+    "java/src/main/java/com/acme/web/UserRoutes.java": [
+        (
+            "java.src.main.java.com.acme.web.UserRoutes::UserRoutes",
+            "class",
+            "class UserRoutes",
+            11,
+            17,
+        ),
+        (
+            "java.src.main.java.com.acme.web.UserRoutes::UserRoutes.userRouter",
+            "function",
+            "(UserHandler h)",
+            13,
+            16,
+        ),
+    ],
     "kotlin/inventory/src/main/java/com/acme/inventory/legacy/LegacyLedger.java": [
         (
             "kotlin.inventory.src.main.java.com.acme.inventory.legacy.LegacyLedger::LegacyLedger",

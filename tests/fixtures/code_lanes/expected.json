@@ -50,6 +50,7 @@
   "java/src/main/java/com/acme/repo/UserRepository.java | calls | model": 1,
   "java/src/main/java/com/acme/repo/UserRepository.java | calls | table": 1,
   "java/src/main/java/com/acme/repo/UserRepository.java | includes | file": 1,
+  "java/src/main/java/com/acme/web/UserRoutes.java | calls | field": 1,
   "js/constructs/src/cjs.js | calls | function": 1,
   "js/constructs/src/iife.js | calls | function": 1,
   "js/synthetic/lib/reply.js | calls | function": 3,
@@ -734,6 +735,17 @@
    "symbols": {
     "class": 1,
     "function": 4
+   }
+  },
+  "java/src/main/java/com/acme/web/UserRoutes.java": {
+   "facets": {
+    "http_route": 2
+   },
+   "includes": [],
+   "lang": "java",
+   "symbols": {
+    "class": 1,
+    "function": 1
    }
   },
   "js/constructs/src/cjs.js": {
@@ -2580,6 +2592,7 @@
   "go/sqlc/authors/postgresql/query.sql.go": 4,
   "java/src/main/java/com/acme/repo/CachedRepository.java": 1,
   "java/src/main/java/com/acme/repo/UserRepository.java": 6,
+  "java/src/main/java/com/acme/web/UserRoutes.java": 5,
   "kotlin/inventory/src/main/java/com/acme/inventory/legacy/LegacyLedger.java": 1,
   "python/app/repository.py": 6,
   "python/imports/app/main.py": 4,

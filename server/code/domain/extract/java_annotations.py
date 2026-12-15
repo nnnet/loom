@@ -6,8 +6,9 @@
 - `strings(node)`: the strings an element value spells. A literal, an array of values, a `+`
   of values and a constant are read; a constant is read only where Java's scope finds it in
   the file, a `static final String` field of the type being read or of a type enclosing it
-  (`BASE`, `UserController.BASE`). A text block, any other expression, and a name the scope
-  may take from another file (a member a type inherits, a static import) are unread: `None`.
+  (`BASE`, `UserController.BASE`). A text block, any other expression, a name the scope may
+  take from another file (a member a type inherits, a static import) and a name a method
+  declares around a functional route's argument (`shadowed`) are unread: `None`.
 - `names(node)`: the last identifier of each element (`RequestMethod.GET` → `GET`).
 
 Pure over the parse.
@@ -99,7 +100,7 @@ def annotations_of(decl: Any, source: bytes) -> list[Annotation]:
             last = name.child_by_field_name("name") if name.type == "scoped_identifier" else name
             elements: dict[str, Any] = {}
             args = node.child_by_field_name("arguments")
-            for element in _values(args) if args is not None else ():
+            for element in named_values(args) if args is not None else ():
                 if element.type != "element_value_pair":
                     elements.setdefault("value", element)
                 elif (key := element.child_by_field_name("key")) is not None and (
@@ -160,14 +161,21 @@ def string_constants(decl: Any, source: bytes) -> dict[str, Any]:
 
 
 def strings(
-    node: Any, source: bytes, scope: TypeScope | None, *, header: bool = False
+    node: Any,
+    source: bytes,
+    scope: TypeScope | None,
+    *,
+    header: bool = False,
+    shadowed: frozenset[str] = frozenset(),
 ) -> list[str | None]:
     """The strings an element value spells, each cut at `MAX_ROUTE_PATH`, None for one that is
     not read. `scope` is the type whose declaration holds `node`. With `header`, `node` is in
     one of that type's own annotations, which Java reads outside the type's body: a simple
-    name is looked up from the enclosing type outward, and `Type.NAME` from the type itself."""
+    name is looked up from the enclosing type outward, and `Type.NAME` from the type itself.
+    `shadowed` holds the names a method declares around `node` (its parameters and locals,
+    lambda parameters included), which hide a constant of the same name."""
     simple_scope = scope.outer if header and scope is not None else scope
-    return _strings(node, source, simple_scope, scope, 0)
+    return _strings(node, source, simple_scope, scope, 0, shadowed)
 
 
 def _strings(
@@ -176,6 +184,7 @@ def _strings(
     simple_scope: TypeScope | None,
     qualified_scope: TypeScope | None,
     depth: int,
+    shadowed: frozenset[str],
 ) -> list[str | None]:
     """`strings` with a simple name (`BASE`) looked up from `simple_scope` outward and a
     qualified one (`UserController.BASE`) from `qualified_scope` outward, `depth` nodes into
@@ -190,13 +199,13 @@ def _strings(
     if kind == "element_value_array_initializer":
         return [
             s
-            for v in _values(node)
-            for s in _strings(v, source, simple_scope, qualified_scope, depth + 1)
+            for v in named_values(node)
+            for s in _strings(v, source, simple_scope, qualified_scope, depth + 1, shadowed)
         ]
     if kind == "parenthesized_expression":
-        inner = _values(node)
+        inner = named_values(node)
         return (
-            _strings(inner[0], source, simple_scope, qualified_scope, depth + 1)
+            _strings(inner[0], source, simple_scope, qualified_scope, depth + 1, shadowed)
             if inner
             else [None]
         )
@@ -204,25 +213,31 @@ def _strings(
         left, op, right = (node.child_by_field_name(f) for f in ("left", "operator", "right"))
         if left is None or right is None or op is None or op.type != "+":
             return [None]
-        heads = _strings(left, source, simple_scope, qualified_scope, depth + 1)
-        tails = _strings(right, source, simple_scope, qualified_scope, depth + 1)
+        heads = _strings(left, source, simple_scope, qualified_scope, depth + 1, shadowed)
+        tails = _strings(right, source, simple_scope, qualified_scope, depth + 1, shadowed)
         return [
             None if a is None or b is None else (a + b)[:MAX_ROUTE_PATH]
             for a in heads
             for b in tails
         ]
     if kind == "identifier":
-        return _constant(node_text(node, source), source, simple_scope, depth)
+        name = node_text(node, source)
+        return [None] if name in shadowed else _constant(name, source, simple_scope, depth)
     if kind == "field_access":
         owner, field = node.child_by_field_name("object"), node.child_by_field_name("field")
         if owner is None or field is None or owner.type != "identifier":
             return [None]
         written = node_text(owner, source)
-        scope = qualified_scope
+        # a variable of the name hides the type
+        scope = None if written in shadowed else qualified_scope
         while scope is not None and scope.name != written:
             scope = scope.outer
         value = scope.constants.get(node_text(field, source)) if scope is not None else None
-        return [None] if value is None else _strings(value, source, scope, scope, depth + 1)
+        return (
+            [None]
+            if value is None
+            else _strings(value, source, scope, scope, depth + 1, frozenset())
+        )
     return [None]
 
 
@@ -233,7 +248,11 @@ def _constant(name: str, source: bytes, scope: TypeScope | None, depth: int) -> 
     while scope is not None:
         if name in scope.constants:
             value = scope.constants[name]
-            return [None] if value is None else _strings(value, source, scope, scope, depth + 1)
+            return (
+                [None]
+                if value is None
+                else _strings(value, source, scope, scope, depth + 1, frozenset())
+            )
         if scope.inherits:
             return [None]
         scope = scope.outer
@@ -248,7 +267,7 @@ def names(node: Any, source: bytes) -> list[str]:
     while stack:
         n = stack.pop()
         if n.type == "element_value_array_initializer":
-            stack.extend(reversed(_values(n)))
+            stack.extend(reversed(named_values(n)))
             continue
         if n.type == "field_access":
             n = n.child_by_field_name("field")
@@ -258,8 +277,9 @@ def names(node: Any, source: bytes) -> list[str]:
     return out
 
 
-def _values(node: Any) -> list[Any]:
-    """A node's named children less its comments."""
+def named_values(node: Any) -> list[Any]:
+    """A node's named children less its comments: the values of an argument list, an array
+    or a parenthesized expression."""
     return [c for c in node.named_children if not c.type.endswith("comment")]
 
 
@@ -271,6 +291,7 @@ __all__ = [
     "body_members",
     "imports_any",
     "modifier_keywords",
+    "named_values",
     "names",
     "string_constants",
     "strings",

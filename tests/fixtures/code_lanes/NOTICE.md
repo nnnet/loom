@@ -26,7 +26,7 @@ bats test, a Jinja template, a platform-suffixed Go file), so don't reformat or
 | graphql/ | synthetic GraphQL schemas | — |
 | python/ | synthetic: layouts (src, legacy, namespace, vendored, notebooks, stubs, plugins), imports, members, a Django-style site, a ClickHouse-style integration test | — |
 | go/app/, go/constructs/, go/mono/ | synthetic: a module, build-constrained files and a two-module monorepo | — |
-| java/ | synthetic: a Spring / JDBC repository, a generic interface and a generic class implementing it, a class extending it, two interfaces extending a library type, by name and by a `*` import, and Spring, JAX-RS and Micronaut controllers | — |
+| java/ | synthetic: a Spring / JDBC repository, a generic interface and a generic class implementing it, a class extending it, two interfaces extending a library type, by name and by a `*` import, Spring, JAX-RS and Micronaut controllers, and a Spring functional router | — |
 | js/, ts/constructs/, ts/synthetic/ | synthetic: CommonJS, IIFE, class expressions, overloads, React components, SQL in template literals | — |
 | vue/ | synthetic single-file components and a composable | — |
 | proto/, thrift/, helm/ | synthetic | — |

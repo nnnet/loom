@@ -267,8 +267,12 @@ def symbol_and_owner(row: Mapping[str, Any]) -> tuple[str, str]:
     """A definition row's simple name and, for a member, its class: the last and the
     second-to-last `::` component of its qualified name. A `method` row is a member, and
     so is a parser row with an enclosing scope (`mod::Class::method`), which the fast
-    tier stores as a `function`."""
+    tier stores as a `function`. A Java row spells its members after a `.`
+    (`scope::Outer.Inner.run`): its class is the innermost type of that chain, `Inner`."""
     parts = str(row.get("qualified_name") or "").split("::")
+    if str(row.get("path") or "").endswith(".java"):
+        chain = parts[-1].split(".") if len(parts) > 1 else [""]
+        return str(row.get("name") or "") or chain[-1], chain[-2] if len(chain) > 1 else ""
     name = str(row.get("name") or "") or parts[-1]
     member = len(parts) > 2 or (str(row.get("kind") or "") == "method" and len(parts) > 1)
     return name, parts[-2] if member else ""

@@ -1,13 +1,16 @@
-"""Spring, JAX-RS and Micronaut annotation routes in Java as `http_route` facets
-(`java_routes`): the gates (a tree with an error gives no route; a framework counts only in
-a file that names its package), the class rule and Spring's class skips, constants read
-where Java's scope finds them, the facet on the mapping annotation inside the handler's
-span, the facet ride that lets a re-read tombstone given-up routes, and the walk's cost."""
+"""Spring, JAX-RS and Micronaut annotation routes and Spring functional routes in Java as
+`http_route` facets (`java_routes`): the gates (a tree with an error gives no route; a
+framework counts only in a file that names its package), the class rule and Spring's class
+skips, constants read where Java's scope finds them, the facet on the mapping annotation
+inside the handler's span, the functional roots and the return-flow walk with its counting
+rules and step bound, the facet ride that lets a re-read tombstone given-up routes, and the
+walk's cost."""
 
 from __future__ import annotations
 
 import posixpath
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +21,15 @@ pytest.importorskip("tree_sitter_java")
 from server.code.app.index.ingest_chunks import _chunks_for
 from server.code.app.index.ingest_parse import _facets_ride_symbols, parse_for_ingest
 from server.code.domain import contracts
-from server.code.domain.extract import java_annotations
+from server.code.domain.extract import java_annotations, lane_tree
 from server.code.domain.extract.java_routes import (
+    _EXPRESSION_TYPES,
     _SPRING_PLAIN_CLASS_ANNOTATIONS,
+    FUNCTIONAL_CONFIDENCE,
     may_have_routes,
     route_facets,
 )
-from server.code.domain.extract.lane_tree import MAX_ROUTE_FACETS
+from server.code.domain.extract.lane_tree import MAX_ROUTE_FACETS, MAX_ROUTE_STEPS
 from server.code.domain.extract.treesitter import ParsedFile
 from tests.code_lanes.corpus import ROOT
 from tests.unit.lane_walks import _WALK_N, RATIO, WALKS, walk_cost
@@ -315,6 +320,8 @@ def test_a_java_file_the_route_reader_decides_rides_symbols() -> None:
     assert served and [f.kind for f in facets] == ["http_route"]
     abstract = SPRING + '@RestController abstract class A { @GetMapping("/x") void x() {} }\n'
     assert ride(_pf(abstract)) == (True, [])
+    # a file that names only the functional package and has no root
+    assert ride(_pf(_fixture("UserRoutes.java").replace("  @Bean\n", ""))) == (True, [])
     assert ride(_broken(BROKEN))[0]
     clean = _pf("package com.acme.web;\nclass A { void f() {} }\n")
     assert ride(clean) == (False, []) and not may_have_routes(clean)
@@ -380,13 +387,722 @@ async def test_a_controller_whose_routes_are_given_up_tombstones_them(
     assert contracts.target_keys_at([span], still_live, []) == ([], [], [])
 
 
-@pytest.mark.parametrize("name", ["java-route-product-class", "java-route-product-constants"])
+@pytest.mark.parametrize(
+    "name", ["java-route-product-class", "java-route-product-constants", "java-route-functional"]
+)
 def test_route_cost_is_linear(name: str, settings_override: Any) -> None:
     """A class's prefixes times its method's paths, as literals or as constants of the
-    class: the walk (whose parse `lane_walks._routes` checks has no error at both sizes, so
-    the timing covers a whole walk) fills the file at N and grows linearly to 4N."""
+    class, and functional roots' chains of routes and nested routes, read under a step bound
+    above the text's size (`lane_walks._java_router_walk`): the walk (whose parse
+    `lane_walks._routes` checks has no error at both sizes, so the timing covers a whole
+    walk) fills the file at N and grows linearly to 4N."""
     settings_override(code_parse_timeout_s=600)  # the deadline the walk's parse sets
     walk, text = next((w[1], w[2]) for w in WALKS if w[0] == name)
-    assert len(walk(text(_WALK_N))) == MAX_ROUTE_FACETS  # type: ignore[arg-type]
+    routes: Any = walk(text(_WALK_N))
+    assert len(routes) == MAX_ROUTE_FACETS
+    if name == "java-route-functional":
+        assert {f.confidence for f in routes} == {FUNCTIONAL_CONFIDENCE}
     small, big = walk_cost(name, floor=0.1)
     assert big < 0.1 or big < RATIO * small, (small, big)
+
+
+# Spring functional routes (`java_routes._RouterWalk`): the imports of `UserRoutes.java`
+FUNCTIONAL = (
+    "package com.acme.web;\n"
+    "import static org.springframework.web.reactive.function.server.RequestPredicates.*;\n"
+    "import static org.springframework.web.reactive.function.server.RouterFunctions.*;\n"
+    "import org.springframework.context.annotation.Bean;\n"
+    "import org.springframework.context.annotation.Configuration;\n"
+    "import org.springframework.web.reactive.function.server.RouterFunction;\n"
+    "import org.springframework.web.reactive.function.server.ServerResponse;\n"
+)
+# the same file with no static import: `gate[SPRING_FUNCTIONAL]` still holds
+NO_STATIC = "".join(line for line in FUNCTIONAL.splitlines(True) if "import static" not in line)
+# with `RouterFunctions` and `RequestPredicates` imported by name
+QUALIFIED = NO_STATIC + (
+    "import org.springframework.web.reactive.function.server.RequestPredicates;\n"
+    "import org.springframework.web.reactive.function.server.RouterFunctions;\n"
+)
+ROUTER = "RouterFunction<ServerResponse>"
+GET_U = 'return route(GET("/u"), h::u);'
+QUALIFIED_U = 'return RouterFunctions.route(RequestPredicates.GET("/u"), h::u);'
+V2 = 'return nest(path("/v2"), route(GET("/users"), h::list).andRoute(POST("/users"), h::create));'
+QUALIFIED_V2 = (
+    'return RouterFunctions.nest(RequestPredicates.path("/v2"), RouterFunctions.route('
+    'RequestPredicates.GET("/users"), h::list).andRoute(RequestPredicates.POST("/users"), '
+    "h::create));"
+)
+BOTH = ["GET /v2/users", "POST /v2/users"]
+# a method of the class named like the DSL's `route`
+ROUTE_METHOD = (
+    f"  {ROUTER} route(RequestPredicate p, HandlerFunction<ServerResponse> f) "
+    "{ return RouterFunctions.route(p, f); }\n"
+)
+USERS_HELPER = f'  {ROUTER} userRoutes() {{ return route(GET("/users"), h::list); }}\n'
+SECURED = f"  {ROUTER} secured({ROUTER} r) {{ return r.filter(auth); }}\n"
+
+
+def _config(
+    members: str, *, head: str = "@Configuration", imports: str = FUNCTIONAL, heritage: str = ""
+) -> str:
+    return f"{imports}{head}\nclass Routes {heritage}{{\n{members}}}\n"
+
+
+def _bean(body: str, name: str = "r", params: str = "UserHandler h", kind: str = ROUTER) -> str:
+    return f"  @Bean {kind} {name}({params}) {{ {body} }}\n"
+
+
+def _inner(members: str) -> str:
+    return f"  @Configuration static class Inner {{\n{members}  }}\n"
+
+
+def _clean(src: str) -> list[str]:
+    """The routes of a file whose tree has no error, so a row that reads none does so by
+    its rule and not by the syntax-error gate."""
+    pf = _pf(src)
+    assert pf.tree is not None and not pf.tree.root_node.has_error, src
+    return [f.name for f in route_facets(pf)]
+
+
+def test_spring_functional_routes() -> None:
+    fixture = _fixture("UserRoutes.java")
+    assert _routes(fixture) == [("GET /v2/users", 15, 0.9), ("POST /v2/users", 15, 0.9)]
+    assert _clean(fixture.replace("  @Bean\n", "")) == []  # no root
+    # no bean of its own: it may be the base of a configuration that overrides its methods
+    assert _clean(fixture.replace("@Configuration\n", "")) == []
+    assert _clean(fixture.replace("@Configuration\n", "@Component\n")) == BOTH
+    builder = 'return route().GET("/u", h::u);'  # Spring collects only `RouterFunction` beans
+    assert _clean(_config(_bean(builder, kind="RouterFunctions.Builder"))) == []
+    elsewhere = V2.replace('path("/v2")', "path(PREFIX_FROM_ELSEWHERE)")
+    assert _clean(_config(_bean(elsewhere))) == []
+
+
+@pytest.mark.parametrize(
+    ("src", "want"),
+    [
+        # a bare call counts only under its static import
+        (_config(_bean(V2), imports=NO_STATIC), []),
+        (_config(_bean(QUALIFIED_V2), imports=QUALIFIED), BOTH),
+        (
+            _config(
+                _bean(
+                    "return org.springframework.web.reactive.function.server.RouterFunctions"
+                    ".route(org.springframework.web.reactive.function.server.RequestPredicates"
+                    '.GET("/u"), h::u);'
+                ),
+                imports=NO_STATIC,
+            ),
+            ["GET /u"],
+        ),
+        # a class of the file's own package wins over an on-demand import
+        (
+            _config(
+                _bean(QUALIFIED_V2),
+                imports=NO_STATIC + "import org.springframework.web.reactive.function.server.*;\n",
+            ),
+            [],
+        ),
+        # a nested type, or a variable, of the class's name hides the import
+        (
+            _config(
+                _bean(QUALIFIED_V2)
+                + "  static class RequestPredicates { static RequestPredicate path(String p) "
+                "{ return org.springframework.web.reactive.function.server.RequestPredicates"
+                '.path("/api" + p); } }\n',
+                imports=QUALIFIED,
+            ),
+            [],
+        ),
+        (
+            _config(
+                _bean(QUALIFIED_V2) + "  static final Object RequestPredicates = null;\n",
+                imports=QUALIFIED,
+            ),
+            [],
+        ),
+        # a method of the class, or of an enclosing class, hides the static import
+        (_config(_bean(GET_U)), ["GET /u"]),
+        (_config(_bean(GET_U) + ROUTE_METHOD), []),
+        (_config(_inner(_bean(GET_U)), head=""), ["GET /u"]),
+        (_config(_inner(_bean(GET_U)) + ROUTE_METHOD, head=""), []),
+        # a class with a superclass holds no root, and one nested in it counts no call
+        (_config(_bean(GET_U), heritage="extends BaseRoutes "), []),
+        (_config(_bean(QUALIFIED_U), imports=QUALIFIED, heritage="extends BaseRoutes "), []),
+        (_config(_inner(_bean(GET_U)), head="", heritage="extends BaseRoutes "), []),
+        (
+            _config(
+                _inner(_bean(QUALIFIED_U)),
+                head="",
+                imports=QUALIFIED,
+                heritage="extends BaseRoutes ",
+            ),
+            [],
+        ),
+        # an interface may declare a default `route`, which hides the static import: a class
+        # that implements one, or sits in one that does, holds no root
+        (_config(_bean(GET_U), heritage="implements RouteHelpers "), []),
+        (_config(_inner(_bean(GET_U)), head="", heritage="implements RouteHelpers "), []),
+        # a single-static import of another class shadows the on-demand Spring one
+        (
+            _config(
+                _bean('return nest(path("/users"), route(GET("/{id}"), h::get));'),
+                imports=FUNCTIONAL + "import static com.acme.web.Api.path;\n",
+            ),
+            [],
+        ),
+        (_config(_bean(GET_U), imports=FUNCTIONAL + "import static com.acme.web.Api.GET;\n"), []),
+        # a method named `path` anywhere in the file stops a bare `path` from counting
+        (
+            _config(_bean('return nest(path("/v2"), route(GET("/u"), h::u));'))
+            + 'class Paths { static RequestPredicate path(String p) { return RequestPredicates.path("/x" + p); } }\n',
+            [],
+        ),
+        (_config(_bean('return nest(path("/v2"), route(GET("/u"), h::u));')), ["GET /v2/u"]),
+    ],
+)
+def test_spring_functional_calls_count_only_where_nothing_hides_the_dsl(
+    src: str, want: list[str]
+) -> None:
+    assert _clean(src) == want
+
+
+@pytest.mark.parametrize(
+    ("body", "members", "want"),
+    [
+        (
+            'return route(GET("/a"), h::a).andNest(path("/x"), route(GET("/b"), h::b));',
+            "",
+            ["GET /a", "GET /x/b"],
+        ),
+        ('return route().nest(path("/y"), b -> b.GET("/c", h::c)).build();', "", ["GET /y/c"]),
+        ('return route().path("/z", b -> b.GET("/d", h::d)).build();', "", ["GET /z/d"]),
+        # a lambda with no parameter has a flow position of its own
+        ('return route().path("/s", () -> route(GET("/e"), h::e)).build();', "", ["GET /s/e"]),
+        (
+            'return route().path("/t", b -> { b.GET("/f", h::f); b.POST("/g", h::g); }).build();',
+            "",
+            ["GET /t/f", "POST /t/g"],
+        ),
+        # a statement nested in another statement of the block is not read
+        (
+            'return route().path("/t", b -> { if (legacy) b.GET("/v1/u", h::u); '
+            'b.GET("/f", h::f); }).build();',
+            "",
+            ["GET /t/f"],
+        ),
+        # a lambda that assigns to its parameter adds to another builder
+        (
+            'return route().path("/t", b -> { b = other; b.GET("/u", h::u); }).build();',
+            "  RouterFunctions.Builder other;\n",
+            [],
+        ),
+        ('return route(GET("/u"), h::u).filter(auth);', "", ["GET /u"]),
+        ('return route().GET("/u", h::u).filter(auth).build();', "", ["GET /u"]),
+        (
+            'return nest(path("/v2").and(accept(APPLICATION_JSON)), route(GET("/users"), h::list));',
+            "",
+            [],
+        ),
+        ('return nest(path("/a").or(path("/b")), route(GET("/u"), h::u));', "", []),
+        ('return nest(accept(APPLICATION_JSON), route(GET("/u"), h::u));', "", ["GET /u"]),
+        (
+            "return nest(accept(APPLICATION_JSON).and(contentType(APPLICATION_JSON)).negate(), "
+            'route(GET("/u"), h::u));',
+            "",
+            ["GET /u"],
+        ),
+        (
+            'RequestPredicate V2 = path("/v2"); return nest(V2, route(GET("/users"), h::list));',
+            "",
+            [],
+        ),
+        (
+            'return nest(apiV2(), route(GET("/users"), h::list));',
+            '  RequestPredicate apiV2() { return path("/v2"); }\n',
+            [],
+        ),
+        ('return nest(GET("/v2"), route(GET("/users"), h::list));', "", []),
+        (
+            'return nest(apiV2(), route(GET("/users"), h::list));',
+            '  RequestPredicate apiV2() { return GET("/v2"); }\n',
+            [],
+        ),
+        ('RequestPredicate p = GET("/u"); return nest(path("/api"), route(p, h::u));', "", []),
+        ('return route(GET("/u").or(GET("/v")), h::u);', "", []),
+        ('return route(GET("/u").negate(), h::u);', "", []),
+        (
+            'return route().path("/api", b -> b.GET("/u", accept(APPLICATION_JSON), h::u)).build();',
+            "",
+            ["GET /api/u"],
+        ),
+        # a builder held in a local
+        (
+            'RouterFunctions.Builder b = route(); b.GET("/u", h::u); return b.build();',
+            "",
+            [],
+        ),
+        # a name the method declares shadows the constant
+        (
+            'String BASE = "/y"; return route(GET(BASE), h::u);',
+            '  static final String BASE = "/x";\n',
+            [],
+        ),
+        ("return route(GET(BASE), h::u);", '  static final String BASE = "/x";\n', ["GET /x"]),
+    ],
+)
+def test_spring_functional_nest_forms(body: str, members: str, want: list[str]) -> None:
+    assert _clean(_config(_bean(body) + members)) == want
+
+
+def test_an_and_in_a_route_predicate_holds_no_routes() -> None:
+    json_only = "  static final RequestPredicate JSON_ONLY = accept(APPLICATION_JSON);\n"
+    body = 'return nest(path("/api"), route(GET("/u").and(JSON_ONLY), h::u));'
+    assert _clean(_config(_bean(body) + json_only)) == ["GET /api/u"]
+    qualified = (
+        'return nest(path("/api"), route(RequestPredicates.GET("/u")'
+        ".and(RequestPredicates.accept(MediaType.APPLICATION_JSON)), h::u));"
+    )
+    imports = (
+        FUNCTIONAL + "import org.springframework.web.reactive.function.server.RequestPredicates;\n"
+    )
+    assert _clean(_config(_bean(qualified), imports=imports)) == ["GET /api/u"]
+
+
+def test_a_field_of_a_nested_configuration_hides_the_outer_constant() -> None:
+    inner = "  @Configuration static class Inner {\n    private String BASE;\n"
+    src = _config(
+        '  static final String BASE = "/x";\n'
+        + inner
+        + _bean("return route(GET(BASE), h::u);")
+        + "  }\n",
+        head="",
+    )
+    assert _clean(src) == []
+    assert _clean(src.replace("    private String BASE;\n", "")) == ["GET /x"]
+
+
+@pytest.mark.parametrize(
+    ("members", "want"),
+    [
+        (_bean('return nest(path("/api"), userRoutes());') + USERS_HELPER, []),
+        # routes built in a method of the class that a root calls
+        (_bean('return route(GET("/a"), h::a).and(userRoutes());') + USERS_HELPER, ["GET /a"]),
+        (USERS_HELPER, []),
+        # a bean is served at the root too, and the call in `nest` gives nothing
+        (
+            _bean('return nest(path("/api"), users());', name="api", params="")
+            + _bean('return route(GET("/users"), h::list);', name="users"),
+            ["GET /users"],
+        ),
+        # two `@Bean` methods of one name: Spring makes one bean from one of them
+        (
+            _bean(GET_U, name="users", params="")
+            + _bean('return route(GET("/v"), h::v);', name="users"),
+            [],
+        ),
+        (
+            _bean(GET_U, name="users", params="") + f"  {ROUTER} users(int v) {{ return null; }}\n",
+            [],
+        ),
+        # a call of a method of the class roots no read chain
+        (
+            _bean('return builder().GET("/u", h::u).build();')
+            + "  RouterFunctions.Builder builder() { return route(); }\n",
+            [],
+        ),
+        (
+            _bean('return builder().GET("/u", h::u).build();')
+            + "  RouteDsl builder() { return new RouteDsl(); }\n",
+            [],
+        ),
+    ],
+)
+def test_spring_functional_routes_follow_no_method_call(members: str, want: list[str]) -> None:
+    assert _clean(_config(members)) == want
+
+
+def test_spring_functional_routes_follow_no_inherited_overload() -> None:
+    """`routes("v1")` runs an overload that `ApiRoutes`, a class or an interface of another
+    file, declares, which nests the class's `routes()` under `/v1`: Spring serves only
+    `/v1/users`."""
+    for heritage, own in (
+        ("extends ApiRoutes ", "@Override protected"),
+        ("implements ApiRoutes ", "public"),
+    ):
+        overload = (
+            _bean('return routes("v1");', name="userApi", params="")
+            + f"  {own} {ROUTER} routes() {{ return RouterFunctions.route("
+            'RequestPredicates.GET("/users"), h::list); }\n'
+        )
+        assert _clean(_config(overload, imports=QUALIFIED, heritage=heritage)) == []
+
+
+@pytest.mark.parametrize(
+    ("members", "want"),
+    [
+        (
+            _bean(
+                f'{ROUTER} users = route(GET("/users"), h::list); return nest(path("/api"), users);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'Consumer<RouterFunctions.Builder> c = b -> b.GET("/users", h::list); '
+                'return route().path("/api", c).build();'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'var b = route(); b.GET("/users", h::list); '
+                'return route().nest(path("/api"), () -> b.build()).build();'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'var b = route(); b.GET("/users", h::list); '
+                'return route().nest(path("/api"), b::build).build();'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'var users = route(GET("/users"), h::list); '
+                'return route(GET("/a"), h::a).andNest(path("/api"), users);'
+            ),
+            ["GET /a"],
+        ),
+        (_bean('var users = userRoutes(); return nest(path("/api"), users);') + USERS_HELPER, []),
+        (
+            _bean(
+                'Consumer<RouterFunctions.Builder> c = b2 -> b2.GET("/v", h::v); '
+                'return route().path("/api", b -> { b.GET("/u", h::u); c.accept(b); }).build();'
+            ),
+            ["GET /api/u"],
+        ),
+        (
+            _bean(
+                f"{ROUTER} users = null; "
+                'return nest(path("/api"), route(GET("/a"), h::a).and(users));'
+            ),
+            ["GET /api/a"],
+        ),
+        (
+            _bean('var users = route(GET("/users"), h::list); return route().add(users).build();'),
+            [],
+        ),
+        (
+            _bean(
+                'var users = route(GET("/users"), h::list); '
+                'return route(GET("/a"), h::a).and(users);'
+            ),
+            ["GET /a"],
+        ),
+        (
+            _bean(
+                'var users = route(GET("/users"), h::list); '
+                "return nest(accept(APPLICATION_JSON), users);"
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'var users = route(GET("/users"), h::list); '
+                'return nest(path("/api"), secured(users));'
+            )
+            + SECURED,
+            [],
+        ),
+        (
+            _bean('return nest(path("/api"), secured(route(GET("/users"), h::list)));') + SECURED,
+            [],
+        ),
+        # a value wrapped by a helper
+        (_bean('return secured(route(GET("/u"), h::u));') + SECURED, []),
+        (_bean(f"{ROUTER} users = null; return secured(users);") + SECURED, []),
+        (
+            _bean('return api(route(GET("/users"), h::list));')
+            + f'  {ROUTER} api({ROUTER} x) {{ return nest(path("/api"), x); }}\n',
+            [],
+        ),
+        (
+            _bean('return withApi(b -> b.GET("/users", h::list));')
+            + f"  {ROUTER} withApi(Consumer<RouterFunctions.Builder> c) "
+            '{ return route().path("/api", c).build(); }\n',
+            [],
+        ),
+        # a builder passed as a parameter
+        (
+            _bean("return users(route());")
+            + f'  {ROUTER} users(RouterFunctions.Builder b) {{ return b.GET("/u", h::u).build(); }}\n',
+            [],
+        ),
+        # a field, read back directly, through a getter or through a helper
+        (
+            f"  {ROUTER} users;\n"
+            + _bean('users = route(GET("/users"), h::list); return route(GET("/a"), h::a);', "a")
+            + _bean('return nest(path("/api"), users);', "b", ""),
+            ["GET /a"],
+        ),
+        (
+            f"  {ROUTER} users;\n"
+            + _bean('users = route(GET("/users"), h::list); return route(GET("/a"), h::a);', "a")
+            + _bean('return nest(path("/api"), users());', "b", "")
+            + f"  {ROUTER} users() {{ return users; }}\n",
+            ["GET /a"],
+        ),
+        (
+            f"  {ROUTER} users;\n"
+            + _bean('users = route(GET("/users"), h::list); return route(GET("/a"), h::a);', "a")
+            + _bean('return nest(path("/api"), wrap());', "b", "")
+            + f"  {ROUTER} wrap() {{ return route().add(users).build(); }}\n",
+            ["GET /a"],
+        ),
+        # a field initializer
+        (
+            f'  Function<{ROUTER}, {ROUTER}> api = r -> nest(path("/api"), r);\n'
+            + _bean('return api.apply(route(GET("/u"), h::u));'),
+            [],
+        ),
+        # two `return` statements: in a method a root calls, or in the root itself
+        (
+            _bean("return users(false);")
+            + f'  {ROUTER} users(boolean api) {{ if (api) return nest(path("/api"), '
+            'route(GET("/u"), h::u)); return route(GET("/u"), h::u); }\n',
+            [],
+        ),
+        (
+            _bean(
+                'if (strict) return nest(path("/api"), route(GET("/u"), h::u)); '
+                'return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        # the own-`return` scan enters a `switch`, a block, try-with-resources, `catch`,
+        # `finally` and an enhanced `for`
+        (
+            _bean(
+                'switch (mode) { case "v1": return nest(path("/v1"), route(GET("/u"), h::u)); '
+                'default: break; } return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'switch (mode) { case "v1" -> { return nest(path("/v1"), route(GET("/u"), h::u)); } '
+                'default -> {} } return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                '{ if (legacy) return nest(path("/v1"), route(GET("/u"), h::u)); } '
+                'return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'try (var s = scope()) { if (legacy) return nest(path("/v1"), route(GET("/u"), '
+                'h::u)); } return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'try { log(); } catch (RuntimeException e) { if (legacy) return nest(path("/v1"), '
+                'route(GET("/u"), h::u)); } return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'try { log(); } finally { if (legacy) return nest(path("/v1"), route(GET("/u"), '
+                'h::u)); } return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'for (var m : modes) if (m.legacy()) return nest(path("/v1"), route(GET("/u"), '
+                'h::u)); return route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        # a lambda with no parameter gets the same scan
+        (
+            _bean(
+                'return route().path("/s", () -> { if (legacy) return nest(path("/v1"), '
+                'route(GET("/u"), h::u)); return route(GET("/u"), h::u); }).build();'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'return route().path("/s", () -> { log(); return route(GET("/e"), h::e); }).build();'
+            ),
+            ["GET /s/e"],
+        ),
+        # one own `return` nested in a statement
+        (_bean('try { return route(GET("/u"), h::u); } finally { log(); }'), ["GET /u"]),
+        # a value chosen by an expression is no read chain
+        (
+            _bean(
+                'return legacy ? nest(path("/v1"), route(GET("/u"), h::u)) : route(GET("/u"), h::u);'
+            ),
+            [],
+        ),
+        (
+            _bean(
+                'return switch (mode) { case "v1" -> nest(path("/v1"), route(GET("/u"), h::u)); '
+                'default -> route(GET("/u"), h::u); };'
+            ),
+            [],
+        ),
+        # a method that is no root is never walked
+        (
+            f'  {ROUTER} wrap({ROUTER} x) {{ return nest(path("/api"), x); }}\n'
+            + _bean('return route(GET("/a"), h::a);', "a"),
+            ["GET /a"],
+        ),
+        # a `return` that is not the root's own: a lambda's, an anonymous class's
+        (
+            _bean(
+                f'Supplier<{ROUTER}> s = () -> {{ return route(GET("/x"), h::x); }}; '
+                'return route(GET("/a"), h::a);'
+            ),
+            ["GET /a"],
+        ),
+        (
+            _bean(
+                f"Supplier<{ROUTER}> s = new Supplier<{ROUTER}>() {{ public {ROUTER} get() "
+                '{ return route(GET("/x"), h::x); } }; return route(GET("/a"), h::a);'
+            ),
+            ["GET /a"],
+        ),
+    ],
+)
+def test_spring_functional_reads_only_what_flows_into_a_return(
+    members: str, want: list[str]
+) -> None:
+    assert _clean(_config(members)) == want
+
+
+def test_spring_functional_reads_only_what_flows_into_a_return_from_other_classes() -> None:
+    """A function of another class, or of the enclosing class, or of a base in the same
+    file, applies a prefix the walk does not read."""
+    static_helper = _config(
+        _bean(
+            'var users = route(GET("/users"), h::list); return nest(path("/api"), secured(users));'
+        ),
+        imports=FUNCTIONAL + "import static com.acme.Filters.secured;\n",
+    )
+    assert _clean(static_helper) == []
+    enclosing = _config(
+        _inner(_bean('return api(route(GET("/u"), h::u));'))
+        + f'  {ROUTER} api({ROUTER} x) {{ return nest(path("/api"), x); }}\n',
+        head="",
+    )
+    assert _clean(enclosing) == []
+    base = (
+        QUALIFIED + f"abstract class BaseRoutes {{\n  {ROUTER} api({ROUTER} x) "
+        '{ return RouterFunctions.nest(RequestPredicates.path("/api"), x); }\n}\n'
+        + "@Configuration\nclass Routes extends BaseRoutes {\n"
+        + _bean('return api(RouterFunctions.route(RequestPredicates.GET("/u"), h::u));')
+        + "}\n"
+    )
+    assert _clean(base) == []
+
+
+def test_a_functional_route_needs_a_tree_without_errors() -> None:
+    """Each functional give-up proves an absence; recovery can hide the `return` it counts."""
+    hidden = _config(
+        _bean(
+            'if (legacy) return nest(path("/v1"), route(GET("/u"), h::u)) ${semi}\n'
+            '    return route(GET("/u"), h::u);'
+        )
+    )
+    pf = _broken(hidden)
+    assert pf.tree is not None
+    (method,) = [n for n in _nodes(pf.tree.root_node) if _method_named(n, b"r")]
+    returns = [n for n in _nodes(method) if n.type == "return_statement"]
+    assert len(returns) == 1  # the first `return` sits in an ERROR node
+    assert route_facets(pf) == []
+    clean = _config(_bean(GET_U))
+    pf = _broken(clean + BROKEN)
+    assert pf.tree is not None
+    (root,) = [n for n in _nodes(pf.tree.root_node) if _method_named(n, b"r")]
+    assert not root.has_error and route_facets(pf) == []
+    assert _clean(clean) == ["GET /u"]
+
+
+def _method_named(node: Any, name: bytes) -> bool:
+    return node.type == "method_declaration" and node.child_by_field_name("name").text == name
+
+
+def _nodes(node: Any) -> list[Any]:
+    out, stack = [], [node]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        stack.extend(reversed(n.children))
+    return out
+
+
+def _routes_bounded(src: str, steps: int) -> list[str]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(lane_tree, "MAX_ROUTE_STEPS", steps)
+        return _names(src)
+
+
+def _least_bound(src: str, holds: Callable[[list[str]], bool]) -> int:
+    """The least step bound under whose walk of `src` the routes hold; they hold under the
+    default bound, and under every bound past the least one."""
+    lo, hi = 1, MAX_ROUTE_STEPS
+    assert holds(_routes_bounded(src, hi))
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if holds(_routes_bounded(src, mid)):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def test_spring_functional_routes_need_the_whole_walk() -> None:
+    first = _bean('return route(GET("/a"), h::a).and(userRoutes());') + USERS_HELPER
+    api = _bean('return nest(path("/api"), userRoutes());', "api", "")
+    config = _config(first + api)
+    assert _names(config) == ["GET /a"]  # neither call of `userRoutes` is followed
+    whole = _least_bound(config, lambda r: r == ["GET /a"])
+    # past the steps `r` takes alone, the bound falls inside `api`, the second root walked
+    alone = _least_bound(_config(first), lambda r: r == ["GET /a"])
+    inside = (alone + whole) // 2
+    assert alone < inside < whole
+    assert _routes_bounded(config, inside) == []
+    # an annotation controller first: its routes are read before a bound that falls inside
+    # the functional walk, which then gives none
+    controller = (
+        '@RestController\nclass Users {\n  @GetMapping({"/x", "/y"}) String x() { return ""; }\n}\n'
+    )
+    web = "import org.springframework.web.bind.annotation.*;\n"
+    both = _config(first + api, imports=FUNCTIONAL + web + controller)
+    assert _names(both) == ["GET /x", "GET /y", "GET /a"]
+    read = _least_bound(both, lambda r: r[:2] == ["GET /x", "GET /y"])
+    whole = _least_bound(both, lambda r: r == ["GET /x", "GET /y", "GET /a"])
+    inside = (read + whole) // 2
+    assert read < inside < whole
+    assert _routes_bounded(both, inside) == ["GET /x", "GET /y"]
+
+
+def test_the_return_scan_skips_only_names_of_the_grammar() -> None:
+    """`_EXPRESSION_TYPES` spells node types tree-sitter-java has: a misspelt one would be
+    entered, at a cost in steps only, and the list would not say what it skips."""
+    import tree_sitter
+    import tree_sitter_java
+
+    language = tree_sitter.Language(tree_sitter_java.language())
+    missing = [t for t in _EXPRESSION_TYPES if language.id_for_node_kind(t, True) is None]
+    assert not missing and "switch_expression" not in _EXPRESSION_TYPES

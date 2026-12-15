@@ -69,8 +69,12 @@ name the registration's line passes. A name inside the route's path, or one the 
 calls, such as `get` in `router.get(`, is not a handler. A Laravel method is found only
 when the line names it after its own class, as above or as `'OrderController@show'`: a
 route that `Route::resource` registers, or one in a `Route::controller` group, is not. A
-Java route is found through the method its annotation is on; a word on its line names no
-other handler.
+Java annotation route is found through the method its annotation is on. A Spring
+functional route, such as `route().GET("/v1/orders", h::list)`, is found through the method
+reference after its verb when the reference spells the handler's type
+(`OrderHandler::list`, or `h` declared once as `OrderHandler h`), its line registers one
+route and holds one method reference, and no other type in the repository has that simple
+name; a `this::list` reference is not.
 
 ## List the repositories a change reaches
 

@@ -35,7 +35,7 @@ from server.core.ch_params import chunks
 
 _EXACT_OFF = "SETTINGS use_skip_indexes_if_final_exact_mode = 0"
 # not a setting: one read of a target's facets past this many rows is cut
-_FACET_ROWS_LIMIT = 2001
+FACET_ROWS_LIMIT = 2001
 # the sites one match statement returns per member: one past those shown, so a cut shows
 MATCH_PER_MEMBER = PER_MEMBER + 1
 # not a setting: provider rows per member that contract_edges folds
@@ -110,7 +110,7 @@ class ContractsMixin(CodeRepoBase):
         """The facets that make a definition at `paths` a contract provider: `http_route`
         test facets and `idl_def` contract facets (path, facet_kind, name, line), each
         read on its table's key, the two side by side."""
-        params = {"org": org, "ns": ns, "paths": list(paths), "limit": _FACET_ROWS_LIMIT}
+        params = {"org": org, "ns": ns, "paths": list(paths), "limit": FACET_ROWS_LIMIT}
         routes, defs = await asyncio.gather(
             self._ch.query_all(
                 f"""
@@ -161,10 +161,11 @@ class ContractsMixin(CodeRepoBase):
 
     async def route_sites(self, org: str, ns: str) -> list[dict[str, Any]]:
         """The namespace's HTTP routes (path, line, name), page and websocket routes and
-        those of `.java` files left out, at most 2,001: where a handler registered away from
-        its definition is named. A Java annotation route keys its handler through the
-        handler's span, so its line names none, and leaving it out here keeps it from filling
-        the limit."""
+        Java annotation routes left out, at most 2,001: where a handler registered away from
+        its definition is named. A Java annotation route, the only `.java` route written at
+        confidence 1, keys its handler through the handler's span, so its line names none,
+        and leaving it out here keeps it from filling the limit. A Spring functional route
+        names its handler by a method reference on its line."""
         return await self._ch.query_all(
             f"""
             SELECT path, line, name
@@ -172,11 +173,11 @@ class ContractsMixin(CodeRepoBase):
             WHERE org = {{org:String}} AND namespace = {{ns:String}}
               AND facet_kind = '{HTTP_ROUTE}' AND tombstoned_at IS NULL
               AND NOT startsWith(name, 'PAGE ') AND NOT startsWith(name, 'WS ')
-              AND NOT endsWith(path, '.java')
+              AND NOT (endsWith(path, '.java') AND confidence = 1)
             ORDER BY path, line
             LIMIT {{limit:UInt32}}
             """,
-            {"org": org, "ns": ns, "limit": _FACET_ROWS_LIMIT},
+            {"org": org, "ns": ns, "limit": FACET_ROWS_LIMIT},
         )
 
     async def lines_naming(

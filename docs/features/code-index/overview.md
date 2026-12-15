@@ -275,8 +275,9 @@ reads:
   (`GET /photos/{id}`), and Symfony route attributes and annotations under their class
   prefix.
 - Java: Spring `@RequestMapping`/`@GetMapping` … under the class's `@RequestMapping`,
-  JAX-RS `@Path` with `@GET` …, and Micronaut `@Controller` with `@Get` …, in a file that
-  imports the framework.
+  JAX-RS `@Path` with `@GET` …, Micronaut `@Controller` with `@Get` …, and Spring
+  functional `RouterFunction` routes of `@Bean` methods under their `nest(path(…))`
+  prefixes, in a file that imports the framework.
 
 A parameter keeps its name without its constraint or optional mark (`{id:int}`, `{id?}` and
 `{id<\d+>}` are `{id}`), and a route whose path is not a string literal (in Java: neither a
@@ -312,6 +313,35 @@ The index reads Java routes with these limits:
   the class and the classes enclosing it, and no Spring mapping whose `method` names a verb
   other than `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` or `OPTIONS`, or a value it
   cannot read.
+- **Functional routes.** The index reads a functional route only in the one `return`
+  statement of a `@Bean` method that returns a `RouterFunction` and whose name its class
+  declares once, in a class annotated `@Configuration`, `@Component`,
+  `@SpringBootApplication`, `@SpringBootConfiguration` or `@AutoConfiguration` that neither
+  extends a class nor implements an interface, and sits in no class that does: a member it
+  inherits from another file can hide the DSL's names or share the method's bean name. It
+  reads none from a `@Bean` method with two `return` statements,
+  wherever they sit, or from a `() -> { … }` lambda in it with two. It reads none from a
+  router value held in a variable or a field, passed to a helper method or to a method or
+  function of another class, built in another method of the same class, or built outside a
+  method: Spring serves such a value under whatever prefix it is later composed into, and
+  Java picks the method a call runs, inherited ones included, by its arguments. So a
+  builder kept in a variable (`var b = route(); b.GET(…); return b.build();`), a variable
+  added at the root (`route().add(users)`), a route wrapped by a helper
+  (`secured(route(…))`) and routes built in a helper of the same class
+  (`route(GET("/a"), …).and(userRoutes())` gives `GET /a` only) give none. Under a `nest`
+  it reads routes only when the predicate is one `path(…)` or a combination of `accept`,
+  `contentType`, `headers`, `method`, `queryParam` and `all`, and it reads a verb only as a
+  route's own predicate, never as a `nest` predicate or a predicate held in a variable. It
+  counts a bare `route`, `nest`, `path` or `GET` only under its static import
+  (`import static …RouterFunctions.*`, `…RequestPredicates.*`), and only when no method of
+  the file has that name and no single `import static` of another class imports that name.
+  It counts a qualified call (`RouterFunctions.route(…)`) only when the file imports
+  `RouterFunctions` or `RequestPredicates` by name (`import …server.RequestPredicates;`) or
+  the call writes the package, and the file declares nothing of that name: under only
+  `import …server.*`, a class of that name in the file's own package would take
+  precedence. It reads no functional route from a file too large for
+  its step bound: more than about 1,500 registrations written as chains, or about 500
+  inside builder lambdas.
 - **Files the parser does not fully read.** The index reads no route from a Java file
   holding syntax its parser does not read, such as an `import module` declaration, a
   statement before `super(…)`, or a template's `${…}` placeholders or `<#…>` directives: in
@@ -322,7 +352,18 @@ The index reads Java routes with these limits:
   no route for it and does not see a route it skipped, never that it serves none.
 - **Prefixes set outside the file.** The index does not read the context path,
   `@ApplicationPath` on another class, Micronaut's `context-path` or Spring's
-  `addPathPrefix`, and writes the routes under such a prefix without it.
+  `addPathPrefix`, and writes the routes under such a prefix without it. It reads no route
+  from a router value passed to a function of another class, which may nest it under any
+  prefix.
+- **Handler links.** The index links a functional route to its handler only through a
+  method reference of the handler's type, written `UserHandler::list` or through a
+  variable the registering method declares once with that type (`UserHandler h` …
+  `h::list`), as an argument of the route's call after its verb, and only when no other
+  type of the repository has the handler type's simple name. It links none for a handler
+  held in a field, referenced through `this` (`this::list`), named on a later line than
+  the route's verb or wrapped in another call, and none on a line that registers two or
+  more routes or holds two or more method references. It links a handler of a library type
+  to a repository type that has the same simple name and a method of the same name.
 
 **After upgrading** to a build with a new language lane, files indexed before the lane
 existed stay text until re-read. Run

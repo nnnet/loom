@@ -1,7 +1,8 @@
 """The contract key spellings (`server/code/domain/contracts.py`): how a route path and a
 client URL normalise, the names a call stores and the keys a route asks for (they meet
 only exact to exact, `~` to the route's full path and `^` to its tails), the IDL suffix
-levels, and the package keys composed from a symbol's path."""
+levels, the package keys composed from a symbol's path, and a definition's name and
+owner."""
 
 from __future__ import annotations
 
@@ -16,6 +17,8 @@ from server.code.domain.contracts import (
     normalise_route,
     package_keys,
     route_query_keys,
+    symbol_and_owner,
+    target_keys_at,
 )
 
 
@@ -233,3 +236,21 @@ def test_a_file_outside_every_manifest_of_its_ecosystem_has_no_package_key() -> 
     assert (
         package_keys("tools/x.ts", "X", "", [("packages/sdk/package.json", "npm:@acme/sdk")]) == []
     )
+
+
+def test_symbol_and_owner_reads_the_java_dot_chain() -> None:
+    java = {
+        "qualified_name": "src.main.java.a.CacheService::CacheService.get",
+        "name": "get",
+        "kind": "function",
+        "path": "src/main/java/a/CacheService.java",
+    }
+    assert symbol_and_owner(java) == ("get", "CacheService")
+    inner = {**java, "qualified_name": "src.main.java.a.Outer::Outer.Inner.run", "name": "run"}
+    assert symbol_and_owner(inner) == ("run", "Inner")
+    top = {**java, "qualified_name": "src.main.java.a.CacheService::CacheService", "kind": "class"}
+    assert symbol_and_owner({**top, "name": "CacheService"}) == ("CacheService", "")
+    python = {"qualified_name": "mod::Cls::m", "name": "m", "kind": "function", "path": "mod.py"}
+    assert symbol_and_owner(python) == ("m", "Cls")
+    # a Java definition is in no manifest's package
+    assert target_keys_at([{**java, "start_line": 3, "end_line": 5}], [], _EXPORTS)[2] == []

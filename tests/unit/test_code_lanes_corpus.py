@@ -28,6 +28,7 @@ _NEW_JVM_FIXTURES = (
     "java/src/main/java/com/acme/repo/AccountCrud.java",
     "java/src/main/java/com/acme/repo/AuditedRepository.java",
     "java/src/main/java/com/acme/repo/UserCrud.java",
+    "java/src/main/java/com/acme/web/UserRoutes.java",
 )
 
 
