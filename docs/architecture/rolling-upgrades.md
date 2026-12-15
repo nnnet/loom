@@ -6200,7 +6200,7 @@ full stop covers it.
      The mixed-version gate does not check this rule.
 
 320. **A verified digest's send takes no refusal fence** (Postgres authority; migration
-     `051_summary_deliveries.sql`, no setting and no gate): the transaction that checks a
+     `052_summary_deliveries.sql`, no setting and no gate): the transaction that checks a
      verified session digest's sources, refusals and open erasures commits a row of
      `loom.summary_deliveries` for each user of the send, and the insert follows under their
      lease with no `memory_refusal/` stripe. `pg_memory.delete` waits out the leases of its
