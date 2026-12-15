@@ -12,14 +12,16 @@ import pytest
 
 from scripts.gates import p1h_check as p1h
 from scripts.gates.cell_reads import on_every_replica
-from server.core import org_registry
+from server.core import org_registry, pg
 from server.core.vectors.index import domain as vi
+from server.core.vectors.index import pg_state
 from server.core.vectors.index.build import MAX_PASS_SECONDS
 from server.core.vectors.index.domain import IndexState
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.memory.domain.vector_index import MEMORY_INDEX
 from server.settings import settings
 from tests.unit import clickhouse_local
+from tests.unit.pg_state_fake import FakePg, stamp
 
 NOW_MS = 1_800_000_000_000
 REFUSED_ORGS = p1h.refused_orgs  # the autouse fixture stubs it
@@ -708,3 +710,34 @@ def test_every_statement_parses() -> None:
         bound = {k: v for k, v in params.items() if "{" + k + ":" in sql}
         for text in (sql, on_every_replica(sql, "default")):
             assert clickhouse_local.run([], f"SELECT explain FROM (EXPLAIN AST {text})", bound)
+
+
+def test_under_the_postgres_authority_the_document_states_are_postgres_s(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the Postgres authority the run reads the document index's state from
+    Postgres, as the build does, and prints what it prints from ClickHouse's rows of the
+    same state. Fails when it reads ClickHouse's table or another Postgres statement."""
+    assert p1h.main(["--documents"], ch=FakeCH()) == 0
+    clickhouse = capsys.readouterr().out
+
+    async def closed() -> None:
+        return None
+
+    db = FakePg(clock=lambda: NOW_MS).install(monkeypatch)
+    monkeypatch.setattr(pg, "close_pool", closed)
+    built = {
+        "rows": 1_000_000,
+        "graph_bytes": 1 << 20,
+        vi.STARTED_AT: stamp(NOW_MS - 590_000),
+        vi.READY_AT: stamp(NOW_MS - 200_000),
+        vi.AUDITED_AT: stamp(NOW_MS - 200_000),
+    }
+    db.put("acme", "docs", vi.METHOD, vi.HNSW, written_ms=NOW_MS)
+    db.put("acme", "docs", vi.RESET, "", {"reason": vi.RESET_ERASURE}, NOW_MS - 600_000)
+    db.put("acme", "docs", vi.BUILD, vi.READY, built, NOW_MS - 30_000)
+    fake = FakeCH()
+    assert p1h.main(["--documents"], ch=fake) == 0
+    assert capsys.readouterr().out == clickhouse
+    assert db.statements() == [pg_state.BUILD_STATES]
+    assert not [sql for sql, _, _ in fake.calls if "chunk_vector_state" in sql]

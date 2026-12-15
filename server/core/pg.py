@@ -1150,8 +1150,9 @@ def dedicated(
 
 
 def migration_session() -> AbstractAsyncContextManager[Any]:
-    """A booting process's session for its migrations, its copy of the regression suites
-    (`server/knowledge/app/suites_boot.py`) and its carry of the instance transfers
+    """A booting process's session for its migrations, its copies of the regression suites
+    and the vector index state (`server/knowledge/app/suites_boot.py`,
+    `vector_state_boot.py`) and its carry of the instance transfers
     (`server/identity/app/transfers_boot.py`): a `long` place it waits for however long
     it takes, since a booting process serves nothing yet and holds no other long place."""
     return _session(statement_timeout_ms=0, marked=True, session_class="long", timeout_s=None)

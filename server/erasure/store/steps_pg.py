@@ -34,6 +34,9 @@ worker metadata (`_PG_WORKER_METADATA`), under the namespaces' document lock, ke
 document ids of every version of the scope's documents as evidence that refuses a
 write built from them (`loom.erased_documents`), and waits out the removed deliveries'
 publishers.
+
+`pg_vector_state.delete` deletes a namespace's document vector index and postings state
+(`loom.chunk_vector_state`), after `chunk_vectors.drop` has dropped the index.
 """
 
 from __future__ import annotations
@@ -712,6 +715,28 @@ async def delete_pg_knowledge_by_namespace(org: str, namespace: str | Sequence[s
     if pg.unstorable(org) or not names:
         return 0
     return await _erase_knowledge(org, names, None)
+
+
+async def delete_pg_vector_state_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
+    """The namespace's document vector index and postings state: no method row is left
+    to say the erased namespace has an index."""
+    names = [
+        n
+        for n in ([namespace] if isinstance(namespace, str) else namespace)
+        if not pg.unstorable(n)
+    ]
+    if pg.unstorable(org) or not names:
+        return 0
+    async with pg.transaction() as conn:
+        n = await conn.fetchval(
+            "WITH gone AS (DELETE FROM loom.chunk_vector_state "
+            "WHERE org = $1 AND namespace = ANY($2::text[]) RETURNING 1) "
+            "SELECT count(*) FROM gone",
+            org,
+            sorted(set(names)),
+        )
+        await _mark_step(conn, org)
+    return int(n or 0)
 
 
 async def delete_pg_knowledge_by_user(org: str, user_id: str) -> int:

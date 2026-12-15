@@ -61,6 +61,9 @@ class IndexSpec:
     # The namespaces of one org that may hold an index (0 turns the index off for the
     # deployment).
     cap: Callable[[], int]
+    # Whether the state is Postgres's under the Postgres authority (`pg_state`), in place
+    # of `state_table`: the document index's is.
+    pg_state: bool = False
 
     @property
     def index_name(self) -> str:

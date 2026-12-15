@@ -369,7 +369,9 @@ def _doctor_keeper_check(settings: Any) -> tuple[str, str, str]:
 # skill save's compare-and-set and per-namespace bounds, the archive gate of a
 # skill fetch (an archive another replica acknowledged stops the fetch serving), and
 # the order of a namespace's vector index resets and the state read of a write an
-# erasure overtook.
+# erasure overtook. Under the Postgres authority that state is Postgres's: the one
+# sequential read of its ClickHouse table left is the boot's copy, before any process
+# serves, which waits for the replica it reads.
 _SEQUENTIAL_TABLES = (
     "auth_attempts",
     "signing_keys",
@@ -382,6 +384,7 @@ _SEQUENTIAL_TABLES = (
     "chunk_vector_state",
     "audit_log",
 )
+_VECTOR_STATE = "chunk_vector_state"
 
 
 def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
@@ -395,16 +398,17 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     per-namespace bounds, a skill fetch's archive gate, a vector index reset, the
     state read of a write an erasure overtook or an audit verifier pass on one replica
     can miss another's write. SharedMergeTree and one server are exact."""
+    from server.core import pg
+
     sql = (
         "SELECT table, total_replicas FROM system.replicas WHERE database = {db:String} "
         "AND table IN {tables:Array(String)} AND total_replicas > 1 AND table IN ("
         "SELECT name FROM system.tables WHERE database = {db:String} "
         "AND engine LIKE 'Replicated%') FORMAT JSONEachRow"
     )
+    read = [t for t in _SEQUENTIAL_TABLES if not (t == _VECTOR_STATE and pg.enabled())]
     try:
-        rows = _doctor_ch_query(
-            settings, sql, {"db": database(), "tables": list(_SEQUENTIAL_TABLES)}
-        )
+        rows = _doctor_ch_query(settings, sql, {"db": database(), "tables": read})
     except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
         return ("replica_consistency", WARN, f"could not read system.replicas: {e}")
     if not rows:

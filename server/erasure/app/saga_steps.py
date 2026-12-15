@@ -22,6 +22,7 @@ from server.core.errors import caller_text
 from server.core.naming import is_mirror_name
 from server.core.principals import personal_name
 from server.core.repo_base import _CHClient
+from server.core.vectors.index import pg_state
 from server.core.vectors.index import state as index_state
 from server.core.vectors.index.domain import (
     DROP_DONE,
@@ -534,7 +535,9 @@ async def _drop_index_by_user(spec: IndexSpec, org: str, user_id: str, sleep: _S
 
 async def _drop_index_by_ns(spec: IndexSpec, org: str, namespace: _NS, sleep: _Sleep) -> int:
     """The namespace's whole index, after the same wait, then its index state: no
-    method row is left to say the erased namespace has an index."""
+    method row is left to say the erased namespace has an index. Where the state is
+    Postgres's, the rows left in the ClickHouse table (a copy's source, or a restore's)
+    are deleted here and the state by the step `pg_vector_state.delete`."""
     await _wait_out_fill(spec, org, namespaces_of(namespace), sleep)
     dropped = await index_vector_steps.drop_partitions_by_namespace(
         org, namespace, table=spec.index_table
@@ -637,7 +640,10 @@ async def drop_chunk_vectors_of_build(org: str, namespace: str) -> int:
 async def delete_chunk_vector_build_row(org: str, namespace: str) -> None:
     """The `build` row of a namespace that holds no `method` row: what an index build
     left that wrote it after an erasure deleted the namespace's state."""
-    await ledger_steps.delete_index_build_row(org, namespace)
+    if index_state.in_postgres(DOCUMENT_INDEX):
+        await pg_state.delete_build_row(org, namespace)
+    else:
+        await ledger_steps.delete_index_build_row(org, namespace)
 
 
 async def drop_memory_vectors_of_build(org: str, namespace: str) -> int:
@@ -746,7 +752,13 @@ _LATE_STEPS_USER: tuple[UserStep, ...] = (
 
 # The Postgres authority's own steps, each marking itself in `erasure_ledger.pg_steps`.
 PG_ONLY_STEPS = frozenset(
-    {"pg_memory.delete", "pg_knowledge.delete", "pg_cell_jobs.delete", "pg_suites.delete"}
+    {
+        "pg_memory.delete",
+        "pg_knowledge.delete",
+        "pg_cell_jobs.delete",
+        "pg_suites.delete",
+        "pg_vector_state.delete",
+    }
 )
 
 # The steps only a Postgres-authority saga runs: those, the capture of what the
@@ -943,6 +955,8 @@ NAMESPACE_STEPS: tuple[NamespaceStep, ...] = (
     # The postings of the namespace's chunks: the words of the text the step above deleted.
     ("chunk_terms.erase", _step_erase_chunk_terms_by_ns),
     ("chunk_vectors.drop", _step_drop_chunk_vectors_by_ns),
+    # After the drop, as on ClickHouse: the index's state under the Postgres authority.
+    ("pg_vector_state.delete", pg_steps.delete_pg_vector_state_by_namespace),
     ("memory_vectors.drop", _step_drop_memory_vectors_by_ns),
     ("documents.tombstone", _step_delete_documents_by_ns),
     ("document_drafts.delete", _step_delete_document_drafts_by_ns),

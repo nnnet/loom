@@ -23,6 +23,11 @@ no state, a reset leaves it out and a write of one writes nothing.
 
 The reads return the rows and Postgres's clock; `domain`'s functions compute from them
 what ClickHouse's statements compute in SQL, so every decision on the state is shared.
+
+Last, the module holds the boot's copy of the ClickHouse table
+(`server/knowledge/app/vector_state_boot.py`): its read of a page of that table, the
+only ClickHouse statement here, and the copy's statements on its marker row in
+`loom.chunk_vector_state_copy`.
 """
 
 from __future__ import annotations
@@ -181,6 +186,10 @@ GRAPH_BYTES = (
     "AND EXISTS (SELECT 1 FROM loom.chunk_vector_state m WHERE m.org = b.org "
     f"AND m.namespace = b.namespace AND m.slot = '{METHOD}' AND m.value = '{HNSW}')"
 )
+# A namespace's `build` row alone: a `method` or a `reset` row written meanwhile stays.
+DELETE_BUILD = (
+    f"DELETE FROM loom.chunk_vector_state WHERE org = $1 AND namespace = $2 AND slot = '{BUILD}'"
+)
 # Raw rows of the slots `$1`, a list in each detail under the key `$2` cut to its first
 # element: whether it is empty is read, not its length in bytes.
 _SAMPLED = (
@@ -252,10 +261,17 @@ async def read_state(org: str) -> list[dict[str, Any]]:
     return [dict(r) for r in await pg.fetch(STATE, org)]
 
 
-async def build_states() -> list[IndexState]:
+async def build_states_at() -> tuple[list[IndexState], int]:
     """Every namespace of the deployment that holds a row of the index's slots, as the
-    index build reads it."""
-    return [index_state(row) for row in build_rows(*_raw(await pg.fetch(BUILD_STATES)))]
+    index build reads it, and Postgres's clock when it read them in epoch milliseconds
+    (0 with no row)."""
+    rows, now_ms = _raw(await pg.fetch(BUILD_STATES))
+    return [index_state(row) for row in build_rows(rows, now_ms)], now_ms
+
+
+async def build_states() -> list[IndexState]:
+    """The states of `build_states_at`."""
+    return (await build_states_at())[0]
 
 
 async def org_build_states(org: str) -> list[IndexState]:
@@ -433,3 +449,86 @@ async def write_terms_reset(org: str, namespace: str, *, actor: str) -> None:
     await _write_layered(
         WRITE_TERMS_RESET, org, namespace, "", detail="{}", keep=(), stamp=(), actor=actor
     )
+
+
+async def delete_build_row(org: str, namespace: str) -> None:
+    """The namespace's `build` row, which a build wrote after an erasure deleted the
+    namespace's state."""
+    if pg.unstorable(org) or pg.unstorable(namespace):
+        return
+    await pg.execute(DELETE_BUILD, org, namespace)
+
+
+# --- The boot copy of the ClickHouse table ---
+
+# A page of the ClickHouse table in key order after `(org, ns, slot)`, each version in
+# epoch milliseconds, read with sequential consistency so no acknowledged row is missed.
+COPY_PAGE = (
+    "SELECT org, namespace, slot, value, detail, actor, "
+    "toUnixTimestamp64Milli(written_at) AS written_ms FROM loom.chunk_vector_state FINAL "
+    "WHERE (org, namespace, slot) > ({org:String}, {ns:String}, {slot:String}) "
+    "ORDER BY org, namespace, slot LIMIT {n:UInt32}"
+)
+COPY_PAGE_SETTINGS: dict[str, Any] = {"select_sequential_consistency": 1}
+# The marker row: made by the first boot, then read for the walk's cursor and its end.
+OPEN_COPY = (
+    "INSERT INTO loom.chunk_vector_state_copy (id) VALUES (true) ON CONFLICT (id) DO NOTHING"
+)
+READ_COPY = (
+    "SELECT after_org, after_namespace, after_slot, ended_at "
+    "FROM loom.chunk_vector_state_copy WHERE id"
+)
+# One walker: the session that holds this lock.
+_COPY_KEY = "hashtextextended('loom.chunk_vector_state_copy', 0)"
+TRY_COPY_LOCK = f"SELECT pg_try_advisory_lock({_COPY_KEY})"
+COPY_UNLOCK = f"SELECT pg_advisory_unlock({_COPY_KEY})"
+# A page's rows, each version exactly the millisecond ClickHouse held.
+COPY_ROWS = (
+    _INSERT + "SELECT org, namespace, slot, value, detail::jsonb, actor, "
+    "'epoch'::timestamptz + written_ms * interval '1 millisecond' "
+    "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], "
+    "$7::bigint[]) AS r(org, namespace, slot, value, detail, actor, written_ms) "
+    "ON CONFLICT (org, namespace, slot) DO NOTHING"
+)
+ADVANCE_COPY = (
+    "UPDATE loom.chunk_vector_state_copy "
+    "SET after_org = $1, after_namespace = $2, after_slot = $3 WHERE id"
+)
+END_COPY = "UPDATE loom.chunk_vector_state_copy SET ended_at = clock_timestamp() WHERE id"
+
+
+def copied_row(row: dict[str, Any]) -> tuple[str, str, str, str, str, str, int] | None:
+    """A ClickHouse row as the copy writes it, or None for one whose org, namespace or
+    slot Postgres cannot store. A detail is kept exactly (`encoded`); one that is not a
+    JSON object, or has a key Postgres cannot store, becomes `{}`, which reads as a bad
+    detail does. A value or an actor Postgres cannot store becomes ''."""
+    org, namespace, slot = str(row["org"]), str(row["namespace"]), str(row["slot"])
+    if pg.unstorable(org) or pg.unstorable(namespace) or pg.unstorable(slot):
+        return None
+    try:
+        detail = json.dumps(encoded(str(row["detail"] or "{}")))
+    except ValueError:
+        detail = "{}"
+    value = str(row["value"])
+    return (
+        org,
+        namespace,
+        slot,
+        "" if pg.unstorable(value) else value,
+        detail,
+        _actor(str(row["actor"])),
+        int(row["written_ms"]),
+    )
+
+
+async def copy_page(conn: Any, rows: Sequence[tuple[Any, ...]], *, last: bool) -> int:
+    """Insert a page's copied rows and move the marker's cursor to the last of them, in
+    one transaction, and with `last` record the walk's end in it too; the rows new."""
+    async with conn.transaction():
+        status = "INSERT 0 0"
+        if rows:
+            status = await conn.execute(COPY_ROWS, *(list(col) for col in zip(*rows, strict=True)))
+            await conn.execute(ADVANCE_COPY, *rows[-1][:3])
+        if last:
+            await conn.execute(END_COPY)
+    return int(str(status).split()[-1])

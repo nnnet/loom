@@ -8,9 +8,9 @@ key, author or vector than its chunk, an index part written with its graph, a mo
 a restore that leaves the index short or holds a key twice, and an index row written
 for a namespace with no method.
 
-The method row is written straight into `loom.chunk_vector_state`, before the first
-call that names the org: the server reads an org's state once and keeps it for its
-cache period.
+The method row is written through the state module, to the store that holds the
+state (Postgres's under the Postgres authority), before the first call that names the
+org: the server reads an org's state once and keeps it for its cache period.
 """
 
 from __future__ import annotations
@@ -34,10 +34,6 @@ ORG = unique_org("idx-writes")
 # The namespaces whose method is `hnsw`; any other namespace of the org has no method.
 INDEXED = ("idx-add", "idx-bulk", "idx-move", "idx-raced", "idx-restore", "idx-refill")
 
-_SET_METHOD = (
-    "INSERT INTO loom.chunk_vector_state (org, namespace, slot, value, actor, written_at) "
-    "SELECT {org:String}, arrayJoin({ns:Array(String)}), 'method', 'hnsw', 'test', now64(3)"
-)
 _KEY = "embedding_model, source_uri, chunk_idx, doc_version, agent, user_id, session_id"
 _RETIRED = (
     "(org, namespace, embedding_model, source_uri, doc_version) IN ("
@@ -100,7 +96,13 @@ TEXT = "Drain a stalled ingest lane.\n\n" + "Replay the dead-letter queue, then 
 
 @pytest.fixture(scope="module", autouse=True)
 def _methods(ch_client_module: Any) -> None:
-    ch_client_module.command(_SET_METHOD, parameters={"org": ORG, "ns": list(INDEXED)})
+    from tests.integration import _in_process, _vector_index
+
+    async def every() -> None:
+        for namespace in INDEXED:
+            await _vector_index.set_method(ORG, namespace)
+
+    _in_process.run(every)
 
 
 @pytest.fixture(scope="module")
@@ -233,8 +235,8 @@ async def test_a_move_indexes_the_newest_ingestion_of_a_chunk(
     whichever of the two was written last."""
     from loom import Agent
 
-    from server.core.ch import get_client
     from server.knowledge.app import chunk_writes
+    from tests.integration import _in_process
 
     src, dst, uri = f"plain-{uuid.uuid4().hex[:6]}", "idx-raced", _uri("raced")
     async with Agent(org=ORG, namespace=src, agent="writer", base_url=control_plane_url) as a:
@@ -247,9 +249,7 @@ async def test_a_move_indexes_the_newest_ingestion_of_a_chunk(
     ch_client.command(_SECOND_INGESTION, parameters={**served, "step": step})
     newest = max(written, written + step)
 
-    ch = get_client()
-    await ch.connect()
-    try:
+    async with _in_process.stores():
         assert await chunk_writes.copy_revision(
             ORG,
             src,
@@ -260,8 +260,6 @@ async def test_a_move_indexes_the_newest_ingestion_of_a_chunk(
             to_version=newest + 10,
             to_revision=revision,
         )
-    finally:
-        await ch.disconnect()
 
     moved = {"org": ORG, "ns": dst, "uri": uri, "src": src, "newest": newest}
     # both ingestions were copied, and each chunk holds one index row

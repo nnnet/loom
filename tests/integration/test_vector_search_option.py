@@ -132,20 +132,18 @@ async def _turned_off(org: str) -> str:
     async def no_fill_runs(spec: vi.IndexSpec, org: str, namespaces: Any) -> float:
         return 0.0
 
-    ch = get_client()
-    await ch.connect()
     whole_after_ms, engine.whole_after_ms = engine.whole_after_ms, lambda: 0
     unread_after_ms, engine.unread_after_ms = engine.unread_after_ms, lambda: 0
     fill_wait = index_state.fill_wait_seconds
     index_state.fill_wait_seconds = no_fill_runs
     try:
-        state = await index_state.build_state(DOCUMENT_INDEX, org, NS)
-        return await engine.turn_off(build.DOCUMENTS, state)
+        async with _in_process.stores():
+            state = await index_state.build_state(DOCUMENT_INDEX, org, NS)
+            return await engine.turn_off(build.DOCUMENTS, state)
     finally:
         engine.whole_after_ms = whole_after_ms
         engine.unread_after_ms = unread_after_ms
         index_state.fill_wait_seconds = fill_wait
-        await ch.disconnect()
 
 
 async def test_a_namespace_set_to_hnsw_is_searched_through_its_index_and_back(
@@ -231,12 +229,6 @@ async def test_hnsw_is_refused_below_the_minimum_and_writes_nothing(
     # `brute_force` is never refused, and the method it holds is no change.
     same = await ns.op("knowledge.vector_search_set", method="brute_force")
     assert (same["changed"], same["method"]) == (False, "brute_force"), same
-    ch = get_client()
-    await ch.connect()
-    try:
-        rows = await ch.query_all(
-            "SELECT slot FROM loom.chunk_vector_state WHERE org = {org:String}", {"org": ns.org}
-        )
-    finally:
-        await ch.disconnect()
+    async with _in_process.stores():
+        rows = await _vector_index.state_rows(ns.org)
     assert rows == []

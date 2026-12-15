@@ -19,6 +19,7 @@ DOCUMENT_INDEX: Final = IndexSpec(
     migration=155,  # tests/unit/test_vector_index_state.py ties it to the file
     worker="knowledge_vector_index",
     cap=lambda: settings.knowledge_vector_index_max_namespaces_per_org,
+    pg_state=True,
 )
 
 # Provisional, until a measurement on a corpus of production size pins them.

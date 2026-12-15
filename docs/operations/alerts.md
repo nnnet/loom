@@ -332,9 +332,10 @@ meanwhile, correct and slower; no memory search reads `memory_vectors`. The work
 the check again on each pass and builds the index once it fits, so the alert holds while
 the cache stays too small.
 
-First step: the build row in the index's state table (`loom.chunk_vector_state`,
-`loom.memory_vector_state`) carries both figures, `graph_bytes` and `cache_bytes`. Raise
-`vector_similarity_index_cache_size` on every replica
+First step: the build row in the index's state table carries both figures, `graph_bytes`
+and `cache_bytes`: `loom.memory_vector_state` in ClickHouse, and
+`loom.chunk_vector_state` in Postgres under the Postgres authority or in ClickHouse
+otherwise. Raise `vector_similarity_index_cache_size` on every replica
 ([document vector index](deployment.md#document-vector-index)); a document namespace set
 back to `brute_force` gives its graph's room to the others.
 

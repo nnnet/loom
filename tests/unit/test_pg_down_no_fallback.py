@@ -195,6 +195,16 @@ BODIES: dict[str, tuple[str, dict[str, Any]]] = {
         "knowledge.source.worker.commit",
         {"org": "o", "namespace": "n", "name": "src", "claim": "c", "seq": 1},
     ),
+    # The namespace's index state is Postgres's under its authority: each op reads it
+    # first, and a set writes its method there.
+    "knowledge.vector_search_set": (
+        "knowledge.vector_search_set",
+        {"org": "o", "namespace": "n", "method": "brute_force"},
+    ),
+    "knowledge.vector_search_status": (
+        "knowledge.vector_search_status",
+        {"org": "o", "namespace": "n"},
+    ),
 }
 
 # Why an op is not sent here, as measured with Postgres refusing every connection.
@@ -262,8 +272,6 @@ EXEMPT: dict[str, str] = {
             "knowledge.suites.list",
             "knowledge.suites.results",
             "knowledge.suites.submit_results",
-            "knowledge.vector_search_set",
-            "knowledge.vector_search_status",
             "memory.auto_retirements",
             "memory.copy_rule.delete",
             "memory.copy_rule.list",

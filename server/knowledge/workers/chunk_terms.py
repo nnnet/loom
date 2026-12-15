@@ -51,6 +51,11 @@ followed by the next after the behind interval.
 A namespace erasure deletes the namespace's chunks, postings and state rows. A pass
 that read the namespace before it writes no row for it: each write that follows the
 pass's own read of the namespaces reads the namespace again first.
+
+Under the Postgres authority the state rows are Postgres's, and each fill's start is
+stamped on Postgres's clock (`pg_state`). The fill's start bound stays on ClickHouse's:
+the stamp commits after that clock read and before the statement is sent, so the fence
+still covers the statement.
 """
 
 from __future__ import annotations
@@ -320,6 +325,10 @@ async def _sweep(state: TermsState, run: Pass, ch: _CHClient | None) -> str:
 async def advance(state: TermsState, run: Pass, *, ch: _CHClient | None = None) -> str:
     """Do what the namespace's state asks next, and say what was done."""
     step = state.step(below_age_ms=run.below_age_ms)
+    if step in (STEP_SWEEP, STEP_ORPHANS) and state.suspects():
+        # A sweep carries the ids into its row and an orphans turn reads each one: the
+        # pass's read may hold the first alone.
+        state = await store.whole(state)
     if step == STEP_RESET:
         if await _held(state, run, ch) is None:
             return "idle"

@@ -15,9 +15,10 @@ with another sample than the one it began with or counts what an earlier one fou
 exact scan that names a key twice, a partition left after the method is turned off,
 and a statement ClickHouse refuses.
 
-The method row is written straight into `loom.chunk_vector_state` and the chunks into
-`loom.chunks`: no op sets the method. Each test drives its own namespace's turns, so
-no other namespace of the ClickHouse is read or dropped.
+The method row is written through the state module, to the store that holds the
+state (Postgres's under the Postgres authority), and the chunks into `loom.chunks`: no
+op sets the method. Each test drives its own namespace's turns, so no other namespace
+of the ClickHouse is read or dropped.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.knowledge.store import chunks as chunks_repo
 from server.knowledge.store import restore as restore_repo
 from server.knowledge.store import vector_index as repo
-from tests.integration import _vector_index
+from tests.integration import _in_process, _vector_index
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.oldest_clickhouse
@@ -47,13 +48,6 @@ pytestmark = pytest.mark.oldest_clickhouse
 MODEL = "idx-build-model"
 CHUNKS_PER_DOC = 10
 
-_SET_METHOD = (
-    "INSERT INTO loom.chunk_vector_state (org, namespace, slot, value, actor, written_at) "
-    "SELECT {org:String}, {ns:String}, 'method', {value:String}, 'test', "
-    "greatest(now64(3), newest + toIntervalMillisecond(1)) FROM ("
-    "SELECT max(written_at) AS newest FROM loom.chunk_vector_state FINAL "
-    "WHERE org = {org:String} AND namespace = {ns:String} AND slot = 'method')"
-)
 # `docs` documents of ten chunks each, at version 1, their vectors pseudo-random and
 # distinct. No index row goes in with them: what a write that had not yet read the
 # method leaves.
@@ -87,7 +81,6 @@ _OTHER_VECTORS = (
     "WHERE v.org = {org:String} AND v.namespace = {ns:String} "
     "AND L2Distance(v.embedding, c.embedding) > 0.001"
 )
-_HOURS_AGO = "SELECT toString(now64(3, 'UTC') - toIntervalHour({h:UInt32})) AS t"
 # `versions` ingestions, from version `first`, of one document of ten chunks whose text
 # did not change: every chunk of every version holds one vector, `shift` away from the
 # document's own, in the chunk table and, as a write to an indexed namespace leaves it,
@@ -124,11 +117,9 @@ _INSERT_COPIES = (
 
 
 @pytest.fixture(autouse=True)
-async def _ch_connected():
-    ch = get_client()
-    await ch.connect()
-    yield
-    await ch.disconnect()
+async def _stores_connected():
+    async with _in_process.stores():
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -147,7 +138,7 @@ class _Namespace:
         self.params: dict[str, Any] = {"org": self.org, "ns": self.ns, "model": MODEL}
 
     async def set_method(self, value: str) -> None:
-        await get_client().execute(_SET_METHOD, {**self.params, "value": value})
+        await _vector_index.set_method(self.org, self.ns, value)
 
     async def add_documents(self, label: str, docs: int) -> None:
         width = await index_state.declared_width(DOCUMENT_INDEX)
@@ -222,7 +213,7 @@ class _Namespace:
         row, and no fill statement of the build still able to commit."""
         state = await self.state()
         assert state.build == vi.READY
-        old = (await get_client().query_all(_HOURS_AGO, {"h": 2}))[0]["t"]
+        old = _vector_index.stamp(await _vector_index.store_now_ms() - 2 * 3600 * 1000)
         walk = {"phase": vi.PHASE_CATCH_UP, "cursor": "", "inserted": 0, "walk_from": 0}
         await index_state.write_build(
             DOCUMENT_INDEX,
@@ -235,8 +226,8 @@ class _Namespace:
 
     async def stamp(self) -> Any:
         """The version of the namespace's `build` row."""
-        rows = await index_state.read_state(DOCUMENT_INDEX, self.org)
-        return next(r["written_at"] for r in rows if r["slot"] == vi.BUILD)
+        rows = await _vector_index.state_rows(self.org)
+        return next(r["written_ms"] for r in rows if r["slot"] == vi.BUILD)
 
 
 def _uris(label: str, docs: range) -> list[tuple[str, int]]:

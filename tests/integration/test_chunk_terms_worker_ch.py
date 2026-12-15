@@ -17,14 +17,17 @@ waits given as the age of the state the step reads. Skips without LOOM_CH_HOST.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from collections import Counter
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
 from server.core import instances
 from server.core.ch import CHClient
+from server.core.vectors.index import pg_state
 from server.erasure.app import saga_steps
 from server.erasure.app.saga_steps import USER_STEPS
 from server.erasure.store import census, steps_memory
@@ -50,15 +53,12 @@ pytestmark = [pytest.mark.oldest_clickhouse, pytest.mark.usefixtures("ch_target_
 NS = "team"
 # A beat of a process below the migration that is older than any check.
 NO_OLDER_BUILD = 10**13
-_RESET_ROW = (
-    "INSERT INTO loom.chunk_vector_state (org, namespace, slot, written_at) "
-    "SELECT {org:String}, {ns:String}, 'terms_reset', now64(3)"
-)
 
 
 class _Later:
-    """The process's client, answering the read of a namespace's state as ClickHouse
-    would `seconds` from now: every age is that much older."""
+    """The process's client, answering the read of a namespace's state as the store
+    that holds it would `seconds` from now: every age is that much older. ClickHouse's
+    read computes the ages; Postgres's answers its clock, which `aged` moves on."""
 
     def __init__(self, ch: CHClient, seconds: int = 0) -> None:  # noqa: F811
         self._ch, self.seconds = ch, seconds
@@ -75,6 +75,21 @@ class _Later:
             {k: int(v) + ms if k.endswith("age_ms") and v is not None else v for k, v in r.items()}
             for r in rows
         ]
+
+    @contextlib.contextmanager
+    def aged(self) -> Iterator[None]:
+        """Postgres's reads of the state, answered `seconds` later."""
+        read_slots = pg_state.read_slots
+
+        async def later(*args: Any, **kw: Any) -> tuple[list[dict[str, Any]], int]:
+            rows, now_ms = await read_slots(*args, **kw)
+            return rows, now_ms + self.seconds * 1000
+
+        pg_state.read_slots = later  # type: ignore[assignment]
+        try:
+            yield
+        finally:
+            pg_state.read_slots = read_slots  # type: ignore[assignment]
 
 
 def _run(below_age_ms: int = NO_OLDER_BUILD) -> worker.Pass:
@@ -97,11 +112,12 @@ async def _step(
     again, for a minute at most."""
     client = ch if isinstance(ch, _Later) else _Later(ch)
     client.seconds = later_s
-    for _ in range(240):
-        did = await worker.advance(await _state(client, org), run or _run(), ch=client)
-        if did != "held" or not await store.unfinished_mutations(ch=client):
-            break
-        await asyncio.sleep(0.25)
+    with client.aged():
+        for _ in range(240):
+            did = await worker.advance(await _state(client, org), run or _run(), ch=client)
+            if did != "held" or not await store.unfinished_mutations(ch=client):
+                break
+            await asyncio.sleep(0.25)
     return did
 
 
@@ -146,7 +162,7 @@ async def test_erase_a_user_then_reset_and_refill_leaves_a_zero_census(
     assert await _erase(USER_STEPS, org, "alice") == 2
     assert await _postings(ch, org) == kept
 
-    await ch.execute(_RESET_ROW, params={"org": org, "ns": NS})
+    await store.request_terms_reset(org, NS, actor="test", ch=ch)
     assert await _step(ch, org) == "reset"
     assert await _postings(ch, org) == kept  # the row says `filling`; nothing is deleted yet
     assert await _step(ch, org, later_s=terms.RESET_HOLD_SECONDS) == "filled"
@@ -302,7 +318,8 @@ async def test_two_workers_at_once_leave_one_posting_per_term(ch: CHClient) -> N
 class _StoppedAfterDelete:
     """The process's client, stopping at the first `terms` row it is asked to write
     once a delete of postings went through it: a process that ended between a reset's
-    delete and its sweep."""
+    delete and its sweep. Under the Postgres authority the row is `pg_state`'s write,
+    which `stopping` stops the same way."""
 
     def __init__(self, ch: CHClient) -> None:  # noqa: F811
         self._ch, self.deleted = ch, False
@@ -315,6 +332,21 @@ class _StoppedAfterDelete:
             raise ConnectionError("the process stopped here")
         self.deleted = self.deleted or "DELETE FROM loom.chunk_terms" in sql
         return await self._ch.execute(sql, params, **kw)
+
+    @contextlib.contextmanager
+    def stopping(self) -> Iterator[None]:
+        write = pg_state.write_terms
+
+        async def stopped(*args: Any, **kw: Any) -> None:
+            if self.deleted:
+                raise ConnectionError("the process stopped here")
+            await write(*args, **kw)
+
+        pg_state.write_terms = stopped  # type: ignore[assignment]
+        try:
+            yield
+        finally:
+            pg_state.write_terms = write  # type: ignore[assignment]
 
 
 @pytest.mark.destructive
@@ -329,11 +361,12 @@ async def test_a_worker_killed_between_the_reset_s_delete_and_the_walk_refills(
     org = unique_org("fill-killed")
     stored = await _team(ch, org) + _expected(NS, "notes/alice", 1, ALICE)
     assert await _step(ch, org) == "complete"
-    await ch.execute(_RESET_ROW, params={"org": org, "ns": NS})
+    await store.request_terms_reset(org, NS, actor="test", ch=ch)
     assert await _step(ch, org) == "reset"
 
-    stopped = _Later(_StoppedAfterDelete(ch))  # type: ignore[arg-type]
-    with pytest.raises(ConnectionError):
+    stopping = _StoppedAfterDelete(ch)
+    stopped = _Later(stopping)  # type: ignore[arg-type]
+    with stopping.stopping(), pytest.raises(ConnectionError):
         await _step(stopped, org, later_s=terms.RESET_HOLD_SECONDS)
     assert await _postings(ch, org) == Counter()
     state = await _state(ch, org)
