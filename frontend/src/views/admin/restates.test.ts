@@ -188,7 +188,7 @@ describe("useRestates", () => {
     });
     expect(listAuditLog).not.toHaveBeenCalled();
     rerender({ hasRows: true });
-    await waitFor(() => expect(result.current.get(R)?.successorId).toBe(S));
+    await waitFor(() => expect(result.current?.get(R)?.successorId).toBe(S));
     rerender({ hasRows: false });
     expect(result.current).toBe(NO_RESTATES);
     expect(listAuditLog).toHaveBeenCalledTimes(1);
@@ -197,7 +197,7 @@ describe("useRestates", () => {
   it("reads the namespace's restate rows once", async () => {
     vi.mocked(listAuditLog).mockResolvedValue({ rows: [event(S, "staging_deploy_day", [item()])] });
     const { result } = renderHook(() => useRestates("acme", "ops", 0));
-    await waitFor(() => expect(result.current.get(R)?.successorId).toBe(S));
+    await waitFor(() => expect(result.current?.get(R)?.successorId).toBe(S));
     expect(listAuditLog).toHaveBeenCalledTimes(1);
     expect(vi.mocked(listAuditLog).mock.calls[0][0]).toEqual({ org: "acme", namespace: "ops" });
     expect(vi.mocked(listAuditLog).mock.calls[0][1]).toMatchObject({
@@ -212,17 +212,17 @@ describe("useRestates", () => {
     const { result, rerender } = renderHook(({ ns, reload }) => useRestates("acme", ns, reload), {
       initialProps: { ns: "ops", reload: 0 },
     });
-    await waitFor(() => expect(result.current.get(R)?.successorId).toBe(S));
+    await waitFor(() => expect(result.current?.get(R)?.successorId).toBe(S));
     let answer: (page: { rows: AuditEntry[] }) => void = () => {};
     vi.mocked(listAuditLog).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     rerender({ ns: "ops", reload: 1 });
     await waitFor(() => expect(listAuditLog).toHaveBeenCalledTimes(2));
-    expect(result.current.get(R)?.successorId).toBe(S); // the reload has not answered
+    expect(result.current?.get(R)?.successorId).toBe(S); // the reload has not answered
     answer({ rows: [event(T, "release_day", [item()])] });
-    await waitFor(() => expect(result.current.get(R)?.successorId).toBe(T));
+    await waitFor(() => expect(result.current?.get(R)?.successorId).toBe(T));
     vi.mocked(listAuditLog).mockReturnValueOnce(new Promise(() => {}));
     rerender({ ns: "dev", reload: 1 });
-    expect(result.current).toBe(NO_RESTATES);
+    expect(result.current).toBeNull();
   });
 
   it("gives NO_RESTATES when the read fails", async () => {

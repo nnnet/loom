@@ -98,9 +98,10 @@ function sameIds(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((id, i) => id === b[i]);
 }
 
-/** A null reload means the queue has no rows to check. While a reload is in flight,
- *  keep the flags for the current namespace. A failed read leaves the generic decisions. */
-export function useRestates(org: string, namespace: string, reload: number | null): Restates {
+/** An empty queue passes a null reload. Return null while the first read is pending
+ *  so the queue cannot offer a generic decision on a restatement. A refresh keeps
+ *  the namespace's flags on screen. A failed read leaves the generic decisions. */
+export function useRestates(org: string, namespace: string, reload: number | null): Restates | null {
   const [restates, setRestates] = useState<{ scope: string; restates: Restates } | null>(null);
   const scope = `${org}/${namespace}`;
   useAbortableEffect(
@@ -120,5 +121,6 @@ export function useRestates(org: string, namespace: string, reload: number | nul
     },
     [scope, reload],
   );
-  return reload !== null && restates?.scope === scope ? restates.restates : NO_RESTATES;
+  if (reload === null) return NO_RESTATES;
+  return restates?.scope === scope ? restates.restates : null;
 }

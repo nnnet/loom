@@ -309,21 +309,7 @@ describe("Sidebar admin drawer", () => {
     expect(countReview).toHaveBeenCalledTimes(1);
   });
 
-  // With no open conflict, the queue's Auto-resolved tab still has something to show:
-  // the entry appears, with no count, so it is reachable without its URL.
-  it("shows the Review queue when Loom recently retired a memory on its own", async () => {
-    sessionStorage.clear();
-    vi.mocked(hasAutoResolved).mockResolvedValue(true);
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ view: "admin:health" });
-    render(<Sidebar />);
-    await painted();
-    expect(hasAutoResolved).not.toHaveBeenCalled();
-    expect(screen.getByRole("link", { name: /Review queue/ })).not.toHaveTextContent(/\d/);
-  });
-
-  // An empty queue stays reachable: the entry is listed with no number.
-  it("lists the Review queue with nothing pending, with no count", async () => {
+  it("lists the empty Review queue without checking for retirements", async () => {
     sessionStorage.clear();
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });

@@ -728,7 +728,8 @@ function ConflictsPanel({
   // them: the refetch runs through the namespace-keyed effect, so a reply that lands after
   // a namespace switch is dropped.
   const [reload, setReload] = useState(0);
-  const restates = useRestates(identity.org, identity.namespace, rows?.length ? reload : null);
+  // A cursor keeps the namespace flags in use while the next page replaces the last row.
+  const restates = useRestates(identity.org, identity.namespace, rows?.length || next !== null ? reload : null);
   const rowsOnlyReload = useRef<number | null>(null);
   const resolverGeneration = useRef(0);
   const resolverLive = useRef<() => boolean>(() => false);
@@ -811,7 +812,7 @@ function ConflictsPanel({
         .then((r) => {
           if (live()) {
             setRows(r.rows.filter((c) => undecided(c) && !goneHere.has(c.memory_id)));
-            setNext(r.next_before_version);
+            setNext(r.next_before_version ?? null);
             setIndex(0);
             setReason("");
           }
@@ -919,7 +920,7 @@ function ConflictsPanel({
         const have = new Set(prev.map((c) => c.memory_id));
         return [...prev, ...r.rows.filter((c) => !have.has(c.memory_id) && !goneHere.has(c.memory_id) && undecided(c))];
       });
-      setNext(r.next_before_version);
+      setNext(r.next_before_version ?? null);
     } catch (e) {
       toastError("Couldn't load more conflicts", e, { read: true });
     } finally {
@@ -938,7 +939,7 @@ function ConflictsPanel({
     );
   }
   // Emptied with more past it: the reload is reading them, so the queue is loading, not empty.
-  if (rows === null || (rows.length === 0 && next !== null))
+  if (rows === null || restates === null || (rows.length === 0 && next !== null))
     return (
       <>
         <BacklogSummary backlog={backlog} />

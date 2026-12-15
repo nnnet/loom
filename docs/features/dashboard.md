@@ -2543,9 +2543,10 @@ A token narrowed to one session, or to its own user without a pin, is refused th
 Auto-resolved check, which hides the tab; any other token pinned to one user
 (`read_user_id`) sees only that user's retirements among the namespace's 50 newest
 retirement records, so an older one leaves the tab hidden. Only the open Review queue
-checks for retirements. It reuses an answer under 25 seconds old and reads restatement
-flags only when the conflict list has rows. The three checks run when the page loads a
-namespace. The Exceptions check runs again after an allow decision (**Allow both**, or **Both still
+checks for retirements. It reuses an answer under 25 seconds old. An empty conflict
+list needs no restatement flags. The queue waits for the first flag read before offering
+decisions and keeps the flags while loading another page. The three checks run when
+the page loads a namespace. The Exceptions check runs again after an allow decision (**Allow both**, or **Both still
 hold** on a restatement); the tabs are not tracked live, so a tab whose last item goes
 stays until the next check. The later paragraphs of this section describe the Skills,
 Reports, Corrections, Proposals, Learnings and Curator tabs.

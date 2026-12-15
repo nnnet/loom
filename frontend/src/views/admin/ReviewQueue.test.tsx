@@ -1975,33 +1975,65 @@ describe("ReviewQueue", () => {
       content_sha256: "a".repeat(64),
       conflict_with: conflictWith,
     });
+    const flagRows = (wasConflicted: boolean, conflictWith: string[]) => [
+      {
+        ts: "2026-11-01T10:00:00Z",
+        event_type: RESTATES_EVENT,
+        actor: "process:loom",
+        request_id: "rq",
+        subject: JSON.stringify({
+          memory_id: SUCCESSOR,
+          memory_key: "staging_deploy_day",
+          count: 1,
+          flagged: [
+            {
+              memory_id: "id-deploy_schedule_note",
+              value_sha256: "a".repeat(64),
+              version: FLAG_VERSION,
+              conflict_with: conflictWith,
+              was_conflicted: wasConflicted,
+            },
+          ],
+          already: [],
+        }),
+      },
+    ];
+
     const flagged = (wasConflicted: boolean, conflictWith: string[]) =>
-      restatesFrom([
-        {
-          ts: "2026-11-01T10:00:00Z",
-          event_type: RESTATES_EVENT,
-          actor: "process:loom",
-          request_id: "rq",
-          subject: JSON.stringify({
-            memory_id: SUCCESSOR,
-            memory_key: "staging_deploy_day",
-            count: 1,
-            flagged: [
-              {
-                memory_id: "id-deploy_schedule_note",
-                value_sha256: "a".repeat(64),
-                version: FLAG_VERSION,
-                conflict_with: conflictWith,
-                was_conflicted: wasConflicted,
-              },
-            ],
-            already: [],
-          }),
-        },
-      ]);
+      restatesFrom(flagRows(wasConflicted, conflictWith));
 
     afterEach(() => {
       vi.mocked(useRestates).mockReturnValue(NO_RESTATES);
+    });
+
+    it("keeps the next page's restatement controls while its flags refresh", async () => {
+      const actual = await vi.importActual<typeof import("./restates")>("./restates");
+      vi.mocked(useRestates).mockImplementation(actual.useRestates);
+      vi.mocked(listConflicts)
+        .mockResolvedValueOnce({ rows: [conflict("first")], next_before_version: 7 })
+        .mockResolvedValueOnce({ rows: [restater([SUCCESSOR])], next_before_version: null });
+      vi.mocked(listAuditLog)
+        .mockResolvedValueOnce({ rows: flagRows(false, [SUCCESSOR]) })
+        .mockReturnValueOnce(new Promise(() => {}));
+      seed("ns-a", "admin");
+      render(<ReviewQueue />);
+      await userEvent.click(await screen.findByRole("button", { name: /Keep A/ }, WAIT));
+      await screen.findByText("value of deploy_schedule_note", {}, WAIT);
+      expect(listAuditLog).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("button", { name: /Keep A/ })).toBeNull();
+      expect(screen.getByRole("button", { name: "Remove this restatement" })).toBeVisible();
+    });
+
+    it("waits for the first flag read before offering decisions", async () => {
+      const actual = await vi.importActual<typeof import("./restates")>("./restates");
+      vi.mocked(useRestates).mockImplementation(actual.useRestates);
+      vi.mocked(listConflicts).mockResolvedValue({ rows: [restater([SUCCESSOR])], next_before_version: null });
+      vi.mocked(listAuditLog).mockReturnValueOnce(new Promise(() => {}));
+      seed("ns-a", "admin");
+      render(<ReviewQueue />);
+      await waitFor(() => expect(listAuditLog).toHaveBeenCalledTimes(1), WAIT);
+      expect(screen.queryByRole("button", { name: /Keep A/ })).toBeNull();
+      expect(screen.getByLabelText("Loading conflicts")).toBeInTheDocument();
     });
 
     it("a restating row names the replaced key and offers only allow and contract, sent with no peer_id", async () => {
