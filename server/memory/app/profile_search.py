@@ -34,9 +34,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from server.core import pg
 from server.identity.domain.read_scope import ReadFilters, scope_and
-from server.memory.domain.temporal_sql import served_status_sql, served_statuses
+from server.memory.domain.temporal_sql import served_status_sql
 from server.observability import degradations
 from server.settings import settings
 
@@ -381,29 +380,6 @@ LIMIT 1
 """
 
 
-async def _written_section(org: str, ident: Ident, ch: Any) -> dict[str, Any] | None:
-    """The section `PROFILE_FETCH_SQL` reads for `ident`, or None. Under Postgres the
-    authority's head, read durably since its text goes to ClickHouse: a write answers at
-    its commit, before ClickHouse has its row."""
-    if not pg.enabled():
-        rows = await ch.query_all(PROFILE_FETCH_SQL, params={"org": org, "keys": [ident]})
-        return rows[0] if rows else None
-    from server.memory.store import pg_memory
-
-    key = (org, *ident)
-    head = (await pg_memory.heads_by_keys([key], durable=True)).get(key)
-    if (
-        head is None
-        or head["memory_type"] != "profile"
-        or head["status"] not in served_statuses()
-        or head.get("redacted_at") is not None
-        or head.get("sensitivity") == "high"
-    ):
-        return None
-    columns = ("namespace", "agent", "user_id", "session_id", "memory_key", "value", "created_at")
-    return {col: head[col] for col in columns}
-
-
 async def reembed_after_write(org: str, ident: Ident, *, ch: Any = None) -> int:
     """Queue the re-embed stub of one just-written section from what is
     STORED (the canonical value the staleness check hashes), read with
@@ -416,12 +392,12 @@ async def reembed_after_write(org: str, ident: Ident, *, ch: Any = None) -> int:
 
             ch = get_client()
         with sequential_reads():
-            row = await _written_section(org, ident, ch)
-            if row is None:
+            rows = await ch.query_all(PROFILE_FETCH_SQL, params={"org": org, "keys": [ident]})
+            if not rows:
                 return 0
             scoped = await ch.query_all(PROFILE_SCOPE_SQL, params={"org": org, "keys": [ident]})
         scope = str(scoped[0].get("scope") or "private") if scoped else "private"
-        return await queue_profile_reembed(org, [{**row, "scope": scope}], ch=ch)
+        return await queue_profile_reembed(org, [{**rows[0], "scope": scope}], ch=ch)
     except Exception as e:  # noqa: BLE001 — the read-side check heals it later
         log.warning("profile re-embed after write failed: %s", e)
         return 0

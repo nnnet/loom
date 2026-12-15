@@ -122,8 +122,6 @@ _CALLERS = {
     "server/memory/app/pg_delivery.py": "a head that is not the claimed revision is read again "
     "durably, and the document built or settled from that read; the owed audit read only "
     "holds the audit verifier back and sends nothing",
-    "server/memory/app/profile_search.py": "reads a section's head durably before its "
-    "re-embed stub goes to ClickHouse",
     "server/memory/app/restore_reconcile.py": "the reconcile's heads decide holds, its "
     "redactions run through a commit; a held revision reaches ClickHouse through a claim",
     "server/memory/app/restore.py": "the outcome of the caller's own commit",

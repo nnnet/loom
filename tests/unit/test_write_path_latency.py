@@ -340,7 +340,7 @@ async def test_under_postgres_an_embedded_write_projects_its_graph_after_its_flu
         assert graph == ["entities", "relations", "follow"]
 
 
-def _revision(*, relations: bool = False, restated: bool = False) -> Any:
+def _revision(*, relations: bool = False, restated: bool = False, memory_type: str = "note") -> Any:
     """A memory.set over a live row of key `k`; `restated`: the same value and columns."""
     from types import SimpleNamespace
 
@@ -349,7 +349,7 @@ def _revision(*, relations: bool = False, restated: bool = False) -> Any:
     head = SimpleNamespace(
         content_sha256="sha" if restated else "old",
         status="active",
-        memory_type="note",
+        memory_type=memory_type,
         tags=[],
         expires_at=None,
         confidence=1.0,
@@ -379,7 +379,7 @@ def _revision(*, relations: bool = False, restated: bool = False) -> Any:
             "namespace": "n",
             "version": 2,
             "status": "active",
-            "memory_type": "note",
+            "memory_type": memory_type,
             "confidence": 1.0,
             "sensitivity": "",
             "source_class": "",
@@ -452,19 +452,33 @@ async def test_under_postgres_a_revision_answers_before_its_delivery_clears(
 
 
 @pytest.mark.asyncio
-async def test_under_postgres_a_revision_with_relations_waits_for_its_delivery(
-    owed_delivery,
+@pytest.mark.parametrize(("relations", "memory_type"), [(True, "note"), (False, "profile")])
+async def test_under_postgres_relations_or_a_section_make_a_revision_wait(
+    owed_delivery, relations: bool, memory_type: str
 ) -> None:
-    # Its relations are stated over its row in `loom.memory`: it answers once its
-    # publication lands.
+    # Its relations are stated over its row in `loom.memory`, and `profile.render` reads a
+    # section from there with no barrier: it answers once its publication lands.
     owed = owed_delivery
     owed.gate.set()
-    write = asyncio.create_task(set_commit._set_plain_insert(_revision(relations=True), None))
+    revision = _revision(relations=relations, memory_type=memory_type)
+    write = asyncio.create_task(set_commit._set_plain_insert(revision, None))
     await asyncio.wait_for(owed.polled.wait(), timeout=1.0)
     assert not write.done()
     owed.cleared.set()
     await asyncio.wait_for(write, timeout=1.0)
     assert _graph_steps(owed.seen) == ["entities", "close"]
+
+
+def test_under_postgres_a_first_section_write_waits_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The profile readers would miss a new section as well as serve a replaced one.
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    first = _revision(memory_type="profile")
+    first.had_existing_row = False
+    assert not set_commit._answers_at_commit(first)
+    first.memory_row["memory_type"] = "note"
+    assert set_commit._answers_at_commit(first)
 
 
 @pytest.mark.asyncio
