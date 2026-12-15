@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from server.auth import pg_machines, pg_revocation, pg_service_accounts
+from server.auth import pg_machines, pg_revocation, pg_scim, pg_service_accounts
 from server.auth.revocation import SCIM_PREFIX
 from server.cli.instance_bundle import BundleWriter, TransferRefused
 from server.core.ch import sequential_reads
@@ -49,7 +49,7 @@ _NAMING = (
     "FROM loom.namespaces FINAL WHERE lowerUTF8(contact_email) IN {emails:Array(String)}"
 )
 # The SCIM users among {ids} (`scim.user_id` of an email) it deactivated, deleted ones too,
-# as `scim.any_deactivated` reads them.
+# as `scim.any_deactivated` reads them, through `_deactivated`.
 _DEACTIVATED = "SELECT id FROM loom.scim_users FINAL WHERE id IN {ids:Array(String)} AND active = 0"
 PG_PAGE = 5000  # not a setting: rows per Postgres read; every size reads the same rows
 # A knowledge source's copy that a source registered there writes again, or one removed
@@ -201,10 +201,15 @@ async def revocations(ch: Any, keys: list[str]) -> list[dict[str, Any]]:
     docs/operations/consolidation.md lists the cases. Every org is read: single sign-on
     may make the account in one the export cannot know (`jit._provision_jit`). The export
     carries the source's (`_revocation_keys`); the import reads the target's."""
-    from server.auth.scim import user_id
+    from server.auth import scim
     from server.cli.instance_plan import is_email
     from server.core.ch_params import chunks
+    from server.core.pg_copy import CopyPending
 
+    try:
+        await scim.require_copied()
+    except CopyPending as e:
+        raise TransferRefused(str(e)) from None
     emails = [k for k in keys if is_email(k)]
     naming: dict[str, list[tuple[bool, set[str]]]] = {}
     for part in chunks(emails):
@@ -215,10 +220,9 @@ async def revocations(ch: Any, keys: list[str]) -> list[dict[str, Any]]:
     revoked = await revoked_among(ch, sorted(set(keys) | reached))
     gone = {str(r["subject"]) for r in revoked}
     reasons: dict[str, str] = {}
-    by_id = {user_id(e): e for e in emails}
-    for part in chunks(sorted(by_id)):
-        for r in await ch.query_all(_DEACTIVATED, params={"ids": part}):
-            reasons[by_id[str(r["id"])]] = "deactivated by SCIM"
+    by_id = {scim.user_id(e): e for e in emails}
+    for uid in await _deactivated(ch, sorted(by_id)):
+        reasons[by_id[uid]] = "deactivated by SCIM"
     for email, rows in naming.items():
         # Two active rows naming one address: either one revoked refuses it.
         deciding = [s for active, s in rows if active] or [s for _, s in rows]
@@ -227,6 +231,25 @@ async def revocations(ch: Any, keys: list[str]) -> list[dict[str, Any]]:
     wanted = set(keys)
     return [r for r in revoked if r["subject"] in wanted] + [
         {"subject": e, "reason": reasons[e]} for e in sorted(reasons.keys() - gone)
+    ]
+
+
+async def _deactivated(ch: Any, ids: Sequence[str]) -> list[str]:
+    """`_DEACTIVATED` over `ids`, in parts one form field carries; from Postgres under the
+    Postgres authority, `PG_PAGE` ids a statement."""
+    from server.core import pg
+    from server.core.ch_params import chunks
+
+    if pg.enabled():
+        return [
+            uid
+            for start in range(0, len(ids), PG_PAGE)
+            for uid in await pg_scim.deactivated_among(ids[start : start + PG_PAGE])
+        ]
+    return [
+        str(r["id"])
+        for part in chunks(ids)
+        for r in await ch.query_all(_DEACTIVATED, params={"ids": part})
     ]
 
 

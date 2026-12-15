@@ -12,6 +12,10 @@ revoked.
 
 Leases are always taken in this order: the user's, then a userName's it takes
 (create, rename), then one per subject the user reaches, in sorted order.
+
+Under the Postgres authority the users are rows of the Postgres table
+(`server.auth.pg_scim`, schemas/pg_migrations/056_scim_users.sql), copied from ClickHouse
+at the upgrade's boot (`COPY`); ClickHouse-only keeps the ClickHouse table.
 """
 
 from __future__ import annotations
@@ -27,11 +31,11 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from server.auth import login, revocation, service_accounts
+from server.auth import login, pg_scim, revocation, service_accounts
 from server.auth.scim_people import refuses_subject as refuses_subject
 from server.auth.scim_people import requires_provisioning as requires_provisioning
-from server.core import ch_params, leases, scim_tokens, shielded
-from server.core.ch import get_client, own_write_reads
+from server.core import ch_params, leases, pg, pg_copy, scim_tokens, shielded
+from server.core.ch import get_client, own_write_reads, sequential_reads
 from server.core.datetimes import as_aware_utc
 from server.core.grant_sql import LIVE_GRANT
 from server.core.logging_config import log_value
@@ -152,6 +156,8 @@ async def get(uid: str) -> dict[str, Any] | None:
 
 async def find(user_name: str) -> dict[str, Any] | None:
     """The live SCIM user whose userName is `user_name`, in any case (RFC 7643 §4.1.1)."""
+    if pg.enabled():
+        return await pg_scim.find(user_name.strip())
     row = await get_client().query_one(
         f"SELECT * FROM {TABLE} FINAL "
         "WHERE lowerUTF8(user_name) = lowerUTF8({n:String}) AND deleted = 0 LIMIT 1",
@@ -166,6 +172,9 @@ async def page(
     """The total of live SCIM users, with `email` among their `emails` entries
     when given (their work entries when `work`), and those from `start`
     (1-based), at most `count`."""
+    if pg.enabled():
+        address = None if email is None else normalized(email)
+        return await pg_scim.page(max(0, start - 1), count, address=address, work=work)
     ch = get_client()
     where = "deleted = 0"
     params: dict[str, Any] = {"count": count, "skip": max(0, start - 1)}
@@ -198,16 +207,21 @@ async def any_deactivated(emails: list[str]) -> bool:
     pass unchecked."""
     ids = sorted({user_id(email) for email in emails})
     for start in range(0, len(ids), _IDS_PER_READ):
+        part = ids[start : start + _IDS_PER_READ]
         try:
-            with own_write_reads():  # a deactivation may have landed a moment ago elsewhere
-                row = await get_client().query_one(
-                    f"SELECT 1 AS x FROM {TABLE} FINAL WHERE id IN {{ids:Array(String)}} "
-                    "AND active = 0 LIMIT 1",
-                    params={"ids": ids[start : start + _IDS_PER_READ]},
-                )
+            if pg.enabled():
+                found = await pg_scim.any_deactivated(part)
+            else:
+                with own_write_reads():  # a deactivation may have landed a moment ago elsewhere
+                    row = await get_client().query_one(
+                        f"SELECT 1 AS x FROM {TABLE} FINAL WHERE id IN {{ids:Array(String)}} "
+                        "AND active = 0 LIMIT 1",
+                        params={"ids": part},
+                    )
+                found = row is not None
         except Exception as e:  # a read that failed or ran out of time: retryable
             raise login.SignInUnavailable from e
-        if row is not None:
+        if found:
             return True
     return False
 
@@ -215,6 +229,11 @@ async def any_deactivated(emails: list[str]) -> bool:
 async def deleted_subjects(subjects: Sequence[str]) -> set[str]:
     """Those of `subjects` a deleted SCIM user's row names."""
     named: set[str] = set()
+    if pg.enabled():
+        wanted = sorted(set(subjects))
+        for start in range(0, len(wanted), _IDS_PER_READ):
+            named |= await pg_scim.deleted_subjects(wanted[start : start + _IDS_PER_READ])
+        return named
     with own_write_reads():  # a delete may have landed a moment ago on another replica
         for part in ch_params.chunks(sorted(set(subjects))):
             rows = await get_client().query_all(
@@ -416,6 +435,8 @@ async def subject_leases(subjects: list[str]) -> AsyncIterator[None]:
 
 
 async def _row(uid: str) -> dict[str, Any] | None:
+    if pg.enabled():
+        return await pg_scim.get(uid)
     with own_write_reads():
         row = await get_client().query_one(
             f"SELECT * FROM {TABLE} FINAL WHERE id = {{id:String}}", params={"id": uid}
@@ -552,7 +573,7 @@ async def _write_audited(row: dict[str, Any], new: dict[str, Any]) -> None:
 
     forget_ended("scim", row["email"])
     try:
-        if new != row or "version" not in row:  # a change, or a user not yet written
+        if new != row or "updated_at" not in row:  # a change, or a user not yet written
             await _write(new)
     except Exception:  # re-raised: what landed is audited before the error goes on
         try:
@@ -676,9 +697,26 @@ def _newest_cutoff(rows: dict[str, dict[str, Any]]) -> datetime | None:
     return as_aware_utc(max(cutoffs))
 
 
+# The contact emails of `subject`'s accounts by `_subjects`' rules: under the Postgres
+# authority, `_held_by_another_inactive` reads them here and the users in Postgres.
+_REACHING = """
+    SELECT DISTINCT contact_email FROM loom.namespaces FINAL
+    WHERE owner_email = {s:String} AND active = 1
+      AND (password_hash = '' OR (org, namespace, contact_email) IN (
+          SELECT org, namespace, email FROM loom.sso_links FINAL
+          WHERE linked = 1
+      ))
+"""
+
+
 async def _held_by_another_inactive(uid: str, subject: str) -> bool:
     """Whether another deactivated (or deleted) user's email reaches `subject`
     now, by `_subjects`' rules."""
+    if pg.enabled():
+        with own_write_reads():
+            rows = await get_client().query_all(_REACHING, params={"s": subject})
+        emails = [str(r["contact_email"]) for r in rows]
+        return bool(emails) and await pg_scim.inactive_among(uid, emails)
     with own_write_reads():
         row = await get_client().query_one(
             f"""
@@ -699,15 +737,17 @@ async def _held_by_another_inactive(uid: str, subject: str) -> bool:
 
 
 async def _write(row: dict[str, Any]) -> None:
-    ch = get_client()
-    version = await next_version(ch, TABLE, {"id": row["id"]})
     entries = [e for e in emails_of(row) if normalized(e["value"])]
     row.update(
         addresses=[normalized(e["value"]) for e in entries],
         work_addresses=[normalized(e["value"]) for e in entries if normalized(e["type"]) == "work"],
-        updated_at=datetime.now(UTC),
-        version=version,
     )
+    if pg.enabled():
+        row["created_at"], row["updated_at"] = await pg_scim.upsert(row)
+        return
+    ch = get_client()
+    version = await next_version(ch, TABLE, {"id": row["id"]})
+    row.update(updated_at=datetime.now(UTC), version=version)
     await ch.insert(TABLE, [{c: row[c] for c in COLUMNS}])
 
 
@@ -728,3 +768,33 @@ async def _audit(event: str, row: dict[str, Any]) -> None:
         actor=_BY,
         subject={"id": row["id"], "subjects": [_keyed(s) for s in row["subjects"]]},
     )
+
+
+# -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
+
+COPY_NAME = "scim_users"
+
+
+async def _copy_page(ch: Any, after: str | None, limit: int) -> list[dict[str, Any]]:
+    """The next `limit` users after the id `after`, in id order: every row, deactivated and
+    deleted ones too, since none lapses."""
+    with sequential_reads():
+        rows: list[dict[str, Any]] = await ch.query_all(
+            f"SELECT * FROM {TABLE} FINAL WHERE id > {{after:String}} "
+            "ORDER BY id LIMIT {limit:UInt32}",
+            params={"after": after or "", "limit": limit},
+        )
+    return rows
+
+
+COPY = pg_copy.Copy(
+    name=COPY_NAME, page=_copy_page, insert=pg_scim.copy_rows, key=lambda r: r["id"]
+)
+
+
+async def require_copied() -> None:
+    """Under the Postgres authority, raise `pg_copy.CopyPending` until the upgrade's copy of
+    the SCIM users is done: a command reading them before would find no deactivated
+    person's row."""
+    if pg.enabled():
+        await pg_copy.require_copied(COPY_NAME)

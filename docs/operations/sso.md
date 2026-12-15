@@ -833,12 +833,13 @@ revoked. Only `--scim` changes SCIM's revocation of a subject.
 
 Loom keeps each SCIM user's row in `loom.scim_users` (the userName, the email,
 the `emails` list the provider sent, the subjects it revoked and whether it is
-active) for as long as the deployment does, deleted users included: that row
-is what keeps a deactivated person out. A `DELETE` clears the `emails` list;
-the email stays. Requests are idempotent, so the provider's retries are safe,
-and they run side by side: only those for people who reach a shared account
-wait on each other (a busy one answers 503 and the provider retries it). The
-filters served are `userName eq "<userName>"` and, on the email,
+active), a Postgres table under the Postgres authority, for as long as the
+deployment does, deleted users included: that row is what keeps a deactivated
+person out. A `DELETE` clears the `emails` list; the email stays. Requests are
+idempotent, so the provider's retries are safe, and they run side by side: only
+those for people who reach a shared account wait on each other (a busy one
+answers 503 and the provider retries it). The filters served are
+`userName eq "<userName>"` and, on the email,
 `emails[type eq "work"].value eq "<email>"` (or `emails.value eq`), which
 match every user with an `emails` entry holding the address, in any case (a
 `work` entry for the first), not only the one keyed on it. `GET /Users`,

@@ -24,7 +24,7 @@ from server.auth import (
 )
 from server.auth.scim_routes import scim_settings_problem
 from server.cli import cell_control
-from server.core import cell, ch, pg, principals
+from server.core import cell, ch, pg, pg_copy, principals
 from server.core.cell_ch import WHOLE_SQL, Refusal, Refused
 from server.core.datetimes import as_aware_utc
 from server.settings import settings
@@ -329,6 +329,10 @@ async def check(
         raise _refuse("the intended configuration names another deployment")
     if refusal := await revocation.copy_pending():
         raise _refuse(refusal)
+    try:
+        await scim.require_copied()
+    except pg_copy.CopyPending as e:  # it would find no SCIM user, and refuse everyone
+        raise _refuse(str(e)) from None
     status = report if report is not None else {}
     status.update(checked=0, revoked=0, unprovisioned=0, complete=False)
     deadline = time.monotonic() + seconds

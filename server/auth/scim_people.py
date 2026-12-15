@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.auth import pg_machines
+from server.auth import pg_machines, pg_scim
 from server.core import cell, ch, pg
 from server.core.datetimes import as_aware_utc
 from server.core.grant_sql import VERIFIED_EMAIL_SQL
@@ -121,9 +121,13 @@ class _Decision:
         if self.transferred > MAX_BYTES:
             raise _Refused
 
-    async def query(self, sql: str, params: dict[str, Any], *, many: bool = False) -> Any:
+    def bounded(self, params: dict[str, Any]) -> None:
+        """Refuse a read whose parameters pass their supported size."""
         if _encoded(params) > MAX_BYTES:
             raise _Refused
+
+    async def query(self, sql: str, params: dict[str, Any], *, many: bool = False) -> Any:
+        self.bounded(params)
         with ch.statement_timeout(self.remaining()):
             client = ch.get_client()
             if many:
@@ -286,30 +290,43 @@ class _Decision:
         if not witnesses:
             return True
         by_id = {scim.user_id(email): email for email in mandatory}
-        rows = await self.query(
-            """SELECT id, active, deleted FROM loom.scim_users FINAL
-               WHERE id IN {ids:Array(String)} LIMIT 1024""",
-            {"ids": list(by_id)},
-            many=True,
-        )
         found = set()
-        for row in rows:
+        for row in await self.scim_rows(list(by_id)):
             if not row["active"] or row["deleted"]:
                 return True
             found.add(by_id[row["id"]])
         missing = mandatory - found
         if not missing:
             return False
+        ids = [scim.user_id(email) for email in witnesses]
+        return not missing.issubset(await self.qualified(ids, sorted(witnesses), sorted(missing)))
+
+    async def scim_rows(self, ids: list[str]) -> list[Any]:
+        """The id, `active` and `deleted` of the SCIM users `ids`."""
+        if pg.enabled():
+            self.bounded({"ids": ids})
+            return await pg_scim.states(ids, 1024)
+        rows: list[Any] = await self.query(
+            """SELECT id, active, deleted FROM loom.scim_users FINAL
+               WHERE id IN {ids:Array(String)} LIMIT 1024""",
+            {"ids": ids},
+            many=True,
+        )
+        return rows
+
+    async def qualified(self, ids: list[str], witnesses: list[str], missing: list[str]) -> set[str]:
+        """The addresses of `missing` among the work entries of the live SCIM users `ids`
+        whose email is one of `witnesses`."""
+        params = {"ids": ids, "witnesses": witnesses, "missing": missing}
+        if pg.enabled():
+            self.bounded(params)
+            return await pg_scim.work_addresses_among(ids, witnesses, missing, 1025)
         row = await self.query(
             """SELECT groupUniqArray(1025)(address) AS qualified FROM (
                 SELECT arrayJoin(arrayIntersect(work_addresses, {missing:Array(String)})) AS address
                 FROM loom.scim_users FINAL WHERE id IN {ids:Array(String)}
                   AND active = 1 AND deleted = 0 AND email IN {witnesses:Array(String)}
             ) LIMIT 1""",
-            {
-                "ids": [scim.user_id(email) for email in witnesses],
-                "witnesses": sorted(witnesses),
-                "missing": sorted(missing),
-            },
+            params,
         )
-        return not missing.issubset(row["qualified"])
+        return set(row["qualified"])

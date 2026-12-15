@@ -905,6 +905,10 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "verified sign-in email metadata) and owed revocations; swept past expiry, no "
         "memory content."
     ),
+    "loom.scim_users": (
+        "the people the identity provider provisions (email, the emails list it sent, "
+        "userName, active) and the subjects a deactivation revoked; no memory content."
+    ),
     "loom.signing_keys": (
         "token signing keys sealed with the root secret, and the root secret's own record; "
         "no tenant data."

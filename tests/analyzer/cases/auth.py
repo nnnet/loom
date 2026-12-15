@@ -70,10 +70,10 @@ async def _scim(ch: RecordingCH, c: dict[str, Any]) -> None:
 
 
 async def _postgres_mode(ch: RecordingCH, c: dict[str, Any]) -> None:
-    """Under the Postgres authority: the copy's pages of the tokens, bots, revocations and
-    OAuth state at the upgrade's boot, and the ClickHouse leg of each read split beside a
-    Postgres one."""
-    from server.auth import machines, oauth_store, revocation, self_signup, service_accounts
+    """Under the Postgres authority: the copy's pages of the tokens, bots, revocations,
+    OAuth state and SCIM users at the upgrade's boot, and the ClickHouse leg of each read
+    split beside a Postgres one."""
+    from server.auth import machines, oauth_store, revocation, scim, self_signup, service_accounts
     from server.insights.store import adoption_telemetry as adoption
     from server.insights.store import mentor
     from server.observability import otel_probes
@@ -82,6 +82,9 @@ async def _postgres_mode(ch: RecordingCH, c: dict[str, Any]) -> None:
     await service_accounts._copy_page(ch, [ORG, "t1"], 5000)
     await revocation._copy_page(ch, "00", 5000)
     await oauth_store._copy_page(ch, ["client", "loom-a"], 5000)
+    await scim._copy_page(ch, "", 5000)
+    # The addresses that reach an account, whose inactive SCIM users Postgres then reads.
+    await ch.query_all(scim._REACHING, params={"s": "alice@x.io"})
     # The registered pairs, and those of a chunk of SCIM-revoked owners read from Postgres.
     await ch.query_all(adoption._REGISTERED_PAIRS + adoption._PAIRS_SETTINGS)
     await ch.query_all(

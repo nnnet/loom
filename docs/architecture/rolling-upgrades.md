@@ -57,8 +57,9 @@ Every unexpired revocation is copied, its text stored escaped so none is skipped
 boot stops if a page's revocations did not all land. OAuth clients registered within 90
 days, unexpired refresh grants and owed revocations are copied, then ClickHouse's partition
 of refresh grants is dropped, so no identity provider token sealed under a root a later
-reseal retires stays in ClickHouse. ClickHouse-only reads and writes those tables in
-ClickHouse as before.
+reseal retires stays in ClickHouse. SCIM users are copied whole, deactivated and deleted
+ones too, their text stored escaped, since a deactivated row is what keeps an email with no
+account out. ClickHouse-only reads and writes those tables in ClickHouse as before.
 
 ## The rules
 

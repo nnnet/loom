@@ -440,6 +440,7 @@ def table_copies() -> list[Any]:
         machines,
         oauth_store,
         revocation,
+        scim,
         service_accounts,
     )
     from server.identity.store import invites
@@ -453,6 +454,7 @@ def table_copies() -> list[Any]:
         invites.COPY,
         revocation.COPY,
         oauth_store.COPY,
+        scim.COPY,
     ]
 
 

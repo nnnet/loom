@@ -210,6 +210,8 @@ PG_ORG_BATCHES: tuple[Batch, ...] = (
     Batch("loom.oauth_state", (("record_type", "text"), ("id", "text"))),
     # The org's invitations: no link of a deleted org admits anyone.
     Batch("loom.namespace_invites", (("namespace", "text"), ("invite_id", "text"))),
+    # An org's SCIM users; the cell's are under org '', which no org deletion reaches.
+    Batch("loom.scim_users", (("id", "text"),)),
     Batch("loom.namespace_write_stamps", (("namespace", "text"),)),
     Batch("loom.graph_inflight", (("namespace", "text"), ("token", "uuid"))),
     Batch("loom.graph_writes", (("namespace", "text"),)),

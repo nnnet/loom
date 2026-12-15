@@ -226,6 +226,26 @@ MOVED: dict[str, dict[str, str]] = {
         "server/erasure/store/census.py:<module>": "classification",
         "server/erasure/store/org_scope.py:<module>": "classification",
     },
+    "scim_users": {
+        # TABLE, which only the ClickHouse statements and the copy load.
+        "server/auth/scim.py:<module>": "ch_only",
+        "server/auth/scim.py:find": "pg:server.auth.pg_scim.find",
+        "server/auth/scim.py:page": "pg:server.auth.pg_scim.page",
+        "server/auth/scim.py:any_deactivated": "pg:server.auth.pg_scim.any_deactivated",
+        "server/auth/scim.py:deleted_subjects": "pg:server.auth.pg_scim.deleted_subjects",
+        "server/auth/scim.py:_row": "pg:server.auth.pg_scim.get",
+        "server/auth/scim.py:_held_by_another_inactive": "pg:server.auth.pg_scim.inactive_among",
+        "server/auth/scim.py:_write": "pg:server.auth.pg_scim.upsert",
+        "server/auth/scim.py:_copy_page": "copy",
+        "server/auth/scim_people.py:_Decision.scim_rows": "pg:server.auth.pg_scim.states",
+        "server/auth/scim_people.py:_Decision.qualified": (
+            "pg:server.auth.pg_scim.work_addresses_among"
+        ),
+        # _DEACTIVATED, which `_deactivated` reads under ClickHouse-only.
+        "server/cli/instance_export.py:<module>": "pg:server.auth.pg_scim.deactivated_among",
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+    },
 }
 
 
