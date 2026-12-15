@@ -208,7 +208,7 @@ async def _capture(org: str, kind: str, value: str) -> int:
 
 
 # Under the Postgres authority a deferred extraction request is a job of `loom.jobs`: its
-# request until the run that ends it clears it, and its last error, read as the queue
+# request until a run that completes it clears it, and its last error, read as the queue
 # table's rows are read above, a page at a time in (created_at, id) order. A namespace's
 # by `jobs_by_namespace_kind`, a user's through `job_users`.
 _JOBS_BY = {

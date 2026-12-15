@@ -8,9 +8,9 @@ copies the requests not done, a page at a time in the table's key order, each at
 state, due time and enqueue time (`extraction_queue.carried_job`): a done request holds
 nothing a reader asks for again. A page reads up to `_ROWS` rows without their payload and
 keeps the first `_OPEN` open ones, then reads the payloads of those alone and copies them up
-to `_PAYLOAD_BYTES`, so a page holds a bounded part of the transcripts however many done
-requests lie between them. A request whose version changed between the two reads fails the
-boot: no process writes the table during it.
+to `_PAYLOAD_BYTES` of UTF-8, so a page holds a bounded part of the transcripts however
+many done requests lie between them. A request whose version changed between the two reads
+fails the boot: no process writes the table during it.
 
 It leaves out a request in the scope of an erasure the ledger has not completed, and one
 Postgres cannot store or whose queue id is not one its caller holds, which it counts in the
@@ -22,10 +22,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from server.core import jobs, mode_steps, pg
+from server.core import jobs, mode_steps
 from server.erasure.domain.scopes import Unfinished
 from server.memory.app import extraction_queue as q
-from server.memory.store import pg_extraction_jobs as pg_jobs
 
 log = logging.getLogger("loom.memory.extraction_boot")
 
@@ -41,18 +40,19 @@ def _key(row: dict[str, Any]) -> tuple[str, ...]:
     return tuple(str(row[c]) for c in q.KEY)
 
 
-def _storable(row: dict[str, Any], payload: str) -> bool:
-    """Whether the job a request becomes keeps it whole: an id its caller holds, and an
-    identity and enqueuer Postgres can store."""
-    named = [str(row[c]) for c in ("org", "namespace", "agent", "user_id", "session_id")]
-    enqueuer = str(row.get("enqueued_by") or "") or q.enqueued_actor({"payload": payload})
-    return pg_jobs.job_id(str(row["queue_id"])) is not None and not pg.unstorable(
-        [*named, enqueuer]
-    )
+def _cursor(key: tuple[str, ...]) -> list[str]:
+    """A key as the step's record keeps it, each column the hex of its UTF-8: a name in
+    ClickHouse may hold a NUL, which a Postgres jsonb value cannot."""
+    return [part.encode().hex() for part in key]
+
+
+def _key_of(cursor: list[str]) -> tuple[str, ...]:
+    return tuple(bytes.fromhex(part).decode() for part in cursor)
 
 
 def mode_step(ch: Any, unfinished: Unfinished) -> mode_steps.Step:
-    async def page(after: Any) -> mode_steps.Page:
+    async def page(cursor: list[str] | None) -> mode_steps.Page:
+        after = None if cursor is None else _key_of(cursor)
         rows = await q.carried_states(ch, after, _ROWS)
         kept: list[dict[str, Any]] = []
         last = rows[-1] if rows else None
@@ -69,7 +69,7 @@ def mode_step(ch: Any, unfinished: Unfinished) -> mode_steps.Step:
         ended = len(rows) < _ROWS and len(kept) < _OPEN
         payloads = await q.carried_payloads(ch, [_key(r) for r in kept])
         carried: list[jobs.Carried] = []
-        size = skipped = 0
+        size = left_out = 0
         for n, row in enumerate(kept):
             found = payloads.get(_key(row))
             if found is None or int(found["version"]) != int(row["version"]):
@@ -78,24 +78,27 @@ def mode_step(ch: Any, unfinished: Unfinished) -> mode_steps.Step:
                     "a process wrote loom.memory_extraction_queue during the first boot"
                 )
             payload = str(found["payload"])
-            if n and size + len(payload) > _PAYLOAD_BYTES:
+            payload_bytes = len(payload.encode())
+            if n and size + payload_bytes > _PAYLOAD_BYTES:
                 ended, last = False, kept[n - 1]
                 break
-            size += len(payload)
-            job = q.carried_job(row, payload) if _storable(row, payload) else None
+            size += payload_bytes
+            job = q.carried_job(row, payload)
             if job is None:
-                skipped += 1
+                left_out += 1
             else:
                 carried.append(job)
-        if skipped:
-            log.warning(
-                "extraction queue copy: %d request(s) Postgres cannot store left out", skipped
-            )
 
         async def insert(conn: Any) -> int:
-            return await jobs.copy(conn, carried)
+            copied = await jobs.copy(conn, carried)
+            if left_out + copied.skipped:
+                log.warning(
+                    "extraction queue copy: %d request(s) Postgres cannot store left out",
+                    left_out + copied.skipped,
+                )
+            return copied.inserted
 
-        return mode_steps.Page(insert, None if ended or last is None else list(_key(last)))
+        return mode_steps.Page(insert, None if ended or last is None else _cursor(_key(last)))
 
     async def clear() -> None:
         await q.clear_queue(ch)

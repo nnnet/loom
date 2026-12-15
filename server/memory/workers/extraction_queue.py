@@ -23,9 +23,9 @@ empty queue costs one indexed SELECT per interval and no LLM call. Turning
 the worker off while callers defer strands their saves as `pending`.
 
 Under the Postgres authority the requests are jobs (`server/core/jobs.py`). At its turn a
-claimed job is renewed, which finds a job an erasure or another claim took since, and its
-content checked against the refusal policy; its replay then runs while the job is held, and
-its ClickHouse writes stop before the lease an erasure waits out ends.
+claimed job is renewed and its turn recorded, which finds a job an erasure or another claim
+took since, and its content checked against the refusal policy; its replay then runs while
+the job is held, and its ClickHouse writes stop before the lease an erasure waits out ends.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,6 +46,7 @@ from server.core.errors import QuotaExceededError, caller_text
 from server.llm.anthropic import CacheTtl, cache_ttl
 from server.llm.gateway import GatewayUnavailable
 from server.memory.app import extraction_queue as q
+from server.memory.store import pg_extraction_jobs as pg_jobs
 from server.memory.store.refusals import ErasureUnfinished, RefusalLocked
 from server.observability import cost_accumulator
 from server.workers.cost_event import emit_worker_cost_event_for
@@ -254,14 +255,15 @@ async def _run_job(
     lease_seconds: int,
 ) -> None:
     """Under the Postgres authority, a claimed job at its turn, unless the turn came past its
-    claim's deadline: renewed, dropped if its content is now refused, else replayed while
-    held."""
+    claim's deadline: renewed with its turn recorded, dropped if its content is now refused,
+    else replayed while held. One a fence or another claim took, at its turn or during its
+    replay, is left, and the group goes on to its next job."""
     job: jobs.Job = row[q.JOB_KEY]
     if time.monotonic() >= job.deadline:
         result.left += 1
         return
     try:
-        row = {**row, q.JOB_KEY: await jobs.renew(job, lease_seconds)}
+        row = {**row, q.JOB_KEY: await pg_jobs.take_turn(job, lease_seconds)}
         if await q.drop_refused(row):
             result.failures.append(f"{row['queue_id']}: {q.STATUS_FAILED}")
             return
@@ -271,6 +273,13 @@ async def _run_job(
     except (jobs.JobLost, RefusalLocked, ErasureUnfinished) as e:
         log.info("extraction job %s left to its lease: %s", row["queue_id"], e)
         result.left += 1
+
+
+async def _spend_cancelled(row: dict[str, Any], max_attempts: int, ch: Any) -> None:
+    """A cancelled replay's attempt spent. A job an erasure or another claim took meanwhile
+    is left to them, and the cancel goes on."""
+    with suppress(jobs.JobLost):
+        await q.mark_error(row, error="cancelled", max_attempts=max_attempts, ch=ch)
 
 
 async def _expire(cfg: ExtractionQueueConfig, ch: Any, result: ExtractionQueueResult) -> None:
@@ -325,9 +334,7 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
             # server spends an attempt, so a capture too long for the machine ends
             # `failed` instead of being claimed again each time its lease runs out.
             if _local_provider():
-                await asyncio.shield(
-                    q.mark_error(row, error="cancelled", max_attempts=cfg.max_attempts, ch=ch)
-                )
+                await asyncio.shield(_spend_cancelled(row, cfg.max_attempts, ch))
             raise
         except held as e:
             # Held until the org is back on, the switch or identity is read, the

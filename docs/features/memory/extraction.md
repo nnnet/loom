@@ -859,6 +859,10 @@ last `--days` are left alone. It never deletes.
 | Deferred             | `defer=true`                                 | `deferred=true`, `queue_id`, empty `written` | The agent's hot path. Stored in `loom.memory_extraction_queue` (`loom.jobs` under Postgres).                                                  |
 | Deferred by operator | `LOOM_EXTRACTION_DEFER_AGENTS`               | as deferred, `deferred_by="allowlist"`       | Force named agents (or `*` = every service account) that do not send `defer` onto the queue; an explicit `defer=false` still extracts inline. |
 
+A deferred call is answered 503 `EXTRACTION_QUEUE_UNAVAILABLE` when the queue could not
+confirm the request stored, and 422 when the queue refuses it (content the refusal policy
+refuses, or a name the store cannot hold), which a resend does not change.
+
 The `extraction_queue` worker replays a deferred request through the same handler. A failed
 replay waits 15 seconds, then 1, 5 and 30 minutes between attempts, and after
 `LOOM_EXTRACTION_QUEUE_MAX_ATTEMPTS` (8) becomes `failed` with `last_error`. A model

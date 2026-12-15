@@ -40,6 +40,7 @@ from server.memory.store import refusals
 from server.memory.workers import extraction_queue as worker
 
 JOB_ID = UUID("00000000-0000-4000-8000-0000000000ab")
+OTHER_ID = UUID("00000000-0000-4000-8000-0000000000cd")
 NOW = datetime(2026, 9, 12, 10, 0, tzinfo=UTC)
 
 
@@ -79,7 +80,6 @@ def _job(payload: dict[str, Any], **kw: Any) -> jobs.Job:
             "spent": 0,
             "enqueued_by": "sa:bot",
         },
-        "created_at": NOW,
         **kw,
     }
     return jobs.Job(**fields)
@@ -100,6 +100,14 @@ def postgres(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     class _Conn:
         async def execute(self, sql: str, *args: Any) -> None:
             sent.append(("execute", sql.split()[0], args))
+
+        async def fetchval(self, sql: str, *args: Any) -> int:
+            sent.append(("fetchval", sql.split()[0], args))
+            return 1
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            sent.append(("fetch", sql.split()[0], args))
+            return [{"id": JOB_ID, "left_s": 12.5}, {"id": OTHER_ID, "left_s": None}]
 
     @contextlib.asynccontextmanager
     async def _transaction(**_: Any) -> AsyncIterator[_Conn]:
@@ -135,7 +143,7 @@ def test_a_job_holds_the_request_under_its_user_and_the_replay_reads_it_back() -
     assert request["messages"] and request["observation_date"] == "2026-09-10"
     assert payload[q.ENQUEUED_BY_KEY] == "sa:bot"
     assert json.loads(q._stored_payload(payload, "u1")) == stored
-    row = q._row_of(_job(payload))
+    row = q._row_of(_job(payload), NOW)
     assert q.rebuild_input(row) == q.rebuild_input({"payload": json.dumps(stored)})
     assert q.replay_actor(row) == "sa:bot"
     assert row["enqueued_at"] == NOW and row["queue_id"] == JOB_ID.hex
@@ -198,7 +206,7 @@ async def test_a_done_run_stops_its_renewals_then_clears_the_request_in_one_tran
 ) -> None:
     _recorded(monkeypatch, postgres, "save", "complete")
     held = jobs.Held(_job(q._job_payload(_stored(), "u1")))
-    row = {**q._row_of(held.job), q.HELD_KEY: held}
+    row = {**q._row_of(held.job, NOW), q.HELD_KEY: held}
 
     await q.mark_done(row, written=2)
 
@@ -212,37 +220,45 @@ async def test_a_done_run_stops_its_renewals_then_clears_the_request_in_one_tran
 async def test_a_job_lost_before_its_end_is_left_as_it_is(
     postgres: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Fails when an end that found its job taken reports it ended: the worker counts
+    the job as left (`test_a_job_lost_at_its_end_is_left`)."""
+
     async def _lost(*_: Any, **__: Any) -> None:
         raise jobs.JobLost("taken")
 
     monkeypatch.setattr(jobs, "save", _lost)
-    row = q._row_of(_job(q._job_payload(_stored(), "u1")))
-    await q.mark_done(row, written=1)  # no raise: an erasure or another claim has it
+    monkeypatch.setattr(jobs, "fail", _lost)
+    row = q._row_of(_job(q._job_payload(_stored(), "u1")), NOW)
+    with pytest.raises(jobs.JobLost):
+        await q.mark_done(row, written=1)
+    with pytest.raises(jobs.JobLost):
+        await q.mark_error(row, error="boom", max_attempts=8)
 
 
 @pytest.mark.parametrize(("attempts", "failed"), [(0, False), (7, True)])
 async def test_an_error_spends_an_attempt_and_keeps_the_request(
     postgres: list[Any], monkeypatch: pytest.MonkeyPatch, attempts: int, failed: bool
 ) -> None:
-    sent: list[Any] = []
+    """Fails when the attempt is counted by writing the payload again, or when the error
+    is bound with a NUL or a lone surrogate, which Postgres refuses."""
 
-    async def _save(job: jobs.Job, payload: Any, **kw: Any) -> jobs.Job:
-        sent.append(("save", payload, kw["summary"]))
-        return job
+    async def _never(*_: Any, **__: Any) -> Any:
+        raise AssertionError("an error writes no payload")
 
     async def _fail(job: jobs.Job, error: str, **kw: Any) -> None:
-        sent.append(("fail", error, kw["retry_after_s"]))
+        postgres.append(("fail", error, kw["retry_after_s"]))
 
-    monkeypatch.setattr(jobs, "save", _save)
+    monkeypatch.setattr(jobs, "save", _never)
     monkeypatch.setattr(jobs, "fail", _fail)
     job = _job(q._job_payload(_stored(), "u1"))
-    row = {**q._row_of(job), "attempts": attempts}
+    row = {**q._row_of(job, NOW), "attempts": attempts}
 
-    status = await q.mark_error(row, error="boom", max_attempts=8)
+    status = await q.mark_error(row, error="boom\x00\ud800", max_attempts=8)
 
     assert status == (q.STATUS_FAILED if failed else q.STATUS_PENDING)
-    assert sent[0] == ("save", job.payload, {**job.summary, "spent": attempts + 1})
-    assert sent[1] == ("fail", "boom", None if failed else q.backoff_s(attempts + 1))
+    assert postgres[1] == ("fetchval", "UPDATE", ("o", JOB_ID, 4, attempts + 1))
+    assert "summary = jsonb_set" in pg_jobs._SPENT and "payload" not in pg_jobs._SPENT
+    assert postgres[2] == ("fail", "boom??", None if failed else q.backoff_s(attempts + 1))
 
 
 async def test_a_hold_defers_its_identity_s_other_jobs_in_its_transaction(
@@ -254,17 +270,20 @@ async def test_a_hold_defers_its_identity_s_other_jobs_in_its_transaction(
     monkeypatch.setattr(jobs, "fail", _fail)
     job = _job(q._job_payload(_stored(), "u1"))
 
-    await q.mark_held(q._row_of(job), reason="org off", seconds=90)
+    await q.mark_held(q._row_of(job, NOW), reason="org off", seconds=90)
 
+    # The deferral first: it locks the identity's jobs, the held one among them, in id
+    # order, as an erasure's fence locks them.
     assert postgres[0] == "begin" and postgres[-1] == "commit"
-    assert postgres[1] == ("fail", "held: org off", 90.0)
-    defer = postgres[2]
-    assert defer[1] == "UPDATE" and defer[2] == (
+    defer = postgres[1]
+    assert defer[1] == "WITH" and defer[2] == (
         "o",
         pg_jobs.fair_key("n", "u1", "sa:bot"),
         90.0,
         JOB_ID,
     )
+    assert "ORDER BY j.id FOR UPDATE" in pg_jobs._DEFER
+    assert postgres[2] == ("fail", "held: org off", 90.0)
 
 
 # ---------------------------------------------------------------- the worker
@@ -319,12 +338,12 @@ async def test_a_run_renews_its_job_and_replays_it_while_held(
     async def _done(row: dict[str, Any], *, written: int, ch: Any = None) -> None:
         assert row[q.HELD_KEY].job is renewed and written == 1
 
-    monkeypatch.setattr(jobs, "renew", _renew)
+    monkeypatch.setattr(pg_jobs, "take_turn", _renew)
     monkeypatch.setattr(q, "drop_refused", _not_refused)
     monkeypatch.setattr(worker, "_replay", _replay)
     monkeypatch.setattr(q, "mark_done", _done)
 
-    result = await _run(monkeypatch, q._row_of(_job(q._job_payload(_stored(), "u1"))))
+    result = await _run(monkeypatch, q._row_of(_job(q._job_payload(_stored(), "u1")), NOW))
 
     assert replayed == [renewed] and result.done_count == 1 and result.left == 0
 
@@ -335,9 +354,9 @@ async def test_a_turn_past_the_claim_s_deadline_leaves_the_job_to_its_lease(
     async def _never(*_: Any, **__: Any) -> Any:
         raise AssertionError("a late turn renews nothing")
 
-    monkeypatch.setattr(jobs, "renew", _never)
+    monkeypatch.setattr(pg_jobs, "take_turn", _never)
     late = _job(q._job_payload(_stored(), "u1"), deadline=time.monotonic() - 1)
-    result = await _run(monkeypatch, q._row_of(late))
+    result = await _run(monkeypatch, q._row_of(late, NOW))
     assert (result.left, result.done_count) == (1, 0)
 
 
@@ -350,9 +369,34 @@ async def test_a_job_lost_at_its_turn_is_not_replayed(
     async def _never(*_: Any) -> int:
         raise AssertionError("a lost job is not replayed")
 
-    monkeypatch.setattr(jobs, "renew", _lost)
+    monkeypatch.setattr(pg_jobs, "take_turn", _lost)
     monkeypatch.setattr(worker, "_replay", _never)
-    result = await _run(monkeypatch, q._row_of(_job(q._job_payload(_stored(), "u1"))))
+    result = await _run(monkeypatch, q._row_of(_job(q._job_payload(_stored(), "u1")), NOW))
+    assert (result.left, result.done_count, result.failures) == (1, 0, [])
+
+
+async def test_a_job_lost_at_its_end_is_left(
+    postgres: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a replay whose end found its job taken by a fence counts as done."""
+
+    async def _turn(job: jobs.Job, lease_s: float, **_: Any) -> jobs.Job:
+        return job
+
+    async def _not_refused(row: dict[str, Any]) -> bool:
+        return False
+
+    async def _replay(row: dict[str, Any]) -> int:
+        return 1
+
+    async def _lost(*_: Any, **__: Any) -> None:
+        raise jobs.JobLost("a session erasure fenced it")
+
+    monkeypatch.setattr(pg_jobs, "take_turn", _turn)
+    monkeypatch.setattr(q, "drop_refused", _not_refused)
+    monkeypatch.setattr(worker, "_replay", _replay)
+    monkeypatch.setattr(q, "mark_done", _lost)
+    result = await _run(monkeypatch, q._row_of(_job(q._job_payload(_stored(), "u1")), NOW))
     assert (result.left, result.done_count, result.failures) == (1, 0, [])
 
 
@@ -368,14 +412,14 @@ async def test_a_job_whose_content_is_now_refused_is_dropped_unrun(
     async def _never(*_: Any) -> int:
         raise AssertionError("a refused request is not replayed")
 
-    monkeypatch.setattr(jobs, "renew", _renew)
+    monkeypatch.setattr(pg_jobs, "take_turn", _renew)
     monkeypatch.setattr(q, "drop_refused", _refused)
     monkeypatch.setattr(worker, "_replay", _never)
-    result = await _run(monkeypatch, q._row_of(_job(q._job_payload(_stored(), "u1"))))
+    result = await _run(monkeypatch, q._row_of(_job(q._job_payload(_stored(), "u1")), NOW))
     assert result.failures == [f"{JOB_ID.hex}: failed"] and result.done_count == 0
 
 
-async def test_a_refused_drop_clears_the_request(
+async def test_a_refused_drop_keeps_the_request(
     postgres: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from server.core.errors import ValidationError
@@ -401,9 +445,9 @@ async def test_a_refused_drop_clears_the_request(
     monkeypatch.setattr(jobs, "fail", _fail)
     job = _job(q._job_payload(_stored(), "u1"))
 
-    assert await q.drop_refused(q._row_of(job))
-    assert sent[0] == ("save", {**job.payload, "users": {"u1": {}}})
-    assert sent[1] == ("fail", "dropped: refusal policy", None)
+    assert await q.drop_refused(q._row_of(job, NOW))
+    # The request stays, as a queue row's payload does: a retry of it is dropped again.
+    assert sent == [("fail", "dropped: refusal policy", None)]
 
 
 # ---------------------------------------------------------------- reads
@@ -493,6 +537,129 @@ async def test_pending_evidence_reads_the_identity_s_open_jobs(
     assert turns and "Lisbon" in turns[0].content
 
 
+async def test_the_status_statements_read_no_payload(
+    postgres: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a status read or the pending count names the payload, which holds the
+    transcript a read would then decompress."""
+    sql: list[str] = []
+
+    async def _fetch(statement: str, *args: Any) -> list[Any]:
+        sql.append(statement)
+        return []
+
+    async def _fetchval(statement: str, *args: Any) -> int:
+        sql.append(statement)
+        return 0
+
+    monkeypatch.setattr(pg, "fetch", _fetch)
+    monkeypatch.setattr(pg, "fetchval", _fetchval)
+    await pg_jobs.status_page(
+        "o",
+        "n",
+        agent="a",
+        user_id="u1",
+        session_id="s1",
+        queue_id=JOB_ID,
+        state="ready",
+        held=True,
+        scope_user="u1",
+        scope_session="s1",
+        limit=50,
+    )
+    await pg_jobs.own_status(
+        "o", "n", [JOB_ID], enqueued_by="sa:bot", scope_user=None, scope_session=None, last_day=29
+    )
+    await pg_jobs.pending_count("o", "n", agent="a", user_id="u1")
+    assert len(sql) == 3 and not [s for s in sql if "payload" in s]
+
+
+@pytest.mark.parametrize("field", ["agent", "user_id", "session_id"])
+async def test_a_filter_postgres_cannot_store_reads_nothing(
+    postgres: list[Any], monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Fails when a NUL in a filter reaches Postgres, which refuses it with a 500, where
+    the ClickHouse authority answers an empty page."""
+
+    async def _never(*_: Any, **__: Any) -> Any:
+        raise AssertionError("a name Postgres cannot store names no job")
+
+    monkeypatch.setattr(pg, "fetch", _never)
+    monkeypatch.setattr(pg, "fetchval", _never)
+    asked = {"agent": None, "user_id": None, "session_id": None, field: "x\x00"}
+    assert await q.list_status(org="o", namespace="n", scope=WHOLE_NAMESPACE, **asked) == []
+    if field != "session_id":
+        named = {k: v for k, v in asked.items() if k != "session_id"}
+        assert await q.pending_count(org="o", namespace="n", **named) == 0
+        assert await pending_evidence.pending_batches(org="o", namespace="n", **named) == []
+    own = await q.list_own_status(
+        org="o", namespace="n", queue_ids=[JOB_ID.hex], enqueued_by="x\x00", scope=WHOLE_NAMESPACE
+    )
+    assert own == []
+
+
+async def test_a_claim_under_postgres_takes_no_org_filter(postgres: list[Any]) -> None:
+    with pytest.raises(ValueError, match="no org filter"):
+        await q.claim_batch(limit=1, lease_seconds=60, org_filter="o", exclude_orgs=())
+
+
+async def test_a_retry_answers_only_what_it_requeued(
+    postgres: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a failed job the retry's statement did not take, since it left `failed`
+    after the read, is answered `requeued`."""
+    from server.llm import customer
+
+    other = OTHER_ID.hex
+
+    async def _own(*_: Any, **__: Any) -> list[dict[str, Any]]:
+        return [
+            {"id": JOB_ID, "state": "failed", "past_last_day": False},
+            {"id": OTHER_ID, "state": "failed", "past_last_day": False},
+        ]
+
+    async def _retry(*_: Any, **__: Any) -> list[UUID]:
+        return [JOB_ID]
+
+    async def _on(org: str) -> bool:
+        return False
+
+    monkeypatch.setattr(pg_jobs, "own_status", _own)
+    monkeypatch.setattr(pg_jobs, "retry_own", _retry)
+    monkeypatch.setattr(customer, "switched_off", _on)
+    got = await q.requeue_own_failed(
+        org="o",
+        namespace="n",
+        queue_ids=[JOB_ID.hex, other],
+        enqueued_by="sa:bot",
+        scope=WHOLE_NAMESPACE,
+        max_attempts=8,
+    )
+    assert got == q.Requeued(
+        requeued=[JOB_ID.hex], not_failed=[other], model_calls_off=[], expired=[]
+    )
+
+
+@pytest.mark.parametrize(
+    ("writer", "named"),
+    [("sa:\x00", {}), ("sa:bot", {"session_id": "s\x00"}), ("sa:bot", {"user_id": "\ud800"})],
+)
+async def test_a_request_postgres_cannot_store_is_refused_not_unavailable(
+    postgres: list[Any], monkeypatch: pytest.MonkeyPatch, writer: str, named: dict[str, str]
+) -> None:
+    """Fails when the deferred call answers 503 EXTRACTION_QUEUE_UNAVAILABLE, which tells
+    the caller to resend a request that can never be queued, or sends a statement naming
+    what Postgres cannot store."""
+    import server.memory.app.extract.handler as handler
+    from server.core.errors import ValidationError
+
+    monkeypatch.setattr("server.memory.app.provenance.writer_actor", lambda: writer)
+    monkeypatch.setattr("server.identity.app.request_scope.request_scope", lambda: WHOLE_NAMESPACE)
+    with pytest.raises(ValidationError, match="Postgres cannot store"):
+        await handler._enqueue_deferred(_input(**named), "")
+    assert postgres == []
+
+
 # ---------------------------------------------------------------- the first boot
 
 
@@ -556,7 +723,10 @@ def test_a_done_request_is_not_carried() -> None:
 
 
 def _boot(
-    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], payload: str
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[dict[str, Any]],
+    payload: str,
+    unfinished: Unfinished | None = None,
 ) -> tuple[Any, list[Any]]:
     """The step over `rows` in key order, each request's payload `payload`."""
     reads: list[Any] = []
@@ -574,7 +744,11 @@ def _boot(
 
     monkeypatch.setattr(q, "carried_states", _states)
     monkeypatch.setattr(q, "carried_payloads", _payloads)
-    return extraction_boot.mode_step(None, Unfinished()), reads
+    return extraction_boot.mode_step(None, unfinished or Unfinished()), reads
+
+
+def _cursor(row: dict[str, Any]) -> list[str]:
+    return extraction_boot._cursor(tuple(str(row[c]) for c in q.KEY))
 
 
 async def test_a_boot_page_keeps_a_bounded_number_of_open_requests(
@@ -590,51 +764,78 @@ async def test_a_boot_page_keeps_a_bounded_number_of_open_requests(
 
     first = await step.page(None)
     # Two open requests kept: the page ends at the second, the fourth row.
-    assert first.last == [rows[3][c] for c in q.KEY] and reads[-1] == ("payloads", 2)
+    assert first.last == _cursor(rows[3]) and reads[-1] == ("payloads", 2)
     second = await step.page(first.last)
-    assert second.last == [rows[5][c] for c in q.KEY]
+    assert second.last == _cursor(rows[5])
     third = await step.page(second.last)
     assert third.last is None and reads[-1] == ("payloads", 0)
 
 
 async def test_a_boot_page_stops_at_its_payload_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = json.dumps(_stored())
-    monkeypatch.setattr(extraction_boot, "_PAYLOAD_BYTES", len(payload) * 2)
-    rows = [_queue_row(n) for n in range(3)]
+    """Fails when the bound counts characters: three bytes of UTF-8 each here."""
+    payload = json.dumps({**_stored(), "note": "€" * 100}, ensure_ascii=False)
+    monkeypatch.setattr(extraction_boot, "_PAYLOAD_BYTES", len(payload.encode()) * 2)
+    assert len(payload) * 3 > len(payload.encode()) * 2
+    rows = [_queue_row(n) for n in range(4)]
     step, _ = _boot(monkeypatch, rows, payload)
     copied: list[Any] = []
 
-    async def _copy(conn: Any, carried: list[jobs.Carried]) -> int:
+    async def _copy(conn: Any, carried: list[jobs.Carried]) -> jobs.Copied:
         copied.extend(carried)
-        return len(carried)
+        return jobs.Copied(len(carried), 0)
 
     monkeypatch.setattr(jobs, "copy", _copy)
     page = await step.page(None)
     assert page.insert is not None and await page.insert(None) == 2
-    assert page.last == [rows[1][c] for c in q.KEY]
+    assert page.last == _cursor(rows[1])
 
 
-async def test_a_boot_page_leaves_out_what_it_cannot_carry(monkeypatch: pytest.MonkeyPatch) -> None:
+class _CopyConn:
+    """A page's transaction: the ids each insert of `jobs.copy` binds."""
+
+    def __init__(self) -> None:
+        self.ids: list[UUID] = []
+
+    async def fetchval(self, sql: str, *args: Any) -> int:
+        self.ids += args[1]
+        return len(args[1])
+
+
+async def test_a_boot_page_leaves_out_what_it_cannot_carry(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fails when a request Postgres cannot keep whole, or one in an unfinished erasure's
+    scope, is copied, or when the leftovers go uncounted in the boot log."""
     rows = [
         _queue_row(0),
         _queue_row(1, user_id="u\x00"),
         _queue_row(2, queue_id="not-a-queue-id"),
         _queue_row(3, session_id="erased"),
+        _queue_row(4, enqueued_by="sa:\ud800"),
+        _queue_row(5, status="failed", last_error="boom\x00"),
     ]
     rows.sort(key=lambda r: tuple(str(r[c]) for c in q.KEY))
-    step, _ = _boot(monkeypatch, rows, json.dumps(_stored()))
-    step = extraction_boot.mode_step(None, Unfinished(sessions=frozenset({("o", "n", "erased")})))
-    copied: list[Any] = []
+    erased = Unfinished(sessions=frozenset({("o", "n", "erased")}))
+    step, _ = _boot(monkeypatch, rows, json.dumps(_stored()), erased)
+    conn = _CopyConn()
 
-    async def _copy(conn: Any, carried: list[jobs.Carried]) -> int:
-        copied.extend(carried)
-        return len(carried)
-
-    monkeypatch.setattr(jobs, "copy", _copy)
     page = await step.page(None)
     assert page.insert is not None
-    await page.insert(None)
-    assert [c.job.id for c in copied] == [UUID(int=1)] and page.last is None
+    with caplog.at_level("WARNING", logger="loom.memory.extraction_boot"):
+        assert await page.insert(conn) == 2
+    assert conn.ids == [UUID(int=1), UUID(int=6)] and page.last is None
+    assert "3 request(s) Postgres cannot store left out" in caplog.text
+    failed = q.carried_job(_queue_row(5, "failed", last_error="boom\x00"), json.dumps(_stored()))
+    assert failed is not None and failed.last_error == "boom?"
+
+
+def test_a_page_s_cursor_keeps_a_name_postgres_cannot_store() -> None:
+    """Fails when the cursor holds a NUL, which the step's jsonb record refuses, so the
+    boot would fail on that page at every start."""
+    key = ("o", "n\x00", "a", "u1", "s1", JOB_ID.hex)
+    cursor = extraction_boot._cursor(key)
+    assert not pg.unstorable(cursor)
+    assert extraction_boot._key_of(cursor) == key
 
 
 async def test_a_request_changed_between_a_page_s_reads_fails_the_boot(
@@ -673,37 +874,26 @@ def test_a_session_saga_deletes_its_jobs_first_under_postgres_alone(
 async def test_the_session_step_fences_waits_then_deletes_and_marks_itself(
     postgres: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
-        postgres.append(("ids", args))
-        return [{"id": JOB_ID}]
-
-    async def _fence(org: str, kind: str, ids: list[UUID]) -> list[float]:
-        postgres.append(("fence", kind, ids))
-        return [12.5]
+    """Fails when the step waits for a job whose run left no lease to wait out, deletes
+    before the wait, or marks itself outside the delete's transaction."""
 
     async def _wait(leases: list[float]) -> None:
         postgres.append(("wait", leases))
 
-    async def _delete(org: str, kind: str, ids: list[UUID], *, conn: Any) -> int:
-        postgres.append(("delete", ids))
-        return 1
-
     async def _mark(conn: Any, org: str) -> None:
         postgres.append("mark")
 
-    monkeypatch.setattr(pg, "fetch", _fetch)
-    monkeypatch.setattr(jobs, "fence_ids", _fence)
     monkeypatch.setattr(pg, "wait_out", _wait)
-    monkeypatch.setattr(jobs, "delete_ids", _delete)
     monkeypatch.setattr(steps_pg, "_mark_step", _mark)
 
     assert await steps_pg.delete_pg_cell_jobs_by_session("o", "n", "s1") == 1
     assert postgres == [
-        ("ids", ("o", "n", "s1")),
-        ("fence", "extraction", [JOB_ID]),
+        "begin",
+        ("fetch", "WITH", ("o", "n", "s1")),
+        "commit",
         ("wait", [12.5]),
         "begin",
-        ("delete", [JOB_ID]),
+        ("fetchval", "WITH", ("o", [JOB_ID, OTHER_ID])),
         "mark",
         "commit",
     ]

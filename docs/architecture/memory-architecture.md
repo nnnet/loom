@@ -1537,9 +1537,9 @@ double claim harmless. With `extraction_queue` off, deferred saves stay `pending
 Under the Postgres authority a deferred request is a job of kind `extraction` in
 `loom.jobs` ([jobs](storage-layout.md#jobs)), its id the `queue_id`: the enqueue inserts
 it in the transaction that checks the refusal policy, the worker renews it at its turn
-and ends it in one transaction that clears the request and keeps the status, a retry
-makes it ready in one statement, and the status reads, the pending count and a session's
-erasure read its columns and summary, never the transcript.
+and ends it in one transaction, which clears the request of a done one and keeps the
+status, a retry makes it ready in one statement, and the status reads, the pending count
+and a session's erasure read its columns and summary, never the transcript.
 
 ## `memory.search`
 

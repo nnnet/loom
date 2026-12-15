@@ -855,11 +855,36 @@ async def scrub_pg_document_people(
     return rewritten
 
 
-# A session's jobs: only an extraction job names a session, whose raw turns its request
-# holds (`jobs_by_session`).
-_SESSION_JOBS = (
-    "SELECT j.id FROM loom.jobs j WHERE j.org = $1 AND j.namespace = $2 AND j.session_id = $3 "
-    "AND j.kind = 'extraction'"
+# A session erasure's fence: the session's extraction jobs (only that kind names a session,
+# whose raw turns its request holds; `jobs_by_session`) locked in id order and cancelled,
+# each with the seconds a run of it may still send. One whose turn came under its run's
+# token (`turn`, `pg_extraction_jobs.take_turn`) may be calling a model until its lease
+# ends, as may one an earlier fence cancelled after its turn came, and a finished one sent
+# until its end. A ready job, or a claimed one still waiting its turn in its pass, which
+# its turn finds fenced, has only its last failed run's `fenced_until`, if any.
+_FENCE_SESSION = """
+WITH locked AS (
+    SELECT j.id, extract(epoch FROM CASE
+        WHEN j.state = 'ready' THEN j.fenced_until
+        WHEN j.state IN ('done', 'failed') THEN j.lease_until
+        WHEN (j.summary->>'turn')::bigint = j.token - (j.state = 'cancelled')::integer
+            THEN j.lease_until
+        ELSE j.fenced_until
+        END - now()) AS left_s
+    FROM loom.jobs j
+    WHERE j.org = $1 AND j.namespace = $2 AND j.session_id = $3 AND j.kind = 'extraction'
+    ORDER BY j.id FOR UPDATE OF j
+), cancelled AS (
+    UPDATE loom.jobs j SET token = j.token + 1, state = 'cancelled',
+        finished_at = clock_timestamp(), updated_at = clock_timestamp(),
+        lease_until = CASE WHEN j.state = 'running' THEN j.lease_until ELSE clock_timestamp() END
+    FROM locked WHERE j.org = $1 AND j.id = locked.id AND j.state IN ('ready', 'running')
+)
+SELECT id, left_s FROM locked
+"""
+_DELETE_SESSION_JOBS = (
+    "WITH gone AS (DELETE FROM loom.jobs WHERE org = $1 AND kind = 'extraction' "
+    "AND id = ANY($2::uuid[]) RETURNING 1) SELECT count(*) FROM gone"
 )
 _SESSION_RESIDUE = (
     "SELECT count(*) FROM loom.jobs j WHERE j.org = $1 AND j.namespace = $2 "
@@ -868,20 +893,21 @@ _SESSION_RESIDUE = (
 
 
 async def delete_pg_cell_jobs_by_session(org: str, namespace: str, session_id: str) -> int:
-    """The session's extraction jobs out of `loom.jobs`, whatever their state: each
-    cancelled first, its token raised, so no run starts on it and a run in flight writes
-    nothing more; then, once those runs' leases have passed, deleted. A run of the step
-    after a crash between the two finds the rest and waits again."""
+    """The session's extraction jobs out of `loom.jobs`, whatever their state, found by
+    `jobs_by_session`: each cancelled first, its token raised, so no turn starts on it and
+    a replay under way writes nothing more; then, once the replays under way can no longer
+    send, deleted, and the step marked, in one transaction. A claimed job still waiting its
+    turn is waited for only as long as its last failed run may still send. A run of the
+    step after a crash between the two finds the rest and waits again."""
     if pg.unstorable((org, namespace, session_id)):
         return 0
-    rows = await pg.fetch(_SESSION_JOBS, org, namespace, session_id)
-    ids = [r["id"] for r in rows]
-    if ids:
-        await pg.wait_out(await jobs.fence_ids(org, "extraction", ids))
     async with pg.transaction() as conn:
-        deleted = await jobs.delete_ids(org, "extraction", ids, conn=conn)
+        fenced = await conn.fetch(_FENCE_SESSION, org, namespace, session_id)
+    await pg.wait_out([float(r["left_s"]) for r in fenced if r["left_s"] is not None])
+    async with pg.transaction() as conn:
+        deleted = await conn.fetchval(_DELETE_SESSION_JOBS, org, [r["id"] for r in fenced])
         await _mark_step(conn, org)
-    return deleted
+    return int(deleted or 0)
 
 
 async def delete_pg_idempotency(org: str) -> int:

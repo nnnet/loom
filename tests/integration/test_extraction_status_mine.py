@@ -23,6 +23,9 @@ OP = "memory.extraction_status_mine"
 clickhouse_authority = pytest.mark.skipif(
     pg.enabled(), reason="the ClickHouse authority's queue table; a job's cases follow"
 )
+postgres_authority = pytest.mark.skipif(
+    not pg.enabled(), reason="a batch is a job under the Postgres authority alone"
+)
 
 
 def _mint(org: str, namespaces: list[str], subject: str) -> str:
@@ -296,10 +299,10 @@ def _stored_job(org: str, ns: str, queue_id: str) -> dict[str, Any]:
     return rows[0]
 
 
+@postgres_authority
 def test_only_the_queuing_principal_requeues_its_failed_job(
     control_plane_url: str, queued: dict[str, str]
 ) -> None:
-    pg.enabled() or pytest.skip("a batch is a job under the Postgres authority alone")
     org, ns, qid = queued["org"], queued["ns_a"], queued["queue_id"]
     body = {"org": org, "namespace": ns, "queue_ids": [qid]}
     owner = _mint(org, [ns], queued["s1"])
@@ -356,10 +359,10 @@ def test_only_the_queuing_principal_requeues_its_failed_job(
     }
 
 
+@postgres_authority
 def test_a_held_job_is_reported_over_http_and_mcp(
     control_plane_url: str, queued: dict[str, str]
 ) -> None:
-    pg.enabled() or pytest.skip("a batch is a job under the Postgres authority alone")
     org, ns, qid = queued["org"], queued["ns_a"], queued["queue_id"]
     # As a run held by its org's budget leaves it: ready at the hold's end.
     _job_sql(

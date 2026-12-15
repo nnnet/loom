@@ -380,9 +380,13 @@ queues. Requirements, as the module meets them:
   - _Namespace erasure._ Deletes the namespace's own jobs and scrubs its memories from the
     jobs of other namespaces.
   - _Session erasure._ Deletes the session's extraction jobs whatever their state, found
-    by `jobs_by_session`: fenced by id, their runs' leases waited out, then deleted, and
-    the step marked, in one transaction (`delete_pg_cell_jobs_by_session`). A session
-    saga runs it first, under the Postgres authority alone, and its census counts them.
+    by `jobs_by_session`: fenced in id order, the leases of the replays under way waited
+    out, then deleted, and the step marked, in one transaction
+    (`delete_pg_cell_jobs_by_session`). A job whose turn came records its run's token
+    (`turn`), so a claimed job still waiting its turn in its pass, which its turn would
+    find fenced, is waited for only as long as its last failed run may still send
+    (`fenced_until`): `conversation.delete` runs the saga inline. A session saga runs the
+    step first, under the Postgres authority alone, and its census counts the jobs.
   - _Finished jobs first._ Before its fence, the step deletes the scope's finished jobs it
     drops whole and no run can still send under, a thousand a transaction, skipping a row
     another transaction holds (`erase_finished`). The fence then locks what is left: open

@@ -182,14 +182,11 @@ async def _pending_jobs(
 ) -> list[dict[str, Any]]:
     """`pending_batches` under the Postgres authority, each job as the queue row it was:
     its id, its session, its request as the payload and its enqueue time."""
+    from server.memory.app.extraction_queue import named_agent, named_user
     from server.memory.store import pg_extraction_jobs as pg_jobs
 
     rows = await pg_jobs.pending_requests(
-        org,
-        namespace,
-        agent=agent if agent and agent != "*" else None,
-        user_id=user_id if user_id and user_id != "-" else None,
-        limit=limit,
+        org, namespace, agent=named_agent(agent), user_id=named_user(user_id), limit=limit
     )
     return [
         {

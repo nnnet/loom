@@ -29,8 +29,8 @@ Under the Postgres authority a request is a job of kind `extraction` in `loom.jo
 (`server/memory/store/pg_extraction_jobs.py`, `server/core/jobs.py`) and nothing here
 reads or writes the ClickHouse table, which the first boot copied and emptied
 (`server/memory/app/extraction_boot.py`). The job's id is the queue id; the request is
-its payload's `users[user_id]`, the server's stamps beside it, and the run that ends it
-clears the request and keeps the status. A claim takes the jobs of one org a statement,
+its payload's `users[user_id]`, the server's stamps beside it, and the run that completes
+it clears the request and keeps the status. A claim takes the jobs of one org a statement,
 the orgs in turn; a held job is `ready` with its `held: ` error, due at the hold's end,
 and defers its identity's other ready jobs to then.
 """
@@ -40,18 +40,18 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Collection
-from datetime import timedelta
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
 from server.core import jobs, org_registry, pg
 from server.core.ch import sequential_reads
 from server.core.ch_names import split_table
-from server.core.datetimes import UNIX_EPOCH, to_naive_utc
-from server.core.datetimes import as_aware_utc as to_aware_utc
+from server.core.datetimes import UNIX_EPOCH, as_aware_utc, to_naive_utc
 from server.core.datetimes import utc_now as _now
 from server.core.errors import ValidationError, stored_caller_text
 from server.core.hashing import sha256_text
+from server.core.key_range import after_key_params, after_key_sql
 from server.identity.domain.read_scope import (
     READ_SCOPE_KEY,
     ReadFilters,
@@ -140,7 +140,7 @@ CAPTURE_ORIGIN_KEY = "capture_origin"
 SESSION_OWNER_KEY = "session_owner"
 # The server's stamps on a stored request. Under the Postgres authority a job keeps them
 # beside the request, which alone is the caller's content and is cleared when the job
-# ends.
+# is done.
 _STAMPS = (ENQUEUED_BY_KEY, RULE_AGENT_KEY, CAPTURE_ORIGIN_KEY, SESSION_OWNER_KEY, READ_SCOPE_KEY)
 # Where a claimed job rides on the row a Postgres-authority claim returns, and where the
 # worker puts its renewed hold on it while it runs (`jobs.Held`).
@@ -253,19 +253,20 @@ async def enqueue(
 async def _enqueue_job(input: Any, stored: dict[str, Any], n_msgs: int, chars: int) -> str:
     """The request as a job, inserted in the transaction that holds its scope's refusal
     locks and finds its content not refused, as a queue row's insert is admitted. A request
-    whose identity or enqueuer Postgres cannot store is refused (`jobs.enqueue` refuses the
-    identity): the enqueuer is what its owner's status reads and retries match."""
+    whose identity or enqueuer Postgres cannot store is refused before any statement: the
+    refusal locks are named after it, and the enqueuer is what its owner's status reads and
+    retries match."""
     from server.memory.store.refusals import check_postgres, content_policy_row, lock_postgres
 
     enqueuer = str(stored.get(ENQUEUED_BY_KEY) or "")
-    if pg.unstorable(enqueuer):
-        raise ValidationError(
-            "the request's enqueuer holds a NUL character or a lone surrogate, which "
-            "Postgres cannot store"
-        )
     identity = {
         c: getattr(input, c) for c in ("org", "namespace", "agent", "user_id", "session_id")
     }
+    if pg.unstorable((enqueuer, *identity.values())):
+        raise ValidationError(
+            "the request's org, namespace, agent, user, session or enqueuer holds a NUL "
+            "character or a lone surrogate, which Postgres cannot store"
+        )
     policy = [content_policy_row(identity, [*transcript_content(stored)])]
     queue_id = uuid.uuid4()
     async with pg.transaction() as conn:
@@ -275,7 +276,10 @@ async def _enqueue_job(input: Any, stored: dict[str, Any], n_msgs: int, chars: i
             input.org,
             pg_jobs.KIND,
             _job_payload(stored, input.user_id),
-            **{c: identity[c] for c in ("namespace", "agent", "user_id", "session_id")},
+            namespace=input.namespace,
+            agent=input.agent,
+            user_id=input.user_id,
+            session_id=input.session_id,
             summary=_summary(n_msgs, chars, 0, 0, enqueuer),
             job_id=queue_id,
             fair_key=pg_jobs.fair_key(input.namespace, input.user_id, enqueuer),
@@ -413,15 +417,15 @@ async def claim_batch(
     the lease + hash-dedup downstream make a double claim wasteful, not wrong.
 
     Under the Postgres authority the claim is the jobs table's (`_claim_jobs`): each row
-    carries its job (`JOB_KEY`), whose token the run's writes name.
+    carries its job (`JOB_KEY`), whose token the run's writes name. It takes no org or
+    namespace filter, which only a test sharing ClickHouse with others passes.
     """
     from server.core.ch import get_client
 
     if pg.enabled():
-        taken = await _claim_jobs(
-            limit, lease_seconds, org_filter, namespace_filter, sorted(exclude_orgs)
-        )
-        return [_row_of(job) for job in taken]
+        if org_filter is not None or namespace_filter is not None:
+            raise ValueError("a claim under the Postgres authority takes no org filter")
+        return await _claim_jobs(limit, lease_seconds, sorted(exclude_orgs))
     ch = ch or get_client()
     scope = ""
     params: dict[str, Any] = {
@@ -469,44 +473,35 @@ async def claim_batch(
 _served_last: str | None = None
 
 
-async def _claim_jobs(
-    limit: int,
-    lease_seconds: int,
-    org_filter: str | None,
-    namespace_filter: str | None,
-    refused: list[str],
-) -> list[jobs.Job]:
+async def _claim_jobs(limit: int, lease_seconds: int, refused: list[str]) -> list[dict[str, Any]]:
     """Up to `limit` due jobs, one org a statement from the org served last, until every
-    org holding one was asked; each leased for `lease_seconds`. A test scoped to an org
-    claims that org's due jobs by id."""
+    org holding one was asked; each leased for `lease_seconds`, as the rows the worker
+    reads."""
     global _served_last
     lease_s = max(1, int(lease_seconds))
-    if org_filter is not None:
-        if org_filter in refused:
-            return []
-        ids = await pg_jobs.due_ids(org_filter, namespace_filter, limit)
-        return await jobs.claim_ids(org_filter, pg_jobs.KIND, ids, lease_s=lease_s)
-    taken: list[jobs.Job] = []
+    rows: list[dict[str, Any]] = []
     asked: set[str] = set()
-    while len(taken) < limit:
+    while len(rows) < limit:
         org, got = await jobs.claim(
             pg_jobs.KIND,
-            limit=limit - len(taken),
+            limit=limit - len(rows),
             lease_s=lease_s,
             after=_served_last,
             refused=refused,
         )
         if org is None:
             break
-        taken += got
+        if got:
+            enqueued = await pg_jobs.enqueue_times(org, [job.id for job in got])
+            rows += [_row_of(job, enqueued[job.id]) for job in got]
         if org in asked:  # past the last org and back: every org was asked
             break
         asked.add(org)
         _served_last = org
-    return taken
+    return rows
 
 
-def _row_of(job: jobs.Job) -> dict[str, Any]:
+def _row_of(job: jobs.Job, enqueued_at: datetime) -> dict[str, Any]:
     """A claimed job as the worker reads a queue row: its request with its stamps as
     `payload`, its summary's counts, and the job itself."""
     summary = job.summary
@@ -524,24 +519,22 @@ def _row_of(job: jobs.Job) -> dict[str, Any]:
         "attempts": int(summary.get("spent") or 0),
         "last_error": "",
         "written": int(summary.get("written") or 0),
-        "enqueued_at": job.created_at,
+        "enqueued_at": enqueued_at,
         "enqueued_by": str(summary.get("enqueued_by") or ""),
         JOB_KEY: job,
     }
 
 
 async def _end_job(row: dict[str, Any], end: Callable[[Any, jobs.Job], Awaitable[None]]) -> None:
-    """A claimed job's end in one transaction, its renewals stopped first. A job its run
-    no longer holds (an erasure, a cancel or another claim took it) is left as it is."""
+    """A claimed job's end in one transaction, its renewals stopped first. JobLost when its
+    run no longer holds it (an erasure, a cancel or another claim took it), which is then
+    left as it is."""
     held: jobs.Held | None = row.get(HELD_KEY)
     if held is not None:
         held.stop()
     job = held.job if held is not None else row[JOB_KEY]
-    try:
-        async with pg.transaction() as conn:
-            await end(conn, job)
-    except jobs.JobLost:
-        log.info("extraction job %s/%s was lost before its end", job.org, job.id.hex)
+    async with pg.transaction() as conn:
+        await end(conn, job)
 
 
 def _cleared(job: jobs.Job) -> dict[str, Any]:
@@ -552,8 +545,9 @@ def _cleared(job: jobs.Job) -> dict[str, Any]:
 
 async def drop_refused(row: dict[str, Any]) -> bool:
     """Under the Postgres authority, before a claimed job runs: True when its content is
-    now refused, and then the job is failed `dropped: refusal policy` with its request
-    cleared, in the transaction that holds the scope's refusal locks."""
+    now refused, and then the job is failed `dropped: refusal policy`, in the transaction
+    that holds the scope's refusal locks. Its request stays, as a queue row's payload does:
+    a retry of it is dropped again at its turn."""
     from server.memory.store.refusals import check_postgres, content_policy_row, lock_postgres
 
     job: jobs.Job = row[JOB_KEY]
@@ -565,7 +559,6 @@ async def drop_refused(row: dict[str, Any]) -> bool:
         except ValidationError as error:
             if error.extra.get("reason") != "forgotten":
                 raise
-            await jobs.save(job, _cleared(job), conn=conn)
             await jobs.fail(job, f"{DROPPED_LABEL}refusal policy", conn=conn)
             return True
     return False
@@ -606,9 +599,9 @@ async def mark_error(
     if pg.enabled():
         # The request is kept: a failed one is retried by `memory.extraction_retry_mine`.
         async def errored(conn: Any, job: jobs.Job) -> None:
-            await jobs.save(job, job.payload, summary={**job.summary, "spent": attempts}, conn=conn)
+            await pg_jobs.count_attempt(conn, job, attempts)
             wait = None if failed else backoff_s(attempts)
-            await jobs.fail(job, str(error)[:2000], retry_after_s=wait, conn=conn)
+            await jobs.fail(job, pg_jobs.error_text(error), retry_after_s=wait, conn=conn)
 
         await _end_job(row, errored)
         return STATUS_FAILED if failed else STATUS_PENDING
@@ -639,9 +632,8 @@ async def mark_unreachable(row: dict[str, Any], *, error: str, ch: Any | None = 
     if pg.enabled():
 
         async def unreached(conn: Any, job: jobs.Job) -> None:
-            await jobs.fail(
-                job, f"{UNREACHABLE_LABEL}{error}"[:2000], retry_after_s=wait, conn=conn
-            )
+            error_text = pg_jobs.error_text(f"{UNREACHABLE_LABEL}{error}")
+            await jobs.fail(job, error_text, retry_after_s=wait, conn=conn)
 
         await _end_job(row, unreached)
         return
@@ -675,10 +667,12 @@ async def mark_held(
         wait = max(0.0, float(seconds))
 
         async def hold(conn: Any, job: jobs.Job) -> None:
-            await jobs.fail(job, f"{HELD_LABEL}{reason}"[:2000], retry_after_s=wait, conn=conn)
             enqueuer = str(job.summary.get("enqueued_by") or "")
             key = pg_jobs.fair_key(job.namespace, job.user_id, enqueuer)
+            # First: it locks the identity's jobs, the held one among them, in id order.
             await pg_jobs.defer_identity(conn, job.org, key, wait, job.id)
+            error_text = pg_jobs.error_text(f"{HELD_LABEL}{reason}")
+            await jobs.fail(job, error_text, retry_after_s=wait, conn=conn)
 
         await _end_job(row, hold)
         return
@@ -880,11 +874,11 @@ async def _drop_jobs(
     org_filter: str | None,
     namespace_filter: str | None,
 ) -> int:
-    """Under the Postgres authority, up to `limit` ready requests enqueued over `days` days
-    ago (of `orgs`, or any org) failed, each with the error and the memory_drops reason
-    `dropped` gives it and its request cleared; returns how many. The records are written
-    before the commit, so a record that cannot be written leaves its request waiting; the
-    rest go on the next passes."""
+    """Under the Postgres authority, up to `limit` waiting requests enqueued over `days`
+    days ago (of `orgs`, or any org) failed, each with the error and the memory_drops
+    reason `dropped` gives it, its request kept for its owner's retry; returns how many.
+    The records are written before the commit, so a record that cannot be written leaves
+    its request waiting; the rest go on the next passes."""
     from server.memory.app.drops import write_drops
 
     async with pg.transaction() as conn:
@@ -964,7 +958,7 @@ async def pending_count(
 
     if pg.enabled():
         return await pg_jobs.pending_count(
-            org, namespace, agent=_named_agent(agent), user_id=_named_user(user_id)
+            org, namespace, agent=named_agent(agent), user_id=named_user(user_id)
         )
     ch = ch or get_client()
     scope = ""
@@ -988,12 +982,12 @@ async def pending_count(
     return int((row or {}).get("n") or 0)
 
 
-def _named_agent(agent: str | None) -> str | None:
+def named_agent(agent: str | None) -> str | None:
     """The agent a read names, None for every agent (None or `*`)."""
     return agent if agent and agent != "*" else None
 
 
-def _named_user(user_id: str | None) -> str | None:
+def named_user(user_id: str | None) -> str | None:
     """The user a read names, None for every user (None or `-`)."""
     return user_id if user_id and user_id != "-" else None
 
@@ -1075,8 +1069,8 @@ async def list_status(
         jobs_found = await pg_jobs.status_page(
             org,
             namespace,
-            agent=_named_agent(agent),
-            user_id=_named_user(user_id),
+            agent=named_agent(agent),
+            user_id=named_user(user_id),
             session_id=session_id if session_id and session_id != "-" else None,
             queue_id=job_id,
             state=state,
@@ -1310,12 +1304,16 @@ async def _requeue_own_jobs(
     expired = [qid for qid in failed if states[qid]["past_last_day"]]
     retryable = [qid for qid in failed if qid not in expired]
     off = retryable if retryable and await customer.switched_off(org) else []
+    requeued: set[str] = set()
     if retryable and not off:
         ids = [uuid.UUID(qid) for qid in retryable]
-        await pg_jobs.retry_own(org, namespace, ids, enqueued_by=enqueued_by, spent=spent)
+        made = await pg_jobs.retry_own(org, namespace, ids, enqueued_by=enqueued_by, spent=spent)
+        requeued = {i.hex for i in made}
+    # One the retry did not take had left `failed` since the read (another retry took it).
+    moved = set(retryable) - set(off) - requeued
     return Requeued(
-        requeued=[qid for qid in retryable if qid not in off],
-        not_failed=[qid for qid in queue_ids if qid in states and qid not in failed],
+        requeued=[qid for qid in retryable if qid in requeued],
+        not_failed=[q for q in queue_ids if q in states and (q not in failed or q in moved)],
         model_calls_off=off,
         expired=expired,
     )
@@ -1387,22 +1385,19 @@ async def _retries_unapplied(ch: Any, versions: list[tuple[str, int]]) -> set[st
 KEY = ("org", "namespace", "agent", "user_id", "session_id", "queue_id")
 
 
-async def carried_states(ch: Any, after: list[str] | None, limit: int) -> list[dict[str, Any]]:
+async def carried_states(ch: Any, after: Sequence[str] | None, limit: int) -> list[dict[str, Any]]:
     """Up to `limit` requests past the key `after` in the table's key order, each one's
     newest version, every column but the payload: the first read of a page of the copy
     the first boot under the Postgres authority makes (`extraction_boot`). No filter on
     the status, which FINAL settles only after the merge, so a page of done requests
-    reads no transcript."""
+    reads no transcript. The bound is spelled out a column at a time, which the primary
+    index reads as a range."""
     columns = ", ".join(c for c in COLUMNS if c != "payload")
     where = ""
     params: dict[str, Any] = {"lim": int(limit)}
     if after is not None:
-        # The plain bound is what the key analysis uses; the tuple orders within it.
-        where = (
-            "WHERE org >= {k0:String} AND (org, namespace, agent, user_id, session_id, queue_id)"
-            " > ({k0:String}, {k1:String}, {k2:String}, {k3:String}, {k4:String}, {k5:String})"
-        )
-        params.update({f"k{n}": v for n, v in enumerate(after)})
+        where = f"WHERE {after_key_sql(KEY, ['String'] * len(KEY))}"
+        params.update(after_key_params(after))
     rows = await ch.query_all(
         f"SELECT {columns} FROM {TABLE} FINAL {where} "
         f"ORDER BY {', '.join(KEY)} LIMIT {{lim:UInt32}}",
@@ -1435,28 +1430,33 @@ async def clear_queue(ch: Any) -> None:
 
 
 def carried_job(row: dict[str, Any], payload: str) -> jobs.Carried | None:
-    """A queue row's newest version as the copy carries it, or None for a done request:
-    pending due at its next due time, claimed due now, held at its hold's end with its
-    error, failed as it is, at its enqueue time. Its request and stamps become the job's
-    payload, its counts the summary."""
+    """A queue row's newest version as the copy carries it: pending due at its next due
+    time, claimed due now, held at its hold's end with its error, failed as it is, at its
+    enqueue time. Its request and stamps become the job's payload, its counts the summary.
+    None for a request left out: done, or with a queue id its caller cannot hold or an
+    enqueuer Postgres cannot store, which its owner's reads match (`jobs.copy` leaves out
+    an identity Postgres cannot store)."""
     status, error = str(row["status"]), str(row.get("last_error") or "")
     if status not in (STATUS_PENDING, STATUS_RUNNING, STATUS_FAILED):
         return None
     stored = json.loads(payload)
     enqueuer = str(row.get("enqueued_by") or "") or str(stored.get(ENQUEUED_BY_KEY) or "")
+    job_id = pg_jobs.job_id(str(row["queue_id"]))
+    if job_id is None or pg.unstorable(enqueuer):
+        return None
     lease = row.get("lease_until")
-    lease = None if lease is None else to_aware_utc(lease)
+    lease = None if lease is None else as_aware_utc(lease)
     held = status == STATUS_RUNNING and error.startswith(HELD_LABEL)
     due_at, state, finished_at = None, "ready", None
     if status == STATUS_FAILED:
-        state, finished_at = "failed", to_aware_utc(row["updated_at"])
+        state, finished_at = "failed", as_aware_utc(row["updated_at"])
     elif held or (status == STATUS_PENDING and lease is not None and lease > UNIX_EPOCH):
         due_at = lease
     if status == STATUS_RUNNING and not held:
         error = ""  # a claimed request's run is gone with the build that ran it
     job = jobs.NewJob(
         org=str(row["org"]),
-        id=uuid.UUID(str(row["queue_id"])),
+        id=job_id,
         kind=pg_jobs.KIND,
         payload=_job_payload(stored, str(row["user_id"])),
         namespace=str(row["namespace"]),
@@ -1476,9 +1476,9 @@ def carried_job(row: dict[str, Any], payload: str) -> jobs.Carried | None:
         job,
         state,
         due_at=due_at,
-        created_at=to_aware_utc(row["enqueued_at"]),
+        created_at=as_aware_utc(row["enqueued_at"]),
         attempts=int(row.get("attempts") or 0),
-        last_error=error,
+        last_error=pg_jobs.error_text(error),
         finished_at=finished_at,
     )
 

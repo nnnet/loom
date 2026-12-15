@@ -104,7 +104,9 @@ async def _enqueue_deferred(
     Nothing is validated here beyond the input model — the replay runs the
     full inline path, so a batch the extractor rejects is reported on the
     queue row (`failed` + `last_error`) rather than here. Fail-closed: a
-    queue insert that fails is a 503, never a silent 200.
+    queue insert that fails is a 503, never a silent 200. A request the queue
+    refuses (its content refused, or a name the store cannot hold) is answered
+    as that refusal: sent again, it is refused again.
     """
     from server.identity.app.request_scope import request_scope
     from server.memory.app import extraction_queue
@@ -115,6 +117,8 @@ async def _enqueue_deferred(
     try:
         with traced("extract.defer_enqueue", messages=len(input.messages)):
             queue_id = await extraction_queue.enqueue(input, scope=scope, rule_agent=rule_agent)
+    except ValidationError:
+        raise
     except Exception as e:
         log.warning("memory_extraction_queue enqueue failed: %s", e)
         raise HTTPException(

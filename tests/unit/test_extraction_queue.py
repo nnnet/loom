@@ -179,6 +179,24 @@ async def test_handler_defer_enqueue_failure_is_503(monkeypatch: pytest.MonkeyPa
     assert ei.value.detail["code"] == "EXTRACTION_QUEUE_UNAVAILABLE"
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_blacklisted_values")
+async def test_handler_defer_refused_by_the_queue_is_its_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request the queue refuses (content its writer deleted, a name the store cannot
+    hold) answers that refusal, not a 503 that invites a resend."""
+    import server.memory.app.extract.handler as mx
+    from server.core.errors import ValidationError
+
+    async def _enqueue(input, *, scope, rule_agent="", ch=None):
+        raise ValidationError("refused", reason="forgotten")
+
+    monkeypatch.setattr(q, "enqueue", _enqueue)
+    with pytest.raises(ValidationError, match="refused"):
+        await mx.handle_memory_set_from_messages(_input(defer=True))
+
+
 def test_defer_defaults_off() -> None:
     assert _input().defer is False
 
