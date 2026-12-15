@@ -4,7 +4,7 @@ read once, never paged and never held."""
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 _STREAM_SETTINGS = {
@@ -18,7 +18,7 @@ _STREAM_SETTINGS = {
 
 async def stream_rows(
     ch: Any, sql: str, params: dict[str, Any], *, settings: dict[str, Any] | None = None
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[dict[str, Any], None]:
     """A SELECT's rows one at a time off one streamed JSONEachRow response: a table of
     millions of rows is read once, never paged and never held, with no time limit. A
     short keyed lookup takes `ch.query_all` and its limits instead."""

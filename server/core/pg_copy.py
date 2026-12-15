@@ -19,10 +19,15 @@ run again by the next boot. Under ClickHouse-only nothing runs.
 Each registration names its table's live rows (what ClickHouse's TTL or expiry would still
 keep) and how a page is read and stored. A source whose every read lists it whole (a
 KeeperMap, whose read lists the table in Keeper) is read instead by one streamed statement
-per process, cut into pages: its registration drops each page's rows from the source once
-the page has committed (`after_page`), so a resumed or shared walk reads only rows not yet
-moved. A ClickHouse-only deployment that moves with `loom authority migrate` is copied by
-its first Postgres boot the same way.
+cut into pages, and one process walks such a copy from start to end: it holds a session lock
+on the copy across the page commits, so the stream is read back to back and never sits
+unread while the process copies another table (ClickHouse drops a response left unread for
+`http_send_timeout`). Another process that takes the copy's marker meanwhile copies the
+other tables, then waits for that lock and finds the copy done, or walks it on if the
+walking process stopped. Its registration drops each page's rows from the source once the
+page has committed (`after_page`), so a resumed walk reads only rows not yet moved. A
+ClickHouse-only deployment that moves with `loom authority migrate` is copied by its first
+Postgres boot the same way.
 
 A command that reaches a moved table refuses while its copy is pending (`require_copied`).
 """
@@ -53,22 +58,29 @@ class Copy:
     # (ch, after, limit) -> the next live rows after the key `after` (None: from the first),
     # in key order, at most `limit`. None for a copy that reads `stream`.
     page: Callable[[Any, Any, int], Awaitable[list[dict[str, Any]]]] | None
-    # (conn, rows): insert a page, in the transaction that records its last key.
-    insert: Callable[[Any, Sequence[dict[str, Any]]], Awaitable[None]]
-    # row -> its key, JSON-encodable, from which the next page reads.
-    key: Callable[[dict[str, Any]], Any]
+    # (conn, rows) -> the rows inserted: insert a page, in the transaction that ends it.
+    insert: Callable[[Any, Sequence[dict[str, Any]]], Awaitable[int]]
+    # row -> its key, JSON-encodable, from which the next page reads. None for a stream.
+    key: Callable[[dict[str, Any]], Any] | None = None
     # (ch): run once the walk has read every row, before the copy is done; idempotent.
     after_copy: Callable[[Any], Awaitable[None]] | None = None
     # (ch) -> every row of the source in one statement, for a source a keyed page would read
-    # whole each time; read in place of `page`, from the source's first row by each process,
-    # so `after_page` must take each page's rows out of the source.
+    # whole each time; read in place of `page`, from the source's first remaining row.
     stream: Callable[[Any], AsyncGenerator[dict[str, Any], None]] | None = None
-    # (ch, rows): run once a page's transaction has committed; idempotent.
+    # (ch, rows): a stream copy's, run once a page's transaction has committed to take the
+    # page's rows out of the source; idempotent.
     after_page: Callable[[Any, Sequence[dict[str, Any]]], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
-        if (self.page is None) == (self.stream is None):
-            raise ValueError(f"the copy {self.name} reads either pages or a stream")
+        if self.page is not None:
+            ok = self.key is not None and self.stream is None and self.after_page is None
+        else:
+            ok = self.key is None and self.stream is not None and self.after_page is not None
+        if not ok:
+            raise ValueError(
+                f"the copy {self.name} reads pages from a key, or a stream it takes each "
+                "copied page out of"
+            )
 
 
 class CopyPending(RuntimeError):
@@ -90,7 +102,7 @@ async def require_copied(name: str) -> None:
 
 async def copy_at_boot(ch: Any, copies: Sequence[Copy]) -> int:
     """Under the Postgres authority, finish each of `copies` (`server.boot.copy_tables`)
-    an earlier boot did not; the rows copied."""
+    an earlier boot did not: the rows this process inserted into Postgres."""
     if not pg.enabled():
         return 0
     with query_tag(QUERY_TAG):
@@ -115,41 +127,83 @@ async def _copy_all(conn: Any, ch: Any, copies: dict[str, Copy]) -> int:
         names,
     )
     copied = 0
-    # The streams this process opened, closed once every copy is done.
-    async with contextlib.AsyncExitStack() as streams:
-        opened: dict[str, AsyncIterator[dict[str, Any]]] = {}
+    # The stream copies another process walks: taken again only once nothing else is free.
+    elsewhere: set[str] = set()
+    while True:
+        async with conn.transaction():
+            free = [n for n in names if n not in elsewhere]
+            row = await conn.fetchrow(_TAKE + " SKIP LOCKED", free)
+            waited = row is None
+            if row is None:
+                pending = await conn.fetchval(
+                    "SELECT count(*) FROM loom.pg_copies "
+                    "WHERE name = ANY($1::text[]) AND done_at IS NULL",
+                    names,
+                )
+                if not pending:
+                    return copied
+                # Every pending marker is another process's: wait for one, then go on
+                # with its walk or find it done.
+                row = await conn.fetchrow(_TAKE, names)
+                if row is None:
+                    continue
+            copy = copies[row["name"]]
+            if copy.stream is None:
+                _, inserted = await _step(conn, ch, copy, row)
+                copied += inserted
+                continue
+        # A stream copy is walked outside this transaction, which only found it pending.
+        walked = await _walk_stream(conn, ch, copy, wait=waited)
+        if walked is None:
+            elsewhere.add(copy.name)
+        else:
+            copied += walked
+
+
+# The session lock a process holds while it walks a stream copy (`$1`, the copy's name).
+_STREAM_LOCK = "hashtextextended('loom.pg_copy/' || $1::text, 0)"
+
+
+async def _walk_stream(conn: Any, ch: Any, copy: Copy, *, wait: bool) -> int | None:
+    """Walk a stream copy to its end, under the copy's session lock held across the page
+    commits: the rows inserted. Without `wait`, None when another process holds the lock,
+    and nothing is read. With it, wait for that process's walk, then find the copy done or
+    go on from where that walk stopped."""
+    if wait:
+        await conn.execute(f"SELECT pg_advisory_lock({_STREAM_LOCK})", copy.name)
+    elif not await conn.fetchval(f"SELECT pg_try_advisory_lock({_STREAM_LOCK})", copy.name):
+        return None
+    assert copy.stream is not None and copy.after_page is not None  # a stream copy
+    copied = 0
+    # The statement is sent on the first read, so a copy found done reads nothing.
+    async with contextlib.aclosing(copy.stream(ch)) as stream:
         while True:
             async with conn.transaction():
-                row = await conn.fetchrow(_TAKE + " SKIP LOCKED", names)
-                if row is None:
-                    pending = await conn.fetchval(
-                        "SELECT count(*) FROM loom.pg_copies "
-                        "WHERE name = ANY($1::text[]) AND done_at IS NULL",
-                        names,
-                    )
-                    if not pending:
-                        return copied
-                    # Every pending marker is another process's: wait for one, then go on
-                    # with its walk or find it done.
-                    row = await conn.fetchrow(_TAKE, names)
-                    if row is None:
-                        continue
-                copy = copies[row["name"]]
-                if copy.stream is not None and copy.name not in opened:
-                    opened[copy.name] = await streams.enter_async_context(
-                        contextlib.aclosing(copy.stream(ch))
-                    )
-                rows = await _step(conn, ch, copy, row, opened.get(copy.name))
-            copied += len(rows)
-            if rows and copy.after_page is not None:
+                row = await conn.fetchrow(
+                    "SELECT walked, done_at FROM loom.pg_copies WHERE name = $1 FOR UPDATE",
+                    copy.name,
+                )
+                if row["done_at"] is not None:
+                    break
+                rows, inserted = await _step(conn, ch, copy, row, stream)
+            copied += inserted
+            if rows:
                 await copy.after_page(ch, rows)
+    # A walk that fails ends the boot's session, which drops the lock.
+    await conn.execute(f"SELECT pg_advisory_unlock({_STREAM_LOCK})", copy.name)
+    return copied
 
 
 async def _step(
-    conn: Any, ch: Any, copy: Copy, row: Any, stream: AsyncIterator[dict[str, Any]] | None
-) -> list[dict[str, Any]]:
+    conn: Any,
+    ch: Any,
+    copy: Copy,
+    row: Any,
+    stream: AsyncIterator[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
     """One page of the copy, or once its walk is done its after-copy step and its end, in
-    the transaction that holds its marker: the rows the page read."""
+    the transaction that holds its marker: the rows the page read and how many of them it
+    inserted."""
     if row["walked"]:
         if copy.after_copy is not None:
             idle_ms = pg.idle_across_ch_ms(writes=1)
@@ -158,7 +212,7 @@ async def _step(
         await conn.execute(
             "UPDATE loom.pg_copies SET done_at = clock_timestamp() WHERE name = $1", copy.name
         )
-        return []
+        return [], 0
     # Idle in the transaction while the ClickHouse read runs.
     await conn.execute(
         f"SET LOCAL idle_in_transaction_session_timeout = {pg.idle_across_ch_read_ms()}"
@@ -169,17 +223,16 @@ async def _step(
         after = None if row["after"] is None else json.loads(row["after"])
         assert copy.page is not None  # one of the two, checked at registration
         rows = await copy.page(ch, after, PAGE_ROWS)
-    if rows:
-        await copy.insert(conn, rows)
+    inserted = await copy.insert(conn, rows) if rows else 0
     if len(rows) < PAGE_ROWS:
         await conn.execute("UPDATE loom.pg_copies SET walked = true WHERE name = $1", copy.name)
-    else:
+    elif copy.key is not None:  # a stream resumes from the source's remaining rows instead
         await conn.execute(
             "UPDATE loom.pg_copies SET after = $2 WHERE name = $1",
             copy.name,
             json.dumps(copy.key(rows[-1]), default=str),
         )
-    return rows
+    return rows, inserted
 
 
 async def _next_rows(stream: AsyncIterator[dict[str, Any]], limit: int) -> list[dict[str, Any]]:

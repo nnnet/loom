@@ -2469,7 +2469,7 @@ bundle and older versions.
   to a strict `ALTER … DELETE`, so a key changed meanwhile delays only its own batch; all
   are Keeper key operations, not MergeTree mutations. Under the Postgres authority the keys
   are Postgres rows: the upgrade's boot copies them and drops each copied page's keys from
-  Keeper by the same strict `ALTER … DELETE`, and no sweep runs on the KeeperMap.
+  Keeper, 500 to an `ALTER … DELETE`, and no sweep runs on the KeeperMap.
 - **Grant change and account claims** are leases (`server.core.leases`): keys of
   `loom._migration_lock`, or `loom.leases` rows under the Postgres authority. A grant
   change holds the grant's claim from its read to its write, so a concurrent change of

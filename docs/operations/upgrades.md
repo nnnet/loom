@@ -934,10 +934,14 @@ lost, and every removal it made comes back: a `memory.delete` or `memory.clear`,
 `blacklist.add`, an erasure, a `grants.revoke`, a token revocation, a subject cutoff (a bot
 disable or replace, an SSO adopt, an admin revoke, an org admin removal), a SCIM
 deactivation, a signing key's retirement, and the connections and crawl sources owners
-removed. 1.4 has no org suspension, so an org the new build suspended serves again. Starting
-the old build on the new build's schema is not a rollback for this upgrade: the release's
-migrations change tables 1.4 reads, and the rules that let an older build serve on a newer
-schema do not hold across it. To roll back:
+removed. 1.4 has no org suspension, so an org the new build suspended serves again. Under
+the Postgres authority the new build's first boot moved sign-in state out of the KeeperMap
+and emptied it: a ClickHouse backup brings it back only if it carries Keeper's data, which a
+`dev/backup_loom.py` dump does not (it holds MergeTree tables alone), so after a rollback
+restored from one every session signs in again. Starting the old build on the new build's
+schema is not a rollback for this upgrade: the release's migrations change tables 1.4 reads,
+and the rules that let an older build serve on a newer schema do not hold across it. To roll
+back:
 
 1. While the new build still serves, record the removals made since step 5 of the full stop,
    to issue them again, as

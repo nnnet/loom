@@ -1,5 +1,5 @@
-"""Sign-in state that changes once, kept in ClickHouse Keeper, or in Postgres under the
-Postgres authority.
+"""Sign-in state that changes once, kept in ClickHouse Keeper and swept of expired keys.
+Under the Postgres authority it is kept in Postgres instead (below).
 
 Whatever a sign-in spends or moves lives here, one key each, in
 loom.oauth_signin_state (KeeperMap, schemas/migrations/040_oauth_signin_state.sql):
@@ -20,7 +20,7 @@ delays only its own batch; the table's key limit is a backstop against a flood
 of unauthenticated sign-in starts, and /v1/health says when it is reached.
 
 Under the Postgres authority each key is a row of the Postgres table of that name
-(`server.auth.pg_claims`, schemas/pg_migrations/051_oauth_signin_state.sql), copied from
+(`server.auth.pg_claims`, schemas/pg_migrations/052_oauth_signin_state.sql), copied from
 the KeeperMap at the upgrade's boot. A change is one statement that answers whether it
 landed (an insert that does nothing on a key that is there, an update conditioned on the
 value read), so no read-back is needed; the auth retention worker sweeps expired keys.
@@ -72,7 +72,8 @@ _copied = False
 
 
 class Busy(Exception):
-    """Keeper cannot answer: the request should retry."""
+    """Keeper, or Postgres under the Postgres authority, cannot answer: the request should
+    retry."""
 
 
 class Changed(Busy):
@@ -212,8 +213,9 @@ async def _revert(ch: Any, key: str, old: str | None, new: str, expires_at: int)
 
 
 async def live_under(prefix: str, after: str, limit: int) -> list[Any]:
-    """Under Postgres, up to `limit` unexpired keys that start with `prefix`, past the key
-    `after`, in key order (`pg_claims.live_under`)."""
+    """Up to `limit` unexpired keys that start with `prefix`, past the key `after`, in key
+    order (`pg_claims.live_under`). Postgres only: under ClickHouse-only `loom secrets
+    reseal` reads the KeeperMap in one statement instead."""
     return await _postgres(prefix, pg_claims.live_under, prefix, after, limit)
 
 
@@ -438,32 +440,23 @@ async def _wait() -> None:
 COPY_NAME = "oauth_signin_state"
 
 
-async def _keeper_keys(ch: Any) -> AsyncGenerator[dict[str, Any], None]:
+def _keeper_keys(ch: Any) -> AsyncGenerator[dict[str, Any], None]:
     """Every key of the KeeperMap, read by one streamed statement: each read lists the
     whole table in Keeper, so it is not read a page at a time."""
-    async for r in stream_rows(
-        ch, "SELECT claim_key, value, expires_at FROM loom.oauth_signin_state", {}
-    ):
-        yield {"claim_key": r["claim_key"], "value": r["value"], "expires_at": r["expires_at"]}
+    return stream_rows(ch, "SELECT claim_key, value, expires_at FROM loom.oauth_signin_state", {})
 
 
 async def _forget(ch: Any, rows: Sequence[dict[str, Any]]) -> None:
     """Drop a page of keys from the KeeperMap once Postgres holds them, expired or not, 500
-    to a strict delete, so a resumed copy reads only keys not yet moved and none stays in
-    Keeper, where no sweep runs under Postgres."""
+    to a delete, so a resumed copy reads only keys not yet moved and none stays in Keeper,
+    where no sweep runs under Postgres. Not strict: one process walks the copy, and nothing
+    else changes these keys during the full stop."""
     keys = [r["claim_key"] for r in rows]
     for i in range(0, len(keys), _KEYS_PER_STATEMENT):
-        for attempt in range(3):
-            try:
-                await ch.execute(
-                    "ALTER TABLE loom.oauth_signin_state DELETE "
-                    "WHERE claim_key IN {keys:Array(String)} SETTINGS keeper_map_strict_mode = 1",
-                    {"keys": keys[i : i + _KEYS_PER_STATEMENT]},
-                )
-                break
-            except Exception as e:  # another booting process dropped one of them first
-                if attempt == 2 or not _lost_race(e):
-                    raise
+        await ch.execute(
+            "ALTER TABLE loom.oauth_signin_state DELETE WHERE claim_key IN {keys:Array(String)}",
+            {"keys": keys[i : i + _KEYS_PER_STATEMENT]},
+        )
 
 
 async def _forget_left(ch: Any) -> None:
@@ -484,7 +477,6 @@ COPY = pg_copy.Copy(
     page=None,
     stream=_keeper_keys,
     insert=pg_claims.copy_rows,
-    key=lambda r: r["claim_key"],
     after_page=_forget,
     after_copy=_forget_left,
 )
