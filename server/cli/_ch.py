@@ -10,7 +10,9 @@ read for the command: recorded while the cell is `recording` and the directory a
 it is `attaching`, refused once it is `enforced` (or the directory does not say
 `attaching`), never placed. With `LOOM_CELL` unset, under the Postgres authority, a command
 that declares an org is refused once its deployment is a cell past `recording`
-(`check_unset_cell`): its rows would land unchecked in a cell.
+(`check_unset_cell`): its rows would land unchecked in a cell. A command that runs an
+erasure saga waits, under the Postgres authority, for the first boot's one-time steps
+(`check_mode_steps`).
 `tests/unit/test_cell_cli_orgs.py` fails on a connect that declares neither, on an
 org-free one that does not say which kind it is, and on a connect under `server/cli/`
 outside this module.
@@ -356,6 +358,37 @@ async def check_acceptance(
         await check_org_free(org_free)
     else:
         await check_orgs(named)
+
+
+class ModeStepsOpen(SystemExit):
+    """A command would run an erasure saga before the first boot under the Postgres
+    authority passed its one-time steps: it exits with the message."""
+
+
+async def check_mode_steps() -> None:
+    """Under the Postgres authority, refuse an erasure saga while a one-time step of the
+    first boot (`boot.MODE_STEPS`) has not passed or its record cannot be read; a command
+    calls this before its first saga (docs/architecture/storage-layout.md, "How a table
+    moves")."""
+    from server import boot
+    from server.core import mode_steps, pg
+
+    if not pg.enabled() or not boot.MODE_STEPS:
+        return
+    try:
+        pending = await asyncio.wait_for(
+            mode_steps.open_steps(list(boot.MODE_STEPS)), timeout=_STATE_READ_S
+        )
+    except Exception as e:  # noqa: BLE001 — an unread record refuses the saga
+        raise ModeStepsOpen(
+            f"refusing: the first Postgres-mode boot's step records could not be read "
+            f"({type(e).__name__}: {_read_failure(e)})"
+        ) from None
+    if pending:
+        raise ModeStepsOpen(
+            f"refusing: the first Postgres-mode boot has not finished its one-time step "
+            f"{pending[0]}; start a server and run this again once it serves"
+        )
 
 
 async def connect_verified(ch: CHClient) -> None:

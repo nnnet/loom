@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from server.cli._apply import add_apply_flags
-from server.cli._ch import OrgFree, dry_run_orgs, reads, run_connected, writes
+from server.cli._ch import OrgFree, check_mode_steps, dry_run_orgs, reads, run_connected, writes
 from server.core.error_summary import error_summary
 from server.core.usage_counters import RECALL_COUNT, usage_join
 from server.erasure.domain.failure_reason import ABANDONED_REASON_PREFIX, REPLAY_PENDING_REASON
@@ -244,6 +244,8 @@ def _cmd_namespaces_gc(args: argparse.Namespace) -> int:
         # the same module-level client, so it stays connected until the sagas
         # and the after-footprint are done (a saga on a disconnected client
         # fails its first checkpoint insert).
+        if args.erase:
+            await check_mode_steps()
         if getattr(args, "worker_pass", False):
             return await _gc_worker_pass(ch, args, explicit=explicit)
         return await _gc_run(ch, args, prefixes=prefixes, explicit=explicit)
@@ -501,6 +503,8 @@ def _cmd_erasure_re_verify(args: argparse.Namespace) -> int:
 
     async def _run(ch: Any) -> int:
         # One connection for the whole command (see `_cmd_namespaces_gc`).
+        if args.resume or args.erase:
+            await check_mode_steps()
         return await _re_verify_run(ch, args)
 
     # --erase files erasures for rows already in this cell, which stay erasable.
