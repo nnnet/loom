@@ -960,6 +960,12 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     "loom.machine_identities": (
         "registered bots and workload trusts with their public keys; no memory content."
     ),
+    "loom.namespace_invites": (
+        "invitations to a namespace: the email each was made for, the role it gives, who "
+        "made and who accepted it, keyed by the SHA-256 of the link's secret; a user's "
+        "erasure takes the user off the ones they made; swept a week past expiry, no "
+        "memory content."
+    ),
     "loom.signing_keys": (
         "token signing keys sealed with the root secret, and the root secret's own record; "
         "no tenant data."

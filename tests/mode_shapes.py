@@ -192,7 +192,6 @@ P_ALLOWED: tuple[Allowed, ...] = (
             "final:collections",
             "final:principal_groups",
             *_seq("auth.aliases.spellings", "namespaces"),
-            *_seq("identity.store.invites.made_by", "namespace_invites"),
         ],
         _SETTINGS,
     ),

@@ -1,5 +1,5 @@
 """The Postgres retention workers (`pg_retention_sweep`, `knowledge_pg_retention_sweep`,
-`auth_pg_retention_sweep`) and their loop (`server.workers.pg_sweep`): keyset batches
+`auth_pg_retention_sweep`, `identity_pg_retention_sweep`) and their loop (`server.workers.pg_sweep`): keyset batches
 round-robin across the sweeps, each from the cursor the last pass left in the worker's
 status row; a rescan from the head every LOOM_PG_SWEEP_RESCAN_SECONDS whose failure does
 not fail the pass; the sweep statements, their backlog ages and the vacuum statistics
@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from server.auth import pg_attempts, pg_claims
 from server.core import idempotency, pg
+from server.identity.store import pg_invites
 from server.knowledge.store import pg_documents, pg_jobs
 from server.memory.store import pg_memory
 from server.observability import pg_pipeline
@@ -447,7 +448,12 @@ async def test_at_the_budget_the_loop_starts_no_batch_and_reports_the_sweep_behi
 
 def test_the_budget_is_half_the_registry_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pg_sweep, "_clock", ManualClock(t=100.0))
-    for name in (WORKER, "knowledge_pg_retention_sweep", "auth_pg_retention_sweep"):
+    for name in (
+        WORKER,
+        "knowledge_pg_retention_sweep",
+        "auth_pg_retention_sweep",
+        "identity_pg_retention_sweep",
+    ):
         assert registry.pass_deadline_seconds(name) == 60
         assert pg_sweep.budget_end(name) == 130
 
@@ -490,6 +496,7 @@ async def test_the_rescan_age_is_read_from_the_stored_done_time(wall: ManualCloc
         "server.memory.workers.pg_retention_sweep",
         "server.knowledge.workers.pg_retention_sweep",
         "server.auth.pg_retention_sweep",
+        "server.identity.workers.pg_retention_sweep",
     ],
 )
 def test_each_workers_cursor_at_its_widest_fits_max_cursor(worker: str) -> None:
@@ -540,6 +547,7 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         (pg_jobs, "expire", "expired_age"),
         (pg_attempts, "expire", "expired_age"),
         (pg_claims, "expire", "expired_age"),
+        (pg_invites, "expire", "expired_age"),
     ):
         d, a = fake(f"{module.__name__}.{delete}", rows)
         monkeypatch.setattr(module, delete, d)
@@ -569,6 +577,7 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
             "server.auth.pg_retention_sweep",
             ["expired_attempts", "expired_day_attempts", "expired_signin_state"],
         ),
+        ("server.identity.workers.pg_retention_sweep", ["expired_invites"]),
     ],
 )
 async def test_a_worker_pass_reports_its_outcome_and_idles_once_caught_up(
@@ -623,7 +632,12 @@ def test_the_retention_rows_run_with_delivery_switched_off(
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(settings, "pg_delivery_enabled", False)
     names = [s.name for s in registry.enabled_workers()]
-    retention = ("pg_retention_sweep", "knowledge_pg_retention_sweep", "auth_pg_retention_sweep")
+    retention = (
+        "pg_retention_sweep",
+        "knowledge_pg_retention_sweep",
+        "auth_pg_retention_sweep",
+        "identity_pg_retention_sweep",
+    )
     assert set(retention) <= set(names)
     assert "pg_delivery" not in names and "knowledge_pg_delivery" not in names
     for name in retention:
@@ -665,6 +679,7 @@ def _fetchrow(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[tuple[str, t
         (lambda after: pg_jobs.expire(50, after), "updated_at"),
         (lambda after: pg_attempts.expire(50, after, day=False, day_kinds=["d"]), "bucket"),
         (lambda after: pg_attempts.expire(50, after, day=True, day_kinds=["d"]), "bucket"),
+        (lambda after: pg_invites.expire(50, after), "expires_at"),
     ],
 )
 async def test_each_sweep_returns_its_count_and_largest_key_and_binds_after(
@@ -721,6 +736,7 @@ def _fetchval(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[tuple[str, t
         pg_jobs.expired_age,
         functools.partial(pg_attempts.expired_age, day=False, day_kinds=["d"]),
         functools.partial(pg_attempts.expired_age, day=True, day_kinds=["d"]),
+        pg_invites.expired_age,
     ],
 )
 async def test_a_due_age_is_zero_for_none_and_binds_the_cursor(

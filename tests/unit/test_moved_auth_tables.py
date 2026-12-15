@@ -162,6 +162,17 @@ MOVED: dict[str, dict[str, str]] = {
         # _AGENT_TRUSTS_SQL; under Postgres the auth retention worker reads the trusts.
         "server/observability/otel_probes.py:<module>": "pg:server.auth.pg_machines.agent_trusts",
     },
+    "namespace_invites": {
+        # TABLE, which only the ClickHouse statements and the copy load.
+        "server/identity/store/invites.py:<module>": "ch_only",
+        "server/identity/store/invites.py:put": "pg:server.identity.store.pg_invites.put",
+        "server/identity/store/invites.py:get": "pg:server.identity.store.pg_invites.get",
+        "server/identity/store/invites.py:open_on": "pg:server.identity.store.pg_invites.open_on",
+        "server/identity/store/invites.py:made_by": "pg:server.identity.store.pg_invites.made_by",
+        "server/identity/store/invites.py:_copy_page": "copy",
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+    },
 }
 
 

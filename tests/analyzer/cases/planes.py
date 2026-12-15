@@ -1795,8 +1795,9 @@ async def _invites_repo(ch: RecordingCH, c: dict[str, Any]) -> None:
     a page of the open invitations past the first, the maker read a user erasure's grant
     step takes, and two reads the handler cases never reach, run without mail on input
     naming a handle no row holds and no invitation: the membership read an emailed
-    invitation takes and the kind read an invitation, a notice and an accept take. The
-    handlers read the rest."""
+    invitation takes and the kind read an invitation, a notice and an accept take, and the
+    page the upgrade's boot copies under the Postgres authority. The handlers read the
+    rest."""
     from datetime import UTC, datetime
 
     from server.identity.domain.invites import Invite
@@ -1819,6 +1820,7 @@ async def _invites_repo(ch: RecordingCH, c: dict[str, Any]) -> None:
         ORG, NS, 1_700_000_000, 20, after=(made.created_at, made.invite_id), ch=ch
     )
     await invites_repo.made_by(ORG, "user:1", ch=ch)
+    await invites_repo._copy_page(ch, [ORG, NS, made.invite_id], 5000)
     await namespaces_repo.holds_login_email(ORG, "a@example.com", ch=ch)
     await namespaces_repo.active_kind(ORG, NS, ch=ch)
     await namespaces_repo.login_emails(ORG, ["ann", "bea"], ch=ch)

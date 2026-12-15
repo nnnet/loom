@@ -436,8 +436,16 @@ async def copy_tables(ch: Any) -> int:
     before this process or a worker it leads serves it."""
     from server.auth import attempts, claims, keyring, machines, service_accounts
     from server.core import pg_copy
+    from server.identity.store import invites
 
-    copies = [attempts.COPY, claims.COPY, keyring.COPY, machines.COPY, service_accounts.COPY]
+    copies = [
+        attempts.COPY,
+        claims.COPY,
+        keyring.COPY,
+        machines.COPY,
+        service_accounts.COPY,
+        invites.COPY,
+    ]
     return await pg_copy.copy_at_boot(ch, copies)
 
 
