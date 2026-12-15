@@ -538,7 +538,6 @@ P_KEPT: tuple[Kept, ...] = (
                 "erasure.store.steps_memory.erase_blobs_by_user",
                 "blob_uploads",
                 "knowledge_ingestions",
-                "knowledge_uploads",
             ),
         ],
         _ERASE,

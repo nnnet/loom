@@ -15,7 +15,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from server.core import org_quota
+from server.core import org_quota, pg
 from server.core.document_formats import DEFAULT_FORMAT, KNOWN_FORMATS, legacy_extensions, names_of
 from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
 from server.knowledge.api.models_knowledge import (
@@ -34,7 +34,7 @@ from server.knowledge.app.extractors import format_availability
 from server.knowledge.domain import hidden_text, mark_notes
 from server.knowledge.domain.ingest_states import OPEN_STATES
 from server.knowledge.domain.sources import json_object
-from server.knowledge.store import ingestions
+from server.knowledge.store import ingestions, pg_uploads
 from server.settings import settings
 
 
@@ -156,9 +156,11 @@ async def handle_knowledge_ingest(input: KnowledgeIngestInput) -> KnowledgeInges
         new = documents_repo.new_source(prior)
         org_quota.refuse_past_room(input.org, org_quota.DOCUMENTS, new, room)
     upload_id = _uuid(input.upload_id)
-    upload = (
-        await ingestions.get_upload(input.org, input.namespace, upload_id) if upload_id else None
-    )
+    upload = None
+    if upload_id and pg.enabled():
+        upload = await pg_uploads.get(input.org, input.namespace, upload_id)
+    elif upload_id:
+        upload = await ingestions.get_upload(input.org, input.namespace, upload_id)
     # Another writer's upload is not found either: an upload is its uploader's to ingest.
     if upload is None or upload["actor"] != author["actor"]:
         raise NotFoundError("no upload of this id in the namespace")

@@ -45,7 +45,7 @@ from server.core.ch import sequential_reads
 from server.core.ch_params import chunks
 from server.core.repo_base import _CHClient, _default_client
 from server.knowledge.store.documents import LIVE_ORIGINAL_SQL
-from server.knowledge.store.ingestions import HELD_SQL
+from server.knowledge.store.ingestions import held_sql
 from server.settings import DOCUMENT_UPLOAD_BUDGET_S, settings
 
 log = logging.getLogger(__name__)
@@ -309,18 +309,19 @@ async def needed(
     its original or its extraction artifact), or held by an unexpired upload, an open
     ingestion or an unpublished commit (`owed_originals`). The rest are the sweep's
     (`unreferenced`). One ClickHouse read for a page of the walk, after the Postgres
-    read of the owed originals under that authority."""
+    reads of the owed originals and the uploads under that authority."""
     ch = ch or _default_client()
     if not shas:
         return set()
     owed = await owed_originals(org, namespace) & set(shas)
+    owed |= await uploads_holding(org, namespace, shas)
     with sequential_reads():
         rows = await ch.query_all(
             "SELECT sha FROM ("
             " SELECT arrayJoin([blob_path, artifact_sha256]) AS sha FROM loom.documents FINAL"
             f" WHERE {_NS} AND {LIVE_ORIGINAL_SQL}"
             "  AND (blob_path IN {shas:Array(String)} OR artifact_sha256 IN {shas:Array(String)})"
-            f" UNION DISTINCT SELECT sha FROM ({HELD_SQL})"
+            f" UNION DISTINCT SELECT sha FROM ({held_sql()})"
             ") WHERE sha IN {shas:Array(String)}",
             params={"org": org, "ns": namespace, "shas": shas},
         )
@@ -501,9 +502,11 @@ async def unreferenced(
     live document names (as its original or as its extraction artifact), no unexpired
     upload or open ingestion needs, and nothing has written for `min_age_s`: those of
     deleted and re-uploaded documents, of documents retention removed, and of uploads
-    never ingested. Under the Postgres authority the sweep also spares what unpublished
-    commits name (`owed_originals`, read before this): read sequentially consistent then,
-    so a row published since that read is seen here."""
+    never ingested. Under the Postgres authority the uploads are Postgres's, so this reads
+    the open ingestions alone, and the sweep also spares what unpublished commits name
+    (`owed_originals`, read before this) and what unexpired uploads hold
+    (`uploads_holding`, read after this): read sequentially consistent then, so a row
+    published since the first read is seen here."""
     from server.core import pg
 
     ch = ch or _default_client()
@@ -517,7 +520,7 @@ async def unreferenced(
                   SELECT arrayJoin([blob_path, artifact_sha256]) FROM loom.documents FINAL
                   WHERE org = {{org:String}} AND namespace = {{ns:String}} AND {LIVE_ORIGINAL_SQL}
               )
-              AND toString(sha256) NOT IN ({HELD_SQL})
+              AND toString(sha256) NOT IN ({held_sql()})
             GROUP BY sha256
             HAVING max(created_at) < now64(3) - INTERVAL {{age:UInt32}} SECOND
             ORDER BY sha256
@@ -546,6 +549,19 @@ async def owed_originals(org: str, namespace: str) -> set[str]:
     from server.knowledge.store import pg_documents
 
     return await pg_documents.owed_originals(org, namespace)
+
+
+async def uploads_holding(org: str, namespace: str, shas: list[str]) -> set[str]:
+    """Under the Postgres authority, which of `shas` the namespace's unexpired uploads
+    hold: the ClickHouse reads above leave the uploads out there, and a page's shas are
+    bound into Postgres, never the uploads' into ClickHouse."""
+    from server.core import pg
+
+    if not pg.enabled():
+        return set()
+    from server.knowledge.store import pg_uploads
+
+    return await pg_uploads.held_among(org, namespace, shas)
 
 
 async def _named(
