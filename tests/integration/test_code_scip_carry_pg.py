@@ -289,7 +289,7 @@ async def _tagged_reads(since: datetime) -> list[dict[str, Any]]:
     await ch.execute("SYSTEM FLUSH LOGS query_log")
     return await ch.query_all(
         "SELECT log_comment, tables, columns FROM system.query_log "
-        "WHERE type = 'QueryFinish' AND event_time >= {since:DateTime} "
+        "WHERE type = 'QueryFinish' AND event_time_microseconds >= {since:DateTime64(6)} "
         "AND (position(query, {parts:String}) > 0 "
         "     OR (position(query, {batches:String}) > 0 AND position(query, {states:String}) > 0))",
         {
@@ -316,7 +316,11 @@ async def test_carried_batches_apply_from_the_parts_clickhouse_holds(
 
     monkeypatch.setattr(org_registry, "work_refused", work_refused)
     monkeypatch.setattr(code_scip, "connect_code_plane", connected)
-    since = _ago(0)
+    # To the microsecond on the server's clock: an earlier test of this file reads the same
+    # tables, untagged, within the same second.
+    now = await get_client().query_one("SELECT now64(6) AS since")
+    assert now is not None
+    since = now["since"]
     complete = await _stage(org, "ns", "pending", 2)
     half = await _stage(org, "half", "pending", 2)
     failed = await _stage(org, "failed", "failed", 2, error="VALIDATION_FAILED: bad delta")

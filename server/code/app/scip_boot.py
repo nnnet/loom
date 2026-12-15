@@ -68,9 +68,10 @@ async def _page(repo: CodeRepo, left_out: Unfinished, after: Key | None) -> mode
     totals = {_key(c): c.batch.total_parts for c in wanted}
     parts: dict[Key, dict[int, str]] = defaultdict(dict)
     for part in await repo.scip_part_hashes(list(totals)):
-        key, seq = (str(part["org"]), str(part["namespace"]), str(part["batch_id"])), part["seq"]
+        key = (str(part["org"]), str(part["namespace"]), str(part["batch_id"]))
+        seq = int(part["seq"])
         if seq < totals[key]:  # a part of an earlier upload with more parts is not the batch's
-            parts[key][int(seq)] = sha_text(part["payload_hash"])
+            parts[key][seq] = sha_text(part["payload_hash"])
     carried = [dataclasses.replace(c, parts=parts[_key(c)]) for c in wanted]
 
     async def insert(conn: Any) -> int:
