@@ -1759,17 +1759,24 @@ docker exec loom-workers loom code backfill --namespace "$NS" --commit "$HEAD" -
 One run of this step after the newest build that owes it covers every earlier one. No
 answer shows whether it ran; when unsure, run it again, which is harmless. A build that
 resolves JVM imports owes this step: Java and Kotlin files indexed before it keep their
-earlier include edges. A build that reads Java annotation routes owes this step: until
-then a Java file indexed before the build holds no route, and `cross_repo.keys` is 0 on
-its handlers. A build that reads Java inheritance owes this step for Java inheritance; when
-the Kotlin files were already re-read after the newest build that resolves JVM imports,
+earlier include edges. A build that reads Java annotation routes owes this step: until then
+a Java file indexed before the build holds no route, and `cross_repo.keys` is 0 on its
+handlers. A build that reads Java inheritance owes this step for Java inheritance; when the
+Kotlin files were already re-read after the newest build that resolves JVM imports,
 `grep -E '\.java$'` suffices. A Java class that lists its base under `code.symbol`'s
 `hierarchy.supertypes` does not show that the step ran: the worker also writes a class's
 inheritance when a commit changes its file, and may write it when a commit elsewhere adds
 or removes a definition of a name the file's calls use, because the worker then derives the
 file's edges again. Until the run, `code.callers` on a Java override answers `lower_bound`
 with `dispatch_seeds_missing`; that cause also stays after it on an override whose base the
-index does not find, so it does not show whether the run happened either.
+index does not find, so it does not show whether the run happened either. A build that
+reads Java HTTP client calls owes `--contract-facets` (below), once, whether or not the
+cross-repository leg names the repository: a repository that also holds TypeScript, Python,
+Go or IDL code is not named. That step re-reads every contract file at the watermark, every
+Java file included, and retires the client facts an older replica left at a Java path it
+deleted or renamed during the rollout. When this paragraph's step also runs on such a
+build, it already writes the Java files' client facts, so run `--contract-facets` after it:
+it reads every Java file a second time, and the retirement is its only new effect.
 
 **Contract facts.** The [contract facts](../architecture/code-index-architecture.md#contract-facets)
 that tie a call in one repository to what another defines or publishes (HTTP client
@@ -1784,7 +1791,7 @@ docker exec loom-workers loom code backfill --namespace "$NS" --commit "$HEAD" -
 
 `--contract-facets` is repair mode over every file at the commit that can state a
 contract fact (TypeScript, JavaScript, Vue, Svelte, Astro, Angular template, Python, Go,
-protobuf, Thrift and GraphQL files, `package.json`, `pyproject.toml` and `go.mod`). It
+Java, protobuf, Thrift and GraphQL files, `package.json`, `pyproject.toml` and `go.mod`). It
 then retires the contract facts of the files the index no longer holds, and prints how
 many. Those are rows left at a path that no longer exists by a build that does not
 maintain the table, which deletes or renames a file without them. The step skips a path

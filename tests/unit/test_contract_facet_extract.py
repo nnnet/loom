@@ -327,6 +327,86 @@ def test_a_protobuf_runtime_import_is_no_idl_reference(path: str) -> None:
     assert _facts("main.go", text) == [("pkg_import", f"go:{path}#Marshal", 6, 0.9)]
 
 
+# ------------------------------------------------------------------ Java
+
+JAVA = "src/main/java/com/acme/shop/BillingGateway.java"
+BILLING_GATEWAY = """import org.springframework.web.client.RestTemplate;
+import org.springframework.web.reactive.function.client.WebClient;
+class BillingGateway {
+  private final RestTemplate rest;
+  private final WebClient web;
+  Invoice invoice(long id) { return rest.getForObject("http://billing/api/invoices/{id}", Invoice.class, id); }
+  void pay(long id) { rest.exchange("/api/invoices/" + id + "/pay", HttpMethod.POST, null, Void.class); }
+  Mono<Invoice> later(long id) { return web.get().uri("/api/invoices/{id}", id).retrieve().bodyToMono(Invoice.class); }
+}
+"""
+
+
+def test_java_rest_template_web_client_and_rest_client() -> None:
+    """An absolute URL is `M /p` with its tails; a path alone is read after the unknown base
+    every Java client sets elsewhere (`^M /p`)."""
+    assert _facts(JAVA, BILLING_GATEWAY) == [
+        ("http_call", "GET /api/invoices/{}", 6, 1.0),
+        ("http_call", "~GET /invoices/{}", 6, 0.6),
+        ("http_call", "^POST /api/invoices/{}/pay", 7, 0.8),
+        ("http_call", "^GET /api/invoices/{}", 8, 0.8),
+    ]
+    rest_client = (
+        "class Users {\n  Users(RestClient http) { this.http = http; }\n"
+        '  User one(long id) { return this.http.method(HttpMethod.DELETE).uri("users/{id}", id)'
+        ".retrieve().body(User.class); }\n}\n"
+    )
+    assert _facts(JAVA, rest_client) == [("http_call", "^DELETE /users/{}", 3, 0.8)]
+
+
+def test_java_clients_only_on_declared_receivers() -> None:
+    """A call counts only on a name the file declares with a client type; `\\b` keeps
+    `TestRestTemplate` out."""
+    text = (
+        "class C {\n  Map<String, Object> cache;\n  TestRestTemplate t;\n"
+        '  void f(Object v) { cache.put("/x/y", v); t.getForObject("/x/y", String.class); }\n}\n'
+    )
+    assert _facts(JAVA, text) == []
+
+
+def test_java_exchange_needs_a_spelled_method() -> None:
+    text = (
+        "class C {\n  RestOperations rest;\n"
+        '  void f(HttpMethod method) { rest.exchange("/x/y", method, null, String.class); '
+        'rest.execute("/x/y", HttpMethod.TRACE, null, null); }\n}\n'
+    )
+    # a variable method names no verb, and `TRACE` is no method a route facet names
+    assert _facts(JAVA, text) == []
+
+
+def test_java_string_format_url() -> None:
+    text = (
+        "class C {\n  RestTemplate rest;\n"
+        '  void f() { rest.getForObject(String.format("%s/users/%d", base, id), User.class); }\n'
+        '  void g() { rest.getForObject("""\n    /users\n    """, User.class); }\n}\n'
+    )
+    # a text block's indentation and line rules are not read
+    assert _facts(JAVA, text) == [("http_call", "^GET /users/{}", 3, 0.8)]
+
+
+def test_java_call_regexes_are_linear() -> None:
+    """Adversarial 1 MB texts: a dotted run before an unclosed `uri(`, and a run of
+    declarations."""
+    from server.code.domain.extract.http_calls import java_calls
+    from tests.unit.code_fixtures import grows_linearly
+
+    def dotted(n: int) -> None:
+        text = "WebClient a;\n" + "a." * (n // 2) + "uri("
+        assert java_calls(text, []) == []
+
+    def declared(n: int) -> None:
+        text = "RestTemplate x," * (n // 15) + "\nx.getForObject(url"
+        assert java_calls(text, []) == []
+
+    grows_linearly(dotted, 250_000, 1_000_000)
+    grows_linearly(declared, 250_000, 1_000_000)
+
+
 # ------------------------------------------------------------------ definitions
 
 

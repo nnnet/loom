@@ -2,11 +2,12 @@
 live ClickHouse and real git repositories indexed by an in-process `loom code backfill`.
 
 A TypeScript call of a Python route, of a Laravel route registered away from its
-controller method, or of a Spring annotation route, shows as a caller of the route's
-handler, a change to a protobuf message lists the Python and Go repositories that use it,
-and a call without `repo_group` names the group it did not search. A renamed, edited or
-deleted client file leaves no caller at its old path. The group is a stored row; the
-caller reads every configured namespace, since authorization is the group tests' subject.
+controller method, or of a Spring annotation route, and a Java `RestTemplate` or `WebClient`
+call of a Spring route, show as callers of the route's handler, a change to a protobuf
+message lists the Python and Go repositories that use it, and a call without `repo_group`
+names the group it did not search. A renamed, edited or deleted client file leaves no
+caller at its old path. The group is a stored row; the caller reads every configured
+namespace, since authorization is the group tests' subject.
 
 Skips without LOOM_CH_HOST (house rule).
 """
@@ -61,6 +62,29 @@ public class OrderController {
     public Order show(@PathVariable String id) {
         return Order.find(id);
     }
+}
+"""
+_INVOICE_CONTROLLER = """package com.acme.billing;
+
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/invoices")
+public class InvoiceController {
+    @GetMapping("/{id}")
+    public Invoice one(@PathVariable long id) {
+        return Invoice.find(id);
+    }
+}
+"""
+_BILLING_GATEWAY = """import org.springframework.web.client.RestTemplate;
+import org.springframework.web.reactive.function.client.WebClient;
+class BillingGateway {
+  private final RestTemplate rest;
+  private final WebClient web;
+  Invoice invoice(long id) { return rest.getForObject("http://billing/api/invoices/{id}", Invoice.class, id); }
+  void pay(long id) { rest.exchange("/api/invoices/" + id + "/pay", HttpMethod.POST, null, Void.class); }
+  Mono<Invoice> later(long id) { return web.get().uri("/api/invoices/{id}", id).retrieve().bodyToMono(Invoice.class); }
 }
 """
 _WEB_ORDERS = """const API = process.env.API_URL;
@@ -348,6 +372,30 @@ async def test_a_typescript_call_of_a_spring_route_is_a_caller_of_its_handler(
     assert [(r.site, r.match, r.key) for r in out.cross_repo.rows] == [
         ("src/orders.ts:4", "http_route", "^GET /v1/orders/{}")
     ]
+
+
+async def test_a_java_client_call_of_a_spring_route_is_a_caller_of_its_handler(
+    world: _World,
+) -> None:
+    """An absolute URL meets the route by its exact path; a path alone is read after an
+    unknown base and meets it by one of the route's `^` spellings. Another verb's call on a
+    longer path is no caller."""
+    billing = await world.repository(
+        "billing", {"src/main/java/com/acme/billing/InvoiceController.java": _INVOICE_CONTROLLER}
+    )
+    shop = await world.repository(
+        "shop", {"src/main/java/com/acme/shop/BillingGateway.java": _BILLING_GATEWAY}
+    )
+    await world.group("billing", billing, shop)
+
+    out = await _callers(world, billing, "one", repo_group="billing")
+    assert out.cross_repo is not None
+    path = "src/main/java/com/acme/shop/BillingGateway.java"
+    assert sorted((r.namespace, r.site, r.match, r.key) for r in out.cross_repo.rows) == [
+        (shop, f"{path}:6", "http_route", "GET /api/invoices/{}"),
+        (shop, f"{path}:8", "http_route", "^GET /api/invoices/{}"),
+    ]
+    assert out.cross_repo.per_member == {shop: 2}
 
 
 async def test_a_protobuf_message_change_lists_every_consuming_repository(

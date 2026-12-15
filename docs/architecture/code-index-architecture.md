@@ -492,11 +492,19 @@ regexes over the source with the import bindings read once per file:
 
 - `http_calls.py`: client calls in TypeScript and JavaScript (`fetch`, axios, a known or
   factory-made client, openapi-fetch's upper-case methods), Python (`requests`, `httpx`
-  and the sessions a file opens) and Go (`net/http`). `contracts.call_names` gives a
-  call's rows: `M /path` (1.0), each placeholder written `{}`, and up to three
-  `~M /tail` suffixes (0.6) that meet a server mounted under a prefix; or `^M /path`
-  (0.8) alone when the URL starts with a variable base. A receiver that is a client
-  only by its name and the file's imports takes 0.9 of each.
+  and the sessions a file opens), Go (`net/http`) and Java (calls on a `RestTemplate`,
+  `RestOperations`, `WebClient` or `RestClient` the file declares, a URL that is only a
+  path read as after an unknown base). `contracts.call_names` gives a call's rows:
+  `M /path` (1.0), each placeholder written `{}`, and up to three `~M /tail` suffixes (0.6)
+  that meet a server mounted under a prefix; or `^M /path` (0.8) alone when the URL starts
+  with a variable base. A receiver that is a client only by its name and the file's imports
+  takes 0.9 of each.
+- `java_clients.py`: the methods of Java declarative client interfaces (OpenFeign, Spring
+  HTTP interfaces, MicroProfile REST Client, Micronaut `@Client`), one `http_call` per
+  method mapping at its annotation's line, read from the tree with `java_annotations.py`
+  rather than with regexes. A file whose tree has a syntax error gives none, because the
+  base and prefix rules check that an annotation is absent, which a partly read tree cannot
+  show; `http_calls.py` reads the same file's receiver calls from the text and keeps them.
 - `idl_keys.py`: protobuf, Thrift and GraphQL definitions as `idl_def`
   (`proto:<package>.<Name>`, `thrift:<namespace>.<Name>`, `graphql:<Type>` and
   `graphql:<root>.<field>`), and references to them as `idl_ref`: generated-stub

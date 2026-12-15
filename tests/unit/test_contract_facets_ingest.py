@@ -240,6 +240,7 @@ async def _ingest_one(store: _IngestStore, path: str, source: str) -> None:
         ("src/app.component.html", "typescript"),
         ("app/a.py", "python"),
         ("cmd/a.go", "go"),
+        ("src/A.java", "java"),
         ("api/a.proto", "proto"),
         ("api/a.thrift", "thrift"),
         ("api/schema.graphql", "graphql"),
@@ -259,7 +260,7 @@ def test_every_contract_language_and_manifest_is_a_contract_path(path: str, pars
     assert is_contract_path(path, detect_lang(path, b""))
 
 
-@pytest.mark.parametrize("path", ["src/a.rs", "src/A.java", "README.md", "q.sql", "conf/x.json"])
+@pytest.mark.parametrize("path", ["src/a.rs", "src/A.kt", "README.md", "q.sql", "conf/x.json"])
 def test_other_files_are_not_contract_paths(path: str) -> None:
     from server.code.app.index.ingest_parse import detect_lang
 

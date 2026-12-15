@@ -60,11 +60,11 @@ across packages, monorepos included.
 
 Rust gets calls, `use` imports and trait implementations; Java gets calls, imports as
 include edges (Java, Kotlin and Scala files), inheritance, Spring, JAX-RS and Micronaut
-routes, and SQL in Java strings. Rust has the fast tier only; Java's compiler tier is an
-uploaded `scip-java` run. In the fast tier, a call bound in the same file has confidence
-1.0, through the enclosing class 0.8 and by a repository-wide name match 0.6, a call it
-cannot bind is declined rather than guessed, and `code.impact` adds mapped tests and
-co-change partners at file level.
+routes, SQL in Java strings, and the HTTP calls it makes as contract facts. Rust has the
+fast tier only; Java's compiler tier is an uploaded `scip-java` run. In the fast tier, a
+call bound in the same file has confidence 1.0, through the enclosing class 0.8 and by a
+repository-wide name match 0.6, a call it cannot bind is declined rather than guessed, and
+`code.impact` adds mapped tests and co-change partners at file level.
 
 ## C# and PHP
 
@@ -101,7 +101,8 @@ Java and Kotlin files indexed before a build that resolves JVM imports, reads Ja
 inheritance or reads Java routes keep what an earlier build read from them until an
 operator re-reads them with `loom code backfill --paths-file`
 ([code index operations](../operations/code-index-operations.md#repairs)); `code.coverage`
-does not show this step.
+does not show this step; a build that reads Java HTTP client calls takes one run of
+`loom code backfill --contract-facets`.
 
 ## SQL and migrations
 

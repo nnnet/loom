@@ -7,6 +7,7 @@ Dispatch by the parse's language and the file's name:
 | TypeScript / JavaScript | HTTP calls, IDL references, GraphQL literals, package imports |
 | Python | HTTP calls, IDL references, GraphQL literals, package imports |
 | Go | HTTP calls, IDL references, package imports |
+| Java | HTTP calls on RestTemplate, WebClient and RestClient receivers; declarative clients |
 | `.proto`, `.thrift` | IDL definitions |
 | GraphQL | schema definitions and the operations' root fields |
 | `package.json`, `pyproject.toml`, `go.mod` | the published package |
@@ -37,7 +38,7 @@ from server.code.domain.contracts import (
     PKG_IMPORT,
     TS_LANGS,
 )
-from server.code.domain.extract import http_calls, idl_keys, package_keys
+from server.code.domain.extract import http_calls, idl_keys, java_clients, package_keys
 from server.code.domain.extract.lang_sql_model import Facet
 from server.code.domain.extract.text_lines import newline_offsets
 from server.code.domain.extract.treesitter import ParsedFile
@@ -86,6 +87,9 @@ def _found(pf: ParsedFile, path: str, text: str) -> list[Facet]:
             *idl_keys.go_refs(text, newlines, go),
             *package_keys.go_imports(text, newlines, go),
         ]
+    if pf.lang == "java":
+        newlines = newline_offsets(text)
+        return [*http_calls.java_calls(text, newlines), *java_clients.client_calls(pf)]
     if pf.lang == "proto":
         return idl_keys.proto_defs(pf)
     if pf.lang == "thrift":

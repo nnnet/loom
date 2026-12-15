@@ -2,15 +2,16 @@
 
 - `annotations_of(decl)`: the annotations on a declaration's `modifiers`, each with its simple
   name, the name as written, the line of its `@` and its elements by name (a lone value is
-  `value`).
+  `value`). `counts(annotation, packages, imported)`: whether one is a framework's.
 - `strings(node)`: the strings an element value spells. A literal, an array of values, a `+`
   of values and a constant are read; a constant is read only where Java's scope finds it in
   the file, a `static final String` field of the type being read or of a type enclosing it
   (`BASE`, `UserController.BASE`). A text block, any other expression, and a name the scope
   may take from another file (a member a type inherits, a static import) are unread: `None`.
+  `element_strings(annotation, keys)` reads the elements named `keys`.
 - `names(node)`: the last identifier of each element (`RequestMethod.GET` → `GET`).
 
-Pure over the parse.
+Read for `java_routes.py` and `java_clients.py`. Pure over the parse.
 """
 
 from __future__ import annotations
@@ -117,6 +118,14 @@ def annotations_of(decl: Any, source: bytes) -> list[Annotation]:
     return out
 
 
+def counts(annotation: Annotation, packages: tuple[str, ...], imported: bool) -> bool:
+    """Whether an annotation is a framework's: written unqualified in a file that imports one
+    of its `packages` (`imported`), or written with one of them."""
+    if annotation.written == annotation.name:
+        return imported
+    return annotation.written.startswith(tuple(p + "." for p in packages))
+
+
 def imports_any(imports: Iterable[str], packages: tuple[str, ...]) -> bool:
     """Whether an import text (`lang_java.java_imports`) is of a class or member of one of
     `packages`: single-type, on-demand and static imports alike."""
@@ -168,6 +177,24 @@ def strings(
     name is looked up from the enclosing type outward, and `Type.NAME` from the type itself."""
     simple_scope = scope.outer if header and scope is not None else scope
     return _strings(node, source, simple_scope, scope, 0)
+
+
+def element_strings(
+    annotation: Annotation,
+    keys: tuple[str, ...],
+    source: bytes,
+    scope: TypeScope | None,
+    *,
+    header: bool = False,
+) -> list[str | None]:
+    """`strings` of an annotation's elements named `keys`, in that order; [] when it has none
+    of them."""
+    return [
+        s
+        for key in keys
+        if key in annotation.elements
+        for s in strings(annotation.elements[key], source, scope, header=header)
+    ]
 
 
 def _strings(
@@ -269,6 +296,8 @@ __all__ = [
     "TypeScope",
     "annotations_of",
     "body_members",
+    "counts",
+    "element_strings",
     "imports_any",
     "modifier_keywords",
     "names",

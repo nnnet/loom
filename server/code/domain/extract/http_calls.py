@@ -18,11 +18,20 @@ line:
   bound by `with … as`.
 - Go: `http.Get|Post|Head(url`, `http.NewRequest(method, url`,
   `http.NewRequestWithContext(ctx, method, url`.
+- Java: the calls on a `RestTemplate` or `RestOperations` (`getForObject(url` …
+  `optionsForAllow(url`, and `exchange(url, HttpMethod.M` / `execute(url, HttpMethod.M`), a
+  `WebClient` or a `RestClient` (`.get().uri(url` …, `.method(HttpMethod.M).uri(url`)
+  whose name the file declares with that type: a field, a local or a parameter. Every
+  client read carries its base URL elsewhere (a builder's `rootUri` or `baseUrl`), so a
+  URL that is only a path is read after an unknown base (`^M /p`). A verb outside
+  `contracts.METHODS` (`TRACE`) states no call. The declarative clients are
+  `java_clients.py`'s.
 
 A URL is read from its literal parts: a string, a template or f-string (each
 placeholder a hole), a concatenation with names (a hole each), `"%s/…" % …`,
-`"{}/…".format(…)`, `urljoin(BASE, "/…")` (its second argument) and Go's
-`fmt.Sprintf("…", …)`. A URL with no literal part names nothing.
+`"{}/…".format(…)`, `urljoin(BASE, "/…")` (its second argument), Go's
+`fmt.Sprintf("…", …)` and Java's `String.format("…", …)`. A URL with no literal part, and
+a Java URL that holds a text block, names nothing.
 
 Each call's arguments are read no further than the next call opener, so an unclosed
 call is not scanned to the end of the file from every opener before it.
@@ -99,6 +108,37 @@ _GO_OPENER_RE = re.compile(r"\bhttp\.(Get|Post|Head|NewRequest|NewRequestWithCon
 _GO_METHOD_RE = re.compile(r'^(?:"([A-Za-z]+)"|http\.Method([A-Z][a-z]+))$')
 _GO_SPRINTF_RE = re.compile(r"^fmt\.Sprintf\s*\(")
 _GO_ARG_INDEX = {"Get": 0, "Post": 0, "Head": 0, "NewRequest": 1, "NewRequestWithContext": 2}
+
+# A receiver the file declares with a client type; `\b` keeps `TestRestTemplate` out
+_JAVA_DECL_RE = re.compile(
+    r"\b(RestTemplate|RestOperations|WebClient|RestClient)\s+([A-Za-z_]\w*)\s*[;=,)]"
+)
+_JAVA_TEMPLATE_RE = re.compile(
+    r"\b(?:this\s*\.\s*)?([A-Za-z_]\w*)\s*\.\s*(getForObject|getForEntity|postForObject|"
+    r"postForEntity|postForLocation|put|delete|patchForObject|headForHeaders|optionsForAllow|"
+    r"exchange|execute)\s*\("
+)
+_JAVA_FLUENT_RE = re.compile(
+    r"\b(?:this\s*\.\s*)?([A-Za-z_]\w*)\s*\.\s*(?:(get|post|put|patch|delete|head|options)"
+    r"\s*\(\s*\)|method\s*\(\s*HttpMethod\s*\.\s*([A-Z]+)\s*\))\s*\.\s*uri\s*\("
+)
+_JAVA_HTTP_METHOD_RE = re.compile(r"^HttpMethod\s*\.\s*([A-Z]+)$")
+_JAVA_FORMAT_RE = re.compile(r"^String\s*\.\s*format\s*\(")
+_JAVA_ABSOLUTE_RE = re.compile(r"^(?:https?:)?//")
+_JAVA_TEMPLATES = frozenset({"RestTemplate", "RestOperations"})
+# `exchange` and `execute` take their verb from their second argument
+_JAVA_TEMPLATE_VERBS = {
+    "getForObject": "GET",
+    "getForEntity": "GET",
+    "postForObject": "POST",
+    "postForEntity": "POST",
+    "postForLocation": "POST",
+    "put": "PUT",
+    "delete": "DELETE",
+    "patchForObject": "PATCH",
+    "headForHeaders": "HEAD",
+    "optionsForAllow": "OPTIONS",
+}
 
 
 def _split(text: str, seps: str, start: int = 0, stop: int | None = None) -> tuple[list[str], int]:
@@ -274,4 +314,54 @@ def go_calls(text: str, newlines: list[int]) -> list[Facet]:
             spelled = _GO_METHOD_RE.match(args[at - 1])
             method = (spelled.group(1) or spelled.group(2)) if spelled else ""
         out += _facets(method, _go_url(args[at]), line_at(newlines, m.start()))
+    return out
+
+
+def _after_base(url: str) -> str:
+    """A Java client URL as read after its base (`HOLE` first), unless it is absolute or
+    already starts with a placeholder: `"/api/x"` and `"api/x"` → `{}/api/x`."""
+    if _JAVA_ABSOLUTE_RE.match(url) or url.startswith(("{", "$", "%")):
+        return url
+    return HOLE + ("" if url.startswith("/") else "/") + url
+
+
+def _java_url(expr: str) -> str | None:
+    expr = expr.strip()
+    if '"""' in expr:
+        return None  # a text block, whose indentation and line rules are not read
+    if fmt := _JAVA_FORMAT_RE.match(expr):
+        url = _literal(_split(expr, ",", fmt.end())[0][0])
+    else:
+        url = _ts_url(expr)
+    return None if url is None else _after_base(url)
+
+
+def _java_facets(verb: str, url: str | None, line: int) -> list[Facet]:
+    """`_facets` for a Java call of `verb`, none for a verb outside `METHODS`, which
+    `call_names` would read as a call of every method."""
+    return _facets(verb, url, line) if verb in METHODS else []
+
+
+def java_calls(text: str, newlines: list[int]) -> list[Facet]:
+    templates: set[str] = set()
+    fluent: set[str] = set()
+    for m in _JAVA_DECL_RE.finditer(text):
+        (templates if m.group(1) in _JAVA_TEMPLATES else fluent).add(m.group(2))
+    if not templates and not fluent:
+        return []
+    out: list[Facet] = []
+    for m, args, _inside in _calls(_JAVA_TEMPLATE_RE, text):
+        if m.group(1) not in templates:
+            continue
+        verb = _JAVA_TEMPLATE_VERBS.get(m.group(2))
+        if verb is None:  # exchange(url, HttpMethod.M, …) or execute(url, HttpMethod.M, …)
+            spelled = _JAVA_HTTP_METHOD_RE.match(args[1]) if len(args) > 1 else None
+            if spelled is None:
+                continue
+            verb = spelled.group(1)
+        out += _java_facets(verb, _java_url(args[0]), line_at(newlines, m.start()))
+    for m, args, _inside in _calls(_JAVA_FLUENT_RE, text):
+        if m.group(1) in fluent:
+            verb = (m.group(2) or "").upper() or m.group(3)
+            out += _java_facets(verb, _java_url(args[0]), line_at(newlines, m.start()))
     return out

@@ -83,7 +83,8 @@ ANY_METHOD = "ANY"
 # selects by.
 TS_LANGS: frozenset[str] = frozenset({"typescript", "javascript"})
 CONTRACT_LANGS: frozenset[str] = TS_LANGS | frozenset(
-    {"python", "go", "proto", "thrift", "graphql"} | {"vue", "svelte", "astro", "angular_template"}
+    {"python", "go", "java", "proto", "thrift", "graphql"}
+    | {"vue", "svelte", "astro", "angular_template"}
 )
 MANIFESTS: frozenset[str] = frozenset({"package.json", "pyproject.toml", "go.mod"})
 

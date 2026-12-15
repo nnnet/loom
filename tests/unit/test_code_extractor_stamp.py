@@ -157,7 +157,12 @@ NON_EXTRACTOR_MODULES: dict[str, str] = {
     ),
     "java_annotations.py": (
         "Java annotations and the string constants their values name, read for "
-        "java_routes.py; rows arrive by `loom code backfill --paths-file` over the Java files"
+        "java_routes.py and java_clients.py; rows arrive by `loom code backfill --paths-file` "
+        "over the Java files and by `loom code backfill --contract-facets`"
+    ),
+    "java_clients.py": (
+        "Java declarative HTTP client interfaces as `http_call` facets, read by "
+        "contract_facets.py; rows arrive by `loom code backfill --contract-facets`"
     ),
     "java_routes.py": (
         "Spring, JAX-RS and Micronaut annotation routes as `http_route` facets of a Java "
@@ -324,8 +329,9 @@ NON_EXTRACTOR_MODULES: dict[str, str] = {
         "by `loom code backfill --contract-facets`"
     ),
     "http_calls.py": (
-        "HTTP client call sites as `http_call` facets for TypeScript, JavaScript, Python "
-        "and Go, read by contract_facets.py; repaired by `loom code backfill --contract-facets`"
+        "HTTP client call sites as `http_call` facets for TypeScript, JavaScript, Python, "
+        "Go and Java, read by contract_facets.py; repaired by "
+        "`loom code backfill --contract-facets`"
     ),
     "idl_keys.py": (
         "protobuf, Thrift and GraphQL definition and reference keys as `idl_def` / `idl_ref` "

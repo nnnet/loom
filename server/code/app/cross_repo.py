@@ -641,8 +641,8 @@ def _matched_note(rows: Sequence[CrossRepoRow], keys: int, others: int, missing:
             f"; {', '.join(missing)} {'holds' if len(missing) == 1 else 'hold'} no extracted "
             "call, reference or import: run `loom code backfill --contract-facets` on a "
             "repository indexed before contract facts were extracted; one with no "
-            "TypeScript, JavaScript, Python, Go, protobuf, Thrift or GraphQL code, or that "
-            "calls no route, IDL type or package, stays named"
+            "TypeScript, JavaScript, Python, Go, Java, protobuf, Thrift or GraphQL code, or "
+            "that calls no route, IDL type or package, stays named"
         )
     return head
 
