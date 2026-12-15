@@ -4,9 +4,8 @@ their ClickHouse statements (server/core/vectors/index/state.py).
 
 A defect these fail on: a document index state statement sent to ClickHouse, or read
 from ClickHouse as a fallback, under the Postgres authority; a Postgres statement sent
-by a ClickHouse-only deployment; the memory index's state moved off ClickHouse; two
-misses of one org's state that send two reads where they could share one, a fresh read
-that takes another's answer, or a failed shared read that leaves a caller an answer; an
+by a ClickHouse-only deployment; the memory index's state moved off ClickHouse; a read
+begun before the process forgot the org that keeps its older rows, in either mode; an
 orphan sweep that drops a namespace whose method Postgres holds; a postings orphans
 turn that checks only the suspect the read of every namespace kept; an erasure that
 leaves the namespace's state in Postgres; a fill wait read on ClickHouse's table; and
@@ -126,7 +125,7 @@ async def test_the_document_index_state_is_postgres_s_alone(ch: RecordingCH, db:
     assert db.statements() == [
         pg_state.WRITE_RESET,
         pg_state.WRITE_METHOD,
-        pg_state.WRITE_LAYERED,
+        pg_state.WRITE_BUILD,
         pg_state.WRITE_RESET_EVERY_INDEX,
         pg_state.PENDING_DROPS,
         pg_state.FILL_STARTS,
@@ -204,78 +203,60 @@ async def test_clickhouse_only_sends_its_statements_and_no_postgres_one(
     assert len(ch.statements("DELETE FROM loom.chunk_vector_state")) == 1
 
 
-async def test_a_search_whose_legs_miss_together_sends_one_postgres_read(
-    ch: RecordingCH, db: FakePg
+@pytest.mark.parametrize("authority", ["postgres", "clickhouse"])
+async def test_a_read_begun_before_a_forget_keeps_nothing(
+    ch: RecordingCH, monkeypatch: pytest.MonkeyPatch, authority: str
 ) -> None:
-    """Two misses of an org's state in flight together share one Postgres read; a fresh
-    read beside them sends its own; a shared read that fails leaves each caller without
-    a state, which no caller takes for an index."""
-    db.put(ORG, "a", vi.METHOD, vi.BRUTE_FORCE)
-    vector, lexical = await asyncio.gather(
+    """The process that sets a method forgets the org. A state read and a search's read
+    begun before the set, answering after the reads that follow it, neither serve the
+    next search nor replace what those reads kept."""
+    held_method = {"value": vi.BRUTE_FORCE}
+    ch.on("newest_age_ms", [{"newest_age_ms": 10**9, "live": 0}])
+    if authority == "postgres":
+        FakePg(clock=lambda: NOW_MS).install(monkeypatch).put(ORG, "a", vi.METHOD, vi.BRUTE_FORCE)
+        target: Any = pg
+        name, reads = "fetch", (pg_state.STATE, pg_state.ORG_BUILD_STATES)
+    else:
+        monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+        sql = index_state.sql(DOCUMENT_INDEX)
+        ch.on(sql.state, lambda *_: [{"namespace": "a", "slot": vi.METHOD, **held_method}])
+        ch.on(
+            sql.org_build_states,
+            lambda *_: [{"org": ORG, "namespace": "a", "method": held_method["value"]}],
+        )
+        target, name, reads = ch, "query_all", (sql.state, sql.org_build_states)
+    read, held, sent, gate = getattr(target, name), set(reads), [], asyncio.Event()
+
+    async def holding(statement: str, *args: Any, **kwargs: Any) -> Any:
+        rows = await read(statement, *args, **kwargs)
+        sent.extend([statement] if statement in reads else [])
+        if statement in held:  # the first read of each answers once the gate opens
+            held.discard(statement)
+            await gate.wait()
+        return rows
+
+    monkeypatch.setattr(target, name, holding)
+    before = asyncio.gather(
         index_state.indexed_namespaces(DOCUMENT_INDEX, ORG),
-        index_state.slot_values(DOCUMENT_INDEX, ORG),
+        index_state.verified_states(DOCUMENT_INDEX, ORG),
     )
-    assert db.statements() == [pg_state.STATE]
-    assert vector == frozenset()
-    assert lexical == {("a", vi.METHOD): vi.BRUTE_FORCE}
-
-    db.sent.clear()
-    index_state.reset_cache()
-    await asyncio.gather(
-        index_state.state_rows(DOCUMENT_INDEX, ORG),
-        index_state.state_rows(DOCUMENT_INDEX, ORG, fresh=True),
-    )
-    assert db.statements() == [pg_state.STATE] * 2
-
-    db.sent.clear()
-    index_state.reset_cache()
-    db.fail = ConnectionError("down")
-    both = await asyncio.gather(
-        index_state.state_rows(DOCUMENT_INDEX, ORG),
-        index_state.slot_values(DOCUMENT_INDEX, ORG),
-    )
-    assert both == [None, None]
-    assert db.statements() == [pg_state.STATE]
-    # The failed read is not kept: the next miss reads again.
-    db.fail = None
-    assert await index_state.slot_values(DOCUMENT_INDEX, ORG) == lexical
-    assert _on_state_table(ch, DOCUMENT_INDEX.state_table) == []
-
-
-async def test_clickhouse_only_misses_each_send_their_read(
-    ch: RecordingCH, clickhouse_only: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Under the ClickHouse authority two misses in flight together each send their
-    read: the shared read is the Postgres mode's alone."""
-    answer = ch.query_all
-
-    async def in_flight(*args: Any, **kwargs: Any) -> Any:
-        # The read yields, as a real one does, so both misses are in flight together.
+    for _ in range(5):
         await asyncio.sleep(0)
-        return await answer(*args, **kwargs)
-
-    monkeypatch.setattr(ch, "query_all", in_flight)
-    await asyncio.gather(
-        index_state.state_rows(DOCUMENT_INDEX, ORG),
-        index_state.slot_values(DOCUMENT_INDEX, ORG),
-    )
-    state = index_state.sql(DOCUMENT_INDEX).state
-    assert _on_state_table(ch, DOCUMENT_INDEX.state_table) == [state, state]
-
-
-async def test_a_read_in_flight_is_not_taken_once_the_process_forgot_the_org(
-    ch: RecordingCH, db: FakePg
-) -> None:
-    """The process that sets a method forgets the org: a miss after that does not wait
-    for a read begun before the set, which may not hold it."""
-    db.put(ORG, "a", vi.METHOD, vi.BRUTE_FORCE)
-    before = asyncio.ensure_future(index_state.indexed_namespaces(DOCUMENT_INDEX, ORG))
-    await asyncio.sleep(0)
+    assert not held, "both reads began before the set"
     await index_state.write_method(DOCUMENT_INDEX, ORG, "a", vi.HNSW, actor="t")
+    held_method["value"] = vi.HNSW
     index_state.forget(DOCUMENT_INDEX, ORG)
-    assert await index_state.indexed_namespaces(DOCUMENT_INDEX, ORG) == frozenset({"a"})
+    await _reads_hnsw()
+    gate.set()
     await before
-    assert db.statements(pg_state.STATE) == [pg_state.STATE] * 2
+    await _reads_hnsw()  # from what the reads after the set kept
+    assert len(sent) == 4
+
+
+async def _reads_hnsw() -> None:
+    assert await index_state.indexed_namespaces(DOCUMENT_INDEX, ORG) == {"a"}
+    verified = await index_state.verified_states(DOCUMENT_INDEX, ORG)
+    assert verified is not None and verified.states["a"].method == vi.HNSW
 
 
 async def test_the_graph_bytes_sum_both_stores(ch: RecordingCH, db: FakePg) -> None:
@@ -494,4 +475,4 @@ async def test_a_detail_postgres_cannot_store_is_kept_exactly(ch: RecordingCH, d
     [held] = await index_state.org_build_states(DOCUMENT_INDEX, ORG)
     assert held.detail == detail
     with pytest.raises(Exception, match="Unicode"):
-        await db.execute(pg_state.WRITE_LAYERED, ORG, "b", vi.BUILD, "", detail, [], [], "t")
+        await db.execute(pg_state.WRITE_BUILD, ORG, "b", "", detail, [], [], "t")

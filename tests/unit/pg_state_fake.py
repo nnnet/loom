@@ -30,6 +30,7 @@ from server.core.vectors.index import pg_state as s
 from server.settings import settings
 
 Key = tuple[str, str, str]
+_LAYERED = {s.WRITE_BUILD: vi.BUILD, s.WRITE_TERMS: "terms", s.WRITE_TERMS_RESET: "terms_reset"}
 
 
 class JsonbRefused(Exception):
@@ -118,8 +119,9 @@ class FakePg:
             for org, ns, slot in sorted(self.rows):
                 if slot == vi.METHOD and self.rows[(org, ns, slot)]["value"] == vi.HNSW:
                     self._reset((org, ns, vi.RESET), detail, actor, now)
-        elif sql == s.WRITE_LAYERED:
-            org, ns, slot, value, detail, keep, stamps, actor = args
+        elif sql in _LAYERED:
+            slot = _LAYERED[sql]
+            org, ns, value, detail, keep, stamps, actor = args
             self._check(detail)
             held = self.rows.get((org, ns, slot), {}).get("detail", {})
             kept = {k: held[k] for k in keep if isinstance(held.get(k), str) and held[k]}

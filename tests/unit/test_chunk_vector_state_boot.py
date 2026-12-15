@@ -32,6 +32,7 @@ from server.identity.app import transfers_boot
 from server.knowledge.app import suites_boot, vector_state_boot
 from server.knowledge.domain.chunk_terms import TERMS
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
+from server.knowledge.store import vector_state_copy
 from tests.unit import clickhouse_local
 from tests.unit.lifespan_calls import lifespan_calls
 from tests.unit.pg_state_fake import FakePg, Session
@@ -71,7 +72,7 @@ class PagedCH:
     async def query_all(
         self, sql: str, params: dict[str, Any], *, settings: dict[str, Any]
     ) -> list[dict[str, Any]]:
-        assert sql == pg_state.COPY_PAGE
+        assert sql == vector_state_copy.PAGE
         assert settings == {"select_sequential_consistency": 1}
         after = (params["org"], params["ns"], params["slot"])
         read = len(self.pages)
@@ -431,10 +432,7 @@ async def test_the_page_read_runs_on_the_table(tmp_path: Path) -> None:
     )
 
     async def page(after: Key, n: int) -> list[dict[str, Any]]:
-        params = {"org": after[0], "ns": after[1], "slot": after[2], "n": n}
-        return await kept.query_all(
-            pg_state.COPY_PAGE, params, settings=pg_state.COPY_PAGE_SETTINGS
-        )
+        return await vector_state_copy.page(after, n, ch=kept)
 
     first = await page(START, 2)
     assert [(*key(r), r["value"], int(r["written_ms"])) for r in first] == [
