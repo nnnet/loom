@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import cast
 
 from server.code.app.repo_scope import Repository, repositories_by_id
@@ -159,14 +159,8 @@ def warning_out(w: AnchorWarning) -> AnchorWarningOut:
 
 
 def link_warning_out(w: LinkWarning) -> LinkWarningOut:
-    """`w` on the wire, with its sentence."""
-    return LinkWarningOut(
-        code=w.code,
-        key=w.key,
-        declared=w.declared,
-        detail=w.detail,
-        message=mark_notes.link_warning_text(w),
-    )
+    """A `replaces` or `supersedes` warning `w` on the wire, with its sentence."""
+    return LinkWarningOut.model_validate(asdict(w) | {"message": mark_notes.link_warning_text(w)})
 
 
 def _warning_served(w: AnchorWarning, *, reads_scope: bool) -> AnchorWarningOut:

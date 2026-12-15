@@ -85,8 +85,9 @@ from server.knowledge.domain.anchor_plan import (
     to_resolve,
 )
 from server.knowledge.domain.anchor_rows import AnchorRow, anchor_row, tombstones, version_after
+from server.knowledge.domain.decision_links import FM_KEY as DECISIONS_KEY
 from server.knowledge.domain.document_links import LinkWarning
-from server.knowledge.domain.frontmatter import Frontmatter
+from server.knowledge.domain.frontmatter import LINK_KEYS, Frontmatter
 from server.knowledge.domain.marks import (
     ClientChannel,
     Close,
@@ -147,6 +148,9 @@ class RevisionPlan:
     # the previous record an older parse version wrote: its build may have left
     # frontmatter edges its text no longer names
     older_record: bool = False
+    # the text has no `decisions` key while the previous record named decisions: the
+    # rests_on edges a later build linked end here (`drops_decisions`)
+    drops_decisions: bool = False
     # the current record a write keeps (`parse` None), as its next version: written only
     # when the write's link warnings differ from it
     kept: ParseRow | None = None
@@ -339,10 +343,30 @@ def _current(
 
 
 def _links(rec: ParseRow | None) -> Links:
-    """A live record's frontmatter replaces; () for none."""
+    """A live record's frontmatter replaces; () for none. A later build's record also
+    holds `decisions` pairs (`_decision_pairs`), which name no document."""
     if rec is None or rec["tombstoned_at"] is not None:
         return ()
-    return tuple((k, a) for k, a in rec["fm_links"])
+    return tuple((k, a) for k, a in rec["fm_links"] if k in LINK_KEYS)
+
+
+def _decision_pairs(rec: ParseRow | None) -> list[str]:
+    """The decision addresses a later build's live record holds as `decisions` pairs."""
+    if rec is None or rec["tombstoned_at"] is not None:
+        return []
+    return [a for k, a in rec["fm_links"] if k == DECISIONS_KEY]
+
+
+def drops_decisions(fm: Frontmatter, rec: ParseRow | None) -> bool:
+    """Whether a revision whose frontmatter is `fm` removed the whole `decisions` key that
+    the previous record `rec` named, in any form: a later build's pairs, or this build's
+    property or skipped entry. Only such a record can sit beside live rests_on edges,
+    which the build that links them would never re-plan for a record naming none."""
+    if grammar.names_decisions(fm.properties, fm.skipped) or rec is None:
+        return False
+    return bool(_decision_pairs(rec)) or grammar.names_decisions(
+        rec["properties"], rec["properties_skipped"]
+    )
 
 
 def _unchanged(
@@ -836,6 +860,7 @@ async def _plan_parsed(
         fm_links=parsed.frontmatter.links,
         previous_fm_links=_links(rec),
         older_record=rec is not None and rec["parse_version"] < grammar.PARSE_VERSION,
+        drops_decisions=drops_decisions(parsed.frontmatter, rec),
         cleared_parts=_cleared_parts(marked.changes),
     )
 
@@ -1922,8 +1947,8 @@ async def revive(doc: DocumentRow, restored: DocumentRow, *, actor: str, at: dat
     is it for a delete within a day of the tombstone purge: the purge pages each table on
     its own, so it may have taken the anchors and left the record, and a record revived
     without them would read current. The restore's effects parse the text again instead.
-    A page's source mark opens again in every case: the purge takes no episode, and the
-    restore's effects raise a part only on a source change they observe."""
+    A page's source mark and a decision mark open again in every case: the purge takes
+    no episode, and the restore's effects raise a part only on a change they observe."""
     deleted_at = doc.superseded_at
     if deleted_at is None:
         return
@@ -1953,7 +1978,7 @@ async def revive(doc: DocumentRow, restored: DocumentRow, *, actor: str, at: dat
         ]
         wave.touched = {(org, r["code_namespace"]) for r in gone if r["code_namespace"]}
     for m in closed:
-        if gone_at is not None or m.cause == "source":
+        if gone_at is not None or m.cause in ("source", "decision"):
             reopen = reopened(m, at=at)
             wave.marks.add(org, _identity(restored), before=None, after=reopen, actor=actor)
     if wave.parses or wave.marks:

@@ -3,17 +3,18 @@ change of its code, and the section's mark closes `confirmed`.
 
 `plan_confirm` runs under the document's claim, before any write of the call, and reads
 only: it refuses an agent without a note, an entry that names more than one of
-`seen_commit`, `seen_source` and `mark_id`, an address that names no single section, a
-`seen_commit` that is no commit, and a caller who cannot read a repository of a mark it
-names (403 naming none, 503 when the grant could not be read). When the code of any
-listed mark changed again since the commit its entry names, the plan is a conflict and
-nothing of the call is written: those entries answer `conflict`, and the others whose
-mark would have closed answer `skipped`. Otherwise each listed mark closes with the
-note, and its anchors are settled: one whose code moved or changed is anchored again
-where the code is now, one whose code is missing or no longer resolves is muted (until
-its declaration changes, which makes a new anchor). The entries that name a source or a
-built-from mark go to `link_confirm`, checked in the same plan. `apply` writes marks,
-then anchors and edges, in one wave.
+`seen_commit`, `seen_source`, `seen_decision` and `mark_id`, an address that names no
+single section, a `seen_commit` that is no commit, and a caller who cannot read a
+repository of a mark it names (403 naming none, 503 when the grant could not be read).
+When the code of any listed mark changed again since the commit its entry names, the
+plan is a conflict and nothing of the call is written: those entries answer `conflict`,
+and the others whose mark would have closed answer `skipped`. Otherwise each listed mark
+closes with the note, and its anchors are settled: one whose code moved or changed is
+anchored again where the code is now, one whose code is missing or no longer resolves is
+muted (until its declaration changes, which makes a new anchor). The entries that name a source or a
+built-from mark go to `link_confirm`, those that name a decision or a decision mark to
+`decision_confirm`, checked in the same plan. `apply` writes marks, then anchors and
+edges, in one wave.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from typing import Any, Literal
 from server.auth.authz import Role, row_reach
 from server.core.ch import sequential_reads
 from server.core.errors import AuthInsufficientError, BackendUnavailableError, ValidationError
-from server.knowledge.api.models_anchors import MarkRef, SeenSource
+from server.knowledge.api.models_anchors import MarkRef, SeenDecision, SeenSource
 from server.knowledge.app import link_confirm, link_effects, mark_refs
 from server.knowledge.app.mark_writes import MarkWrites, WavePlan, write_wave
 from server.knowledge.domain import hidden_text, marks
@@ -52,12 +53,18 @@ class ConfirmEntry:
     seen_commit: str
     seen_source: SeenSource | None = None
     mark_id: str = ""
+    seen_decision: SeenDecision | None = None
 
-    def source(self) -> link_confirm.SourceEntry | None:
-        """The entry as a built-from one, when it names a source or a mark."""
-        if self.seen_source is None and not self.mark_id:
-            return None
-        return link_confirm.SourceEntry(self.index, self.section, self.seen_source, self.mark_id)
+    def form(self, held: Mapping[str, Mark]) -> Literal["code", "source", "decision"]:
+        """Which cause handles the entry: by its form, and a `mark_id` entry by the cause
+        of the held open mark it names (`held`: mark id -> open mark; an unknown id goes
+        to the source handling, which answers it `not_open`)."""
+        if self.seen_decision is not None:
+            return "decision"
+        if self.mark_id:
+            m = held.get(self.mark_id)
+            return "decision" if m is not None and m.cause == "decision" else "source"
+        return "source" if self.seen_source is not None else "code"
 
 
 @dataclass(frozen=True)
@@ -82,7 +89,8 @@ class ConfirmPlan:
     conflict: bool
     marks: MarkWrites = field(default_factory=MarkWrites)
     anchors: list[AnchorRow] = field(default_factory=list)
-    links: list[LinkRow] = field(default_factory=list)  # edges re-read at their live source
+    # edges re-read at their live source, or moved on to a decision's version now
+    links: list[LinkRow] = field(default_factory=list)
     cleared: list[MarkRef] = field(default_factory=list)  # the marks it closes
     still_open: list[MarkRef] = field(default_factory=list)  # the document's marks left open
     moved_on: str = ""  # on a conflict: the first conflicting entry's sentence
@@ -102,10 +110,16 @@ async def _sections(doc: DocumentRow) -> list[DocSection]:
 
 
 def _refuse_combined(entries: Sequence[ConfirmEntry]) -> None:
-    """422 for the first entry that names more than one of seen_commit, seen_source and
-    mark_id: only one of them would be applied."""
+    """422 for the first entry that names more than one of seen_commit, seen_source,
+    seen_decision and mark_id: only one of them would be applied."""
     for e in entries:
-        if sum((bool(e.seen_commit.strip()), e.seen_source is not None, bool(e.mark_id))) > 1:
+        forms = (
+            bool(e.seen_commit.strip()),
+            e.seen_source is not None,
+            e.seen_decision is not None,
+            bool(e.mark_id),
+        )
+        if sum(forms) > 1:
             text = refusal_text("confirm_forms_combined", index=e.index)
             raise ValidationError(text, reason="forms_combined", index=e.index)
 
@@ -244,17 +258,25 @@ async def plan_confirm(
 ) -> ConfirmPlan:
     """What confirming `entries` of the live `doc` as `actor` through `channel` writes,
     read under the document's claim; raises before anything is written (module doc)."""
+    from server.knowledge.app import decision_confirm  # it plans with this module's entries
+
     kind = marks.actor_kind(actor)
     if kind != "person" and not note.strip():
         raise ValidationError(refusal_text("confirm_note_required"), reason="note_required")
     _refuse_combined(entries)
-    code = [e for e in entries if e.source() is None]
-    built = [s for e in entries if (s := e.source()) is not None]
-    sections = await _sections(doc)
-    keys = _keys(doc, code, sections)
     page = (doc.namespace, doc.source_uri)
     with sequential_reads():
         held = (await document_marks.open_of_documents(doc.org, [page])).get(page, [])
+    held_by_id = {m.mark_id: m for m in held}
+    code = [e for e in entries if e.form(held_by_id) == "code"]
+    built = [
+        link_confirm.SourceEntry(e.index, e.section, e.seen_source, e.mark_id)
+        for e in entries
+        if e.form(held_by_id) == "source"
+    ]
+    decided = [e for e in entries if e.form(held_by_id) == "decision"]
+    sections = await _sections(doc)
+    keys = _keys(doc, code, sections)
     by_key = {m.section_key: m for m in held if m.cause == "code"}
     listed = {by_key[k].mark_id: by_key[k] for k in keys if k in by_key}
     await _require_readers(doc.org, list(listed.values()))
@@ -265,9 +287,17 @@ async def plan_confirm(
     sources = (
         await link_confirm.confirm_sources(doc, built, source_mark, close=close) if built else None
     )
+    decision_mark = next((m for m in held if m.cause == "decision"), None)
+    decisions = (
+        await decision_confirm.plan(doc, decided, decision_mark, close=close) if decided else None
+    )
     code_results = [_result(e, by_key.get(k)) for e, k in zip(code, keys, strict=True)]
     results = sorted(
-        [*code_results, *(_source_result(r) for r in (sources.results if sources else []))],
+        [
+            *code_results,
+            *(_source_result(r) for r in (sources.results if sources else [])),
+            *(decisions.results if decisions else []),
+        ],
         key=lambda r: r.index,
     )
     known = {page: sources.edges} if sources else {}
@@ -280,7 +310,11 @@ async def plan_confirm(
             _skipped(results), True, still_open=still, moved_on=moved_on[min(moved_on)]
         )
     code_changes = _closed(listed.values(), close)
-    changes = [*code_changes, *([sources.change] if sources and sources.change else [])]
+    changes = [
+        *code_changes,
+        *([sources.change] if sources and sources.change else []),
+        *([decisions.change] if decisions and decisions.change else []),
+    ]
     writes = MarkWrites()
     identity = DocIdentity(doc.agent, doc.user_id, doc.session_id)
     for before, after in changes:
@@ -288,7 +322,7 @@ async def plan_confirm(
     anchors = await _settled_anchors(doc, [b for b, _ in code_changes], actor=actor, at=at)
     cleared, still = mark_refs.settled(held, changes, sections)
     cleared, still = await link_effects.named(doc.org, [(page, cleared), (page, still)], known)
-    links = sources.reread if sources else []
+    links = [*(sources.reread if sources else []), *(decisions.edges if decisions else [])]
     return ConfirmPlan(results, False, writes, anchors, links, cleared, still)
 
 

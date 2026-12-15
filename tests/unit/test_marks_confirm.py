@@ -18,8 +18,8 @@ from typing import Any
 import pytest
 
 from server.core.errors import AuthInsufficientError, BackendUnavailableError, ValidationError
-from server.knowledge.api.models_anchors import SeenSource
-from server.knowledge.app import client_channel, marks_confirm
+from server.knowledge.api.models_anchors import SeenDecision, SeenSource
+from server.knowledge.app import client_channel, decision_confirm, link_confirm, marks_confirm
 from server.knowledge.app.mark_writes import WavePlan
 from server.knowledge.app.marks_confirm import ConfirmEntry, ConfirmPlan
 from server.knowledge.domain import marks, sections
@@ -40,6 +40,7 @@ OLDER = "0123456789ab" + "c" * 28
 PERSON, AGENT = "human:ada", "process:ci-bot"
 NOTE = "verify still checks the token first"
 SEEN = SeenSource(source_uri="kb/refunds.md", revision=4)
+SEEN_DECISION = SeenDecision(namespace="team-arch", key="decision:" + "a" * 16, version=4)
 
 
 def _doc() -> DocumentRow:
@@ -356,7 +357,84 @@ async def test_an_entry_naming_two_forms_is_refused_with_its_index(
             at=NOW,
         )
     assert (e.value.extra["reason"], e.value.extra["index"]) == ("forms_combined", 1)
-    assert str(e.value).startswith("confirm[1]: send one of seen_commit, seen_source and mark_id")
+    assert str(e.value).startswith(
+        "confirm[1]: send one of seen_commit, seen_source, seen_decision and mark_id"
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        ConfirmEntry(0, "", LATEST, seen_decision=SEEN_DECISION),
+        ConfirmEntry(0, "", "", SEEN, seen_decision=SEEN_DECISION),
+        ConfirmEntry(0, "", "", mark_id="m1", seen_decision=SEEN_DECISION),
+    ],
+)
+async def test_seen_decision_with_another_form_is_forms_combined(
+    world: _World, entry: ConfirmEntry
+) -> None:
+    """Fails when a decision entry's other form is applied and the decision dropped."""
+    with pytest.raises(ValidationError) as e:
+        await marks_confirm.plan_confirm(
+            _doc(), [entry], note=NOTE, actor=PERSON, channel="http", at=NOW
+        )
+    assert e.value.extra["reason"] == "forms_combined"
+
+
+def _held(cause: str, mark_id: str) -> Mark:
+    out = marks.raise_parts(
+        None,
+        [_change(mark_id)],
+        namespace=NS,
+        source_uri=URI,
+        cause=cause,  # type: ignore[arg-type]
+        section_key=AUTH if cause == "code" else sections.DOCUMENT_KEY,
+        section_path=("Guide", "Auth") if cause == "code" else (),
+        section_sha256="h",
+        at=AT,
+        mark_id=mark_id,
+    )
+    assert out is not None
+    return out
+
+
+async def test_entries_route_by_form_and_by_the_held_marks_cause(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a decision entry, or a mark_id naming the decision mark, is handled as a
+    source entry (or the reverse): the wrong half answers it not_open."""
+    world.marks = [_held("code", "mc"), _held("source", "ms"), _held("decision", "md")]
+    got: dict[str, list[int]] = {}
+
+    async def sources(doc: Any, entries: Any, mark: Mark | None, **_k: Any) -> Any:
+        got["source"] = [e.index for e in entries]
+        assert mark is not None and mark.mark_id == "ms"
+        return link_confirm.SourceConfirm([], {})
+
+    async def decisions(doc: Any, entries: Any, mark: Mark | None, **_k: Any) -> Any:
+        got["decision"] = [e.index for e in entries]
+        assert mark is not None and mark.mark_id == "md"
+        return decision_confirm.DecisionConfirm([], None, [])
+
+    monkeypatch.setattr(link_confirm, "confirm_sources", sources)
+    monkeypatch.setattr(decision_confirm, "plan", decisions)
+    plan = await marks_confirm.plan_confirm(
+        _doc(),
+        [
+            ConfirmEntry(0, "Auth", LATEST),
+            ConfirmEntry(1, "", "", SEEN),
+            ConfirmEntry(2, "", "", seen_decision=SEEN_DECISION),
+            ConfirmEntry(3, "", "", mark_id="ms"),
+            ConfirmEntry(4, "", "", mark_id="md"),
+            ConfirmEntry(5, "", "", mark_id="unknown"),
+        ],
+        note=NOTE,
+        actor=PERSON,
+        channel="http",
+        at=NOW,
+    )
+    assert got == {"source": [1, 3, 5], "decision": [2, 4]}
+    assert [(r.index, r.mark_id) for r in plan.results] == [(0, "mc")]
 
 
 @pytest.mark.parametrize("seen", ["", "abc12", "zzzzzzz", "a" * 41])

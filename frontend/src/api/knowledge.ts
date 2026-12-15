@@ -209,7 +209,7 @@ export interface CloseOut {
 /** One anchor of a mark. */
 export interface PartOut {
   key: string;
-  kind: "symbol" | "file" | "glob" | "derived_from";
+  kind: "symbol" | "file" | "glob" | "derived_from" | "decision";
   channel?: "frontmatter" | "inline" | "automatic" | "";
   declared?: string;
   /** The frontmatter key that declared it; "" otherwise. */
@@ -228,12 +228,23 @@ export interface PartOut {
   closed?: CloseOut | null;
   /** A built-from part's source; null for a code part. */
   source?: DerivedFromOut | null;
+  /** A decision part's decision; null for another part. */
+  decision?: DecisionPartOut | null;
+}
+
+/** The decision of a decision part, as the caller may know of it: with `readable` false
+ *  every other field is empty. A confirm sends `version_now` as `seen_decision.version`. */
+export interface DecisionPartOut {
+  readable: boolean;
+  namespace?: string;
+  key?: string;
+  version_now?: number;
 }
 
 /** One stale episode of one section for one cause. */
 export interface MarkOut {
   mark_id: string;
-  cause: "code" | "source";
+  cause: "code" | "source" | "decision";
   /** The section's address; "" for the document level. */
   section: string;
   section_path?: string[];
@@ -284,12 +295,13 @@ export interface ConfirmResultOut {
 }
 
 /** One confirm entry: a section at the commit read, or a built-from page's changed source at
- *  the revision read, or the mark whose sources are no longer available (after its
- *  `seen_source` entries). */
+ *  the revision read, or a decision the document rests on at the version read, or the mark
+ *  whose sources are no longer available (after its `seen_source` entries). */
 export interface ConfirmIn {
   section: string;
   seen_commit?: string;
   seen_source?: { namespace: string; source_uri: string; revision: number; deleted: boolean };
+  seen_decision?: { namespace: string; key: string; version: number };
   mark_id?: string;
 }
 
@@ -407,9 +419,14 @@ export async function listKnowledge(
     until?: string;
     /** Leave out the documents carrying any one of these tags, as written. */
     tagsNone?: string[];
-    /** Only documents with an open mark; with `repo`, the stale sections of that repository. */
+    /** Only documents with an open mark; with `repo`, the stale sections of that repository;
+     *  with `cause`, only the marks of that cause. */
     stale?: boolean;
     repo?: string;
+    cause?: MarkOut["cause"];
+    /** Only documents that rest on this decision: `decision:<hex>` (the list's namespace),
+     *  `<namespace>/decision:<hex>` or `memory:<namespace>/decision:<hex>`. */
+    rests_on?: string;
     /** Only documents the caller is responsible for. */
     mine?: boolean;
     /** Only the documents holding a passage their original hid. */
@@ -449,6 +466,8 @@ export async function listKnowledge(
     // Each is sent only when set: a build that predates it names it in `ignored_args`.
     ...(opts.stale ? { stale: true } : {}),
     ...(opts.repo ? { repo: opts.repo } : {}),
+    ...(opts.cause ? { cause: opts.cause } : {}),
+    ...(opts.rests_on ? { rests_on: opts.rests_on } : {}),
     ...(opts.mine ? { mine: true } : {}),
     // A build that predates it lists every document and names it in `ignored_args`.
     ...(opts.holdsHiddenText ? { holds_hidden_text: true } : {}),

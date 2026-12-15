@@ -156,9 +156,13 @@ does not know `stale`, `repo` or `mine`, as a server a release behind answers.
 | `order: "stale_since"` | The oldest open mark first. A document whose open marks all sort last (moved code, or body changes its repository labels) comes after the others; ties by namespace, then `source_uri`.                                                                                                                     |
 | `repo`                 | The stale documents of one repository (its id, owner/name or code namespace) in every namespace you can read that holds an open mark in it, at most 200, in place of `namespace` and `namespaces`. A repository this server does not know and one you cannot read both list nothing, with reason `unknown`. |
 | `mine`                 | Only documents you are responsible for, as [`stewardship.list`](./memory/history-and-provenance.md) `mine` means it; with none, `mine_note` says why. Works without `stale`.                                                                                                                                |
+| `cause`                | With `stale`: only documents with an open mark of this cause, `code`, `source` or `decision` ([resting on decisions](#resting-on-decisions)).                                                                                                                                                               |
+| `rests_on`             | Only documents that rest on this decision: `<namespace>/decision:<hex>`, `memory:<namespace>/decision:<hex>`, or `decision:<hex>` in a list of one namespace. Works without `stale`.                                                                                                                        |
 
-`repo` and `order: "stale_since"` without `stale: true` answer 422 with
-`reason: "repo_needs_stale"` or `"stale_since_needs_stale"`. The `next_cursor` of a
+`repo`, `cause` and `order: "stale_since"` without `stale: true` answer 422 with
+`reason: "repo_needs_stale"`, `"cause_needs_stale"` or `"stale_since_needs_stale"`. A
+`rests_on` that names no decision answers 422 `rests_on_invalid`, and a bare key in a list
+of several namespaces `rests_on_needs_namespace`. The `next_cursor` of a
 page holds for the same order and namespaces, or with `repo` for the same repository
 while the namespaces holding its open marks change; a cursor of another order answers 422
 `CURSOR_ORDER_CHANGED`. A `stale_since` page can hold fewer rows than `limit` while a
@@ -297,15 +301,15 @@ declaration changes. The answer carries `confirm_results`, one per entry in orde
 
 The confirm is all or nothing:
 
-| Case                                                                       | Answer                                                                                                                                                                                                                |
-| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The code changed again since the commit you sent                           | `outcome: "conflict"`, the entry's `latest_commit`, and a `note`: `Not confirmed: Refunds changed again in a1b2c3d4e5f6. Read that change first.` Nothing of the call is stored, the title or tags it sends included. |
-| An agent sends no `note`                                                   | 422 `VALIDATION_FAILED`, reason `note_required`                                                                                                                                                                       |
-| An address names no single section                                         | 422, reason `section_unknown` with the entry's `index`                                                                                                                                                                |
-| `seen_commit` is not 7 to 40 hex characters                                | 422, reason `seen_commit_required` with the entry's `index`                                                                                                                                                           |
-| An entry names more than one of `seen_commit`, `seen_source` and `mark_id` | 422, reason `forms_combined` with the entry's `index`                                                                                                                                                                 |
-| You cannot read a repository of the mark                                   | 403 `AUTH_INSUFFICIENT`, reason `cannot_read_change`, naming no repository; someone who can read the change must check the section                                                                                    |
-| A grant could not be read                                                  | 503 `BACKEND_UNAVAILABLE`; nothing is stored                                                                                                                                                                          |
+| Case                                                                                        | Answer                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The code changed again since the commit you sent                                            | `outcome: "conflict"`, the entry's `latest_commit`, and a `note`: `Not confirmed: Refunds changed again in a1b2c3d4e5f6. Read that change first.` Nothing of the call is stored, the title or tags it sends included. |
+| An agent sends no `note`                                                                    | 422 `VALIDATION_FAILED`, reason `note_required`                                                                                                                                                                       |
+| An address names no single section                                                          | 422, reason `section_unknown` with the entry's `index`                                                                                                                                                                |
+| `seen_commit` is not 7 to 40 hex characters                                                 | 422, reason `seen_commit_required` with the entry's `index`                                                                                                                                                           |
+| An entry names more than one of `seen_commit`, `seen_source`, `seen_decision` and `mark_id` | 422, reason `forms_combined` with the entry's `index`                                                                                                                                                                 |
+| You cannot read a repository of the mark                                                    | 403 `AUTH_INSUFFICIENT`, reason `cannot_read_change`, naming no repository; someone who can read the change must check the section                                                                                    |
+| A grant could not be read                                                                   | 503 `BACKEND_UNAVAILABLE`; nothing is stored                                                                                                                                                                          |
 
 On a conflict, an entry whose mark would have closed answers `skipped`: its mark stays
 open, so send it again with the entry you read again. An entry whose section has no open
@@ -354,7 +358,9 @@ Markdown files also says what your copy of the section means
 ([checking a section against your checkout](#checking-a-section-against-your-checkout)):
 `fixed in your checkout`, with `clears when your change reaches trunk; don't confirm` in
 place of the confirm line, or `your checkout predates <commit>`.
-`--mine` lists only the documents you are responsible for, `--by-commit` groups the rows
+`--cause code`, `source` or `decision` lists only the marks of that cause; a repository's
+listing with `--cause decision` and no rows names `--namespace` for documents in another
+namespace. `--mine` lists only the documents you are responsible for, `--by-commit` groups the rows
 by the commit that marked them (a page's sources under `built from`), and `--refresh`
 asks Loom to check the repository now (its hint shows only for a writer or admin of it;
 a refused refresh still lists). The
@@ -368,6 +374,7 @@ empty or not, and 2 for a repository the server does not know or you cannot read
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `<document> (--section <heading> \| --document) --seen <c>` | one section, or the document level, with the commit you read; `--seen` is never filled in for you                                                                                                                                                                                                  |
 | `<document> --document --seen-revision <source>@<n> ...`    | a page built from other documents: each changed source at the revision you read (`knowledge:<namespace>/<uri>@<n>`, or a source_uri in the page's namespace; `@<n>:deleted` for a deleted source's last revision), then `--mark <mark_id>` once for sources no longer available, or `--mark` alone |
+| `<document> --document --seen-decision <decision>@<n> ...`  | a document resting on decisions: each changed decision at the version you read (`<namespace>/decision:<hex>@<n>`)                                                                                                                                                                                  |
 | `--row <n>`                                                 | row `n` of the saved listing (a page's row sends the sources listed), refused (exit 2) for a listing of another server or org and for a row whose change you cannot read (printing who can check it), and (exit 1, printing the newer note) when the mark changed or closed since the listing      |
 | `--commit <c> (--moved \| --body \| --returned)`            | each section the commit only moved, only changed in function bodies, or changed in code that is now back as the text describes it (`--returned`: name the reverted commit, not the revert), at most 50 sections a call, each mark with its own commit                                              |
 
@@ -566,6 +573,50 @@ sends these entries
 Erasing a source's namespace or user scrubs the address from every page that names it:
 no row keeps the address, the page reads the source `gone`, and the reconcile pass that
 follows marks it.
+
+## Resting on decisions
+
+A document rests on a decision of Loom's memory (a `decision:<hex>` key) through a
+`rests_on` link. A change to such a decision marks the document: a document-level mark
+with `cause: "decision"`, one part per changed decision, which ranks the document
+`possibly_stale`. A caller who cannot read a decision of the mark gets
+`change_readable: false` and a `cannot_check_note` naming who can check it. A stale list
+narrows to these marks with `cause: "decision"`, and `rests_on` lists the documents that
+rest on one decision ([the stale list](#the-stale-list)).
+
+When the document still holds, confirm each decision at the version you read:
+`knowledge.update_metadata` with `confirm` entries that name `seen_decision`:
+
+```json
+{
+  "source_uri": "docs/billing.md",
+  "confirm": [
+    {
+      "section": "",
+      "seen_decision": { "namespace": "team", "key": "decision:0123456789abcdef", "version": 4 }
+    }
+  ],
+  "note": "the billing rules do not depend on the new retry limit"
+}
+```
+
+The part closes `confirmed` and the link records that version as the one the document
+rests on. A `mark_id` entry closes every part of the mark whose decision you can read.
+
+| Case                                             | Answer                                                                                                                                             |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The decision changed again since your version    | 409 `PRECONDITION_FAILED`, reason `decision_changed` with the entry's `index`, `namespace`, `key` and `version_now`; nothing of the call is stored |
+| `seen_decision` with a `section` other than `""` | 422, reason `section_not_document` with the entry's `index`                                                                                        |
+| You cannot read the decision                     | 403 `AUTH_INSUFFICIENT`, reason `cannot_read_change`, naming no decision; so does a `mark_id` entry when you can read none of the mark's decisions |
+| A grant could not be read                        | 503 `BACKEND_UNAVAILABLE`; nothing is stored                                                                                                       |
+
+A part also closes `decision_dropped` when the document no longer names its decision
+(a revision that removes the whole `decisions` frontmatter key ends the document's
+`rests_on` links), `decision_returned` when the decision is back as the document last
+saw it, and `decision_gone` when the decision holds no row: erased or removed for
+privacy. From a terminal, `loom docs stale --cause decision` lists these marks and
+`loom docs confirm --document --seen-decision` confirms them
+([from a terminal](#from-a-terminal-loom-docs-stale-and-confirm)).
 
 ## Replaces and renames
 

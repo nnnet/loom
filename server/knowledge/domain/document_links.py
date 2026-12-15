@@ -1,5 +1,5 @@
-"""Edges between documents: the sources a page was built from (`derived_from`) and the
-documents it replaces (`replaces`).
+"""Edges from a document: the sources a page was built from (`derived_from`), the
+documents it replaces (`replaces`) and the decisions it rests on (`rests_on`).
 
 An edge names a target address; a `derived_from` edge also the revision the declaring
 document used. The rules here decide what an edge is now (`observe`), what a write that
@@ -14,25 +14,42 @@ Pure: no I/O.
 from __future__ import annotations
 
 import hashlib
+import json
 import posixpath
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Final, Literal, Protocol, get_args
 
 from server.code.domain.index import repo_documents
 from server.core.naming import validate_namespace_name
 from server.knowledge.domain import marks
 from server.memory.domain.use_guidance import SourceState
 
-Kind = Literal["derived_from", "replaces"]
+Kind = Literal["derived_from", "replaces", "rests_on"]
 EdgeState = Literal["live", "revised", "deleted", "gone"]
 DeclaredBy = Literal["field", "frontmatter"]
-LinkKey = Literal["replaces", "supersedes"]  # the frontmatter keys that declare replaces
-LinkWarningCode = Literal["replaces_unknown", "bad_syntax", "limit_exceeded"]
+# the frontmatter keys that declare replaces, and the one that names decisions
+LinkKey = Literal["replaces", "supersedes", "decisions"]
+LinkWarningCode = Literal[
+    "replaces_unknown",
+    "bad_syntax",
+    "limit_exceeded",
+    # a decisions: entry (`decision_links.WarningCode`)
+    "unknown",
+    "not_live",
+    "not_a_key",
+    "not_linked_yet",
+    "own_namespace_only",
+    "still_names_changed",
+    "decision_key_in_supersedes",
+]
 
 DERIVED_FROM_MAX = 50  # not a setting: sources one write may name
 REPLACES_MAX = 10  # not a setting: documents one field or one frontmatter may replace
 UNVERIFIED = "unverified"  # a replaces_unknown detail: no request could check the writer
+# not a setting: a rests_on edge is checked this long before its read, so a change between
+# the read and the insert is after its checked_at
+READ_SLACK_S: Final = 5
 KNOWLEDGE_PREFIX = "knowledge:"
 SOURCE_CAUSE: marks.Cause = "source"
 # the open source parts whose source is gone or deleted read as missing; revised or back
@@ -46,6 +63,24 @@ def target_key(org: str, namespace: str, source_uri: str) -> int:
     edge."""
     digest = hashlib.sha256(f"{org}\0{namespace}\0{source_uri}".encode()).digest()
     return int.from_bytes(digest[:8], "big") or 1
+
+
+class DecisionOwner(Protocol):
+    """What the writer of a rests_on edge reads of its decision."""
+
+    @property
+    def team_live(self) -> bool: ...
+    @property
+    def last_user_id(self) -> str: ...
+
+
+def edge_user(state: DecisionOwner) -> str:
+    """The `target_user_id` of a rests_on edge, which a user erasure deletes the edge by:
+    '-' while a team row is live at the key, else the user of its newest live row (with
+    none live, of its newest row; '' when it holds none). One rule for every writer, so a
+    user-scoped re-record beside a live team row never hands that user's erasure another
+    writer's link."""
+    return "-" if state.team_live else state.last_user_id
 
 
 @dataclass(frozen=True)
@@ -338,6 +373,17 @@ class LinkWarning:
     declared: str  # the entry as written; '' for limit_exceeded
     # bad_syntax: why; limit_exceeded: the count; replaces_unknown: '' or UNVERIFIED
     detail: str = ""
+
+
+def decode_link_warnings(text: str) -> list[LinkWarning]:
+    """The warnings a parse record stores, leaving out an entry whose code or key this
+    build does not know (a newer build's), so a stored record never fails a read."""
+    codes, keys = get_args(LinkWarningCode), get_args(LinkKey)
+    return [
+        LinkWarning(**w)
+        for w in json.loads(text or "[]")
+        if w.get("code") in codes and w.get("key") in keys
+    ]
 
 
 def _replaces_edge(r: ResolvedFacts, declared_by: DeclaredBy, edge_id: str) -> dict[str, object]:

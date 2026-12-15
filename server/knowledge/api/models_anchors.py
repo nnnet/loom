@@ -331,12 +331,23 @@ class SeenSource(BaseModel):
     deleted: bool = False
 
 
+class SeenDecision(BaseModel):
+    """The version of a changed decision you read before confirming a document that
+    rests on it."""
+
+    # The decision's namespace and key, as the part names them.
+    namespace: str = Field(min_length=1, max_length=NAMESPACE_MAX_LEN)
+    key: str = Field(pattern=r"^decision:[0-9a-f]{16}$")
+    # The version you read: the part's version_now.
+    version: int = Field(ge=0)
+
+
 class PartOut(BaseModel):
     """One anchor of a code mark, or one source of a built-from mark. `key` is opaque: it
     matches a part across reads."""
 
     key: str
-    kind: Literal["symbol", "file", "glob", "derived_from"]
+    kind: Literal["symbol", "file", "glob", "derived_from", "decision"]
     # How the anchor was declared and the declaration as the text writes it.
     channel: Literal["frontmatter", "inline", "automatic", ""] = ""
     declared: str = ""
@@ -373,7 +384,7 @@ class MarkOut(BaseModel):
     """One stale episode of one section for one cause."""
 
     mark_id: str
-    cause: Literal["code", "source"]
+    cause: Literal["code", "source", "decision"]
     # The section's address (its heading, or the heading path joined with " > ", with [n]
     # for a repeated sibling); '' for the document level. `section_path` is the heading
     # path.
@@ -385,8 +396,8 @@ class MarkOut(BaseModel):
     # marks of a stale list (every open part moved, or a body change a repository labels).
     demotes: bool
     sorts_last: bool
-    # The repositories of a code mark's open parts (of all its parts once closed), and
-    # whether you can read the change behind every part.
+    # The repositories of a code mark's open parts (of all its parts once closed; a
+    # decision mark names none), and whether you can read the change behind every part.
     repos: list[str] = Field(default_factory=list)
     change_readable: bool
     # The commit that first marked it, the latest one and that commit's author; '' for a
@@ -452,12 +463,13 @@ class CheckStateOut(BaseModel):
 
 
 class ConfirmIn(BaseModel):
-    """One section to confirm still holds after its code changed, or one source of a page
-    built from other documents after that source changed."""
+    """One section to confirm still holds after its code changed, one source of a page
+    built from other documents after that source changed, or one decision a document
+    rests on after that decision changed."""
 
     # The section to confirm: its heading text when unique, else the heading path joined
     # with " > " (" › " accepted), "[2]" for a second duplicate; "" for the document level
-    # (always "" with seen_source or mark_id).
+    # (always "" with seen_source, seen_decision or mark_id).
     section: str = Field(max_length=1024)
     # The mark's latest commit as you read it (full sha or 7+ hex characters); the confirm
     # is refused as a conflict when the code changed again since.
@@ -466,9 +478,14 @@ class ConfirmIn(BaseModel):
     # refused as a conflict when the source changed again since.
     seen_source: SeenSource | None = None
     # A built-from page: the mark whose parts naming no source (a source no longer
-    # available) to close; send it after the seen_source entries of the same mark. An entry
-    # names one of seen_commit, seen_source and mark_id (422 forms_combined otherwise).
+    # available) to close; send it after the seen_source entries of the same mark. A
+    # document resting on decisions: the mark whose readable parts to close.
     mark_id: str = Field(default="", max_length=36)
+    # A document resting on decisions: a changed decision and its version you read; the
+    # confirm is refused 409 decision_changed when it changed again since. An entry names
+    # one of seen_commit, seen_source, seen_decision and mark_id (422 forms_combined
+    # otherwise).
+    seen_decision: SeenDecision | None = None
 
 
 class MarkRef(BaseModel):
@@ -477,7 +494,7 @@ class MarkRef(BaseModel):
     mark_id: str
     # The section's address; "" for the document level.
     section: str
-    cause: Literal["code", "source"]
+    cause: Literal["code", "source", "decision"]
     # The anchors this write settled (marks_cleared) or that stay open (marks_open), as
     # declared.
     parts: list[str] = Field(default_factory=list)

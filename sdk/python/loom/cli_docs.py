@@ -112,6 +112,12 @@ CLI_TEXT: Mapping[str, str] = {
     "cli.stale_by": "by {author}",
     "cli.stale_confirm": '{cmd} --note "<why it still holds>"',
     "cli.stale_confirm_source": '{cmd} --note "<why it still holds>"',
+    "cli.stale_confirm_decision": "confirm: {cmd} --note '…'",
+    # A decision mark lists under the namespace of the document resting on the decision.
+    "cli.stale_decision_hint": (
+        "No decision marks on {repo}'s documents; for documents in another namespace: loom "
+        "docs stale --namespace <namespace> --cause decision."
+    ),
     "cli.stale_needs_writer": (
         "confirming this needs writer on {namespace}; ask a writer of it, or an admin of it "
         "to grant you writer"
@@ -160,13 +166,17 @@ CLI_TEXT: Mapping[str, str] = {
         "--row <n>, or --commit <commit> with --moved, --body or --returned"
     ),
     "cli.confirm_seen_usage": (
-        "loom docs confirm: name what you read: --seen <commit> for a code mark, or "
+        "loom docs confirm: name what you read: --seen <commit> for a code mark, "
         "--document with --seen-revision <source>@<n> (and --mark <mark_id> for a source no "
-        "longer available) for a built-from mark"
+        "longer available) for a built-from mark, or --document with --seen-decision "
+        "<namespace>/decision:<hex>@<n> for a decision mark"
     ),
     "cli.confirm_bad_seen_revision": (
         "loom docs confirm: --seen-revision takes <source>@<revision>, or "
         "<source>@<revision>:deleted for a deleted source's last revision"
+    ),
+    "cli.confirm_bad_seen_decision": (
+        "loom docs confirm: --seen-decision takes <namespace>/decision:<16 hex>@<version>"
     ),
     "cli.confirm_done": "confirmed {location}",
     "cli.confirm_not_open": (
@@ -463,7 +473,7 @@ not run: no terminal, not an admin, an unknown repository, one whose remote name
 owner and name, or a server that does not support it."""
 
 Runner = Callable[[argparse.Namespace, "Agent"], Awaitable[int]]
-Done = Literal["listed", "printed", "searched", "changed", "checked"]
+Done = Literal["listed", "printed", "searched", "changed", "checked", "confirmed"]
 
 
 class Stop(Exception):

@@ -73,6 +73,7 @@ APPLIED_FIELDS: dict[str, dict[str, str]] = {
         "section_budget_bytes": "",
     },
     "knowledge.list": {
+        "cause": "",
         "deleted_only": "",
         "delimiter": "",
         "exclude_replaced": "",
@@ -84,6 +85,7 @@ APPLIED_FIELDS: dict[str, dict[str, str]] = {
         "property_equals": "",
         "protected": "",
         "repo": "",
+        "rests_on": "",
         "stale": "",
     },
     # A recheck answers a job like an upload's ingest.

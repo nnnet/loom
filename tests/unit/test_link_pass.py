@@ -257,6 +257,36 @@ async def test_a_page_observes_changed_edges_of_live_pages_and_reindexes_missing
 
 
 @pytest.mark.asyncio
+async def test_a_rests_on_edge_is_never_observed(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the links leg reads a decision as a document: it would raise a source
+    mark on a document resting on a decision, or end its edge as a source gone."""
+    key = "decision:" + "a" * 16
+    edge = _edge(
+        "acme",
+        "kb/s.md",
+        1,
+        kind="rests_on",
+        target_namespace="team-arch",
+        target_uri=key,
+        target_key=rules.target_key("acme", "team-arch", key),
+        target_revision=4,
+        target_revision_now=4,
+    )
+    asked: list[Any] = []
+
+    async def heads(org: str, targets: Any) -> dict[Any, TargetHead]:
+        asked.extend(targets)
+        return {}
+
+    monkeypatch.setattr(link_targets, "heads", heads)
+    effects = await link_pass._page_effects("acme", [edge])
+    assert effects == {}
+    assert not any("decision:" in uri for _, uri in asked)
+
+
+@pytest.mark.asyncio
 async def test_a_source_with_no_row_left_is_observed_with_its_head_read_again(
     world: _World,
 ) -> None:

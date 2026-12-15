@@ -47385,7 +47385,7 @@
         "stale": {
          "prog": "loom docs stale",
          "usage": null,
-         "description": "`loom docs stale | confirm`: the sections whose code changed since they were written, and\nthe pages whose sources changed since they were built, and the record that one still\nholds, with the stored session.\n\n  loom docs stale [--repo <repo> | --namespace <ns>] [--mine] [--by-commit] [--refresh]\n                  [--limit N] [--json]\n  loom docs confirm <document> [--repo <repo>] (--section <heading> | --document)\n                    --seen <commit> --note <text>\n  loom docs confirm <document> --document (--seen-revision <source>@<n>[:deleted] ...\n                    [--mark <mark_id>] | --mark <mark_id>) --note <text>\n  loom docs confirm --row <n> --note <text>\n  loom docs confirm --commit <commit> (--moved | --body | --returned) --note <text>\n                    [--repo <repo>]\n\n`stale` lists the marked sections of a repository's documents (default: the repository of\nthis checkout's origin remote, else those of --namespace): where each is, what changed and\nwho changed it, and the confirm line to run once you have read the change. In a checkout\nof the repository, a section your branch already changes reads `fixed in your checkout`\nand is not to be confirmed (the mark clears when the change reaches trunk), and one whose\nmarking commit your checkout predates says so. It saves the listing it prints as text for\n`confirm --row`; --json removes the saved one. `confirm` records that a section still\nholds after the change you read: --seen names that change's commit and is never filled in\nfor you. For a page built from other documents, --seen-revision names each changed source\nand the revision of it you read, as knowledge:<namespace>/<source_uri>@<revision> (or a\nsource_uri in the page's namespace), with :deleted after a deleted source's last revision;\n--mark closes the parts of sources no longer available, by the mark's id. --commit\nconfirms each section the commit only moved (--moved), changed only in function bodies\n(--body), or changed in code that is now back as the text describes it (--returned: name\nthe reverted commit, not the revert), each with its own commit.\n\n`stale` exits 0 when it printed the listing, empty or not, and 2 for a repository the\nserver does not know or you cannot read. `confirm` exits 0 when every section was\nconfirmed, 1 when one was not (the mark changed since, it is no longer open, you answered\nno, or --commit left out a document you are known not to be able to write), 2 when it\ncould not run, a refusal of the server included.\n",
+         "description": "`loom docs stale | confirm`: the sections whose code changed since they were written, the\npages whose sources changed since they were built and the documents whose decisions\nchanged since they were written, and the record that one still holds, with the stored\nsession.\n\n  loom docs stale [--repo <repo> | --namespace <ns>] [--mine] [--by-commit] [--refresh]\n                  [--cause code|source|decision] [--limit N] [--json]\n  loom docs confirm <document> [--repo <repo>] (--section <heading> | --document)\n                    --seen <commit> --note <text>\n  loom docs confirm <document> --document (--seen-revision <source>@<n>[:deleted] ...\n                    [--mark <mark_id>] | --mark <mark_id>) --note <text>\n  loom docs confirm <document> --document --seen-decision <ns>/decision:<hex>@<n> ...\n                    --note <text>\n  loom docs confirm --row <n> --note <text>\n  loom docs confirm --commit <commit> (--moved | --body | --returned) --note <text>\n                    [--repo <repo>]\n\n`stale` lists the marked sections of a repository's documents (default: the repository of\nthis checkout's origin remote, else those of --namespace): where each is, what changed and\nwho changed it, and the confirm line to run once you have read the change. In a checkout\nof the repository, a section your branch already changes reads `fixed in your checkout`\nand is not to be confirmed (the mark clears when the change reaches trunk), and one whose\nmarking commit your checkout predates says so. It saves the listing it prints as text for\n`confirm --row`; --json removes the saved one. `confirm` records that a section still\nholds after the change you read: --seen names that change's commit and is never filled in\nfor you. For a page built from other documents, --seen-revision names each changed source\nand the revision of it you read, as knowledge:<namespace>/<source_uri>@<revision> (or a\nsource_uri in the page's namespace), with :deleted after a deleted source's last revision;\n--mark closes the parts of sources no longer available, by the mark's id. For a document\nresting on decisions, --seen-decision names each changed decision and the version of it\nyou read. --cause lists only the marks of one cause; a decision mark lists in the\nnamespace of the document that rests on the decision. --commit\nconfirms each section the commit only moved (--moved), changed only in function bodies\n(--body), or changed in code that is now back as the text describes it (--returned: name\nthe reverted commit, not the revert), each with its own commit.\n\n`stale` exits 0 when it printed the listing, empty or not, and 2 for a repository the\nserver does not know or you cannot read. `confirm` exits 0 when every section was\nconfirmed, 1 when one was not (the mark changed since, it is no longer open, you answered\nno, or --commit left out a document you are known not to be able to write), 2 when it\ncould not run, a refusal of the server included.\n",
          "epilog": null,
          "formatter_class": "argparse:RawDescriptionHelpFormatter",
          "add_help": true,
@@ -47411,6 +47411,7 @@
             "mine",
             "by_commit",
             "refresh",
+            "cause",
             "limit"
            ]
           }
@@ -47570,6 +47571,25 @@
           },
           {
            "option_strings": [
+            "--cause"
+           ],
+           "dest": "cause",
+           "action": "_StoreAction",
+           "default": null,
+           "const": null,
+           "choices": [
+            "code",
+            "source",
+            "decision"
+           ],
+           "nargs": null,
+           "type": null,
+           "required": false,
+           "help": "only marks of this cause: code changed, a source changed, or a decision it rests on changed",
+           "metavar": null
+          },
+          {
+           "option_strings": [
             "--limit"
            ],
            "dest": "limit",
@@ -47588,7 +47608,7 @@
         "confirm": {
          "prog": "loom docs confirm",
          "usage": null,
-         "description": "`loom docs stale | confirm`: the sections whose code changed since they were written, and\nthe pages whose sources changed since they were built, and the record that one still\nholds, with the stored session.\n\n  loom docs stale [--repo <repo> | --namespace <ns>] [--mine] [--by-commit] [--refresh]\n                  [--limit N] [--json]\n  loom docs confirm <document> [--repo <repo>] (--section <heading> | --document)\n                    --seen <commit> --note <text>\n  loom docs confirm <document> --document (--seen-revision <source>@<n>[:deleted] ...\n                    [--mark <mark_id>] | --mark <mark_id>) --note <text>\n  loom docs confirm --row <n> --note <text>\n  loom docs confirm --commit <commit> (--moved | --body | --returned) --note <text>\n                    [--repo <repo>]\n\n`stale` lists the marked sections of a repository's documents (default: the repository of\nthis checkout's origin remote, else those of --namespace): where each is, what changed and\nwho changed it, and the confirm line to run once you have read the change. In a checkout\nof the repository, a section your branch already changes reads `fixed in your checkout`\nand is not to be confirmed (the mark clears when the change reaches trunk), and one whose\nmarking commit your checkout predates says so. It saves the listing it prints as text for\n`confirm --row`; --json removes the saved one. `confirm` records that a section still\nholds after the change you read: --seen names that change's commit and is never filled in\nfor you. For a page built from other documents, --seen-revision names each changed source\nand the revision of it you read, as knowledge:<namespace>/<source_uri>@<revision> (or a\nsource_uri in the page's namespace), with :deleted after a deleted source's last revision;\n--mark closes the parts of sources no longer available, by the mark's id. --commit\nconfirms each section the commit only moved (--moved), changed only in function bodies\n(--body), or changed in code that is now back as the text describes it (--returned: name\nthe reverted commit, not the revert), each with its own commit.\n\n`stale` exits 0 when it printed the listing, empty or not, and 2 for a repository the\nserver does not know or you cannot read. `confirm` exits 0 when every section was\nconfirmed, 1 when one was not (the mark changed since, it is no longer open, you answered\nno, or --commit left out a document you are known not to be able to write), 2 when it\ncould not run, a refusal of the server included.\n",
+         "description": "`loom docs stale | confirm`: the sections whose code changed since they were written, the\npages whose sources changed since they were built and the documents whose decisions\nchanged since they were written, and the record that one still holds, with the stored\nsession.\n\n  loom docs stale [--repo <repo> | --namespace <ns>] [--mine] [--by-commit] [--refresh]\n                  [--cause code|source|decision] [--limit N] [--json]\n  loom docs confirm <document> [--repo <repo>] (--section <heading> | --document)\n                    --seen <commit> --note <text>\n  loom docs confirm <document> --document (--seen-revision <source>@<n>[:deleted] ...\n                    [--mark <mark_id>] | --mark <mark_id>) --note <text>\n  loom docs confirm <document> --document --seen-decision <ns>/decision:<hex>@<n> ...\n                    --note <text>\n  loom docs confirm --row <n> --note <text>\n  loom docs confirm --commit <commit> (--moved | --body | --returned) --note <text>\n                    [--repo <repo>]\n\n`stale` lists the marked sections of a repository's documents (default: the repository of\nthis checkout's origin remote, else those of --namespace): where each is, what changed and\nwho changed it, and the confirm line to run once you have read the change. In a checkout\nof the repository, a section your branch already changes reads `fixed in your checkout`\nand is not to be confirmed (the mark clears when the change reaches trunk), and one whose\nmarking commit your checkout predates says so. It saves the listing it prints as text for\n`confirm --row`; --json removes the saved one. `confirm` records that a section still\nholds after the change you read: --seen names that change's commit and is never filled in\nfor you. For a page built from other documents, --seen-revision names each changed source\nand the revision of it you read, as knowledge:<namespace>/<source_uri>@<revision> (or a\nsource_uri in the page's namespace), with :deleted after a deleted source's last revision;\n--mark closes the parts of sources no longer available, by the mark's id. For a document\nresting on decisions, --seen-decision names each changed decision and the version of it\nyou read. --cause lists only the marks of one cause; a decision mark lists in the\nnamespace of the document that rests on the decision. --commit\nconfirms each section the commit only moved (--moved), changed only in function bodies\n(--body), or changed in code that is now back as the text describes it (--returned: name\nthe reverted commit, not the revert), each with its own commit.\n\n`stale` exits 0 when it printed the listing, empty or not, and 2 for a repository the\nserver does not know or you cannot read. `confirm` exits 0 when every section was\nconfirmed, 1 when one was not (the mark changed since, it is no longer open, you answered\nno, or --commit left out a document you are known not to be able to write), 2 when it\ncould not run, a refusal of the server included.\n",
          "epilog": null,
          "formatter_class": "argparse:RawDescriptionHelpFormatter",
          "add_help": true,
@@ -47617,6 +47637,7 @@
             "document",
             "seen",
             "seen_revision",
+            "seen_decision",
             "mark",
             "row",
             "commit",
@@ -47823,6 +47844,21 @@
            "required": false,
            "help": "with --document, a page built from other documents: a changed source and the revision of it you read, as knowledge:<namespace>/<source_uri>@<n> (add :deleted for a deleted source's last revision); repeat it for each source",
            "metavar": "SOURCE@N"
+          },
+          {
+           "option_strings": [
+            "--seen-decision"
+           ],
+           "dest": "seen_decision",
+           "action": "_AppendAction",
+           "default": [],
+           "const": null,
+           "choices": null,
+           "nargs": null,
+           "type": null,
+           "required": false,
+           "help": "with --document, a document resting on decisions: a changed decision and the version of it you read, as <namespace>/decision:<hex>@<n>; repeat it for each decision",
+           "metavar": "NS/decision:HEX@N"
           },
           {
            "option_strings": [

@@ -2,6 +2,8 @@
 write what changed since they were checked (a page's source revised, deleted, gone or
 back; a replaced document whose marks are open; the replaces of a document no longer
 live, or of a target no longer stored), and an edge whose reverse row is missing again.
+A rests_on edge names a decision, not a document: it is only written again when its
+reverse row is missing.
 
 It is the backstop for what a write's own effects left: a write of an older build, a
 crash between a publish and its effects, a view write that failed, an erasure's scrub.
@@ -31,7 +33,7 @@ from server.knowledge.domain.anchor_check import CURSOR_NS, LINKS_CURSOR
 from server.knowledge.domain.document_links import TargetHead
 from server.knowledge.domain.marks import Close, iso, parsed_at
 from server.knowledge.store import document_links, document_marks
-from server.knowledge.store.document_links import EdgeKey, LinkRow
+from server.knowledge.store.document_links import BOTH_KINDS, EdgeKey, LinkRow
 
 # anchor_reconcile's focus step calls this module, and link_effects queues focus items
 # through anchor_reconcile: only module imports of link_effects, so any may load first.
@@ -65,8 +67,10 @@ def _target(e: LinkRow) -> link_effects.DocKey:
 
 async def _page_reads(org: str, edges: Sequence[LinkRow]) -> _PageReads:
     declaring = sorted({(e["namespace"], e["source_uri"]) for e in edges})
-    pages = sorted({(e["namespace"], e["source_uri"]) for e in edges if e["kind"] != "replaces"})
-    targets = {_target(e) for e in edges if e["target_key"]}
+    pages = sorted(
+        {(e["namespace"], e["source_uri"]) for e in edges if e["kind"] == "derived_from"}
+    )
+    targets = {_target(e) for e in edges if e["target_key"] and e["kind"] in BOTH_KINDS}
     live = set(await link_targets.document_heads(org, declaring))
     replaced = await document_links.replaced(org, pages) if pages else set()
     heads = await link_targets.heads(org, targets) if targets else {}
@@ -114,6 +118,8 @@ async def _page_effects(
         doc, ids = (e["namespace"], e["source_uri"]), frozenset({e["edge_id"]})
         if e["target_key"] and document_links.edge_key(e) not in reads.indexed:
             out[doc].append(link_effects.ReindexEdges(ids))
+        if e["kind"] == "rests_on":
+            continue
         if e["kind"] == "replaces":
             if (found := _replaces_effect(e, reads)) is not None:
                 out[found[0]].append(found[1])

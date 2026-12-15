@@ -466,10 +466,14 @@ _CATALOGUE = frozenset(
         "mine_none",
         "repo_needs_stale",
         "stale_since_needs_stale",
+        "cause_needs_stale",
+        "rests_on_invalid",
+        "rests_on_needs_namespace",
         "actor.agent",
         "actor.person",
         "actor.worker",
         "cannot_check.code",
+        "cannot_check.decision",
         "cannot_check.source",
         "check.backfilling",
         "check.behind",
@@ -558,6 +562,7 @@ _CATALOGUE = frozenset(
         "source.revised_unread",
         "source.several",
         "synth_stale",
+        "synth_stale_decision",
         "synth_stale_source",
         "synth_stale_unread",
         "warning.bad_loom_repo",
@@ -587,6 +592,8 @@ _CATALOGUE = frozenset(
         "confirm_source_deleted",
         "confirm_source_moved_on",
         "confirm_source_section",
+        "confirm_section_not_document",
+        "decision_changed",
         "conflict",
         "conflict_create_only",
         "conflict_draft_decided",
@@ -751,3 +758,48 @@ def test_every_refusal_formats_and_names_no_person_tool() -> None:
         assert _filled(template).endswith("."), key
     with pytest.raises(KeyError):
         mark_notes.refusal_text("mirrored_from_repository", uri="u")
+
+
+def _decision_mark() -> Any:
+    """A decision mark as this build serves it: its parts as stored, none readable."""
+    p = unreadable(
+        part(
+            key="team-arch/decision:" + "a" * 16,
+            kind="decision",
+            channel="frontmatter",
+            declared="",
+            repo_id="",
+            state="revised",
+            change_kind="revised",
+        )
+    )
+    return mark(
+        p,
+        cause="decision",
+        section_key="",
+        section="",
+        section_path=(),
+        repo_ids=(),
+        code_namespaces=(),
+        repo_labels=(),
+        change_readable=False,
+        first_commit="",
+        latest_commit="",
+        latest_commit_author="",
+        demotes=True,
+    )
+
+
+def test_a_decision_mark_is_never_worded_as_code() -> None:
+    """Fails when a document resting on a changed decision is told its code changed, or
+    is sent to a repository's reader to check it."""
+    m = _decision_mark()
+    assert _note(m) == ""
+    assert mark_notes.trust_class(m) == "possibly_stale"
+    assert mark_notes.cannot_check_note(m) == (
+        "Only someone who can read the decisions this document names can check this; "
+        "ask a steward who can"
+    )
+    assert mark_notes.synth_stale_line(m) == (
+        "[Loom: this document may be stale: a decision it rests on changed]"
+    )

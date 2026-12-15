@@ -385,6 +385,7 @@ def _item(row: DocumentRow, p: RevisionPlan) -> link_effects.LinkItem:
         fm_links=p.fm_links,
         previous_fm_links=p.previous_fm_links,
         older_record=p.older_record,
+        drops_decisions=p.drops_decisions,
     )
 
 

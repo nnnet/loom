@@ -392,11 +392,12 @@ async def checked_knowledge_list(input: KnowledgeListInput) -> CheckedList:
     from server.knowledge.app import source_access
 
     request = await resolve_list(input)
-    # A stale, `mine`, hidden-text or drafts list lists the namespaces' own documents: no
-    # mirrored leg (a mirrored copy holds no drafts).
+    # A stale, `mine`, `rests_on`, hidden-text or drafts list lists the namespaces' own
+    # documents: no mirrored leg (a mirrored copy holds no drafts and links no decision).
     if (
         input.stale
         or input.mine
+        or input.rests_on
         or list_living.hidden_filters(input)
         or input.has_open_draft
         or input.my_drafts

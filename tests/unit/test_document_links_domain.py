@@ -12,9 +12,11 @@ read as an address."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from itertools import count
+from typing import NamedTuple
 
 import pytest
 
@@ -432,3 +434,41 @@ def test_ended_names_each_live_link_a_write_ends_as_the_plans_end_it() -> None:
     assert ended({SOURCE}, {"kb/a.md"}, {"kb/c.md"}) == ["r2", "r4", "s2"]
     assert ended(None, None, {"kb/d.md"}) == []
     assert ended(set(), None, set()) == ["r4", "s1", "s2"]
+
+
+class _Owner(NamedTuple):
+    team_live: bool
+    last_user_id: str
+
+
+@pytest.mark.parametrize(
+    ("owner", "user"),
+    [
+        (_Owner(True, "u1"), "-"),  # a team row is live beside u1's
+        # u1's row alone is live, or none is and the key's newest row is u1's
+        (_Owner(False, "u1"), "u1"),
+        (_Owner(False, ""), ""),  # the key holds no row
+    ],
+)
+def test_edge_user(owner: _Owner, user: str) -> None:
+    """Fails when a user's erasure could delete another writer's link to a live team
+    decision, or miss the link to its own departed one."""
+    assert rules.edge_user(owner) == user
+
+
+def test_decode_link_warnings_skips_what_this_build_does_not_know() -> None:
+    """Fails when a newer build's stored warning fails the read of a record."""
+    text = json.dumps(
+        [
+            {"code": "bad_syntax", "key": "replaces", "declared": "x", "detail": "why"},
+            {"code": "not_linked_yet", "key": "decisions", "declared": "decision:a"},
+            {"code": "a_later_code", "key": "replaces", "declared": "y"},
+            {"code": "unknown", "key": "a_later_key", "declared": "z"},
+        ]
+    )
+    got = rules.decode_link_warnings(text)
+    assert [(w.code, w.key) for w in got] == [
+        ("bad_syntax", "replaces"),
+        ("not_linked_yet", "decisions"),
+    ]
+    assert rules.decode_link_warnings("") == []

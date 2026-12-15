@@ -1,11 +1,11 @@
-"""knowledge.list for living documents: the stale list (`stale`, `repo`, order
-`stale_since`), `mine`, and what every page carries: where each row's text is changed,
-its open marks and the repositories its sections track, its open drafts to a writer of
-its namespace, and the check state of the repositories those name (`checked`).
+"""knowledge.list for living documents: the stale list (`stale`, `repo`, `cause`, order
+`stale_since`), `mine`, `rests_on`, and what every page carries: where each row's text
+is changed, its open marks and the repositories its sections track, its open drafts to a
+writer of its namespace, and the check state of the repositories those name (`checked`).
 
-A stale or `mine` list covers a namespace's own documents: it never reads the mirrored
-leg. A source's copy on another list reads its marks at the address it is stored at
-(`stored_at`) and holds no draft. A mark or draft read that fails leaves those out and
+A stale, `mine` or `rests_on` list covers a namespace's own documents: it never reads the
+mirrored leg. A source's copy on another list reads its marks at the address it is
+stored at (`stored_at`) and holds no draft. A mark or draft read that fails leaves those out and
 notes it; it never fails the list.
 """
 
@@ -31,14 +31,15 @@ from server.knowledge.app import document_rules, drafts, marks_read
 from server.knowledge.app.code_readers import repo_display_names
 from server.knowledge.app.document_rules import ReaderDoc
 from server.knowledge.app.marks_read import Key, PageMarks, ServedDocumentMarks
-from server.knowledge.domain import mark_notes, source_fields
+from server.knowledge.domain import decision_links, mark_notes, source_fields
 from server.knowledge.domain.date_range import date_range
+from server.knowledge.domain.decision_links import DecisionRef
 from server.knowledge.domain.document_review import NO_RULES, ReviewRules
 from server.knowledge.domain.drafts import OpenDraft, OpenRow
 from server.knowledge.domain.mark_notes import CheckView, WriteMode
 from server.knowledge.domain.sections import SectionLookup
 from server.knowledge.domain.text_owner import TextOwner, text_owner
-from server.knowledge.store import document_marks, document_parses
+from server.knowledge.store import document_links, document_marks, document_parses
 from server.knowledge.store import documents as documents_repo
 from server.observability import degradations
 
@@ -62,6 +63,8 @@ def refuse_unpaired(input: KnowledgeListInput) -> None:
     """422 for a field that lists stale sections sent without `stale: true`."""
     if input.repo and not input.stale:
         reason = "repo_needs_stale"
+    elif input.cause and not input.stale:
+        reason = "cause_needs_stale"
     elif input.order == STALE_SINCE and not input.stale:
         reason = "stale_since_needs_stale"
     else:
@@ -97,6 +100,9 @@ class Selection:
 
     stale: bool = False
     repo_id: str = ""  # the `repo` filter's repository
+    cause: str = ""  # the `cause` filter: the open mark's cause; '' for any
+    # knowledge.list's `rests_on` filter (`document_links.resting_term`); None without it
+    rests_on: Term | None = None
     # The documents the caller is responsible for; None without `mine`.
     mine: frozenset[Key] | None = None
     # With `mine`: namespace -> its items under stewardship, read before the rows; None
@@ -124,11 +130,11 @@ class Selection:
         open mark, those the caller is responsible for and those the draft and protection
         filters keep, when asked."""
         opened = (
-            document_marks.open_documents_term(org, namespaces, self.repo_id)
+            document_marks.open_documents_term(org, namespaces, self.repo_id, self.cause)
             if self.stale
             else None
         )
-        return both(withheld, opened, self._mine_term(), self.drafts, self.protected)
+        return both(withheld, opened, self.rests_on, self._mine_term(), self.drafts, self.protected)
 
     def documents_term(
         self, input: KnowledgeListInput, namespaces: Sequence[str], withheld: Withheld
@@ -147,6 +153,7 @@ class Selection:
             or withheld.pairs
             or withheld.unread
             or self.mine is not None
+            or self.rests_on is not None
             or self.drafts is not None
             or self.protected is not None
         ):
@@ -160,7 +167,9 @@ class Selection:
             dated=date_range(input.since, input.until),
             property_equals=input.property_equals,
             exclude_replaced=input.exclude_replaced,
-            exclude=both(withheld.sql, self._mine_term(), self.drafts, self.protected),
+            exclude=both(
+                withheld.sql, self.rests_on, self._mine_term(), self.drafts, self.protected
+            ),
             hidden=hidden,
         )
 
@@ -171,12 +180,13 @@ class Selection:
 async def select(
     input: KnowledgeListInput, namespaces: Sequence[str], *, repo_id: str, unknown: bool
 ) -> Selection:
-    """The selection of a list: none without `stale` and `mine`. `repo_id` is the `repo`
-    filter's repository; `unknown` says `repo` named none the caller reads."""
+    """The selection of a list: only `rests_on`'s without `stale` and `mine`. `repo_id` is
+    the `repo` filter's repository; `unknown` says `repo` named none the caller reads."""
     if unknown:
         return Selection(stale=True, unknown=(marks_read.unknown_check(input.repo),), nothing=True)
+    rests_on = _rests_on_term(input, namespaces) if input.rests_on else None
     if not input.stale and not input.mine:
-        return Selection()
+        return Selection(rests_on=rests_on)
     attention, scope = await asyncio.gather(
         _attention(input.org, namespaces, listed=True) if input.mine else asyncio.sleep(0, None),
         document_parses.repos_of_namespaces(input.org, namespaces)
@@ -189,12 +199,34 @@ async def select(
     return Selection(
         stale=input.stale,
         repo_id=repo_id,
+        cause=input.cause or "",
+        rests_on=rests_on,
         mine=mine,
         attention=attention,
         scope_repos=tuple(scope),
         nothing=not namespaces or none_mine,
         mine_note=mark_notes.mine_none(namespaces) if none_mine else "",
     )
+
+
+def rests_on_ref(input: KnowledgeListInput, namespaces: Sequence[str]) -> DecisionRef:
+    """The `rests_on` filter's decision: a bare key in the list's one namespace; 422
+    `rests_on_invalid` for another form, `rests_on_needs_namespace` for a bare key in a
+    list over several namespaces."""
+    home = namespaces[0] if len(namespaces) == 1 else ""
+    ref = decision_links.parse_ref(input.rests_on, home)
+    if ref is None:
+        reason = "rests_on_invalid"
+        raise ValidationError(mark_notes.REFUSALS[reason], reason=reason)
+    if not ref.namespace:
+        reason = "rests_on_needs_namespace"
+        raise ValidationError(mark_notes.REFUSALS[reason].format(key=ref.key), reason=reason)
+    return ref
+
+
+def _rests_on_term(input: KnowledgeListInput, namespaces: Sequence[str]) -> Term:
+    ref = rests_on_ref(input, namespaces)
+    return document_links.resting_term(input.org, ref.namespace, ref.key)
 
 
 async def _attention(
@@ -255,6 +287,7 @@ async def stale_since_page(
         input.org,
         namespaces,
         repo_id=selection.repo_id,
+        cause=selection.cause,
         after=after or document_marks.STALE_START,
         limit=input.limit + 1,
         uri_prefixes=input.uri_prefix,

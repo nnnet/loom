@@ -1853,7 +1853,9 @@ async def _confirm_plan(
     return await marks_confirm.plan_confirm(
         live,
         [
-            marks_confirm.ConfirmEntry(i, c.section, c.seen_commit, c.seen_source, c.mark_id)
+            marks_confirm.ConfirmEntry(
+                i, c.section, c.seen_commit, c.seen_source, c.mark_id, c.seen_decision
+            )
             for i, c in enumerate(input.confirm or [])
         ],
         note=input.note,

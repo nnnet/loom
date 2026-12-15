@@ -1,5 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PartOut } from "../../api/knowledge";
 import { confirmSections } from "../../api/livingDocs";
 import { axeViolations } from "../../test/axe";
 import { cleanup, render, screen, within } from "../../test/rtl";
@@ -117,5 +118,36 @@ describe("StillAccurateDialog", () => {
       "This server does not support confirm; nothing was changed.",
     );
     expect(onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it("sends one seen_decision per readable open part", async () => {
+    vi.mocked(confirmSections).mockResolvedValue({ outcome: "updated", confirm_results: [] });
+    const decision = (key: string, over: Partial<PartOut> = {}) =>
+      part({ key: `team/${key}`, kind: "decision", declared: "", state: "changed", change_kind: "", ...over });
+    render(
+      <StillAccurateDialog
+        open
+        onOpenChange={() => {}}
+        target={TARGET}
+        mark={mark({
+          cause: "decision",
+          section: "",
+          repos: [],
+          parts: [
+            decision("decision:0123456789abcdef", {
+              decision: { readable: true, namespace: "team", key: "decision:0123456789abcdef", version_now: 4 },
+            }),
+            decision("decision:fedcba9876543210", { decision: { readable: false } }),
+          ],
+        })}
+        mode="confirm"
+        onConfirmed={() => {}}
+        onReload={() => {}}
+      />,
+    );
+    await confirmWith(screen.getByRole("dialog", { name: "Still accurate" }), "Still holds");
+    expect(vi.mocked(confirmSections).mock.calls[0][2].confirm).toEqual([
+      { section: "", seen_decision: { namespace: "team", key: "decision:0123456789abcdef", version: 4 } },
+    ]);
   });
 });

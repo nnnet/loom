@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta
+from typing import get_args
 
 from server.knowledge.domain import marks
 from server.knowledge.domain.marks import Close, Mark, PartChange
@@ -266,3 +267,92 @@ def test_a_close_through_the_cli_without_a_terminal_is_stored_as_an_agents() -> 
     )
     (part,) = [e for e in closed if e["event"] == "part_closed"]
     assert (part["how"], part["closer"]) == ("confirmed", "agent")
+
+
+# The encoding of `_change("k1")`'s part as the build before the decision cause wrote it.
+_CODE_PART_JSON = (
+    '[{"anchored_commit":"","change_kind":"body","channel":"inline",'
+    '"code_namespace":"acme-billing","declared":"src/billing.py#charge","declared_in":"",'
+    '"def_kind":"leaf","first_commit":"c1","key":"k1","kind":"symbol","latest_author":"ada",'
+    '"latest_commit":"c1","opened_at":"2026-11-02T09:30:00.000+00:00","repo_id":"r1",'
+    '"state":"changed"}]'
+)
+ADDRESS_A, ADDRESS_B, ADDRESS_C = (f"team-arch/decision:{c * 16}" for c in ("a", "b", "c"))
+
+
+def _decision(key: str = ADDRESS_A, *, state: str = "revised", successor: str = "") -> PartChange:
+    return PartChange(
+        key=key,
+        kind="decision",
+        channel="frontmatter",
+        declared="",
+        state=state,  # type: ignore[arg-type]
+        change_kind="superseded" if successor else "outcome_recorded",
+        commit="",
+        author="",
+        place=None,
+        was=None,
+        revision_used=3,
+        revision_now=4,
+        successor=successor,
+        worked=None if successor else False,
+        changed_at="2026-11-02T09:00:00.000+00:00",
+    )
+
+
+def _decision_mark(*changes: PartChange) -> Mark:
+    out = marks.raise_parts(
+        None,
+        list(changes),
+        namespace=NS,
+        source_uri=URI,
+        cause="decision",
+        section_key="",
+        section_path=(),
+        section_sha256="",
+        at=AT,
+        mark_id="m-decision",
+    )
+    assert out is not None
+    return out
+
+
+def test_decision_parts_round_trip_and_code_parts_encode_as_before() -> None:
+    """Fails when the decision fields change how a code part is stored, which a build
+    before them would read back differently."""
+    assert marks.encode_parts(_raised(_change("k1")).parts) == _CODE_PART_JSON
+    m = _decision_mark(_decision(), _decision(ADDRESS_B, state="deleted", successor=ADDRESS_C))
+    back = marks.decode_parts(marks.encode_parts(m.parts))
+    assert back == m.parts
+    assert [(p["successor"], p["worked"], p["changed_at"]) for p in back] == [
+        ("", False, "2026-11-02T09:00:00.000+00:00"),
+        (ADDRESS_C, None, "2026-11-02T09:00:00.000+00:00"),
+    ]
+
+
+def test_worst_state_of_a_decision_mark() -> None:
+    m = _decision_mark(_decision(), _decision(ADDRESS_B, state="deleted", successor=ADDRESS_C))
+    assert marks.worst_state(m) == "deleted"
+
+
+def test_close_order_names_every_close_how() -> None:
+    assert set(marks.CLOSE_ORDER) == set(get_args(marks.CloseHow))
+    assert len(marks.CLOSE_ORDER) == len(set(marks.CLOSE_ORDER))
+
+
+def test_scrub_addresses() -> None:
+    """Fails when an erased decision's address survives in a part's key or successor, or
+    when two scrubbed parts of one mark share a key."""
+    m = _decision_mark(
+        _decision(ADDRESS_A),
+        _decision(ADDRESS_B, state="deleted", successor=ADDRESS_A),
+        _decision(ADDRESS_C),
+    )
+    m = marks.close_parts(m, {ADDRESS_B}, _close("confirmed")) or m
+    out = marks.scrub_addresses(m, {ADDRESS_A})
+    a, b, c = out.parts
+    assert (a["key"], a["closed_at"]) == ("erased:0", None)
+    assert (b["key"], b["successor"]) == (ADDRESS_B, "")
+    assert c == m.parts[2]
+    assert len({p["key"] for p in out.parts}) == 3
+    assert marks.scrub_addresses(m, {"other/decision:" + "d" * 16}) is m

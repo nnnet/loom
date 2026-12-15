@@ -477,7 +477,9 @@ def _served_part(page: PageMarks, p: Part, cause: str) -> ServedPart:
         code_namespace=p["code_namespace"] if readable else "",
         change_readable=readable,
         state=p["state"],
-        change_kind=p["change_kind"],
+        # a decision's change is named only in its reader's scope, which this read does not
+        # hold: no kind is served
+        change_kind="" if cause == "decision" else p["change_kind"],
         open=p["closed_at"] is None,
         anchored_commit=p["anchored_commit"] if readable else "",
         first_commit=p["first_commit"] if readable else "",
@@ -640,7 +642,7 @@ def part_out(p: ServedPart) -> PartOut:
     """A served part on the wire."""
     return PartOut(
         key=p.key,
-        kind=cast(Literal["symbol", "file", "glob", "derived_from"], p.kind),
+        kind=cast(Literal["symbol", "file", "glob", "derived_from", "decision"], p.kind),
         channel=cast(Literal["frontmatter", "inline", "automatic", ""], p.channel),
         declared=p.declared,
         declared_in=p.declared_in,

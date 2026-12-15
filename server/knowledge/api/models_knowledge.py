@@ -1481,13 +1481,21 @@ class KnowledgeListInput(BaseModel):
     # Living documents
 
     # Only documents with an open mark: a section whose described code changed, moved or
-    # went, or a source it was built from changed. Default off.
+    # went, a source it was built from changed, or a decision it rests on changed. Default
+    # off.
     stale: bool = False
     # With `stale`: the stale sections of this repository (its id, owner/name or a code
     # namespace), in its trunk code namespace and every namespace you can read, in place of
     # `namespace` and `namespaces`; an unknown repository lists nothing. '' for no
     # repository filter.
     repo: str = Field(default="", max_length=256)
+    # With stale: only documents whose open mark has this cause: code (their code changed),
+    # source (a document they are built from changed) or decision (a decision they rest on
+    # changed). 422 cause_needs_stale without stale.
+    cause: Literal["code", "source", "decision"] | None = None
+    # Only documents that rest on this decision: decision:<16 hex> (the list's namespace),
+    # <namespace>/decision:<16 hex> or memory:<namespace>/decision:<16 hex>.
+    rests_on: str = Field(default="", max_length=300)
     # Only documents you are responsible for, as stewardship.list's `mine` means it.
     # Default off.
     mine: bool = False

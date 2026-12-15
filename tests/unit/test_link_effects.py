@@ -943,6 +943,126 @@ async def test_a_deleted_document_ends_its_replaces_links(store: _Store) -> None
     assert PAGE not in wave.outcomes and not wave.effects
 
 
+DECISION = "decision:" + "a" * 16
+DECISION_NS = "team-arch"
+
+
+def _rests_on_edge(edge_id: str = "d1") -> LinkRow:
+    return document_links.link_row(
+        org=ORG,
+        namespace=PAGE[0],
+        source_uri=PAGE[1],
+        kind="rests_on",
+        edge_id=edge_id,
+        user_id="ada",
+        declared_by="frontmatter",
+        target_namespace=DECISION_NS,
+        target_uri=DECISION,
+        target_key=rules.target_key(ORG, DECISION_NS, DECISION),
+        target_user_id="-",
+        target_revision=3,
+        target_sha256="c" * 64,
+        state="revised",
+        target_revision_now=4,
+    )
+
+
+def _decision_mark() -> Mark:
+    change = marks.PartChange(
+        key=f"{DECISION_NS}/{DECISION}",
+        kind="decision",
+        channel="frontmatter",
+        declared="",
+        state="revised",
+        change_kind="revised",
+        commit="",
+        author="",
+        place=None,
+        was=None,
+        revision_used=3,
+        revision_now=4,
+    )
+    out = marks.raise_parts(
+        None,
+        [change],
+        namespace=PAGE[0],
+        source_uri=PAGE[1],
+        cause="decision",
+        section_key=DOCUMENT_KEY,
+        section_path=(),
+        section_sha256="",
+        at=AT,
+        mark_id="m-decision",
+    )
+    assert out is not None
+    return out
+
+
+def _rests_on_rows(plan: WavePlan) -> list[LinkRow]:
+    return [r for r in plan.links if r["kind"] == "rests_on"]
+
+
+@pytest.mark.asyncio
+async def test_a_later_builds_rests_on_edges_survive_revisions_end_on_delete_and_move_with_identity(
+    store: _Store,
+) -> None:
+    """Fails when a build that writes no rests_on edge drops one a later build linked on
+    a revision, leaves it live after a delete, or keeps the old identity on a move (a user
+    erasure would then miss it)."""
+    store.edges = [_replaces_edge("r1", PAGE, OLD), _rests_on_edge()]
+    revised = replace(_item(None), older_record=True)
+    wave = LinkWave(ORG, AT)
+    await link_effects.plan_links(wave, [revised], store.marks)
+    assert _rests_on_rows(wave.to_plan()) == []
+
+    gone = LinkItem(key=PAGE, prior=_doc(), row=None, links=None, actor="human:ada", channel="cli")
+    wave = LinkWave(ORG, AT)
+    await link_effects.plan_links(wave, [gone], store.marks)
+    ended = {r["edge_id"]: r["tombstoned_at"] for r in wave.to_plan().links}
+    assert ended == {"r1": AT, "d1": AT}
+
+    moved = replace(_item(None), row=_doc(revision=3, sha="p3", user_id="-", agent="bot"))
+    wave = LinkWave(ORG, AT)
+    await link_effects.plan_links(wave, [moved], store.marks)
+    (row,) = _rests_on_rows(wave.to_plan())
+    assert (row["edge_id"], row["user_id"], row["agent"]) == ("d1", "-", "bot")
+    assert (row["tombstoned_at"], row["state"], row["target_revision"]) == (None, "revised", 3)
+
+
+@pytest.mark.asyncio
+async def test_a_revision_without_a_decisions_key_ends_rests_on_edges_and_closes_parts(
+    store: _Store,
+) -> None:
+    """Fails when a revision that removes the whole `decisions` key leaves its edges live
+    (a later build reads the record as current and never ends them) or its part open."""
+    replaces = _replaces_edge("r1", PAGE, OLD)
+    store.edges = [replaces, _rests_on_edge()]
+    store.marks[PAGE] = [_decision_mark()]
+    wave = LinkWave(ORG, AT)
+    item = replace(_item(None), drops_decisions=True)
+    assert not item.quick
+    await link_effects.plan_links(wave, [item], store.marks)
+    plan = wave.to_plan()
+    assert [(r["edge_id"], r["tombstoned_at"]) for r in plan.links] == [("d1", AT)]
+    (t,) = plan.marks.transitions
+    assert t.before is not None and t.before.cause == "decision"
+    assert t.after.closed_at is not None
+    assert [p["how"] for p in t.after.parts] == ["decision_dropped"]
+    assert [r.mark_id for r in wave.outcomes[PAGE].marks_cleared] == ["m-decision"]
+
+
+@pytest.mark.asyncio
+async def test_a_revision_keeping_the_key_leaves_rests_on_edges(store: _Store) -> None:
+    store.edges = [_rests_on_edge()]
+    store.marks[PAGE] = [_decision_mark()]
+    wave = LinkWave(ORG, AT)
+    item = replace(_item(None), older_record=True)
+    await link_effects.plan_links(wave, [item], store.marks)
+    plan = wave.to_plan()
+    assert plan.links == [] and plan.marks.transitions == []
+    assert [r.mark_id for r in wave.outcomes[PAGE].marks_open] == ["m-decision"]
+
+
 @pytest.mark.asyncio
 async def test_a_write_over_an_older_builds_record_ends_the_frontmatter_link_its_text_dropped(
     store: _Store,

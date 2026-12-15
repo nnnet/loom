@@ -104,7 +104,7 @@ _INDEX_STATE = "loom.code_index_state"
 # merged into a repository's documents options: their setter's name and client blank
 _SETTER_UNSET = json.dumps({"auto_anchors_set_by": "", "auto_anchors_channel": ""})
 # an edge's key, typed: `kind` is an enum and `edge_id` a UUID
-_EDGE_KEY = "Tuple(String, String, Enum8('derived_from' = 1, 'replaces' = 2), UUID)"
+_EDGE_KEY = "Tuple(String, String, Enum8('derived_from' = 1, 'replaces' = 2, 'rests_on' = 3), UUID)"
 _EDGE_KEY_IN = f"(namespace, source_uri, kind, edge_id) IN {{keys:Array({_EDGE_KEY})}}"
 # a link table's rows in a namespace's scope: the edges its documents declare and every
 # version naming one of them

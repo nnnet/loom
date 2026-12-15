@@ -9,7 +9,7 @@ wave under its document's claim. The erasure statements live in
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import datetime
 from typing import Any, TypedDict, cast
 
@@ -48,12 +48,16 @@ COLUMNS = (
     "version",
 )
 _DERIVED_FROM: tuple[Kind, ...] = ("derived_from",)
-BOTH_KINDS: tuple[Kind, ...] = ("derived_from", "replaces")
-EDGES_PER_DOCUMENT = 60  # not a setting: 50 derived_from and 10 replaces a document
+BOTH_KINDS: tuple[Kind, ...] = ("derived_from", "replaces")  # the edges between documents
+RESTS_ON: tuple[Kind, ...] = ("rests_on",)
+# not a setting: 50 derived_from, 10 replaces and 20 rests_on a document
+EDGES_PER_DOCUMENT = 80
 NAMING_MAX = 10_000  # not a setting: the edges naming some documents one read takes
 _HISTORY_MAX = 10_000  # not a setting: every version of one document's edges
+# the reverse table's sort key after its org, typed as its columns so a keyed read matches
 _KEY_TUPLE = (
-    "Tuple(String, UInt64, Enum8('derived_from' = 1, 'replaces' = 2), String, String, UUID)"
+    "Tuple(String, UInt64, Enum8('derived_from' = 1, 'replaces' = 2, 'rests_on' = 3),"
+    " String, String, UUID)"
 )
 
 EdgeKey = tuple[str, str, str, str]  # (namespace, source_uri, kind, edge_id)
@@ -113,7 +117,8 @@ def edge_key(row: LinkRow) -> EdgeKey:
 
 def link_row(prior: LinkRow | None = None, /, **fields: Any) -> LinkRow:
     """A new version: every column of `prior` (or the defaults of a new edge), `fields`
-    over them, checked now and versioned past `prior`'s version."""
+    over them, checked now (unless `fields` set `checked_at`) and versioned past
+    `prior`'s version."""
     base: dict[str, Any] = (
         dict(prior)
         if prior is not None
@@ -135,7 +140,7 @@ def link_row(prior: LinkRow | None = None, /, **fields: Any) -> LinkRow:
         }
     )
     at = naive_utc_now_ms()
-    out = {**base, **fields, "checked_at": at}
+    out = {**base, "checked_at": at, **fields}
     out["version"] = version_past(int(prior["version"]) if prior is not None else 0)
     missing = set(COLUMNS) - set(out)
     assert not missing, missing
@@ -253,6 +258,27 @@ def replaced_targets_sql(params: dict[str, Any], org: str, namespaces: Sequence[
     parameter of the statement it is nested in."""
     params["replaced_org"], params["replaced_ns"] = org, list(namespaces)
     return _REPLACED_TARGETS_SQL
+
+
+def resting_term(org: str, namespace: str, key: str) -> Callable[[dict[str, Any]], str]:
+    """A term over `namespace` and `source_uri` keeping the documents with a live
+    rests_on edge to the decision `key` of `namespace`: a prefix read of the reverse
+    table, decided on its newest versions."""
+
+    def term(params: dict[str, Any]) -> str:
+        params |= {
+            "ro_org": org,
+            "ro_ns": namespace,
+            "ro_key": rules.target_key(org, namespace, key),
+        }
+        return (
+            "(namespace, source_uri) IN (SELECT namespace, source_uri"
+            f" FROM {TARGETS_TABLE} FINAL WHERE org = {{ro_org:String}}"
+            " AND target_namespace = {ro_ns:String} AND target_key = {ro_key:UInt64}"
+            " AND kind = 'rests_on' AND tombstoned_at IS NULL)"
+        )
+
+    return term
 
 
 async def indexed_keys(

@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any, NamedTuple, TypedDict, cast
 
+from server.code.domain.index.repo_documents import address_prefix
 from server.core.background import gather_or_cancel
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.knowledge.domain import marks
@@ -192,8 +193,8 @@ def _part_id(p: Part) -> tuple[str, str]:
 
 def _repos(mark: Mark) -> dict[str, str]:
     """repo_id -> code namespace of the repositories a mark's events name: those of its
-    open parts, and '' alone for a source mark, which names none."""
-    if mark.cause == "source":
+    open parts, and '' alone for a source or decision mark, which names none."""
+    if mark.cause != "code":
         return {"": ""}
     return dict(zip(mark.repo_ids, mark.code_namespaces, strict=True))
 
@@ -550,14 +551,27 @@ async def history_reads(
     ]
 
 
-def _repo_term(params: dict[str, Any], repo_id: str) -> str:
-    """' AND has(repo_ids, …)' for a repository filter, which a read under FINAL evaluates
-    on each key's newest version (a section open in two repositories is under both); ''
-    for none."""
+def _repo_term(params: dict[str, Any], repo_id: str, *, prefix: str = "") -> str:
+    """' AND …' for a repository filter, which a read under FINAL evaluates on each key's
+    newest version (a section open in two repositories is under both): a mark with an
+    open part in the repository, or a decision mark of one of the repository's own
+    documents, since a decision part names no repository; '' for none. `prefix` names
+    the parameters apart from those of the statement the term is nested in."""
     if not repo_id:
         return ""
-    params["repo"] = repo_id
-    return " AND has(repo_ids, {repo:String})"
+    params[f"{prefix}repo"], params[f"{prefix}repo_doc"] = repo_id, address_prefix(repo_id)
+    return (
+        f" AND (has(repo_ids, {{{prefix}repo:String}}) OR (cause = 'decision'"
+        f" AND startsWith(source_uri, {{{prefix}repo_doc:String}})))"
+    )
+
+
+def _cause_term(params: dict[str, Any], cause: str, *, prefix: str = "") -> str:
+    """' AND …' keeping the marks of one cause; '' for every cause."""
+    if not cause:
+        return ""
+    params[f"{prefix}cause"] = cause
+    return f" AND toString(cause) = {{{prefix}cause:String}}"
 
 
 class StaleKey(NamedTuple):
@@ -585,12 +599,13 @@ async def stale_page(
     limit: int,
     uri_prefixes: Sequence[str] = (),
     documents_term: Callable[[dict[str, Any]], str] | None = None,
+    cause: str = "",
     ch: _CHClient | None = None,
 ) -> list[StaleKey]:
-    """The documents of `namespaces` with an open mark (in `repo_id` when set), after the
-    keyset `after` (sorts last, since, namespace, source_uri), in that order, at most
-    `limit`. `uri_prefixes` and `documents_term` (a term over the two key columns, its
-    values set in the parameters) narrow the documents."""
+    """The documents of `namespaces` with an open mark (in `repo_id` when set, of `cause`
+    when set), after the keyset `after` (sorts last, since, namespace, source_uri), in
+    that order, at most `limit`. `uri_prefixes` and `documents_term` (a term over the two
+    key columns, its values set in the parameters) narrow the documents."""
     params: dict[str, Any] = {
         "org": org,
         "ns": list(namespaces),
@@ -600,8 +615,8 @@ async def stale_page(
         "c_uri": after[3],
         "lim": int(limit),
     }
-    where = _repo_term(params, repo_id) + prefixes_sql(params, uri_prefixes)
-    where += excluded_sql(params, documents_term)
+    where = _repo_term(params, repo_id) + _cause_term(params, cause)
+    where += prefixes_sql(params, uri_prefixes) + excluded_sql(params, documents_term)
     rows = await (ch or _default_client()).query_all(
         f"""
         SELECT namespace, source_uri, min(ifNull(oldest_alarm_at, opened_at)) AS since,
@@ -631,21 +646,20 @@ async def stale_page(
 
 
 def open_documents_term(
-    org: str, namespaces: Sequence[str], repo_id: str
+    org: str, namespaces: Sequence[str], repo_id: str, cause: str = ""
 ) -> Callable[[dict[str, Any]], str]:
     """A term over `namespace` and `source_uri` (a list's `exclude`) that keeps the
-    documents of `namespaces` with an open mark, in `repo_id` when set."""
+    documents of `namespaces` with an open mark, in `repo_id` when set, of `cause` when
+    set."""
 
     def term(params: dict[str, Any]) -> str:
         params["om_org"], params["om_ns"] = org, list(namespaces)
-        repo = ""
-        if repo_id:
-            params["om_repo"] = repo_id
-            repo = " AND has(repo_ids, {om_repo:String})"
+        narrowed = _repo_term(params, repo_id, prefix="om_")
+        narrowed += _cause_term(params, cause, prefix="om_")
         return (
             f"(namespace, source_uri) IN (SELECT namespace, source_uri FROM {OPEN} FINAL"
             " WHERE org = {om_org:String} AND namespace IN {om_ns:Array(String)}"
-            f" AND tombstoned_at IS NULL{repo})"
+            f" AND tombstoned_at IS NULL{narrowed})"
         )
 
     return term

@@ -41,6 +41,7 @@ from server.code.domain.anchor_globs import (
 )
 from server.code.domain.index.remote import repo_id_of
 from server.code.domain.index.repo_documents import Options
+from server.knowledge.domain.decision_links import FM_KEY
 from server.knowledge.domain.frontmatter import TOO_LARGE, Frontmatter
 from server.knowledge.domain.hidden_text import blank_ranges
 from server.knowledge.domain.section_split import blank_markers, marker_lines
@@ -296,6 +297,12 @@ def repository_scope(
 def capped_scope(scope: RepoScope) -> RepoScope:
     """`scope` with its first `SCOPE_REPOS_MAX` repositories."""
     return RepoScope(scope.repo_ids[:SCOPE_REPOS_MAX], scope.via, scope.ref)
+
+
+def names_decisions(properties: Mapping[str, str], properties_skipped: Sequence[str]) -> bool:
+    """Whether a frontmatter read at this parse version has a `decisions` key: kept as a
+    property, or skipped as one (`"decisions: not a single value"` for a list)."""
+    return FM_KEY in properties or any(s.startswith(f"{FM_KEY}:") for s in properties_skipped)
 
 
 def row_inputs(tags: Sequence[str], auto_anchors_off: int | bool, hidden_json: str) -> str:

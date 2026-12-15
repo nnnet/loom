@@ -46,7 +46,9 @@ from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.knowledge.store import blobs, chunks, documents, pg_documents
 
 _S = "String"
-_KIND = "Enum8('derived_from' = 1, 'replaces' = 2)"
+# the enum columns' types, as the tables declare them, so a keyed delete matches
+_KIND = "Enum8('derived_from' = 1, 'replaces' = 2, 'rests_on' = 3)"
+_CAUSE = "Enum8('code' = 1, 'source' = 2, 'decision' = 3)"
 # each table's sort key with its ClickHouse types, org first
 DOCUMENT_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "loom.document_parses": (("org", _S), ("namespace", _S), ("source_uri", _S)),
@@ -64,7 +66,7 @@ DOCUMENT_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
         ("namespace", _S),
         ("source_uri", _S),
         ("section_key", _S),
-        ("cause", "Enum8('code' = 1, 'source' = 2)"),
+        ("cause", _CAUSE),
     ),
     "loom.document_links": (
         ("org", _S),

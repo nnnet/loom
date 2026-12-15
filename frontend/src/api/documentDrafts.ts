@@ -17,7 +17,7 @@ export interface MarkRef {
   mark_id: string;
   /** The section's address; "" for the document level. */
   section: string;
-  cause: "code" | "source";
+  cause: "code" | "source" | "decision";
   parts: string[];
 }
 

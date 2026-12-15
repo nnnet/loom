@@ -6197,6 +6197,39 @@ full stop covers it.
      0 until the upgrade completes. N-1 answers a trunk reader's read of a code draft
      `draft: null`. The stored draft row is one N-1 reads, and nothing new is stored.
      The mixed-version gate does not check this rule.
+320. **Decision marks and `rests_on` links are read before they are written** (migration
+     `252_decision_mark_cause.sql`): the migration appends `decision` to the mark `cause`
+     enums of `document_open_marks`, `document_marks` and `document_mark_events`, and
+     `rests_on` to the link `kind` enums of `document_links` and `document_link_targets`.
+     N reads both values on every path (marks, `knowledge.list` `cause` and `rests_on`,
+     the confirm's `seen_decision`, the purge and the erasure) and writes neither. The
+     builds that write them wait for `fleet_at(ch, DECISION_LINKS_MIGRATION)`
+     (`server/knowledge/domain/decision_links.py`), so no replica reads a value its types
+     refuse. Because that gate opens once every replica holds the migration, the build
+     beside a writer may be N, and N carries every reader-side tolerance of those writes:
+     `anchoring._links` skips `decisions` pairs; `LinkWave.load` reads `rests_on` edges
+     and the planners of the other kinds leave them alone, so a revision that keeps the
+     `decisions` key keeps them (its version-6 parse record names decisions, which a
+     writer re-parses once); a revision that removes the whole key ends them and closes
+     the decision parts `decision_dropped` (`LinkItem.drops_decisions`), since a writer
+     reads that record as current; a delete ends them and a move carries them. A
+     confirm of a decision mark (`seen_decision`) closes its parts and records the
+     version read on the edge, which is the one other `rests_on` write N makes, on an
+     edge a writer made. **Rollback** to any build at or above this rule is safe, also
+     after the gate opened. No rollback goes below it once any `rests_on` link row or
+     `decision` mark row exists, live or ended, open or closed: the enum values stay, an
+     older build's types refuse those rows, and its keyed statements bind two-value enum
+     types that cannot hold them (a user erasure binds its edge keys as two-value tuples,
+     so one ended `rests_on` edge fails the saga; the tombstone purge binds the link kind
+     and the open-marks cause). Roll back to the newest release that holds the
+     migration. Going further is supported only while the gate never opened and each
+     count answers 0 (no `FINAL`: every version counts):
+     `SELECT count() FROM loom.document_links WHERE kind = 'rests_on'`, the same over
+     `loom.document_link_targets`, and
+     `SELECT count() FROM loom.<table> WHERE cause = 'decision'` over
+     `document_open_marks`, `document_marks` and `document_mark_events`. Loom
+     ships no statement that deletes those rows: they hold documents' declared links and
+     their mark history. The mixed-version gate does not check this rule.
 
 320. **The decision cascade, the deleted list and the decisions a restore brings back**
      (no migration): N's `decision_cascade` worker retires, purges, keeps and revives

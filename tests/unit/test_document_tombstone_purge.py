@@ -59,7 +59,7 @@ async def test_a_page_reads_the_orgs_old_tombstones_after_its_cursor(
     assert (nxt, n) == (keys[-1], 2)
     ((table, types, ks),) = purged
     assert table == "loom.document_open_marks" and ks == [(ORG, *k) for k in keys]
-    assert types[-1] == "Enum8('code' = 1, 'source' = 2)"
+    assert types[-1] == "Enum8('code' = 1, 'source' = 2, 'decision' = 3)"
 
 
 async def test_a_short_page_ends_the_walk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -84,7 +84,8 @@ async def test_a_link_page_stores_its_next_start_with_the_edge_id_as_text(
 
     async def purge(ch_: Any, table: str, key: Any, ks: list[Any]) -> int:
         assert ks == [(ORG, "docs", "doc://a.md", "derived_from", edge)]
-        assert [t for _, t in key][-2:] == ["Enum8('derived_from' = 1, 'replaces' = 2)", "UUID"]
+        kind = "Enum8('derived_from' = 1, 'replaces' = 2, 'rests_on' = 3)"
+        assert [t for _, t in key][-2:] == [kind, "UUID"]
         return 1
 
     monkeypatch.setattr(document_purge, "purge_tombstones", purge)

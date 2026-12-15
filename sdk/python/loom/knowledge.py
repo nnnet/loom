@@ -687,6 +687,8 @@ class KnowledgeClient:
         tags_none: list[str] | None = None,
         stale: bool = False,
         repo: str = "",
+        cause: Literal["code", "source", "decision"] | None = None,
+        rests_on: str = "",
         mine: bool = False,
         holds_hidden_text: bool = False,
         hidden_not_checked: bool = False,
@@ -720,12 +722,16 @@ class KnowledgeClient:
         does not combine with `order`, `stale`, `mine` or the hidden-text filters.
 
         `stale=True` keeps the documents with a section that may be stale (its code
-        changed, moved or went, or a document it was built from changed); with it,
-        `order="stale_since"` lists the oldest open mark first, and a page can then hold
-        fewer rows than `limit` while a cursor follows. `repo` (a repository's id,
-        owner/name or code namespace; only with `stale`) lists that repository's stale
-        sections in every namespace you can read, in place of `namespaces`. `mine=True`
-        keeps the documents you are responsible for under stewardship; when none is,
+        changed, moved or went, a document it was built from changed, or a decision it
+        rests on changed); with it, `cause` (`code`, `source` or `decision`) keeps only
+        those whose open mark has that cause, and `order="stale_since"` lists the oldest
+        open mark first, and a page can then hold fewer rows than `limit` while a cursor
+        follows. `repo` (a repository's id, owner/name or code namespace; only with
+        `stale`) lists that repository's stale sections in every namespace you can read,
+        in place of `namespaces`. `rests_on` keeps the documents that rest on one
+        decision: `decision:<16 hex>` in the list's one namespace, or
+        `<namespace>/decision:<16 hex>`. `mine=True` keeps the documents you are
+        responsible for under stewardship; when none is,
         `mine_note` says why. Every row carries its `text_owner` (where its text is
         changed) and open `marks`, and with `stale` or `mine` its `steward` and
         `responsible`. `checked` holds the check state of each repository the rows name
@@ -754,9 +760,9 @@ class KnowledgeClient:
         `knowledge.source.exclude` `remove`, not restored.
 
         Raises `NotAppliedError` when the server that answered does not know `delimiter`,
-        `stale`, `repo`, `mine`, `holds_hidden_text`, `hidden_not_checked`,
-        `exclude_replaced`, `has_open_draft`, `my_drafts`, `protected` or
-        `deleted_only`."""
+        `stale`, `repo`, `cause`, `rests_on`, `mine`, `holds_hidden_text`,
+        `hidden_not_checked`, `exclude_replaced`, `has_open_draft`, `my_drafts`,
+        `protected` or `deleted_only`."""
         payload = self._scope()
         payload.update(
             {
@@ -785,6 +791,10 @@ class KnowledgeClient:
             payload["stale"] = True
         if repo:
             payload["repo"] = repo
+        if cause is not None:
+            payload["cause"] = cause
+        if rests_on:
+            payload["rests_on"] = rests_on
         if mine:
             payload["mine"] = True
         if holds_hidden_text:

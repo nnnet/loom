@@ -421,7 +421,11 @@ class _Planned(SimpleNamespace):
 
 
 _PLANNED = _Planned(
-    marks=SimpleNamespace(cleared={}), fm_links=(), previous_fm_links=(), older_record=False
+    marks=SimpleNamespace(cleared={}),
+    fm_links=(),
+    previous_fm_links=(),
+    older_record=False,
+    drops_decisions=False,
 )
 
 

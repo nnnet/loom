@@ -29,26 +29,41 @@ export type ConfirmMode = "confirm" | "ignore";
 /** A mark's confirm entries: its section at the commit read; for a built-from mark, each
  *  open source at its revision now (its last one, with `deleted`, for a deleted source),
  *  then the mark itself when a source is no longer available, which closes the parts that
- *  name none. */
+ *  name none; for a decision mark, each open decision the person reads at its version now. */
 export function confirmEntries(mark: MarkOut): ConfirmIn[] {
-  if (mark.cause === "code") return [{ section: mark.section, seen_commit: mark.latest_commit ?? "" }];
-  const parts = openParts(mark);
-  const seen = parts.flatMap(({ source: s }) =>
-    s?.readable && s.source_uri
-      ? [
-          {
-            section: "",
-            seen_source: {
-              namespace: s.namespace ?? "",
-              source_uri: s.source_uri,
-              revision: s.revision_now ?? 0,
-              deleted: s.state === "deleted",
-            },
-          },
-        ]
-      : [],
-  );
-  return parts.some((p) => p.state === "gone") ? [...seen, { section: "", mark_id: mark.mark_id }] : seen;
+  switch (mark.cause) {
+    case "code":
+      return [{ section: mark.section, seen_commit: mark.latest_commit ?? "" }];
+    case "source": {
+      const parts = openParts(mark);
+      const seen = parts.flatMap(({ source: s }) =>
+        s?.readable && s.source_uri
+          ? [
+              {
+                section: "",
+                seen_source: {
+                  namespace: s.namespace ?? "",
+                  source_uri: s.source_uri,
+                  revision: s.revision_now ?? 0,
+                  deleted: s.state === "deleted",
+                },
+              },
+            ]
+          : [],
+      );
+      return parts.some((p) => p.state === "gone") ? [...seen, { section: "", mark_id: mark.mark_id }] : seen;
+    }
+    case "decision":
+      return openParts(mark).flatMap(({ decision: d }) =>
+        d?.readable && d.key
+          ? [{ section: "", seen_decision: { namespace: d.namespace ?? "", key: d.key, version: d.version_now ?? 0 } }]
+          : [],
+      );
+    default: {
+      const never: never = mark.cause;
+      throw new Error(`unknown mark cause: ${String(never)}`);
+    }
+  }
 }
 
 export interface StillAccurateDialogProps {

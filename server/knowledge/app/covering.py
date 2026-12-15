@@ -394,10 +394,13 @@ def _owner(row: PageDocument, names: Mapping[str, str]) -> TextOwner:
 
 def _section_marks(marks: Iterable[ServedMark]) -> dict[str, ServedMark]:
     """The mark each section's row carries: its code mark (the document level's code
-    mark, else its source mark); of two that qualify, the demoting one, then the first."""
+    mark, else its source or decision mark); of two that qualify, the demoting one, then
+    the first."""
     kept: dict[str, ServedMark] = {}
     for m in marks:
-        if m.cause == "code" or (m.cause == "source" and m.section_key == DOCUMENT_KEY):
+        if m.cause == "code" or (
+            m.cause in ("source", "decision") and m.section_key == DOCUMENT_KEY
+        ):
             held = kept.get(m.section_key)
             if held is None or _mark_rank(m) < _mark_rank(held):
                 kept[m.section_key] = m

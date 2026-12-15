@@ -379,6 +379,93 @@ def _cleared(section: str) -> dict[str, Any]:
     return {"outcome": "updated", "marks_cleared": [ref], "confirm_results": [result]}
 
 
+DECISION = "decision:3f9a0c2e7b1d4a55"
+
+
+def decision_mark(*parts: dict[str, Any]) -> dict[str, Any]:
+    """A document's decision mark as a server serving decision text lists it: document
+    level, no commit, one part per changed decision."""
+    return {
+        "mark_id": "d1",
+        "cause": "decision",
+        "section": "",
+        "section_path": [],
+        "state": "deleted",
+        "change_readable": all(p["decision"]["readable"] for p in parts),
+        "latest_commit": "",
+        "latest_commit_author": "",
+        "changed_at": "2026-12-14T09:00:00Z",
+        "parts": list(parts),
+        "note": "Decision superseded: this document rests on a decision that was superseded",
+        "trust": "possibly_stale",
+        "cannot_check_note": "",
+    }
+
+
+def decision_part(namespace: str, key: str, version_now: int) -> dict[str, Any]:
+    decision = {"readable": True, "namespace": namespace, "key": key, "version_now": version_now}
+    return {
+        "key": f"{namespace}/{key}",
+        "kind": "decision",
+        "state": "deleted",
+        "closed": None,
+        "change_readable": True,
+        "decision": decision,
+    }
+
+
+def test_confirm_line_for_a_decision_mark_runs_as_printed(
+    wired: Wire, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the printed line is not the PRD's, or when run as printed it does not
+    send the part's decision at the version listed."""
+    rows = [doc("specs/upload.md", decision_mark(decision_part("code-shop", DECISION, 4)))]
+    wired(ScriptedServer(knowledge_list=[page(*rows)]))
+    assert cli.main(["docs", "stale", "--namespace", "team-arch", "--cause", "decision"]) == 0
+    out = capsys.readouterr().out
+    (printed,) = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("confirm: ")]
+    assert printed == (
+        "confirm: loom docs confirm knowledge:team/specs/upload.md --document --seen-decision "
+        f"code-shop/{DECISION}@4 --note '…'"
+    )
+    words = _shell_words(printed.removeprefix("confirm: "))
+    server = wired(
+        ScriptedServer(
+            knowledge_get=[{"found": True, "revision": 2, "text_owner": {"kind": "loom"}}],
+            knowledge_update_metadata=[_cleared("")],
+        )
+    )
+    assert docs(capsys, "confirm", *words[3:])[0] == 0
+    (body,) = server.sent("knowledge.update_metadata")
+    seen = {"namespace": "code-shop", "key": DECISION, "version": 4}
+    assert body["confirm"] == [{"section": "", "seen_decision": seen}]
+
+
+def test_stale_cause_decision_prints_the_namespace_hint(
+    wired: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A decision mark lists under the namespace of the document resting on the decision:
+    a checkout's repository listing none says where to look."""
+    checkout(tmp_path / "shop", "git@github.com:acme/shop.git", {"a": "1"})
+    monkeypatch.chdir(tmp_path / "shop")
+    shop = trunk_row() | {
+        "namespace": "shop",
+        "primary_namespace": "shop",
+        "repo": "acme/shop",
+        "repo_key": "github.com/acme/shop",
+    }
+    server = wired(ScriptedServer(code_repos=[{"repos": [shop]}], knowledge_list=[page()]))
+    assert docs(capsys, "stale", "--cause", "decision") == (
+        0,
+        "No decision marks on acme/shop's documents; for documents in another namespace: loom "
+        "docs stale --namespace <namespace> --cause decision.\n",
+        "",
+    )
+    assert server.sent("knowledge.list")[0]["cause"] == "decision"
+    wired(ScriptedServer(knowledge_list=[page()]))
+    assert docs(capsys, "stale", "--namespace", "team", "--cause", "decision") == (0, "", "")
+
+
 def test_viewer_gets_needs_writer_line(
     wired: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -689,6 +776,7 @@ def test_listing_saved_for_row(
             "seen_commit": COMMIT,
             "seen_sources": [],
             "unavailable": False,
+            "seen_decisions": [],
             "changed_at": "2026-12-01T10:00:00Z",
             "draft_ids": [],
         },
@@ -704,6 +792,7 @@ def test_listing_saved_for_row(
             "seen_commit": COMMIT,
             "seen_sources": [],
             "unavailable": False,
+            "seen_decisions": [],
             "changed_at": "2026-12-01T10:00:00Z",
             "draft_ids": [],
         },
@@ -721,6 +810,7 @@ def test_listing_saved_for_row(
                 {"namespace": "kb", "source_uri": "old.md", "revision": 7, "deleted": True}
             ],
             "unavailable": True,
+            "seen_decisions": [],
             "changed_at": "2026-12-01T10:00:00Z",
             "draft_ids": [],
         },

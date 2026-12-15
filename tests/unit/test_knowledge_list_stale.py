@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.code.app.repo_scope import Repository
+from server.code.domain.index import repo_documents
 from server.core.errors import CursorOrderChangedError, ValidationError
 from server.knowledge.api.models_knowledge import KnowledgeListInput
 from server.knowledge.app import (
@@ -31,6 +32,7 @@ from server.knowledge.app import (
 from server.knowledge.app.copy_freshness import Withheld
 from server.knowledge.app.marks_read import DocumentMarks, PageMarks, SectionIndex
 from server.knowledge.app.source_list_proofs import ListProofs
+from server.knowledge.domain import document_links as document_links_rules
 from server.knowledge.domain import mark_notes
 from server.knowledge.domain.document_review import ProtectedPrefix, ReviewRules
 from server.knowledge.domain.drafts import OpenRow
@@ -390,6 +392,7 @@ async def test_repo_cursor_holds_while_its_namespaces_change(
     [
         ({"repo": "widgets"}, "repo_needs_stale"),
         ({"order": "stale_since"}, "stale_since_needs_stale"),
+        ({"cause": "decision"}, "cause_needs_stale"),
     ],
 )
 async def test_unpaired_stale_fields_are_422(
@@ -402,6 +405,73 @@ async def test_unpaired_stale_fields_are_422(
     assert refused.value.extra == {"reason": reason}
     assert refused.value.message == mark_notes.REFUSALS[reason]
     assert world.asked == {}
+
+
+DECISION = "decision:" + "a" * 16
+
+
+async def test_cause_narrows_the_open_marks_term_and_the_stale_page(world: World) -> None:
+    """Fails when `cause` lists documents marked by another cause."""
+    world.rows = [_row("doc://a.md")]
+    await document_reads.handle_knowledge_list(_input(stale=True, cause="decision"))
+    ((_, term, params),) = world.asked["list"]
+    assert "toString(cause) = {om_cause:String}" in term and params["om_cause"] == "decision"
+    await document_reads.handle_knowledge_list(
+        _input(stale=True, cause="code", order="stale_since")
+    )
+    assert world.asked["stale_page"][0]["cause"] == "code"
+
+
+@pytest.mark.parametrize(
+    ("rests_on", "namespaces", "address"),
+    [
+        (DECISION, [], (NS, DECISION)),
+        (f"team/{DECISION}", ["other"], ("team", DECISION)),
+        (f"memory:team/{DECISION}", [], ("team", DECISION)),
+        (f"{DECISION}  # retry policy", [], (NS, DECISION)),
+    ],
+)
+async def test_rests_on_forms(
+    world: World, rests_on: str, namespaces: list[str], address: tuple[str, str]
+) -> None:
+    """Fails when a form of a decision address lists the documents resting on another
+    decision, or reads the mirrored leg (a copy links no decision)."""
+    world.rows = [_row("doc://a.md")]
+    await document_reads.handle_knowledge_list(_input(rests_on=rests_on, namespaces=namespaces))
+    ((_, term, params),) = world.asked["list"]
+    assert "loom.document_link_targets FINAL" in term and "kind = 'rests_on'" in term
+    assert (params["ro_ns"], params["ro_key"]) == (
+        address[0],
+        document_links_rules.target_key("acme", *address),
+    )
+    assert "prepare" not in world.asked
+
+
+@pytest.mark.parametrize(
+    ("rests_on", "namespaces", "reason"),
+    [
+        ("decision:ABC", [], "rests_on_invalid"),
+        ("team/kb/a.md", [], "rests_on_invalid"),
+        (DECISION, ["team"], "rests_on_needs_namespace"),
+    ],
+)
+async def test_rests_on_refusals(
+    world: World, rests_on: str, namespaces: list[str], reason: str
+) -> None:
+    with pytest.raises(ValidationError) as refused:
+        await document_reads.handle_knowledge_list(_input(rests_on=rests_on, namespaces=namespaces))
+    assert refused.value.extra == {"reason": reason}
+    assert "list" not in world.asked
+
+
+def test_repo_term_keeps_a_repository_documents_decision_mark() -> None:
+    """Fails when a repository's stale list leaves out its documents' decision marks,
+    whose parts name no repository."""
+    params: dict[str, Any] = {}
+    term = document_marks.open_documents_term("acme", [NS], "r1")(params)
+    assert "has(repo_ids, {om_repo:String})" in term
+    assert "cause = 'decision' AND startsWith(source_uri, {om_repo_doc:String})" in term
+    assert params["om_repo_doc"] == repo_documents.address_prefix("r1")
 
 
 async def test_mine_keeps_responsible_documents(world: World) -> None:

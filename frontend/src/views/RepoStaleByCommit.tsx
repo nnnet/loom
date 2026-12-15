@@ -51,6 +51,8 @@ export function groupByCommit(org: string, repoId: string, rows: readonly Knowle
   const groups = new Map<string, CommitGroup>();
   for (const row of rows)
     for (const mark of row.marks ?? []) {
+      // A decision mark names no commit; this view groups none yet.
+      if (mark.cause === "decision") continue;
       const source = mark.cause === "source";
       if (!source && !mark.repos?.includes(repoId)) continue;
       const commit = source ? "" : (mark.latest_commit ?? "");

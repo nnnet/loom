@@ -78,11 +78,7 @@ def test_section_without_seen_is_a_usage_error(
     server = wired(ScriptedServer())
     code, out, err = docs(capsys, "confirm", "guide.md", "--section", "Refunds", "--note", "x")
     assert (code, out) == (2, "")
-    assert err == (
-        "loom docs confirm: name what you read: --seen <commit> for a code mark, or --document "
-        "with --seen-revision <source>@<n> (and --mark <mark_id> for a source no longer "
-        "available) for a built-from mark\n"
-    )
+    assert err == SEEN_USAGE
     assert server.bodies == {}
 
 
@@ -204,9 +200,10 @@ def test_seen_revision_forms(wired: Wire, capsys: pytest.CaptureFixture[str]) ->
 
 
 SEEN_USAGE = (
-    "loom docs confirm: name what you read: --seen <commit> for a code mark, or --document with "
+    "loom docs confirm: name what you read: --seen <commit> for a code mark, --document with "
     "--seen-revision <source>@<n> (and --mark <mark_id> for a source no longer available) for a "
-    "built-from mark\n"
+    "built-from mark, or --document with --seen-decision <namespace>/decision:<hex>@<n> for a "
+    "decision mark\n"
 )
 BAD_SEEN_REVISION = (
     "loom docs confirm: --seen-revision takes <source>@<revision>, or "
@@ -235,6 +232,115 @@ def test_seen_revision_usage_errors(
     server = wired(ScriptedServer())
     assert docs(capsys, "confirm", "knowledge:team/faq.md", *args, "--note", "x") == (2, "", err)
     assert server.bodies == {}
+
+
+DECISION = "decision:" + "3f9a0c2e7b1d4a55"
+
+
+@pytest.mark.parametrize(
+    ("value", "sent"),
+    [
+        (f"code-shop/{DECISION}@4", {"namespace": "code-shop", "key": DECISION, "version": 4}),
+        (f"code-shop/{DECISION}", None),
+        (f"code-shop/{DECISION.upper().replace('DECISION', 'decision')}@4", None),
+        (f"{DECISION}@4", None),
+    ],
+)
+def test_seen_decision_value_forms(value: str, sent: dict[str, Any] | None) -> None:
+    assert cli_docs_marks.seen_decision(value) == sent
+
+
+def test_seen_decision_is_sent_as_given(wired: Wire, capsys: pytest.CaptureFixture[str]) -> None:
+    refs = [{"mark_id": "d1", "section": "", "cause": "decision", "parts": []}]
+    answered = {"outcome": "updated", "marks_cleared": refs, "confirm_results": []}
+    server = wired(ScriptedServer(knowledge_get=[_read()], knowledge_update_metadata=[answered]))
+    args = ["knowledge:team/specs/upload.md", "--document", "--note", "still holds"]
+    args += ["--seen-decision", f"code-shop/{DECISION}@4"]
+    assert docs(capsys, "confirm", *args) == (
+        0,
+        "confirmed [specs/upload.md] (whole document)\n",
+        "",
+    )
+    (body,) = server.sent("knowledge.update_metadata")
+    assert body["confirm"] == [
+        {
+            "section": "",
+            "seen_decision": {"namespace": "code-shop", "key": DECISION, "version": 4},
+        }
+    ]
+
+
+BAD_SEEN_DECISION = (
+    "loom docs confirm: --seen-decision takes <namespace>/decision:<16 hex>@<version>\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("args", "err"),
+    [
+        (["--seen-decision", f"ns/{DECISION}@4"], SEEN_USAGE),
+        (["--document", "--seen", "a1b2c3d", "--seen-decision", f"ns/{DECISION}@4"], SEEN_USAGE),
+        (
+            ["--document", "--seen-revision", "a.md@4", "--seen-decision", f"ns/{DECISION}@4"],
+            SEEN_USAGE,
+        ),
+        (["--document", "--seen-decision", f"ns/{DECISION}"], BAD_SEEN_DECISION),
+    ],
+)
+def test_seen_decision_usage_errors(
+    wired: Wire, capsys: pytest.CaptureFixture[str], args: list[str], err: str
+) -> None:
+    server = wired(ScriptedServer())
+    assert docs(capsys, "confirm", "knowledge:team/faq.md", *args, "--note", "x") == (2, "", err)
+    assert server.bodies == {}
+
+
+def test_an_older_server_that_reads_seen_decision_as_a_code_entry_exits_2(
+    wired: Wire, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A server without decision marks drops the field and refuses the entry for its
+    missing commit: the CLI says the server does not support it."""
+    refused = {
+        "detail": {
+            "code": "VALIDATION_FAILED",
+            "message": "confirm[0]: send seen_commit",
+            "reason": "seen_commit_required",
+            "index": 0,
+        }
+    }
+    wired(ScriptedServer(knowledge_get=[_read()], knowledge_update_metadata=[(422, refused)]))
+    args = ["knowledge:team/faq.md", "--document", "--seen-decision", f"ns/{DECISION}@4"]
+    assert docs(capsys, "confirm", *args, "--note", "x") == (
+        2,
+        "",
+        "this server does not support seen_decision; nothing was confirmed\n",
+    )
+
+
+def test_row_confirms_a_decision_row(
+    wired: Wire, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    listed = [{"namespace": "code-shop", "key": DECISION, "version": 4}]
+    _save(
+        tmp_path,
+        source_uri="specs/upload.md",
+        location="[specs/upload.md] (whole document)",
+        section="",
+        cause="decision",
+        trust="possibly_stale",
+        mark_id="d1",
+        seen_commit="",
+        seen_decisions=listed,
+    )
+    held = _mark("", mark_id="d1", cause="decision", latest_commit="")
+    refs = [{"mark_id": "d1", "section": "", "cause": "decision", "parts": []}]
+    answered = {"outcome": "updated", "marks_cleared": refs, "confirm_results": []}
+    server = wired(
+        ScriptedServer(knowledge_get=[_read(held)], knowledge_update_metadata=[answered])
+    )
+    assert docs(capsys, "confirm", "--row", "1", "--note", "x")[0] == 0
+    (body,) = server.sent("knowledge.update_metadata")
+    assert body["confirm"] == [{"section": "", "seen_decision": listed[0]}]
 
 
 def test_a_built_from_conflict_prints_the_served_note(

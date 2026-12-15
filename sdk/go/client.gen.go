@@ -4661,6 +4661,9 @@ type SearchTraceLogOutput = wire.SearchTraceLogOutput
 // SearchTraceLogRow is a model used by Loom operations.
 type SearchTraceLogRow = wire.SearchTraceLogRow
 
+// SeenDecision is a model used by Loom operations.
+type SeenDecision = wire.SeenDecision
+
 // SeenSource is a model used by Loom operations.
 type SeenSource = wire.SeenSource
 

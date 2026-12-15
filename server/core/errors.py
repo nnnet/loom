@@ -442,7 +442,10 @@ class PreconditionFailedError(LoomServerError):
     `reaffirm` without `successor_key`.
     `knowledge.update_metadata` answers it for `protected: true` on a repository's
     document (`reason: "mirrored_from_repository"`, with `repo` and `repo_path`): it is
-    read-only in Loom already; protect the file in the repository.
+    read-only in Loom already; protect the file in the repository. It answers it to a
+    `confirm` whose decision changed again since the version it names (`reason:
+    "decision_changed"`, with `index`, `namespace`, `key` and `version_now`): read the
+    decision again and confirm with `version_now`.
     `entity.decide` answers it with `blocking_decisions`, each `{decision_id, decision,
     names, actor, decided_at, reason}`: for a `same` or a `different` a decision in force
     refuses (`reason: "blocking_decisions"`; revoke the one named, then decide again),
