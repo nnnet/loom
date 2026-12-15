@@ -134,7 +134,7 @@ async def wait_searchable(
     """Return once every revision at or below `through` (of `seqs` alone when given) has
     the `owed` targets (by default both search tables) in ClickHouse; ProjectionBehindError
     after LOOM_PG_PROJECTION_WAIT_MS, or at `deadline` (monotonic) when the caller shares
-    one budget over several. A writer's lease is LOOM_PG_REQUEST_LEASE_SECONDS: past it,
+    one budget over several. A writer's lease is LOOM_PG_PUBLISH_LEASE_SECONDS: past it,
     what a writer that stopped left unpublished is published here."""
     from server.memory.app.pg_delivery import deliver_namespace
 

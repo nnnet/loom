@@ -185,7 +185,7 @@ class BuildServer(gate.Server):
             # The run's Postgres has no standby: both builds commit to its disk alone.
             # A write that outlasts its publication lease answers 503 and fails its
             # round: the rig measures the latency, so the lease is long for both builds.
-            env.update(LOOM_PG_DURABILITY="local", LOOM_PG_REQUEST_LEASE_SECONDS="30")
+            env.update(LOOM_PG_DURABILITY="local", LOOM_PG_PUBLISH_LEASE_SECONDS="30")
         env.update(self.server_env)
         return env
 

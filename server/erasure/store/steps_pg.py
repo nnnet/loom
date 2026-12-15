@@ -245,8 +245,10 @@ async def _erase_page(
             where_c += f" AND (user_id = $4 OR (namespace, memory_id) IN {listed})"
             where_r += f" AND (r.user_id = $4 OR (r.namespace, r.memory_id) IN {listed})"
         # Locks in a commit's order: heads by key (`_KEY_ORDER`), then generations, then
-        # the page's deliveries by seq, locked before their leases are read so a claim
-        # cannot take one between the read and the delete (`claim_due` skips locked rows).
+        # the page's deliveries by seq, found by the journal rows they point at, locked
+        # before their leases are read so a claim cannot take one between the read and the
+        # delete (`claim_due` skips locked rows). A delivery pointing at no journal row has
+        # nothing to send, and the revisions' delete below locks it all the same.
         await conn.execute(
             f"SELECT 1 FROM loom.memory_current WHERE {where_c} {_KEY_ORDER} FOR UPDATE",
             *args,
@@ -257,8 +259,9 @@ async def _erase_page(
         bumped = names if user_id is None else sorted({ns for ns, _ in pairs})
         await conn.execute(_BUMP_SCOPES, org, bumped)
         await conn.execute(
-            "SELECT 1 FROM loom.memory_deliveries d JOIN loom.memory_revisions r "
-            f"USING (org, namespace, seq) WHERE {where_r} "
+            "SELECT 1 FROM loom.memory_deliveries d JOIN loom.memory_journal r "
+            "ON (r.org, r.namespace, r.seq, r.committed_at) "
+            f"= (d.org, d.namespace, d.seq, d.committed_at) WHERE {where_r} "
             "ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d",
             *args,
         )

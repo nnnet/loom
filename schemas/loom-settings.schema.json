@@ -7047,7 +7047,7 @@
           "default": 1.0,
           "minimum": 0,
           "type": "number",
-          "description": "Seconds before its lease ends that a publisher stops sending, for clock drift and the time a send takes to leave the process; under Postgres, shorter than both leases (`LOOM_PG_REQUEST_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS`)."
+          "description": "Seconds before its lease ends that a publisher stops sending, for clock drift and the time a send takes to leave the process; under Postgres, shorter than both leases (`LOOM_PG_PUBLISH_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS`)."
         },
         "pg_payload_clear_enabled": {
           "default": false,
@@ -7107,19 +7107,13 @@
           "default": 5,
           "minimum": 5,
           "type": "integer",
-          "description": "Seconds a publication lane holds the memory revisions' deliveries it claimed, for each send, before another may take them."
-        },
-        "pg_request_lease_seconds": {
-          "default": 5,
-          "minimum": 1,
-          "type": "integer",
-          "description": "Seconds a memory write waits for the publication lanes to publish its commit before it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes ClickHouse rows of its own for; also how long a knowledge write holds its document's delivery."
+          "description": "Seconds a publication lane holds the memory revisions' deliveries it claimed, for each send, before another may take them; also how long a memory write waits for the lanes to publish its commit before it answers PUBLICATION_PENDING, holds the deliveries of a commit it writes ClickHouse rows of its own for, and how long a knowledge write holds its document's delivery. At least 5, so a memory write waits at least 5 seconds before it answers PUBLICATION_PENDING."
         },
         "pg_restore_batch_rows": {
           "default": 500,
           "minimum": 1,
           "type": "integer",
-          "description": "Memories one Postgres commit of a `namespace.restore` writes; each batch commits within a request's lease (`pg_request_lease_seconds`)."
+          "description": "Memories one Postgres commit of a `namespace.restore` writes; each batch commits within a writer's lease (`pg_publish_lease_seconds`)."
         },
         "pg_statement_timeout_ms": {
           "default": 5000,

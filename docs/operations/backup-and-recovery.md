@@ -683,15 +683,22 @@ brings the scope back until `erasure.request` is sent again with the same scope.
 
 ## The Postgres journal and a ClickHouse restore
 
-Under the Postgres authority, `loom.memory_revisions` holds every revision. After a
-ClickHouse restore, the versions committed since the backup are in the journal and not
-in the restored `memory_versions`; their content survives only while their payload
-(`row`) is still in the journal. With `LOOM_PG_PAYLOAD_CLEAR_ENABLED`, the
-`pg_payload_clear` worker clears the payloads of the versions every usable backup holds
+Under the Postgres authority, the journal (`loom.memory_journal`) holds each revision for
+at least the horizon below after its commit, and every revision that still owes
+ClickHouse a delivery
+([the journal](../architecture/storage-authority.md#the-journal-and-the-vector-stage)).
+After a ClickHouse restore, the versions committed since the backup are in the journal
+and not in the restored `memory_versions`, and `loom reconcile` publishes them again from
+the journal. The journal's partition worker stops with the deployment at step 1 of
+[restoring one store](#restoring-one-store), so choose a backup that started less than the
+horizon minus 60 minutes before that stop. Older history is in ClickHouse alone.
+
+`loom.memory_revisions` holds every revision too, which no restore reads. With
+`LOOM_PG_PAYLOAD_CLEAR_ENABLED`, the `pg_payload_clear` worker clears the payloads of the
+versions every usable backup holds
 ([payload clearing](../architecture/storage-authority.md#payload-clearing)). Leave it off
 when ClickHouse is not backed up, or keeps only its newest backup (ClickHouse Cloud's
-default): when that backup fails, no backup holds the cleared versions. The journal then
-keeps every payload.
+default): when that backup fails, no backup holds the cleared versions.
 
 **The horizon.** Set `LOOM_CH_BACKUP_INTERVAL_MINUTES` to how often a ClickHouse
 backup starts. The pass clears a version only once it was delivered to ClickHouse more

@@ -201,7 +201,7 @@ LOOM_BASE_URL=http://localhost:7777 make test-integration
   only in `.env`: the fixtures read the environment. A run whose settings say
   `LOOM_STORAGE_AUTHORITY=postgres` and whose environment has no `LOOM_PG_DSN` stops at
   start with an error that says so. A server given a longer
-  `LOOM_PG_REQUEST_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS` or
+  `LOOM_PG_PUBLISH_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS` or
   `LOOM_CH_TIMEOUT_WRITE_S` needs it in pytest's environment too: the raw-HTTP `call`
   fixtures that redact derive their timeout from them
   (`tests/integration/_publisher_wait.py`); the tests that redact through an SDK keep the

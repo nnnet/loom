@@ -6529,7 +6529,7 @@ settings:
 
   # Seconds before its lease ends that a publisher stops sending, for clock drift and
   # the time a send takes to leave the process; under Postgres, shorter than both leases
-  # (`LOOM_PG_REQUEST_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS`). [restart]
+  # (`LOOM_PG_PUBLISH_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS`). [restart]
   # pg_lease_margin_seconds: 1.0
 
   # Revisions a waiting admission publishes itself for a writer that stopped before
@@ -6551,12 +6551,6 @@ settings:
   # /v1/health?include=postgres`. [restart]
   # pg_backlog_health_cache_seconds: 10.0
 
-  # Seconds a memory write waits for the publication lanes to publish its commit before
-  # it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes
-  # ClickHouse rows of its own for; also how long a knowledge write holds its document's
-  # delivery. [restart]
-  # pg_request_lease_seconds: 5
-
   # Ms between the starts of a publication lane's passes, at least 50: how long a commit
   # can wait for its first send. [live]
   # pg_publish_interval_ms: 100
@@ -6572,7 +6566,11 @@ settings:
   # pg_publish_confirm_budget_ms: 1000
 
   # Seconds a publication lane holds the memory revisions' deliveries it claimed, for
-  # each send, before another may take them. [restart]
+  # each send, before another may take them; also how long a memory write waits for the
+  # lanes to publish its commit before it answers PUBLICATION_PENDING, holds the
+  # deliveries of a commit it writes ClickHouse rows of its own for, and how long a
+  # knowledge write holds its document's delivery. At least 5, so a memory write waits
+  # at least 5 seconds before it answers PUBLICATION_PENDING. [restart]
   # pg_publish_lease_seconds: 5
 
   # Seconds the knowledge delivery worker holds a knowledge document's delivery before
@@ -6623,7 +6621,7 @@ settings:
   # pg_payload_restore_horizon_minutes: 0
 
   # Memories one Postgres commit of a `namespace.restore` writes; each batch commits
-  # within a request's lease (`pg_request_lease_seconds`). [restart]
+  # within a writer's lease (`pg_publish_lease_seconds`). [restart]
   # pg_restore_batch_rows: 500
 
   # Times a delivery is tried before it is parked: a search document it cannot build is

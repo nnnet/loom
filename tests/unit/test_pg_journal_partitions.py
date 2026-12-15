@@ -1,7 +1,7 @@
 """The memory journal's partition worker (server/memory/workers/pg_journal_partitions.py)
 and its DDL (server/memory/store/pg_journal.py): the partitions 48 hours ahead, a refused
-DDL left to the next pass, the past partitions that hold no row dropped, and the reading
-each pass reports for the gauges."""
+DDL left to the next pass, the partitions past the horizon dropped once what still points
+into them is carried forward, and the reading each pass reports for the gauges."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from server.core import pg
 from server.memory.store import pg_journal
 from server.memory.workers import pg_journal_partitions
 from server.observability import pg_pipeline
-from server.settings import settings
 
 NOW = datetime(2030, 3, 4, 5, 6, 7, tzinfo=UTC)
 
@@ -37,24 +36,37 @@ def test_the_partitions_run_from_the_current_hour_to_48_hours_ahead() -> None:
     assert pg_journal.hours_ahead(east) == hours
 
 
-def test_a_partition_is_behind_once_its_hour_ended_an_hour_ago() -> None:
+def test_a_partition_is_behind_once_its_hour_ended_the_horizon_ago() -> None:
     names = {
-        "memory_journal_2030030402",  # ended 05:00 - 2 h
-        "memory_journal_2030030403",  # ended 04:00, 2 h 6 min ago
-        "memory_journal_2030030404",  # ended 05:00, 6 min ago: a commit may still write it
+        "memory_journal_2030030402",  # ended 03:00
+        "memory_journal_2030030403",  # ended 04:00, 1 h 6 min ago
+        "memory_journal_2030030404",  # ended 05:00, 6 min ago
         "memory_journal_2030030405",
     }
-    assert pg_journal.behind(NOW, names) == [
+    hour = timedelta(hours=1)
+    assert pg_journal.behind(NOW, names, hour) == [
         "memory_journal_2030030402",
         "memory_journal_2030030403",
     ]
-    assert pg_journal.behind(datetime(2030, 3, 4, 5, tzinfo=UTC), names) == [
+    assert pg_journal.behind(datetime(2030, 3, 4, 5, tzinfo=UTC), names, hour) == [
         "memory_journal_2030030402",
         "memory_journal_2030030403",
     ]
-    assert pg_journal.behind(datetime(2030, 3, 4, 4, 59, tzinfo=UTC), names) == [
+    assert pg_journal.behind(datetime(2030, 3, 4, 4, 59, tzinfo=UTC), names, hour) == [
         "memory_journal_2030030402"
     ]
+    assert pg_journal.behind(NOW, names, 2 * hour) == ["memory_journal_2030030402"]
+    assert pg_journal.behind(NOW, names, 3 * hour) == []
+
+
+@pytest.mark.parametrize(("horizon_min", "kept_h"), [(780, 24), (1500, 25)])
+def test_the_journal_keeps_the_horizon_and_no_less_than_a_stored_answer(
+    monkeypatch: pytest.MonkeyPatch, horizon_min: int, kept_h: int
+) -> None:
+    """A committed request's retry reads its revisions from the journal for as long as its
+    answer is stored (`idempotency.TTL`), whatever the horizon."""
+    monkeypatch.setattr(pg_journal_partitions, "effective_horizon_minutes", lambda: horizon_min)
+    assert pg_journal_partitions.keep() == timedelta(hours=kept_h)
 
 
 def test_the_partitions_run_ahead_to_the_first_hour_missing() -> None:
@@ -74,21 +86,23 @@ def test_the_partitions_run_ahead_to_the_first_hour_missing() -> None:
 
 class _Journal:
     """The store as the pass sees it: the partitions that exist, an `add_partition` that
-    refuses the hours in `refuse` once each, and a `drop_empty` that keeps `rows`."""
+    refuses the hours in `refuse` once each, and a `drop_past` that keeps those a delivery
+    points at (`pointed`)."""
 
     def __init__(
         self,
         names: set[str],
         refuse: frozenset[datetime] = frozenset(),
-        rows: frozenset[str] = frozenset(),
+        pointed: frozenset[str] = frozenset(),
         refuse_drop: str = "",
     ) -> None:
         self.names = set(names)
         self.refuse = set(refuse)
-        self.rows = rows
+        self.pointed = pointed
         self.refuse_drop = refuse_drop
         self.tried: list[datetime] = []
         self.dropping: list[list[str]] = []
+        self.trimmed: list[timedelta] = []
 
     async def existing(self) -> pg_journal.Partitions:
         return pg_journal.Partitions(NOW, set(self.names), set(self.names))
@@ -101,40 +115,49 @@ class _Journal:
         self.names.add(pg_journal.partition_name(hour))
         return True
 
-    async def drop_empty(self, names: Sequence[str]) -> tuple[int, str]:
+    async def drop_past(self, names: Sequence[str]) -> tuple[int, str]:
         self.dropping.append(list(names))
         dropped = 0
         for name in names:
             if name == self.refuse_drop:
                 self.refuse_drop = ""
                 return dropped, name
-            if name not in self.rows:
+            if name not in self.pointed:
                 self.names.discard(name)
                 dropped += 1
         return dropped, ""
 
+    async def trim_redactions(self, keep: timedelta) -> int:
+        self.trimmed.append(keep)
+        return 0
 
-def _store(monkeypatch: pytest.MonkeyPatch, journal: _Journal) -> None:
-    for name in ("existing", "add_partition", "drop_empty"):
+
+def _store(
+    monkeypatch: pytest.MonkeyPatch, journal: _Journal, keep: timedelta = timedelta(hours=1)
+) -> None:
+    for name in ("existing", "add_partition", "drop_past", "trim_redactions"):
         monkeypatch.setattr(pg_journal, name, getattr(journal, name))
+    monkeypatch.setattr(pg_journal_partitions, "keep", lambda: keep)
 
 
-async def test_a_pass_adds_every_missing_hour_and_drops_the_empty_past_ones(
+async def test_a_pass_adds_every_missing_hour_and_drops_the_past_ones(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hours = pg_journal.hours_ahead(NOW)
     old, written, last_hour = (
-        "memory_journal_2030030105",  # three days old, empty: dropped
-        "memory_journal_2030030205",  # holds a row: kept
+        "memory_journal_2030030105",  # three days old: dropped
+        "memory_journal_2030030205",  # a delivery still points into it: kept
         "memory_journal_2030030404",  # ended 6 min ago: not yet behind
     )
     journal = _Journal(
-        {old, written, last_hour, pg_journal.partition_name(hours[0])}, rows=frozenset({written})
+        {old, written, last_hour, pg_journal.partition_name(hours[0])},
+        pointed=frozenset({written}),
     )
     _store(monkeypatch, journal)
     assert await pg_journal_partitions.run_pass() == {"added": 48, "dropped": 1, "refused": 0}
     assert journal.tried == hours[1:]
     assert journal.dropping == [[old, written]]
+    assert journal.trimmed == [timedelta(hours=1)]
     assert journal.names == {written, last_hour, *map(pg_journal.partition_name, hours)}
     # The next pass adds nothing and looks at the kept partition again.
     assert await pg_journal_partitions.run_pass() == {"added": 0, "dropped": 0, "refused": 0}
@@ -220,11 +243,12 @@ async def test_a_refused_drop_is_tried_again_by_the_next_pass(
 
 @pytest.fixture
 def reading(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The worker's reading, kept apart from the module's own; the horizon at its default,
-    49 hours."""
+    """The worker's reading, kept apart from the module's own."""
     monkeypatch.setattr(pg_pipeline, "_journal", {})
-    monkeypatch.setattr(settings, "ch_backup_interval_minutes", 1440)
-    monkeypatch.setattr(settings, "pg_payload_restore_horizon_minutes", 0)
+
+
+# The journal's horizon in the reading's tests: the default payload horizon.
+HORIZON = timedelta(hours=49)
 
 
 def _journal_reading() -> pg_pipeline.Journal:
@@ -242,9 +266,9 @@ async def test_each_pass_reports_how_far_ahead_and_past_the_horizon_the_partitio
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ahead = set(map(pg_journal.partition_name, pg_journal.hours_ahead(NOW)))
-    # Held by a row 52 h after its hour ended: 3 h past the 49 h horizon.
+    # Kept by a delivery 52 h after its hour ended: 3 h past the 49 h horizon.
     kept = "memory_journal_2030030200"
-    _store(monkeypatch, _Journal({*ahead, kept}, rows=frozenset({kept})))
+    _store(monkeypatch, _Journal({*ahead, kept}, pointed=frozenset({kept})), HORIZON)
     await pg_journal_partitions.run_pass()
     found = _journal_reading()
     assert found.ahead_s == CAUGHT_UP_S
@@ -257,7 +281,7 @@ async def test_a_fresh_journal_reads_as_the_pass_s_adds_left_it(
 ) -> None:
     """The pass read no partition, then added all 49: the reading counts them, so a new
     deployment does not read as short."""
-    _store(monkeypatch, _Journal(set()))
+    _store(monkeypatch, _Journal(set()), HORIZON)
     assert (await pg_journal_partitions.run_pass())["added"] == 49
     found = _journal_reading()
     assert found.ahead_s == CAUGHT_UP_S
@@ -301,23 +325,24 @@ async def test_a_pass_that_fails_still_reports_what_it_read_and_added(
 
 class _Conn:
     """A connection that records statements. `state` is what the state read answers (a
-    dict answers by table), `rows` whether the partition holds a row (a list answers each
-    read in turn), `pending` the table whose detach is pending, `locked` whether another
-    session holds the drop lock, and `refuse_at` raises a lock timeout on the statement
-    that contains it."""
+    dict answers by table), `pointed` whether a delivery points into the partition (a list
+    answers each read in turn), `pending` the table whose detach is pending, `locked`
+    whether another session holds the drop lock, and `refuse_at` raises a lock timeout on
+    the statement that contains it."""
 
     def __init__(
         self,
         *,
         state: str | None | dict[str, str] = None,
-        rows: bool | list[bool] = False,
+        pointed: bool | list[bool] = False,
         pending: str | None = None,
         locked: bool = False,
         refuse_at: str = "",
     ) -> None:
         self.sql: list[str] = []
+        self.args: dict[str, tuple[Any, ...]] = {}
         self.state = state
-        self.rows = rows if isinstance(rows, list) else [rows] * 3
+        self.pointed = pointed if isinstance(pointed, list) else [pointed] * 4
         self.pending = pending
         self.locked = locked
         self.refuse_at = refuse_at
@@ -330,8 +355,9 @@ class _Conn:
         self.sql.append("COMMIT")
         self.committed += 1
 
-    async def execute(self, sql: str, *_a: Any) -> str:
+    async def execute(self, sql: str, *args: Any) -> str:
         self.sql.append(sql)
+        self.args[sql] = args
         if self.refuse_at and self.refuse_at in sql:
             raise asyncpg.exceptions.LockNotAvailableError("canceling statement due to lock")
         return ""
@@ -343,7 +369,7 @@ class _Conn:
         if "pg_try_advisory_lock" in sql:
             return not self.locked
         if "SELECT EXISTS" in sql:
-            return self.rows.pop(0)
+            return self.pointed.pop(0)
         if sql == pg_journal._PENDING:
             return self.pending
         if isinstance(self.state, dict):
@@ -419,40 +445,90 @@ async def test_a_lock_not_taken_in_time_refuses_the_partition(
     assert not conn.committed
 
 
-async def test_an_empty_partition_is_detached_concurrently_then_dropped(
+_LOCK = pg_journal._LOCK_POINTING
+_CARRY = pg_journal._carry_forward(_NAME)
+_POINTED = (
+    "SELECT EXISTS (SELECT 1 FROM loom.memory_deliveries d "
+    "WHERE d.committed_at >= $1 AND d.committed_at < $2)"
+)
+_FLOOR = pg_journal._raise_floor(_NAME)
+_HOUR = (datetime(2030, 3, 4, 5, tzinfo=UTC), datetime(2030, 3, 4, 6, tzinfo=UTC))
+
+
+async def test_a_past_partition_is_carried_forward_floored_detached_then_dropped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conn = _Conn(state="attached")
     _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([_NAME]) == (1, "")
+    assert await pg_journal.drop_past([_NAME]) == (1, "")
     assert conn.sql[0] == "SET lock_timeout = '100ms'"
-    statements = [s for s in conn.sql if not s.startswith("SELECT")]
-    assert statements[1:] == [
+    assert conn.sql[conn.sql.index(_LOCK) - 1 :] == [
+        "BEGIN",
+        _LOCK,
+        _CARRY,
+        "COMMIT",
+        _POINTED,
+        _FLOOR,
         f"{_DETACH} CONCURRENTLY",
         "BEGIN",
+        _POINTED,
+        _FLOOR,
         f"DROP TABLE loom.{_NAME}",
         "COMMIT",
     ]
-    # Empty when the detach began and once it finished.
-    assert [s for s in conn.sql if s.startswith("SELECT EXISTS")] == [
-        f"SELECT EXISTS (SELECT 1 FROM loom.{_NAME})"
-    ] * 2
+    # The carry-forward and the checks read the partition's hour.
+    assert conn.args[_LOCK] == conn.args[_CARRY] == _HOUR
 
 
-async def test_a_partition_holding_a_row_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
-    conn = _Conn(state="attached", rows=True)
-    _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([_NAME]) == (0, "")
-    assert not any("DETACH" in s or "DROP" in s for s in conn.sql)
+def test_the_carry_forward_copies_the_pointed_rows_into_the_current_hour() -> None:
+    """Each delivery pointing into the partition is locked in seq order by a statement of
+    its own, so the copy is read on a snapshot taken after any wait for those locks; its
+    row is copied from the partition's own table at the transaction's time, and the
+    delivery pointed at the copy."""
+    assert _LOCK == (
+        "SELECT 1 FROM loom.memory_deliveries d "
+        "WHERE d.committed_at >= $1 AND d.committed_at < $2 "
+        "ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d"
+    )
+    assert _CARRY.startswith(
+        "WITH owed AS (SELECT d.org, d.namespace, d.seq, d.committed_at FROM "
+        "loom.memory_deliveries d WHERE d.committed_at >= $1 AND d.committed_at < $2), "
+        "copied AS (INSERT INTO loom.memory_journal (org, namespace, seq, committed_at, "
+    )
+    assert "SELECT j.org, j.namespace, j.seq, now(), j.user_id" in _CARRY
+    assert f"FROM loom.{_NAME} j JOIN owed o" in _CARRY
+    assert _CARRY.endswith(
+        "UPDATE loom.memory_deliveries d SET committed_at = now() FROM owed o "
+        "WHERE (d.org, d.namespace, d.seq) = (o.org, o.namespace, o.seq)"
+    )
+    assert _FLOOR == (
+        "INSERT INTO loom.memory_journal_floor AS f (org, namespace, through_seq) "
+        f"SELECT org, namespace, max(seq) FROM loom.{_NAME} GROUP BY org, namespace "
+        "ON CONFLICT (org, namespace) DO UPDATE "
+        "SET through_seq = GREATEST(f.through_seq, EXCLUDED.through_seq)"
+    )
 
 
-async def test_a_partition_written_during_its_detach_is_attached_again(
+async def test_a_partition_a_delivery_still_points_at_after_its_carry_forward_is_kept(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    conn = _Conn(state="attached", rows=[False, True])
+    """No foreign key refuses the detach: the check after the carry-forward does, and the
+    next pass carries forward and checks again."""
+    conn = _Conn(state="attached", pointed=True)
     _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([_NAME]) == (0, "")
-    assert conn.sql[-3:] == [f"SELECT EXISTS (SELECT 1 FROM loom.{_NAME})", _ATTACH, "COMMIT"]
+    assert await pg_journal.drop_past([_NAME]) == (0, "")
+    assert conn.sql.index(_CARRY) < conn.sql.index(_POINTED)
+    assert not any("DETACH" in s or "DROP" in s for s in conn.sql)
+    assert _FLOOR not in conn.sql
+
+
+async def test_a_partition_pointed_at_during_its_detach_is_attached_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = _Conn(state="attached", pointed=[False, True])
+    _pool(monkeypatch, conn)
+    assert await pg_journal.drop_past([_NAME]) == (0, "")
+    assert conn.sql[-3:] == [_POINTED, _ATTACH, "COMMIT"]
     assert not any("DROP" in s for s in conn.sql)
 
 
@@ -461,9 +537,16 @@ async def test_a_detach_left_pending_is_finished_then_dropped(
 ) -> None:
     conn = _Conn(state="pending")
     _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([_NAME]) == (1, "")
+    assert await pg_journal.drop_past([_NAME]) == (1, "")
     statements = [s for s in conn.sql if not s.startswith("SELECT")]
-    assert statements[1:] == ["BEGIN", f"{_DETACH} FINALIZE", f"DROP TABLE loom.{_NAME}", "COMMIT"]
+    assert statements[1:] == [
+        "BEGIN",
+        f"{_DETACH} FINALIZE",
+        _FLOOR,
+        f"DROP TABLE loom.{_NAME}",
+        "COMMIT",
+    ]
+    assert _CARRY not in conn.sql
 
 
 async def test_a_detach_left_pending_is_finished_before_any_other_begins(
@@ -475,7 +558,7 @@ async def test_a_detach_left_pending_is_finished_before_any_other_begins(
     state = {older: "attached", _NAME: "pending"}
     conn = _Conn(state=state, pending=_NAME)
     _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([older, _NAME]) == (2, "")
+    assert await pg_journal.drop_past([older, _NAME]) == (2, "")
     assert [s for s in conn.sql if "DETACH" in s] == [
         f"{_DETACH} FINALIZE",
         f"ALTER TABLE loom.memory_journal DETACH PARTITION loom.{older} CONCURRENTLY",
@@ -483,19 +566,19 @@ async def test_a_detach_left_pending_is_finished_before_any_other_begins(
     # Left out of the names another pass read on an earlier clock, it still goes first.
     conn = _Conn(state=state, pending=_NAME)
     _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([older]) == (2, "")
+    assert await pg_journal.drop_past([older]) == (2, "")
     assert f"{_DETACH} FINALIZE" in conn.sql
     # An older snapshot still open: the finish times out and ends the step.
     conn = _Conn(state=state, pending=_NAME, refuse_at="FINALIZE")
     _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([older, _NAME]) == (0, _NAME)
+    assert await pg_journal.drop_past([older, _NAME]) == (0, _NAME)
     assert not any("CONCURRENTLY" in s or "DROP" in s for s in conn.sql)
 
 
 async def test_a_refused_detach_ends_the_step(monkeypatch: pytest.MonkeyPatch) -> None:
     conn = _Conn(state="attached", refuse_at="CONCURRENTLY")
     _pool(monkeypatch, conn)
-    assert await pg_journal.drop_empty([_NAME, "memory_journal_2030030406"]) == (0, _NAME)
+    assert await pg_journal.drop_past([_NAME, "memory_journal_2030030406"]) == (0, _NAME)
     assert not any("DROP" in s for s in conn.sql)
 
 
@@ -505,5 +588,24 @@ async def test_drops_wait_for_none_while_another_session_holds_them(
     conn = _Conn(state="attached", locked=True)
     _pool(monkeypatch, conn)
     # Skipped, not refused: no lock timed out, and the other session's pass drops them.
-    assert await pg_journal.drop_empty([_NAME]) == (0, "")
-    assert not any("DETACH" in s or "EXISTS" in s for s in conn.sql)
+    assert await pg_journal.drop_past([_NAME]) == (0, "")
+    assert not any("DETACH" in s or "EXISTS" in s or "INSERT" in s for s in conn.sql)
+
+
+async def test_the_redaction_rows_past_the_horizon_are_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def execute(sql: str, *args: Any) -> str:
+        seen.append((sql, args))
+        return "DELETE 3"
+
+    monkeypatch.setattr(pg, "execute", execute)
+    assert await pg_journal.trim_redactions(timedelta(hours=25)) == 3
+    assert seen == [
+        (
+            "DELETE FROM loom.memory_redactions WHERE redacted_at < now() - $1::interval",
+            (timedelta(hours=25),),
+        )
+    ]

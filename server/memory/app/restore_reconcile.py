@@ -2,11 +2,12 @@
 lost is made whole from the other, and nothing forgotten after the restore point comes
 back (docs/operations/backup-and-recovery.md).
 
-After a ClickHouse restore Postgres holds every revision. Each one committed after the
-point is owed again (`hold`, held parked until the erasures ran, so none of it lands
-before the erasures it predates are run again), then published (`publish_held`); each
-redaction made after the point is run again (`replay_redaction`), which scrubs what
-ClickHouse restored and the caches and precedents quoting it. After a Postgres restore
+After a ClickHouse restore Postgres holds every revision of the journal's horizon, which
+reaches past every backup the runbook allows. Each one committed after the point is owed
+again (`hold`, held parked until the erasures ran, so none of it lands before the
+erasures it predates are run again), then published (`publish_held`); each redaction made
+after the point is run again (`replay_redaction`), which scrubs what ClickHouse restored
+and the caches and precedents quoting it. After a Postgres restore
 each redaction ClickHouse records after the point is run again on the restored copy.
 """
 
@@ -66,7 +67,7 @@ async def hold_heads_behind(ch: Any, *, page: int = 2000) -> int:
             if n < len(behind):
                 log.warning(
                     "loom reconcile: heads ClickHouse lacks or holds older that cannot be sent "
-                    "again (the revision erased, or superseded with its payload cleared): %d",
+                    "again (the revision erased, or older than the journal's horizon): %d",
                     len(behind) - n,
                 )
             held += n
@@ -139,7 +140,16 @@ async def replay_redaction(entry: Mapping[str, Any], restored: Restored) -> str:
         target.session_id,
         target.memory_key,
     )
+    profiles = await memory_repo.profile_keys_built_from(
+        org, target.namespace, target.user_id, memory_id
+    )
     await memory_repo.redact_versions(
-        key, memory_id, version, when=naive_utc_now(), reason_blob=blob, head=(memory_id, version)
+        key,
+        memory_id,
+        version,
+        when=naive_utc_now(),
+        reason_blob=blob,
+        head=(memory_id, version),
+        profiles=[(str(p["session_id"]), str(p["memory_key"])) for p in profiles],
     )
     return "redacted"

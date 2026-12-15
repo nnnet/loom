@@ -1071,7 +1071,9 @@ async def _ledgers(ch: RecordingCH, c: dict[str, Any]) -> None:
     await R.delete_ask_precedents_by_key(ORG, "k1", ch=ch)
     await R.profile_keys_built_from(ORG, NS, "u1", _UUID, ch=ch)
     key = (ORG, NS, AGENT, "u1", "s1", "k1")
-    await R.redact_versions(key, _UUID, 1, when=_DT, reason_blob="r|admin", head=None, ch=ch)
+    await R.redact_versions(
+        key, _UUID, 1, when=_DT, reason_blob="r|admin", head=None, profiles=[], ch=ch
+    )
     # Postgres's chunk purge (the heads' kept set) and the ClickHouse authority's (none).
     for live, through, kept in ((True, 1, ["c" * 64]), (False, None, None)):
         scrubs = await R.key_derivative_scrubs(

@@ -406,14 +406,15 @@ async def _committed_hit(conn: Any, row: Any) -> CacheHit:
     identity, the first one's at the top level for memory.set, one `written` result
     per row for memory.bulk_set and memory.append_batch, marked
     `idempotent_replay: committed`. Their ClickHouse rows are the publication lanes' to
-    send, as for any commit."""
+    send, as for any commit. The memory journal keeps each revision for as long as its
+    answer is kept (`pg_journal_partitions`)."""
     refs = list(row["revisions"] or [])
     revs = await conn.fetch(
-        "SELECT r.namespace, r.seq, r.memory_id::text AS memory_id, r.version, "
-        "r.content_sha256, coalesce(r.memory_key, r.row->>'memory_key') AS memory_key "
-        "FROM loom.memory_revisions r "
+        "SELECT DISTINCT ON (j.seq, j.org, j.namespace) j.namespace, j.seq, "
+        "j.memory_id::text AS memory_id, "
+        "j.version, j.content_sha256, j.memory_key FROM loom.memory_journal j "
         "JOIN unnest($1::text[], $2::text[], $3::bigint[]) AS k(org, namespace, seq) "
-        "USING (org, namespace, seq) ORDER BY r.seq",
+        "USING (org, namespace, seq) ORDER BY j.seq, j.org, j.namespace, j.committed_at DESC",
         [str(r[0]) for r in refs],
         [str(r[1]) for r in refs],
         [int(r[2]) for r in refs],

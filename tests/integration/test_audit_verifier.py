@@ -292,22 +292,37 @@ async def _owe(
 ) -> None:
 
     audit = {"migrated": True} if ts is None else _encoded(_row(org, ts, seq))
+    memory_id, committed_at = uuid.uuid4(), await pg.fetchval("SELECT now()")
     await pg.execute(
         "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
         "content_sha256, actor, source_class, row, audit) VALUES ($1, 'n', $2, '-', $3, 1, "
         "'', 'a', 'user', '{}'::jsonb, $4::jsonb)",
         org,
         seq,
-        uuid.uuid4(),
+        memory_id,
+        audit,
+    )
+    # The journal row the delivery points at, which holds the audit row it sends.
+    await pg.execute(
+        "INSERT INTO loom.memory_journal (org, namespace, seq, committed_at, user_id, agent, "
+        "session_id, memory_key, memory_id, version, content_sha256, actor, source_class, "
+        "payload) VALUES ($1, 'n', $2, $3, '-', '', '', '', $4, 1, '', 'a', 'user', "
+        "jsonb_build_object('row', '{}'::jsonb, 'audit', $5::jsonb))",
+        org,
+        seq,
+        committed_at,
+        memory_id,
         audit,
     )
     await pg.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until, "
-        f"fenced_until, last_error) VALUES ($1, 'n', $2, $3, {lease}, {fence}, $4)",
+        f"fenced_until, last_error, committed_at) VALUES ($1, 'n', $2, $3, {lease}, {fence}, "
+        "$4, $5)",
         org,
         seq,
         targets,
         error,
+        committed_at,
     )
 
 

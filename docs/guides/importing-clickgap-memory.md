@@ -65,7 +65,7 @@ loom import-clickgap \
 Under the Postgres memory authority (`LOOM_STORAGE_AUTHORITY=postgres`), run it while a Loom
 server of the deployment is up: each batch commits to Postgres and waits for the server's
 publication lanes to send it to ClickHouse. With no server up, the first batch answers
-`PUBLICATION_PENDING` after `LOOM_PG_REQUEST_LEASE_SECONDS` and the import stops; what it
+`PUBLICATION_PENDING` after `LOOM_PG_PUBLISH_LEASE_SECONDS` and the import stops; what it
 committed is published once a server starts, and a second run writes the rest.
 
 `--agent` defaults to `clickgap`; `--batch-size` sets rows per ClickHouse insert (default

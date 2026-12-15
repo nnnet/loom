@@ -6630,7 +6630,7 @@ class StorageSettings(BaseModel):
     pg_admission_recent_vectors: int = Field(default=4096, ge=1)
     # Seconds before its lease ends that a publisher stops sending, for clock drift
     # and the time a send takes to leave the process; under Postgres, shorter than both
-    # leases (`LOOM_PG_REQUEST_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS`).
+    # leases (`LOOM_PG_PUBLISH_LEASE_SECONDS`, `LOOM_PG_DELIVERY_LEASE_SECONDS`).
     pg_lease_margin_seconds: float = Field(default=1.0, ge=0)
     # Revisions a waiting admission publishes itself for a writer that stopped before
     # publishing them; the publication lanes publish the rest.
@@ -6646,11 +6646,6 @@ class StorageSettings(BaseModel):
     # Seconds each process keeps its own backlog reading for
     # `GET /v1/health?include=postgres`.
     pg_backlog_health_cache_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
-    # Seconds a memory write waits for the publication lanes to publish its commit before
-    # it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes
-    # ClickHouse rows of its own for; also how long a knowledge write holds its
-    # document's delivery.
-    pg_request_lease_seconds: int = Field(default=5, ge=1)
     # Ms between the starts of a publication lane's passes, at least 50: how long a
     # commit can wait for its first send.
     pg_publish_interval_ms: Annotated[int, LIVE] = Field(default=100, ge=0, le=2000)
@@ -6662,7 +6657,11 @@ class StorageSettings(BaseModel):
     # their namespace waits on (self-managed replicas) or reads sequentially past (shared).
     pg_publish_confirm_budget_ms: Annotated[int, LIVE] = Field(default=1000, ge=0)
     # Seconds a publication lane holds the memory revisions' deliveries it claimed, for
-    # each send, before another may take them.
+    # each send, before another may take them; also how long a memory write waits for the
+    # lanes to publish its commit before it answers PUBLICATION_PENDING, holds the
+    # deliveries of a commit it writes ClickHouse rows of its own for, and how long a
+    # knowledge write holds its document's delivery. At least 5, so a memory write waits
+    # at least 5 seconds before it answers PUBLICATION_PENDING.
     pg_publish_lease_seconds: int = Field(default=5, ge=5)
     # Seconds the knowledge delivery worker holds a knowledge document's delivery before
     # another may take it; also how long the conflict resolver sets aside a row whose
@@ -6700,7 +6699,7 @@ class StorageSettings(BaseModel):
     # under the interval plus 60 or the insert bound plus 60, it is raised to the larger.
     pg_payload_restore_horizon_minutes: Annotated[int, LIVE] = Field(default=0, ge=0)
     # Memories one Postgres commit of a `namespace.restore` writes; each batch commits
-    # within a request's lease (`pg_request_lease_seconds`).
+    # within a writer's lease (`pg_publish_lease_seconds`).
     pg_restore_batch_rows: int = Field(default=500, ge=1)
     # Times a delivery is tried before it is parked: a search document it cannot build
     # is published as a stub for the embedding worker; a memory row ClickHouse keeps
@@ -6756,13 +6755,11 @@ class StorageSettings(BaseModel):
         """A margin as long as a lease ends every lease before its first send: no send
         would start, and each write would answer PUBLICATION_PENDING."""
         if self.storage_authority == "postgres" and self.pg_lease_margin_seconds >= min(
-            self.pg_request_lease_seconds,
-            self.pg_publish_lease_seconds,
-            self.pg_delivery_lease_seconds,
+            self.pg_publish_lease_seconds, self.pg_delivery_lease_seconds
         ):
             raise ValueError(
-                "LOOM_PG_LEASE_MARGIN_SECONDS must be smaller than LOOM_PG_REQUEST_LEASE_SECONDS, "
-                "LOOM_PG_PUBLISH_LEASE_SECONDS and LOOM_PG_DELIVERY_LEASE_SECONDS"
+                "LOOM_PG_LEASE_MARGIN_SECONDS must be smaller than LOOM_PG_PUBLISH_LEASE_SECONDS "
+                "and LOOM_PG_DELIVERY_LEASE_SECONDS"
             )
         return self
 

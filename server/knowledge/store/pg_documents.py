@@ -174,7 +174,7 @@ async def commit(
     """Commit `rows` (loom.documents rows of one namespace) as their sources' heads, each
     only over the version `over[source_uri]` its writer read (0: none), and record what
     each owes ClickHouse (`targets[source_uri]`, bits of DOCUMENT_ROW and RETIRE_OLDER) under
-    COMMIT_TOKEN for LOOM_PG_REQUEST_LEASE_SECONDS. HeadMoved when a head moved. For the
+    COMMIT_TOKEN for LOOM_PG_PUBLISH_LEASE_SECONDS. HeadMoved when a head moved. For the
     sources in `chunked`, whose write inserted chunks at the row's version, the head
     serves those chunks from now on (`serves`); another commit keeps the ones it serves.
 
@@ -194,7 +194,7 @@ async def commit(
         raise ValueError("one commit holds one row per source")
     uris = sorted(by_uri)
     encoded = [(by_uri[u], encode_row(by_uri[u])) for u in uris]  # refused before any lock
-    lease_s = float(settings.pg_request_lease_seconds)
+    lease_s = float(settings.pg_publish_lease_seconds)
     started = time.monotonic()  # before the commit: the lease runs from its start
     async with pg.transaction() as conn:
         await pg.bound_lock_waits(conn)

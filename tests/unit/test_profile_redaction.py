@@ -536,6 +536,7 @@ async def test_a_redacted_profile_head_leaves_render_and_profile_search(
         when=datetime(2026, 1, 1),
         reason_blob="r|admin",
         head=None,
+        profiles=[(p.session_id, p.memory_key) for p in profiles],
     )
     await curation._scrub_profile_derivatives("o", target, profiles, through=2**63)
 
@@ -596,6 +597,7 @@ async def test_the_later_copies_of_a_redacted_version_are_scrubbed(
         when=datetime(2026, 1, 2),
         reason_blob="pii|t",
         head=None,
+        profiles=[],
         ch=ch,
     )
     assert scrubbed == copies
@@ -660,6 +662,7 @@ async def test_a_redaction_leaves_the_live_head_and_what_was_copied_from_it(
         when=datetime(2026, 1, 2),
         reason_blob="pii|t",
         head=head,
+        profiles=[],
         ch=ch,
     )
     rows = await ch.query_all(

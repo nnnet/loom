@@ -215,6 +215,7 @@ async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
     """A Postgres that is not the deployment ClickHouse records is refused before its
     files apply and before the provider configuration lock, a row in it, is taken."""
     from server.core import pg, pg_profile
+    from server.memory.store import pg_journal, pg_memory
 
     calls: list[object] = []
     ch = object()
@@ -226,12 +227,22 @@ async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
         calls.append("started")
         return []
 
+    async def prepare() -> None:
+        calls.append("prepared")
+
+    async def point() -> int:
+        calls.append("pointed")
+        return 0
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_profile, "check_recorded_deployment", check)
     monkeypatch.setattr(pg_profile, "start", start)
+    monkeypatch.setattr(pg_journal, "prepare", prepare)
+    monkeypatch.setattr(pg_memory, "point_old_deliveries", point)
     monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
     await boot.start_postgres(ch)
-    assert calls == [("checked", ch), "started"]
+    # Each older build's delivery is pointed at the journal once its partition exists.
+    assert calls == [("checked", ch), "started", "prepared", "pointed"]
 
     async def refuse(client: object) -> None:
         raise pg.AuthorityMismatch("another deployment")

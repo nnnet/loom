@@ -57,11 +57,15 @@ async def test_the_memory_backlog_counts_pending_and_parked_deliveries(org_call:
     )
 
     async def owe(lease: str) -> None:
+        # Stamped an hour back, as a delivery whose commit is that old is. No claim takes
+        # it (due in a minute, then parked), so it need not point at a journal row.
         await pg.execute(
             "INSERT INTO loom.memory_deliveries AS d (org, namespace, seq, targets, lease_until, "
-            f"fenced_until) VALUES ($1, $2, $3, $4, {lease}, now()) "
+            f"fenced_until, committed_at) VALUES ($1, $2, $3, $4, {lease}, now(), "
+            "now() - interval '1 hour') "
             f"ON CONFLICT (org, namespace, seq) DO UPDATE SET targets = $4, lease_until = {lease}, "
-            "fenced_until = now(), lease_token = d.lease_token + 1",
+            "fenced_until = now(), lease_token = d.lease_token + 1, "
+            "committed_at = EXCLUDED.committed_at",
             org,
             ns,
             seq,
@@ -70,13 +74,6 @@ async def test_the_memory_backlog_counts_pending_and_parked_deliveries(org_call:
 
     try:
         await owe("now() + interval '1 minute'")
-        await pg.execute(
-            "UPDATE loom.memory_revisions SET committed_at = committed_at - interval '1 hour' "
-            "WHERE org = $1 AND namespace = $2 AND seq = $3",
-            org,
-            ns,
-            seq,
-        )
         due = await pg_memory.backlog(1_000_000)
         assert due.pending >= 1 and not due.capped
         assert due.oldest_age_s is not None and due.oldest_age_s >= 3600  # this row's age

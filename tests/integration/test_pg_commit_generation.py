@@ -392,6 +392,8 @@ async def test_a_redaction_waits_on_the_head_a_commit_judged_and_the_commit_land
             when=datetime.now(UTC),
             reason_blob="",
             head=(memory_id, version),
+            delivered=[],
+            profiles=[],
         )
     )
     try:
@@ -425,6 +427,8 @@ async def test_a_commit_that_judged_before_a_redaction_judges_again(
                 when=datetime.now(UTC),
                 reason_blob="",
                 head=(memory_id, version),
+                delivered=[],
+                profiles=[],
             )
 
     _around_writes(monkeypatch, before)
@@ -455,6 +459,8 @@ async def test_a_copy_whose_source_a_redaction_scrubs_before_its_write_is_refuse
             when=datetime.now(UTC),
             reason_blob="",
             head=(memory_id, version),
+            delivered=[],
+            profiles=[],
         )
 
     _around_writes(monkeypatch, before)

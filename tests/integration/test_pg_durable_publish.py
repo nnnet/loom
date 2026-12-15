@@ -276,7 +276,9 @@ async def test_a_head_copy_on_the_primary_alone_is_read_again_durably(
     )
     await admin_conn.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_token, "
-        f"lease_until) VALUES ($1, $2, $3, {pg_memory.SEARCH_DOC}, 2, now() + interval '2 minutes')",
+        f"lease_until, committed_at) SELECT $1, $2, $3, {pg_memory.SEARCH_DOC}, 2, "
+        "now() + interval '2 minutes', max(committed_at) FROM loom.memory_journal "
+        "WHERE (org, namespace, seq) = ($1, $2, $3)",
         org,
         ns,
         seq,

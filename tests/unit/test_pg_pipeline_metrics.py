@@ -51,7 +51,7 @@ def _fake_completion(
 
     class _Conn:
         async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
-            assert "clock_timestamp() - r.committed_at" in sql
+            assert "clock_timestamp() - d.committed_at" in sql
             return locked
 
         async def execute(self, sql: str, *args: Any) -> str:

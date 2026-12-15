@@ -159,17 +159,13 @@ def _cmd_reconcile(args: argparse.Namespace) -> int:
 
 def margin() -> timedelta:
     """How far before the point a write may have drawn its time and still committed or
-    landed after it: the longest lease a sender holds (a publication lane's, the delivery
-    worker's, or a writer's that sends rows of its own) plus the bound on an insert sent
-    under it."""
+    landed after it: the longest lease a sender holds (a publication lane's or a writer's
+    that sends rows of its own, both `pg_publish_lease_seconds`, or the delivery worker's)
+    plus the bound on an insert sent under it."""
     from server.core import pg
     from server.settings import settings
 
-    lease = max(
-        settings.pg_publish_lease_seconds,
-        settings.pg_delivery_lease_seconds,
-        settings.pg_request_lease_seconds,
-    )
+    lease = max(settings.pg_publish_lease_seconds, settings.pg_delivery_lease_seconds)
     return timedelta(seconds=lease + pg.insert_bound_s())
 
 

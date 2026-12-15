@@ -566,12 +566,12 @@ finds earlier writes not yet there waits for them, up to `LOOM_PG_PROJECTION_WAI
 | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | A read waits for earlier writes             | p99 below half `LOOM_PG_PROJECTION_WAIT_MS`, and none ending in `deadline` outside an outage (the op answers 503) | `loom.pg.search_wait_ms` by `outcome`                                               |
 | A write is in ClickHouse                    | p99 below half `LOOM_PG_PROJECTION_WAIT_MS`, so a read's wait has the other half                                  | `loom.pg.projection_lag_ms{path="flush"}`                                           |
-| Nothing waits past a stopped writer's lease | oldest pending below twice `LOOM_PG_REQUEST_LEASE_SECONDS` plus `LOOM_PG_DELIVERY_IDLE_INTERVAL_SECONDS`          | `loom.pg.oldest_pending_age_s{source="memory"}`                                     |
+| Nothing waits past a stopped writer's lease | oldest pending below twice `LOOM_PG_PUBLISH_LEASE_SECONDS` plus `LOOM_PG_DELIVERY_IDLE_INTERVAL_SECONDS`          | `loom.pg.oldest_pending_age_s{source="memory"}`                                     |
 | No lag errors outside an outage             | 0                                                                                                                 | `loom.request.errors{loom.error_code="PROJECTION_BEHIND" or "PUBLICATION_PENDING"}` |
 | Nothing ClickHouse keeps refusing           | 0 outside a restore reconcile's hold                                                                              | `loom.pg.backlog{state="parked"}`                                                   |
 
 A search's worst wait under a writer that stopped before publishing is its lease
-(`LOOM_PG_REQUEST_LEASE_SECONDS`): a waiting search publishes an expired delivery itself.
+(`LOOM_PG_PUBLISH_LEASE_SECONDS`): a waiting search publishes an expired delivery itself.
 That is above the default wait, so it shows as `outcome="deadline"`, not as a latency.
 Readiness does not depend on any of these: every replica reads the same Postgres, so a
 lag-driven readiness check would take every replica out of rotation at once.

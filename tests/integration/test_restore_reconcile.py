@@ -39,12 +39,15 @@ _SEQUENTIAL = {"select_sequential_consistency": 1}
 # The ClickHouse tables one org's memory lives in, the copy a drill restores.
 _CH_TABLES = ("memory", "memory_versions", "memory_embeddings", "erasure_requests")
 # The Postgres tables that hold an org's rows, parents first (memory_deliveries refers to
-# memory_revisions).
+# memory_revisions). The journal is what the readers of a revision read.
 _PG_TABLES = (
     "scope_generations",
     "memory_revisions",
     "memory_current",
     "memory_deliveries",
+    "memory_journal",
+    "memory_journal_floor",
+    "memory_redactions",
     "idempotency",
     "erased_memories",
     "audit_outbox",

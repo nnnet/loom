@@ -161,12 +161,8 @@ async def test_a_young_revision_with_nothing_staged_is_held_back_not_sent_as_a_s
     )
     assert (row["attempts"], row["held"], row["settled"]) == (0, False, False)
     assert 0 < row["due_in"].total_seconds() <= 0.2
-    await pg.execute(
-        "UPDATE loom.memory_revisions SET committed_at = now() - make_interval(secs => $2) "
-        "WHERE org = $1",
-        org,
-        MISS_AFTER_S,
-    )
+    # The commit's age, which its delivery's pointer at its journal row stamps.
+    await asyncio.sleep(MISS_AFTER_S)
     await pg.execute("UPDATE loom.memory_deliveries SET lease_until = now() WHERE org = $1", org)
     done = await pg_delivery.lane_pass()
     assert (done.claimed, done.published) == (1, 1)

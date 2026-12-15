@@ -453,6 +453,8 @@ async def test_memory_redact_scrubs_the_memory_from_a_job_in_its_transaction(dsn
         when=now,
         reason_blob="",
         head=(mid, int(row["version"])),
+        delivered=[],
+        profiles=[],
     )
     assert any(left > 50 for left in leases)
     assert (await _row("o", job_id))["payload"] == {"memories": {"ns": {"u1": {}}}}

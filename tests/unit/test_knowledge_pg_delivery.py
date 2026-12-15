@@ -214,7 +214,7 @@ def test_a_claim_is_leased_for_the_delivery_workers_lease(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(pg, "fetch", fetch)
     monkeypatch.setattr(settings, "pg_delivery_lease_seconds", 30)
-    monkeypatch.setattr(settings, "pg_request_lease_seconds", 5)
+    monkeypatch.setattr(settings, "pg_publish_lease_seconds", 5)
     claims, deadline = asyncio.run(pg_documents.claim_due(10, refused=[]))
     assert claims == [] and leases == [30.0] and deadline > time.monotonic() + 20
 

@@ -36,7 +36,7 @@ _NOT_READS = {
         "drop_outbox", "fail_outbox", "sweep_erasure_evidence", "record_failure", "redact",
         "fold_usage", "republish_targets", "hold_for_republish", "hold", "release_held",
         "clear_payloads", "release_unanswered", "hold_back", "release_parked", "sweep_staged",
-        "bfloat16_floats",
+        "bfloat16_floats", "point_old_deliveries",
     },
     "pg_documents": {
         "refuse_unstorable_keys", "encode_row", "decode_row", "commit", "complete",

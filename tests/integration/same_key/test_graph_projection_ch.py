@@ -1322,6 +1322,7 @@ async def test_a_successor_is_judged_by_an_unredacted_copy_of_its_value(
         when=when,
         reason_blob="t",
         head=(mid, int(updated.new_version)),  # the key's live head: the successor
+        profiles=[],
         ch=ch,
     )
     other = await _stated(ch, org, "s3", "I currently live in London")

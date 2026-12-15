@@ -85,17 +85,20 @@ async def _revision(
     user: str = "u",
     session: str = "s",
 ) -> None:
+    """A revision in the journal, which `live_versions` reads."""
     await conn.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
-        "content_sha256, actor, source_class, row, audit) "
-        "VALUES ($1, $2, nextval('seqs'), $3, $4, $5, $6, 'human:test', 'user', $7, '{}')",
+        f"INSERT INTO loom.memory_journal ({pg_memory.JOURNAL_COLUMNS}) VALUES ($1, $2, "
+        "nextval('seqs'), now(), $3, $4, $5, $6, $7, $8, $9, 'human:test', 'user', '', "
+        """'{"row": {}, "audit": {}}')""",
         org,
         namespace,
         user,
+        agent,
+        session,
+        key,
         memory_id,
         version,
         sha,
-        {"agent": agent, "session_id": session, "memory_key": key},
     )
 
 
@@ -140,6 +143,16 @@ async def test_live_versions_serve_a_document_only_while_its_head_shows_it(conn:
         await _revision(conn, copied, "copied", 20, SHA_A, **scope)
     await _revision(conn, copied, "copy", 20, SHA_A)
     await _revision(conn, uuid.uuid4(), "copied", 20, SHA_A)
+    # In a namespace whose floor stands above a document's revision, the journal no
+    # longer tells that content.
+    aged = await _head(conn, "aged", 30, SHA_A, namespace="aged")
+    await _revision(conn, aged, "aged", 15, SHA_B, namespace="aged")
+    await conn.execute(
+        "INSERT INTO loom.memory_journal_floor (org, namespace, through_seq) "
+        "SELECT org, namespace, seq FROM loom.memory_journal WHERE memory_id = $1",
+        aged,
+    )
+    await _revision(conn, aged, "aged", 30, SHA_A, namespace="aged")
 
     served = [
         _doc("k", 20),
@@ -147,6 +160,7 @@ async def test_live_versions_serve_a_document_only_while_its_head_shows_it(conn:
         _doc("k", 20, SHA_A),
         _doc("tagged", 10),
         _doc("copied", 30),
+        ("aged", "a", "u", "s", "aged", "", 20, ""),
     ]
     refused = [
         _doc("k", 15),  # built from the revision before the head's
@@ -213,12 +227,10 @@ async def _an_org_of_heads(conn: Any, monkeypatch: pytest.MonkeyPatch) -> list[S
     the statements the reads then send."""
     for org, count in (("o", 20_000), ("p", 5_000), ("q", 5_000)):
         await conn.execute(
-            "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, "
-            "version, content_sha256, actor, source_class, row, audit) "
-            "SELECT $1, 'n' || (i % 20), i, 'u' || (i % 100), md5($1 || i)::uuid, i, "
-            "md5(i::text), 'human:test', 'user', jsonb_build_object('agent', 'a', "
-            "'session_id', 's' || (i % 50), 'memory_key', 'k' || i), '{}' "
-            "FROM generate_series(1, $2) AS i",
+            f"INSERT INTO loom.memory_journal ({pg_memory.JOURNAL_COLUMNS}) "
+            "SELECT $1, 'n' || (i % 20), i, now(), 'u' || (i % 100), 'a', 's' || (i % 50), "
+            "'k' || i, md5($1 || i)::uuid, i, md5(i::text), 'human:test', 'user', '', "
+            """'{"row": {}, "audit": {}}' FROM generate_series(1, $2) AS i""",
             org,
             count,
         )
@@ -233,7 +245,7 @@ async def _an_org_of_heads(conn: Any, monkeypatch: pytest.MonkeyPatch) -> list[S
             count,
         )
     await conn.execute("ANALYZE loom.memory_current")
-    await conn.execute("ANALYZE loom.memory_revisions")
+    await conn.execute("ANALYZE loom.memory_journal")
     return record_statements(conn, monkeypatch)
 
 

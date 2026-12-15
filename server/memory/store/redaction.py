@@ -295,23 +295,36 @@ async def redact_versions(
     when: datetime,
     reason_blob: str,
     head: tuple[str, int] | None,
+    profiles: Sequence[tuple[str, str]],
     ch: _CHClient | None = None,
 ) -> list[int]:
     """Scrub the named (memory_id, version) of `key`, the later versions of the key that
     copy its text and the user's profile versions built from the memory, in two mutations
     on loom.memory and memory_versions. Under Postgres its rows are scrubbed first, only
-    while the key's live head is still `head`. Returns the later copies scrubbed."""
+    while the key's live head is still `head`, with the heads of `profiles` locked: the
+    (session_id, memory_key) of the user's profile keys built from the memory
+    (`profile_keys_built_from`). Returns the later copies scrubbed."""
     ch = ch or _default_client()
     org, namespace, agent, user_id, session_id, memory_key = key
     if pg.enabled():
+        # ClickHouse's versions of the key, which hold those past the journal's horizon.
+        delivered = await _key_history(key, memory_id, version, settings="", ch=ch)
         leases, copies = await pg_memory.redact(
-            key, memory_id, version, when=when, reason_blob=reason_blob, head=head
+            key,
+            memory_id,
+            version,
+            when=when,
+            reason_blob=reason_blob,
+            head=head,
+            delivered=delivered,
+            profiles=profiles,
         )
         # A publisher of the old text still in flight lands before ClickHouse is scrubbed.
         await pg.wait_out(leases)
     else:
         live = head[1] if head and UUID(str(head[0])) == UUID(str(memory_id)) else None
-        copies = await _later_copies(key, memory_id, version, live=live, ch=ch)
+        history = await _key_history(key, memory_id, version, settings=_SEQUENTIAL, ch=ch)
+        copies = later_copies(history, version, live=live)
     params = {
         "org": org,
         "ns": namespace,
@@ -333,17 +346,18 @@ async def redact_versions(
     return copies
 
 
-async def _later_copies(
+async def _key_history(
     key: IdentityKey,
     memory_id: str,
     version: int,
     *,
-    live: int | None,
+    settings: str,
     ch: _CHClient,
-) -> list[int]:
-    """`redaction_lineage.later_copies` over the key's versions in ClickHouse. No lock holds
-    the key here: a restore of the redacted text landing during the redaction is a copy
-    and is scrubbed too, so the text does not come back."""
+) -> list[Version]:
+    """The key's versions of the memory in ClickHouse from `version` on, ascending: what
+    `redaction_lineage.later_copies` follows. No lock holds the key here: a restore of the
+    redacted text landing during the redaction is a copy and is scrubbed too, so the text
+    does not come back."""
     org, namespace, agent, user_id, session_id, memory_key = key
     rows = await ch.query_all(
         f"""
@@ -351,7 +365,7 @@ async def _later_copies(
         WHERE org = {{org:String}} AND namespace = {{ns:String}} AND agent = {{agent:String}}
           AND user_id = {{u:String}} AND session_id = {{sid:String}}
           AND memory_key = {{key:String}} AND memory_id = {{mid:UUID}} AND version >= {{v:UInt64}}
-        ORDER BY version {_SEQUENTIAL}
+        ORDER BY version {settings}
         """,
         params={
             "org": org,
@@ -364,8 +378,7 @@ async def _later_copies(
             "v": version,
         },
     )
-    history = [Version(int(r["version"]), str(r["sha"])) for r in rows]
-    return later_copies(history, version, live=live)
+    return [Version(int(r["version"]), str(r["sha"])) for r in rows]
 
 
 async def key_versions(
@@ -492,13 +505,11 @@ async def profile_keys_built_from(
     org: str, namespace: str, user_id: str, memory_id: str, *, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
     """The user's profile keys with a version built from `memory_id`, redacted or
-    not, each with the newest such version. Under the Postgres authority they are read
-    from the revision journal, so a lock on a profile key whose version is not yet in
-    ClickHouse still refuses the redact."""
-    if pg.enabled():
-        return await pg_memory.profile_keys_built_from(org, namespace, user_id, memory_id)
+    not, each with the newest such version. Under the Postgres authority the journal's are
+    added, so a lock on a profile key whose version is not yet in ClickHouse still refuses
+    the redact."""
     ch = ch or _default_client()
-    rows: list[dict[str, Any]] = await ch.query_all(
+    delivered: list[dict[str, Any]] = await ch.query_all(
         f"""
         SELECT agent, session_id, memory_key, max(version) AS newest
         FROM loom.memory_versions
@@ -508,7 +519,19 @@ async def profile_keys_built_from(
         """,
         params={"org": org, "ns": namespace, "u": user_id, "mid": memory_id},
     )
-    return rows
+    if not pg.enabled():
+        return delivered
+    newest: dict[tuple[str, str, str], int] = {}
+    for r in [
+        *delivered,
+        *await pg_memory.profile_keys_built_from(org, namespace, user_id, memory_id),
+    ]:
+        k = (str(r["agent"]), str(r["session_id"]), str(r["memory_key"]))
+        newest[k] = max(newest.get(k, 0), int(r["newest"]))
+    return [
+        {"agent": a, "session_id": s, "memory_key": m, "newest": v}
+        for (a, s, m), v in sorted(newest.items())
+    ]
 
 
 async def _live_texts(

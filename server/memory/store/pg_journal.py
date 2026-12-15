@@ -1,28 +1,35 @@
 """The memory journal's hourly partitions (`loom.memory_journal`; storage-authority.md,
-"The journal and the vector stage"): which exist, the DDL that adds one, and the DDL that
-drops a past one holding no row.
+"The journal and the vector stage"): which exist, the DDL that adds one, and the steps that
+drop one past the journal's horizon.
 
 A partition is created as a table of its own and attached in the same transaction:
 `ATTACH PARTITION` takes a lock on the journal that no read or write waits on, where
 `CREATE TABLE ... PARTITION OF` would take one that every statement on the journal queues
 behind while it waits. The journal's indexes and a cell's org triggers reach the new
 partition with the attach. A partition leaves by `DETACH PARTITION ... CONCURRENTLY` for
-the same reason, then `DROP TABLE`."""
+the same reason, then `DROP TABLE`.
+
+No foreign key points at the journal, so nothing in Postgres stops a drop while a delivery
+still points into the partition. Every statement that writes a delivery points it at a
+journal row written in its own transaction (a commit, `pg_memory.hold`, the carry-forward
+here), so once a partition's hour is past the horizon nothing new points into it, and the
+drop carries forward what still does, then checks that nothing does before it detaches."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
 from server.core import pg
+from server.memory.store.pg_memory import JOURNAL_COLUMNS
+
+log = logging.getLogger(__name__)
 
 # How far ahead of the current hour the partitions exist, so a refused DDL has two days of
 # retries before a commit finds no partition for its hour.
 AHEAD = timedelta(hours=48)
-# How long after its hour ends a partition holding no row is dropped. A commit stamps the
-# start of its transaction, so none still open writes an hour that ended this long ago.
-DROP_AFTER = timedelta(hours=1)
 # How long a partition's DDL waits for a lock before it is refused and left to the next
 # pass: what a commit queued behind it could wait at most.
 LOCK_TIMEOUT = "100ms"
@@ -82,10 +89,11 @@ def hours_ahead(now: datetime) -> list[datetime]:
     return [first + timedelta(hours=h) for h in range(int(AHEAD / timedelta(hours=1)) + 1)]
 
 
-def behind(now: datetime, tables: set[str]) -> list[str]:
-    """The tables of `tables` whose hour ended DROP_AFTER or more before `now`, oldest
-    first."""
-    cutoff = now - DROP_AFTER - timedelta(hours=1)
+def behind(now: datetime, tables: set[str], keep: timedelta) -> list[str]:
+    """The tables of `tables` whose hour ended `keep` or more before `now`, oldest first.
+    `keep` is an hour at least: a commit stamps the start of its transaction, so none still
+    open writes an hour that ended that long ago."""
+    cutoff = now - keep - timedelta(hours=1)
     return sorted(name for name in tables if hour_of(name) <= cutoff)
 
 
@@ -180,11 +188,50 @@ async def prepare() -> None:
         raise RuntimeError(f"journal partition {refused}: a lock was not taken")
 
 
-async def drop_empty(names: Sequence[str]) -> tuple[int, str]:
-    """Detach and drop, in order, each table of `names` that holds no row, starting with the
-    partition a detach left pending: how many it dropped, and the one whose lock was not
-    taken within LOCK_TIMEOUT ("" for none), which ends the step. A table holding a row is
-    kept, attached if it was not. Nothing is done while another session holds the drops."""
+# The deliveries pointing into the hour $1 to $2: those a drop carries forward, and must
+# find none of once it has.
+_POINTING = "loom.memory_deliveries d WHERE d.committed_at >= $1 AND d.committed_at < $2"
+# The carry-forward's first statement: those deliveries locked in a commit's order (by seq).
+# A redaction holding one is waited out here, so the copy, read by the next statement on a
+# snapshot taken after that wait, holds the scrubbed text.
+_LOCK_POINTING = f"SELECT 1 FROM {_POINTING} ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d"
+
+
+def _carry_forward(name: str) -> str:
+    """Copy the rows of partition `name` that a delivery points at into the current hour
+    and point the deliveries at the copies, which `_LOCK_POINTING` locked. The copy is read
+    from the partition's own table, so the statement locks no other partition."""
+    copied = ", ".join(
+        "now()" if col == "committed_at" else f"j.{col}" for col in JOURNAL_COLUMNS.split(", ")
+    )
+    return (
+        f"WITH owed AS (SELECT d.org, d.namespace, d.seq, d.committed_at FROM {_POINTING}), "
+        f"copied AS (INSERT INTO loom.memory_journal ({JOURNAL_COLUMNS}) SELECT {copied} "
+        f"FROM loom.{name} j JOIN owed o ON (j.org, j.namespace, j.seq, j.committed_at) "
+        "= (o.org, o.namespace, o.seq, o.committed_at) ON CONFLICT DO NOTHING) "
+        "UPDATE loom.memory_deliveries d SET committed_at = now() FROM owed o "
+        "WHERE (d.org, d.namespace, d.seq) = (o.org, o.namespace, o.seq)"
+    )
+
+
+def _raise_floor(name: str) -> str:
+    """Raise each namespace's floor (`loom.memory_journal_floor`) to the highest seq of
+    partition `name`: run before the rows leave, so a reader that no longer sees them sees
+    the floor that says the journal may lack them (`pg_memory._GAP`)."""
+    return (
+        "INSERT INTO loom.memory_journal_floor AS f (org, namespace, through_seq) "
+        f"SELECT org, namespace, max(seq) FROM loom.{name} GROUP BY org, namespace "
+        "ON CONFLICT (org, namespace) DO UPDATE "
+        "SET through_seq = GREATEST(f.through_seq, EXCLUDED.through_seq)"
+    )
+
+
+async def drop_past(names: Sequence[str]) -> tuple[int, str]:
+    """Drop, in order, each table of `names` (partitions past the horizon), starting with
+    the partition a detach left pending: how many it dropped, and the one whose lock was
+    not taken within LOCK_TIMEOUT ("" for none), which ends the step. A partition a delivery
+    still points at once its rows were carried forward is kept, attached if it was not.
+    Nothing is done while another session holds the drops."""
     import asyncpg
 
     dropped = 0
@@ -202,28 +249,46 @@ async def drop_empty(names: Sequence[str]) -> tuple[int, str]:
             names = [pending, *(name for name in names if name != pending)]
         for name in names:
             try:
-                dropped += await _drop_if_empty(conn, name)
+                dropped += await _drop(conn, name)
             except asyncpg.exceptions.LockNotAvailableError:
                 return dropped, name
     return dropped, ""
 
 
-async def _drop_if_empty(conn: Any, name: str) -> bool:
+async def _drop(conn: Any, name: str) -> bool:
     state = await conn.fetchval(_STATE, f"loom.{name}")
     if state is None:
         return False
+    start = hour_of(name)
+    hour = (start, start + timedelta(hours=1))
+    pointed = f"SELECT EXISTS (SELECT 1 FROM {_POINTING})"
     if state == "attached":
-        if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM loom.{name})"):
+        async with conn.transaction():
+            await conn.execute(_LOCK_POINTING, *hour)
+            await conn.execute(_carry_forward(name), *hour)
+        if await conn.fetchval(pointed, *hour):
+            log.warning("journal partition %s: a delivery still points into it; kept", name)
             return False
+        await conn.execute(_raise_floor(name))
         # Waits for every transaction that could still see the partition; a timeout in
         # that wait leaves it pending, finished below by the next pass.
         await conn.execute(_detach(name, "CONCURRENTLY"))
     async with conn.transaction():
         if state == "pending":
             await conn.execute(_detach(name, "FINALIZE"))
-        if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM loom.{name})"):
-            # Written before the detach finished, or by an operator: back in the journal.
+        if await conn.fetchval(pointed, *hour):
+            # Pointed at before the detach finished: back in the journal.
             await conn.execute(_attach(name))
             return False
+        await conn.execute(_raise_floor(name))
         await conn.execute(f"DROP TABLE loom.{name}")
     return True
+
+
+async def trim_redactions(keep: timedelta) -> int:
+    """Delete the redaction rows older than `keep`, the journal's horizon: ClickHouse's
+    history holds those redactions by then. How many it deleted."""
+    done = await pg.execute(
+        "DELETE FROM loom.memory_redactions WHERE redacted_at < now() - $1::interval", keep
+    )
+    return int(done.split()[-1])

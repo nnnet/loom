@@ -413,10 +413,10 @@ GENERIC_SQL_EXCLUSIONS = {
     # A row-link table's links, written again with their row's sort key.
     "server/memory/store/graph_relink.py": {("_key_links_sql", "INSERT INTO", "{tables.rowed}"): 1},
     # The memory journal's hourly partitions, each named from its hour: the next one made,
-    # a past empty one dropped.
+    # one past the horizon dropped.
     "server/memory/store/pg_journal.py": {
         ("add_partition", "CREATE TABLE", "loom.{name}"): 1,
-        ("_drop_if_empty", "DROP TABLE", "loom.{name}"): 1,
+        ("_drop", "DROP TABLE", "loom.{name}"): 1,
     },
     "server/memory/store/graph_projections.py": {("KeeperLayout", "INSERT INTO", "{TABLE}"): 1},
     "server/memory/store/lifecycle.py": {("_tombstone_where", "ALTER TABLE", "{table}"): 1},
