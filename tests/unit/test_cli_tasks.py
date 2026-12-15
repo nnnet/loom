@@ -53,7 +53,7 @@ from server.tasks.api.models_task import (
 )
 from server.tasks.domain import reminders as task_reminders
 from server.tasks.domain.states import TERMINAL, TaskStatus
-from server.tasks.store.repo import TASK_FIELDS
+from server.tasks.store.rows import TASK_FIELDS
 from tests.unit.cli_commands import parsed, session_of
 from tests.unit.clock_fake import ManualClock
 from tests.unit.test_cli_curator import _wired

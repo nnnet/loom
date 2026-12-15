@@ -136,7 +136,13 @@ async def _counts_match() -> None:
 
 
 _CLOCK_US = "(extract(epoch FROM clock_timestamp()) * 1000000)::bigint"
-_ADVISORY = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
+# The stamp's catch-up lock in this test's database: the server shares the Postgres in CI
+# and takes advisory locks of its own. A bigint key is held as (classid, objid).
+_ADVISORY = (
+    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 "
+    "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+    "AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('loom.task_stamp', 0)"
+)
 
 
 async def test_a_catch_up_in_an_open_transaction_holds_back_no_other_stamp(dsn: str) -> None:

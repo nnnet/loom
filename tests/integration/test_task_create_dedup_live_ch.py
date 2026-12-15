@@ -24,6 +24,7 @@ from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.tasks.api import models_task as wire
 from server.tasks.app import inboxes, transitions
 from server.tasks.store import repo
+from server.tasks.store.rows import TASK_FIELDS
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.skipif(
@@ -457,7 +458,7 @@ async def _old_build_create(ch: Any, org: str, namespace: str) -> str:
     from server.tasks.app.common import _new_version
 
     task_id, now = str(uuid.uuid4()), datetime.now(UTC).replace(tzinfo=None)
-    task = {c: None for c in repo.TASK_FIELDS}
+    task = {c: None for c in TASK_FIELDS}
     task.update(
         org=org,
         inbox="bot",

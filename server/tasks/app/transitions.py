@@ -79,7 +79,7 @@ from server.tasks.domain.cursors import BACKFILLED
 from server.tasks.domain.reminders import REMINDER_KIND, is_reminder
 from server.tasks.domain.states import TERMINAL, TaskStatus
 from server.tasks.store import repo as repo
-from server.tasks.store.rows import InboxRow, TaskRow
+from server.tasks.store.rows import InboxRow, TaskRow, is_uuid
 
 
 async def handle_task_create(input: TaskCreateInput) -> TaskCreateOutput:
@@ -95,7 +95,7 @@ async def handle_task_create(input: TaskCreateInput) -> TaskCreateOutput:
             f"inbox {input.inbox!r} does not accept disclosure {input.disclosure!r}",
             accept_disclosure=list(inbox.get("accept_disclosure") or []),
         )
-    if input.parent_task_id and not repo.is_uuid(input.parent_task_id):
+    if input.parent_task_id and not is_uuid(input.parent_task_id):
         raise _invalid("parent_task_id is not a task id")
     async with _one_create_per_key(input.org, input.inbox, subject, input.idempotency_key):
         if input.idempotency_key:

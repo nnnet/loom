@@ -38,8 +38,7 @@ from server.core import org_registry, pg
 from server.observability import metrics
 from server.tasks.domain.cursors import LAG_SECONDS
 from server.tasks.domain.states import TERMINAL, TaskStatus
-from server.tasks.store.repo import TASK_FIELDS, is_uuid
-from server.tasks.store.rows import InboxCountRow, TaskRow
+from server.tasks.store.rows import TASK_FIELDS, InboxCountRow, TaskRow, is_uuid
 
 log = logging.getLogger(__name__)
 
@@ -520,8 +519,8 @@ async def heartbeat(
 
 
 def _sets(changes: Mapping[str, Any], args: _Args) -> list[str]:
-    """The SET terms of `changes`; a status's sets `ended_at` when it ends the task and
-    clears it otherwise."""
+    """The SET terms of `changes`; a status change also sets `ended_at` when it ends the
+    task and clears it otherwise."""
     sets = []
     for column, value in changes.items():
         if column not in _SETTABLE:

@@ -35,6 +35,8 @@ from server.core.repo_base import _CHClient, _default_client
 from server.identity.domain.read_scope import ReadFilters, scope_where
 from server.tasks.domain.cursors import BACKFILLED
 from server.tasks.store.rows import (
+    TASK_COLS,
+    TASK_FIELDS,
     GrantSubjectRow,
     InboxCountRow,
     InboxRow,
@@ -48,6 +50,7 @@ from server.tasks.store.rows import (
     TaskRow,
     WebhookCursorRow,
     WebhookInboxRow,
+    is_uuid,
 )
 
 log = logging.getLogger(__name__)
@@ -66,34 +69,13 @@ POLICY_COLS = (
     "require_human, streak, set_by, set_at, version, is_deleted"
 )
 
-TASK_COLS = (
-    "org, inbox, namespace, task_id, kind, priority, disclosure, status, reason, "
-    "blocked_on, not_before, resume_at, deadline, defer_count, title, brief, "
-    "from_agent, from_subject, origin, parent_task_id, idempotency_key, owner, "
-    "attempt, fence, lease_until, outcome, last_actor, created_at, updated_at, "
-    "version, is_deleted"
-)
-
 EVENT_COLS = (
     "org, inbox, namespace, task_id, seq, event, from_status, to_status, actor, "
     "agent, from_subject, fence, version, reason, patch, note, ts, "
     "user_id, session_id, source_class"
 )
 
-TASK_FIELDS: tuple[str, ...] = tuple(c.strip() for c in TASK_COLS.split(","))
-
 _SAFE_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
-
-
-def is_uuid(value: Any) -> bool:
-    """A task id the statements can bind as ``{tid:UUID}``; anything else is
-    "no such task", never a parse error out of ClickHouse (a well-formed body
-    with a made-up id must read as not found, never as a 5xx)."""
-    try:
-        uuid.UUID(str(value))
-    except (ValueError, TypeError, AttributeError):
-        return False
-    return True
 
 
 def next_version() -> UInt64:

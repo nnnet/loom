@@ -25,7 +25,8 @@ from server.core import pg
 from server.core.errors import ValidationError
 from server.erasure.store import steps_pg
 from server.tasks.domain.cursors import LAG_SECONDS
-from server.tasks.store import pg_tasks, repo
+from server.tasks.store import pg_tasks
+from server.tasks.store.rows import TASK_FIELDS
 from tests.unit import test_task_claims_model, test_task_stamp_model
 
 MIGRATION = Path(__file__).parents[2] / "schemas/pg_migrations/053_tasks.sql"
@@ -314,7 +315,7 @@ def test_a_row_maps_to_taskrow_as_clickhouse_only_reads_it() -> None:
         deadline=datetime(2031, 1, 1),
     )
     row = pg_tasks._task(record)
-    assert set(row) == set(repo.TASK_FIELDS)
+    assert set(row) == set(TASK_FIELDS)
     assert row["created_at"] == datetime(2030, 1, 2, 3, 4, 5)
     assert row["lease_until"] == datetime(2030, 1, 2, 4, 0, 0)
     assert all(row[c] is None or row[c].tzinfo is None for c in pg_tasks._TIMES)
@@ -476,7 +477,8 @@ async def test_a_write_guard_with_unstorable_text_sends_nothing(store: _Store) -
     assert store.writes() == []
 
 
-async def _sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[Any, ...]]]:
+@pytest.fixture
+def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[Any, ...]]]:
     """Each read pg.fetch is sent, answered with no row."""
     sent: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -489,9 +491,8 @@ async def _sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[Any, .
 
 
 async def test_a_list_drops_only_the_kinds_no_task_can_hold(
-    monkeypatch: pytest.MonkeyPatch,
+    sent: list[tuple[str, tuple[Any, ...]]],
 ) -> None:
-    sent = await _sent(monkeypatch)
     await pg_tasks.list_tasks(ORG, inbox="work", kinds=["fix", "x\x00"])
     [(sql, args)] = sent
     assert "kind = ANY($2::text[])" in sql and args[1] == ["fix"]
@@ -501,9 +502,8 @@ async def test_a_list_drops_only_the_kinds_no_task_can_hold(
 
 
 async def test_a_namespaces_count_finds_the_oldest_task_of_the_namespace(
-    monkeypatch: pytest.MonkeyPatch,
+    sent: list[tuple[str, tuple[Any, ...]]],
 ) -> None:
-    sent = await _sent(monkeypatch)
     await pg_tasks.inbox_counts(ORG, namespace="team")
     await pg_tasks.inbox_counts(ORG, inbox="work")
     (team, team_args), (inbox, _) = sent
@@ -607,14 +607,12 @@ async def test_the_retention_sends_its_limit(monkeypatch: pytest.MonkeyPatch) ->
 
 
 class _ErasureConn:
-    """A dedicated session over a namespace's tasks, `leased` marking those in progress;
-    `created` is created in the namespace after the first page is deleted."""
+    """A dedicated session over a namespace's tasks, `leased` marking those in progress."""
 
-    def __init__(
-        self, ids: list[uuid.UUID], leased: set[uuid.UUID], created: tuple[uuid.UUID, ...] = ()
-    ) -> None:
-        self.ids, self.leased, self.created = sorted(ids), leased, list(created)
+    def __init__(self, ids: list[uuid.UUID], leased: set[uuid.UUID]) -> None:
+        self.ids, self.leased = sorted(ids), leased
         self.deleted: list[uuid.UUID] = []
+        self.pages: list[uuid.UUID | None] = []
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[None]:
@@ -626,11 +624,12 @@ class _ErasureConn:
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
         if sql == steps_pg._DELETE_TASKS:
             self.deleted += args[1]
-            self.ids = sorted(set(self.ids) - set(args[1]) | set(self.created))
-            self.created = []
+            self.ids = sorted(set(self.ids) - set(args[1]))
             return [{"leased": i in self.leased} for i in args[1]]
-        assert sql == steps_pg._TASK_PAGE
-        return [{"task_id": i} for i in self.ids[: args[2]]]
+        after = args[3] if sql == steps_pg._TASK_NEXT_PAGE else None
+        self.pages.append(after)
+        left = [i for i in self.ids if after is None or i > after]
+        return [{"task_id": i} for i in left[: args[2]]]
 
 
 @pytest.mark.parametrize("in_progress", [False, True])
@@ -638,10 +637,7 @@ async def test_the_namespace_erasure_waits_the_insert_bound_after_a_task_in_prog
     monkeypatch: pytest.MonkeyPatch, in_progress: bool
 ) -> None:
     ids = [uuid.uuid4() for _ in range(17)]
-    # Created during the erasure below the first page's last id: a page read from where
-    # the last one ended would leave it.
-    late = uuid.UUID(int=0)
-    conn = _ErasureConn(ids, {ids[5]} if in_progress else set(), [late])
+    conn = _ErasureConn(ids, {ids[5]} if in_progress else set())
     order: list[str] = []
 
     @asynccontextmanager
@@ -662,8 +658,10 @@ async def test_the_namespace_erasure_waits_the_insert_bound_after_a_task_in_prog
     monkeypatch.setattr(pg, "insert_bound_s", lambda: 2.5)
     monkeypatch.setattr(steps_pg, "asyncio", SimpleNamespace(sleep=sleep))
     monkeypatch.setattr(steps_pg, "_mark_step", lambda conn, org: _nothing())
-    assert await steps_pg.delete_pg_tasks_by_namespace(ORG, "team") == 18
-    assert sorted(conn.deleted) == sorted([*ids, late]) and conn.ids == []
+    assert await steps_pg.delete_pg_tasks_by_namespace(ORG, "team") == 17
+    assert conn.deleted == sorted(ids) and conn.ids == []
+    # Each next page starts after the last one, never from the start of the range again.
+    assert conn.pages == [None, *sorted(ids)[4:15:5]]
     expected = ["wait 2.5", "counts and mark"] if in_progress else ["counts and mark"]
     assert order == expected
 

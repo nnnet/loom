@@ -883,11 +883,17 @@ async def delete_pg_run_claims_by_user(org: str, user_id: str) -> int:
 
 
 # The task inbox's tasks under the Postgres authority (server/tasks/store/pg_tasks.py):
-# a namespace's in pages of task ids through tasks_namespace, each read with no
-# transaction open and deleted by key in a transaction of its own. Each page is read from
-# the start of the range, so a task created in the namespace meanwhile is found too.
+# a namespace's in pages of task ids, by task_id keyset through tasks_namespace, each read
+# with no transaction open and deleted by key in a transaction of its own. A page read
+# from the start of the range would walk the index entries of every task deleted so far,
+# which a held xmin horizon keeps from being marked dead. A task created meanwhile below
+# the cursor is counted by the census, which fails the saga for a retry.
 _TASK_PAGE = (
     "SELECT task_id FROM loom.tasks WHERE org = $1 AND namespace = $2 ORDER BY task_id LIMIT $3"
+)
+_TASK_NEXT_PAGE = (
+    "SELECT task_id FROM loom.tasks WHERE org = $1 AND namespace = $2 AND task_id > $4 "
+    "ORDER BY task_id LIMIT $3"
 )
 _DELETE_TASKS = (
     "DELETE FROM loom.tasks WHERE org = $1 AND task_id = ANY($2::uuid[]) "
@@ -948,11 +954,13 @@ async def delete_pg_tasks_by_namespace(org: str, namespace: str | Sequence[str])
     removed, leased = 0, False
     async with pg.dedicated(session_class="long") as conn:
         for name in names:
-            while page := await conn.fetch(_TASK_PAGE, org, name, limit):
+            page = await conn.fetch(_TASK_PAGE, org, name, limit)
+            while page:
                 n, was_leased = await _delete_tasks(conn, org, [r["task_id"] for r in page])
                 removed, leased = removed + n, leased or was_leased
                 if len(page) < limit:
                     break
+                page = await conn.fetch(_TASK_NEXT_PAGE, org, name, limit, page[-1]["task_id"])
     if leased:
         log.info("erasure pg step: waiting the insert bound for deleted tasks' heartbeats")
         await asyncio.sleep(pg.insert_bound_s())

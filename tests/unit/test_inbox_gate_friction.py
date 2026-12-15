@@ -183,9 +183,9 @@ def test_mcp_task_list_defaults_to_the_lean_row_newest_first() -> None:
     mcp_call._scope_arguments("task.get", other, None, False)
     assert "fields" not in other
     # every lean field is a real column (a typo would silently drop it)
-    from server.tasks.store import repo as tasks_repo
+    from server.tasks.store.rows import TASK_FIELDS
 
-    assert set(mcp_call.MCP_TASK_LIST_FIELDS) <= set(tasks_repo.TASK_FIELDS)
+    assert set(mcp_call.MCP_TASK_LIST_FIELDS) <= set(TASK_FIELDS)
 
 
 # ------------------------------------------------------------ LOCKED

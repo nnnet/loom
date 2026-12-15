@@ -25,6 +25,7 @@ from server.tasks.api import models_task as wire
 from server.tasks.api import ops_task
 from server.tasks.app import common, inboxes, reads, sweep, transitions, trust
 from server.tasks.store import repo as repo
+from server.tasks.store import rows
 from server.tasks.store.repo import ClaimResult, KeeperLeases, resolve_policy
 from tests.unit import clickhouse_local
 from tests.unit.claims_fake import memory_claims
@@ -106,7 +107,6 @@ class FakeRepo:
     """The repository surface the handlers use, over dicts. Version rows
     replace by key like ReplacingMergeTree FINAL would."""
 
-    TASK_FIELDS = repo.TASK_FIELDS
     next_version = staticmethod(repo.next_version)
 
     async def server_version(self, floor=0):
@@ -442,9 +442,9 @@ def test_resolve_policy_prefers_the_most_specific_row() -> None:
 
 
 def test_projection_keeps_identity_columns_and_drops_unknown_names() -> None:
-    cols = repo._projection(["title", "drop table", "nope"], repo.TASK_COLS, repo.TASK_FIELDS)
+    cols = repo._projection(["title", "drop table", "nope"], rows.TASK_COLS, rows.TASK_FIELDS)
     assert cols == "title, org, inbox, task_id, status, version"
-    assert repo._projection(None, repo.TASK_COLS, repo.TASK_FIELDS) == repo.TASK_COLS
+    assert repo._projection(None, rows.TASK_COLS, rows.TASK_FIELDS) == rows.TASK_COLS
 
 
 # ------------------------------------------------------------ create + trust
@@ -1386,8 +1386,8 @@ async def test_lease_backend_is_keeper() -> None:
 
 
 def test_a_made_up_task_id_reads_as_not_found_not_as_a_parse_error() -> None:
-    assert repo.is_uuid("3862f1e8-b0aa-485f-aa34-1dabf2668fc8")
-    assert not repo.is_uuid("x") and not repo.is_uuid("") and not repo.is_uuid(None)
+    assert rows.is_uuid("3862f1e8-b0aa-485f-aa34-1dabf2668fc8")
+    assert not rows.is_uuid("x") and not rows.is_uuid("") and not rows.is_uuid(None)
 
 
 @pytest.mark.asyncio
