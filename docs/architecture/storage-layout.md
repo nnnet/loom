@@ -620,13 +620,15 @@ own. The other keys of `loom._migration_lock` stay in the KeeperMap: the boot mi
 replica configured for either authority contends for (`leases.keeper_holding`), a knowledge
 mirror latch proof's own key (`server/knowledge/store/mirror_latch.py`), and the cell
 probe's nonce key `cell-probe` ([how a table moves](#how-a-table-moves)); so does the
-workers supervisor's under ClickHouse-only. The election's row holds one holder at a time
-for the histories the Postgres primary keeps: under synchronous durability with an HA
-manager that keeps the synchronous set, but not across a failover that loses an acknowledged
-take, nor under `loom reconcile --restored postgres --allow-live` ([background
-workers](failure-and-recovery.md#background-workers)). The KeeperMap `task_leases` and
-`agent_run_claims` become columns and keys of the rows they guard ([merges and
-deletions](#merges-and-deletions)). Requirements:
+workers supervisor's under ClickHouse-only. The election's row holds one holder at a time,
+and a token of its own per term, for the histories the Postgres primary keeps: under
+synchronous durability with an HA manager that keeps the synchronous set. A failover that
+loses an acknowledged take loses the token it drew too, so the next take can draw the same
+token and the fenced writes of both terms land; `loom reconcile --restored postgres
+--allow-live` lets two holders overlap, the old one's fenced writes matching nothing
+([background workers](failure-and-recovery.md#background-workers)). The KeeperMap
+`task_leases` and `agent_run_claims` become columns and keys of the rows they guard ([merges
+and deletions](#merges-and-deletions)). Requirements:
 
 - a take is one upsert on the database clock that writes nothing while the row is live;
   otherwise it draws its token from a sequence (so no holder reuses one and a later holder's

@@ -534,9 +534,12 @@ commit on the primary, so the row stays live and no other process can take it
 under `LOOM_PG_DURABILITY=synchronous` with an HA manager that keeps the synchronous set
 ([self-hosted Postgres](../operations/postgres.md#self-hosted-postgres)). Under `local`, or
 a manager that empties `synchronous_standby_names` when its standby drops, a failover can
-lose an acknowledged take, and two processes run the workers until the old holder's next
-renewal finds no row, at most 2T/3 after its last acknowledged one; so can `loom reconcile
---restored postgres --allow-live`, for up to T/6 plus the drain.
+lose an acknowledged take with the token it drew, so the next take can draw the same token.
+Two processes then run the workers until the old holder's next renewal finds no row, at most
+2T/3 after its last acknowledged one, and the fenced writes of both terms land. `loom
+reconcile --restored postgres --allow-live` also lets two processes run the workers, for up
+to T/6 plus the drain, but the old holder's fenced writes match nothing: its row is gone,
+and the next take draws a token above every earlier one.
 
 A process stands aside (the holder stops its workers and gives the key up; a contender
 does not ask) while:

@@ -10,12 +10,13 @@ import pytest
 
 from server.core import deployment_config as dc
 from server.core import instances, ratelimit
-from server.core.election_fence import UNFENCED
+from server.core.election_fence import NO_TERM
 from server.core.ratelimit import Limit, Limiter
 from server.settings import settings
 
-# The term of a process that leads the deployment (`leader.leading_term()`).
-_LEADING = UNFENCED
+# The term `leader.leading_term()` gives an `auto` process that leads the deployment under
+# ClickHouse-only, as here: fenced, with no token, since only a Postgres take draws one.
+_LEADING = NO_TERM
 
 
 class _Ch:

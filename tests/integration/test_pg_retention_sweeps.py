@@ -27,7 +27,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
-from server.core import pg
+from server.core import election_fence, leases, pg
 from server.core.schema import pg_migrate
 from server.knowledge.workers import pg_retention_sweep as knowledge_worker
 from server.memory.workers import pg_retention_sweep as memory_worker
@@ -179,10 +179,16 @@ async def test_one_sweeper_deletes_well_above_a_cells_key_rate(
 
 
 def _nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """The plan's nodes but the election's probe of a fenced statement, an InitPlan (a CTE
+    is one too, under its own name)."""
     nodes, stack = [], [plan]
     while stack:
         nodes.append(stack.pop())
-        stack.extend(nodes[-1].get("Plans", []))
+        stack.extend(
+            p
+            for p in nodes[-1].get("Plans", [])
+            if not p.get("Subplan Name", "").startswith("InitPlan")
+        )
     return nodes
 
 
@@ -240,6 +246,10 @@ async def test_a_batch_from_the_cursor_walks_no_dead_head_under_a_held_horizon(
     async with _authority(monkeypatch) as (dsn, admin):
         await admin.execute(_KEYS, "x", "3 days", 20_000)
         await admin.execute("VACUUM ANALYZE loom.idempotency")
+        # The passes run in a held term, so each batch is the fenced statement a holder sends.
+        held = await leases.take(election_fence.ELECTION, ttl_s=3600, holder="sweeper")
+        assert held is not None and held.token is not None
+        election_fence.bind(election_fence.Term(held.token))
         seen = _explain_idempotency_reads(monkeypatch, admin)
         holder = await _hold_horizon(dsn)
         try:
@@ -249,7 +259,7 @@ async def test_a_batch_from_the_cursor_walks_no_dead_head_under_a_held_horizon(
             deleted, cursor = await _until_idle(memory_worker, ctx.cursor)
             assert run.deleted["expired_keys"] + deleted["expired_keys"] == 20_000
             await admin.execute(_KEYS, "late", "1 day", 2_000)  # expire after the first ones
-            from_head = await _explain(admin, first[1].sql, 500, None)
+            from_head = await _explain(admin, first[1].sql, 500, None, *first[1].args[2:])
             seen.clear()
             # Pass 2 as a new process's supervisor binds it, with the stored cursor.
             run, _ = await _pass(memory_worker, cursor)
@@ -259,6 +269,7 @@ async def test_a_batch_from_the_cursor_walks_no_dead_head_under_a_held_horizon(
         finally:
             await holder.close()
         assert all(e.indexes == {"idempotency_expiry"} for e in first + second)
+        assert first[1].args[2:] == (False, held.token)
         first_age, *first_batches = first
         assert first_age.args == (None,) and first_batches[0].args[1] is None
         assert age.args[0] is not None and batch.args[1] == age.args[0]

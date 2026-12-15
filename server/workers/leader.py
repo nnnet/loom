@@ -26,18 +26,18 @@ a stopped worker already sent still lands; its pass stops at its next
 `pass_context.check_stop()`.
 
 Under the Postgres authority each take draws a token from `loom.lease_tokens`, larger for
-every later term (`SupervisorLease.term()`, which a workers child gets beside its deadline).
-A pass captures the term it starts in and a leader duty the term of the beat that ran it
-(`leading_term`). Each leader-only Postgres write (`LEADER_WRITES` in
+every later term (`SupervisorLease.term()`; a workers child gets the token beside its
+deadline). A pass captures the term it starts in and a leader duty the term of the beat that
+ran it (`leading_term`). Each leader-only Postgres write (`LEADER_WRITES` in
 `server/workers/registry.py`) carries that token under a key-share lock on the row
 (`server.core.election_fence`): it matches nothing once a later term took the row, and a
 take waits for those still running. The round whose renewal finds no row ends the term and
-takes none, so the workers stop before a later round takes a larger token. A term's
-renewals and release run on a session of its own (`pg.open_election`), takes and the holder
-read on the pool. Every call runs on the serving loop and is cut at T/12
-(`row_call_timeout_s`), its wait for that loop included. One holder at a time, and a token
-of its own per term, need `LOOM_PG_DURABILITY=synchronous`; the rest is in
-docs/architecture/failure-and-recovery.md ("Background workers").
+takes none, so the workers stop before a later round takes a larger token. A term's renewals
+and release run on a session of its own (`pg.open_election`), takes and the holder read on
+the pool. Every call runs on the serving loop and is cut at T/12 (`row_call_timeout_s`), its
+wait for that loop included. One holder at a time, and a token of its own per term, need
+`LOOM_PG_DURABILITY=synchronous`; the rest is in docs/architecture/failure-and-recovery.md
+("Background workers").
 
 A process stands aside (a holder stops its workers, then gives the key up; a
 contender does not ask) while it drains after SIGTERM, while its configuration
@@ -274,9 +274,9 @@ class SupervisorLease:
         return lock.token if self.held and lock is not None else None
 
     def term(self) -> Term:
-        """The term a pass or duty starting now runs in: the held term's token, fenced in
-        `auto`; `on` mode has no election, so its writes are unfenced."""
-        return Term(self.token, fenced=self.mode == "auto")
+        """The term a pass or duty starting now runs in: the held term's token, fenced but
+        in `on` mode, which has no election, so its writes are unfenced."""
+        return Term(self.token, fenced=self.mode != "on")
 
     def release(self) -> None:
         with self._mutex:

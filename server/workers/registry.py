@@ -1338,6 +1338,7 @@ LEADER_WRITES: dict[str, tuple[str, ...]] = {
     "server.core.idempotency.sweep_expired": _MEMORY_RETENTION,
     "server.memory.store.pg_memory.sweep_erasure_evidence": _MEMORY_RETENTION,
     "server.memory.store.pg_memory.sweep_settled": _MEMORY_RETENTION,
+    "server.memory.store.pg_memory.sweep_staged": _MEMORY_RETENTION,
     "server.knowledge.store.pg_documents.sweep_erasure_evidence": _KNOWLEDGE_RETENTION,
     "server.knowledge.store.pg_documents.sweep_settled": _KNOWLEDGE_RETENTION,
     "server.knowledge.store.pg_jobs.expire": _KNOWLEDGE_RETENTION,
@@ -1364,9 +1365,12 @@ LEADER_WRITES: dict[str, tuple[str, ...]] = {
 # harmless. A new leader-only write is fenced, or named here with its reason.
 UNFENCED_LEADER_WRITES: dict[str, str] = {
     "server.memory.store.pg_memory.claim_due": (
-        "(a) `loom reconcile` claims deliveries too; (b) a SKIP LOCKED claim and its lease"
+        "no leader write: every serving process's publication lanes and a write's admission "
+        "help claim deliveries, under a SKIP LOCKED claim and its lease"
     ),
-    "server.memory.store.pg_memory.complete": "(a, b) the completion of a `claim_due` claim",
+    "server.memory.store.pg_memory.complete": (
+        "no leader write: the completion of a lane's or an admission's claim, or a commit's own"
+    ),
     "server.knowledge.store.pg_documents.claim_due": (
         "(a) `loom reconcile` claims deliveries too; (b) a SKIP LOCKED claim and its lease"
     ),

@@ -167,10 +167,10 @@ full stop covers it.
    ClickHouse-only, a `loom.leases` row under the Postgres authority. Workers stay
    idempotent under one overlapping in-flight statement: only the leader-only Postgres
    writes check the election's token (`LEADER_WRITES`), and no ClickHouse write does. An
-   older build leaves the lease to a newer one only when their schema versions
-   differ (each build's last migration number): a code-only release never hands over, and
-   the old leader keeps the workers until it stops. Either way the order replicas are
-   replaced in does not matter.
+   older build leaves the lease to a newer one only when their schema versions differ (each
+   build's last migration number): a code-only release never hands over, and the old leader
+   keeps the workers until it stops. Either way the order replicas are replaced in does not
+   matter.
 7. **Settings:** a removed setting warns at boot rather than refusing to start. A new
    setting's default accepts what N-1 is configured with.
 8. **Retiring a column or table:** stop using it in N, drop it in N+1 or later.

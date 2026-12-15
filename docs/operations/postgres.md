@@ -350,9 +350,11 @@ its strict synchronous mode: at least one synchronous standby required, and writ
 rather than acknowledged by the primary alone when none is attached. A manager that is not
 strict empties `synchronous_standby_names` when its standby drops, and commits are then
 acknowledged by the primary alone. A failover then, or under `LOOM_PG_DURABILITY=local`, can
-lose an acknowledged take of the workers election: the old holder and a new one both run the
-background workers until the old one's next renewal finds no row, at most two thirds of
-`LOOM_SUPERVISOR_LEASE_TTL_S` after its last acknowledged one ([background
+lose an acknowledged take of the workers election and the token it drew: the old holder and
+a new one both run the background workers until the old one's next renewal finds no row, at
+most two thirds of `LOOM_SUPERVISOR_LEASE_TTL_S` after its last acknowledged one, and since
+the new take can draw the same token, the leader-only Postgres writes the election fences
+land from both ([background
 workers](../architecture/failure-and-recovery.md#background-workers)).
 
 Loom checks the standby setting at boot, and `GET /v1/health?include=postgres` reports

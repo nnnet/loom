@@ -101,8 +101,9 @@ async def test_on_mode_writes_unfenced(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sent == [(60.0, True, None)]
 
 
-def test_an_auto_lease_not_held_has_a_fenced_term_with_no_token() -> None:
-    assert SupervisorLease("auto").term() == NO_TERM
+@pytest.mark.parametrize("mode", ["auto", "off"])
+def test_a_lease_not_held_has_a_fenced_term_with_no_token(mode: str) -> None:
+    assert SupervisorLease(mode).term() == NO_TERM
 
 
 class _Conn:
@@ -161,12 +162,8 @@ async def test_a_transaction_whose_term_ended_writes_nothing(
     assert issubclass(election_fence.TermEnded, Exception)  # a failed write, handled as one
 
 
-@pytest.mark.parametrize("postgres", [True, False])
-def test_a_workers_child_runs_in_the_term_its_parent_sent(
-    monkeypatch: pytest.MonkeyPatch, postgres: bool
-) -> None:
-    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+def test_a_workers_child_runs_in_the_term_its_parent_sent() -> None:
     lease = child.ChildLease()
-    assert lease.term() == Term(None, fenced=postgres)  # before its first token line
+    assert lease.term() == NO_TERM  # before its first token line, and under ClickHouse-only
     lease.token = 12
-    assert lease.term() == Term(12, fenced=postgres)
+    assert lease.term() == Term(12)

@@ -2164,15 +2164,18 @@ _STAGE_LEFT = (
 async def sweep_staged(limit: int, after: datetime | None = None) -> tuple[int, datetime | None]:
     """Delete up to `limit` staged vectors no delivery owes any more, staged at least
     `STAGE_GRACE_S` ago, oldest first from `after` (the retention worker's cursor).
-    Returns how many, and the latest `staged_at` deleted."""
+    Returns how many, and the latest `staged_at` deleted. Leader-only: fenced by the
+    workers election's term."""
     row = await pg.fetchrow(
         "WITH gone AS (DELETE FROM loom.memory_vector_stage WHERE ctid IN ("
         f"  SELECT v.ctid FROM loom.memory_vector_stage v WHERE {_STAGE_LEFT} "
+        f"  AND {election_fence.fence(4, 5)} "
         "  ORDER BY v.staged_at LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING staged_at) "
         "SELECT count(*), max(staged_at) FROM gone",
         STAGE_GRACE_S,
         after,
         limit,
+        *election_fence.fence_args(),
     )
     return int(row[0]), row[1]
 

@@ -31,8 +31,6 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cache
 
-import pytest
-
 from server.workers import registry
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -57,7 +55,24 @@ class Module:
     top_refs: set[str] = field(default_factory=set)
     modules: dict[str, str] = field(default_factory=dict)  # local alias -> module
     names: dict[str, str] = field(default_factory=dict)  # local name -> module.attr
-    parents: dict[ast.AST, ast.AST] = field(default_factory=dict)
+    attrs: set[tuple[str, str]] = field(default_factory=set)  # (`alias`, `attr`) of alias.attr
+    _parents: dict[ast.AST, ast.AST] | None = None
+
+    @property
+    def parents(self) -> dict[ast.AST, ast.AST]:
+        """Each node's parent, mapped on first use: only a module that holds a fence site or
+        calls a listed write needs it."""
+        if self._parents is None:
+            self._parents = {c: n for n in ast.walk(self.tree) for c in ast.iter_child_nodes(n)}
+        return self._parents
+
+    def imports(self, owner: str) -> bool:
+        """Whether this module is `owner`, or binds it or a name from it."""
+        return (
+            self.name == owner
+            or owner in self.modules.values()
+            or any(v.rpartition(".")[0] == owner for v in self.names.values())
+        )
 
     def resolve(self, node: ast.expr) -> str | None:
         """`module.attr` that a Name or an `alias.attr` names, or None."""
@@ -105,8 +120,8 @@ def parse(sources: Mapping[str, str]) -> dict[str, Module]:
         tree = ast.parse(text)
         module = Module(name, tree)
         for node in ast.walk(tree):
-            for child in ast.iter_child_nodes(node):
-                module.parents[child] = node
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                module.attrs.add((node.value.id, node.attr))
         for node in tree.body:
             if isinstance(node, Def):
                 module.functions[node.name] = node
@@ -165,23 +180,22 @@ def _helpers(module: Module, qual: str) -> set[str]:
 
 
 def _only_listed_reach(module: Module, qual: str, listed: set[str]) -> bool:
-    """Whether only listed functions of `module` reach `qual`, through functions of the
-    module that only listed functions reach."""
-    seen: set[str] = set()
-
-    def reached(qual: str) -> bool:
-        if f"{module.name}.{qual}" in listed:
-            return True
-        if qual in seen:
-            return True  # a cycle adds no caller
-        seen.add(qual)
-        simple = qual.rpartition(".")[2]
-        if simple in module.top_refs:
+    """Whether only listed functions of `module` reach `qual`: every unlisted function on
+    a path to it has callers in the module and is not referenced at its top level, and a
+    listed function is among them, since functions that only call each other reach nothing."""
+    seen, todo, from_listed = {qual}, [qual], False
+    while todo:
+        current = todo.pop()
+        if f"{module.name}.{current}" in listed:
+            from_listed = True
+            continue
+        simple = current.rpartition(".")[2]
+        callers = [q for q, refs in module.refs.items() if q != current and simple in refs]
+        if simple in module.top_refs or not callers:
             return False
-        callers = [q for q, refs in module.refs.items() if q != qual and simple in refs]
-        return bool(callers) and all(reached(q) for q in callers)
-
-    return reached(qual)
+        todo.extend(q for q in callers if q not in seen)
+        seen.update(callers)
+    return from_listed
 
 
 def _references(modules: Mapping[str, Module], dotted: str) -> Iterator[str]:
@@ -194,13 +208,7 @@ def _references(modules: Mapping[str, Module], dotted: str) -> Iterator[str]:
             yield module.name
             continue
         aliases = {a for a, m in module.modules.items() if m == owner}
-        if any(
-            isinstance(n, ast.Attribute)
-            and n.attr == attr
-            and isinstance(n.value, ast.Name)
-            and n.value.id in aliases
-            for n in ast.walk(module.tree)
-        ):
+        if any((alias, attr) in module.attrs for alias in aliases):
             yield module.name
 
 
@@ -239,7 +247,7 @@ def census(
     listed = set(leader_writes)
     sites: dict[str, set[str]] = {}  # module -> functions holding a fence site
     for module in modules.values():
-        if module.name == FENCE:
+        if module.name == FENCE or not module.imports(FENCE):
             continue
         for call in _calls(module, f"{FENCE}.fence_args"):
             parent = module.parents.get(call)
@@ -284,16 +292,18 @@ def census(
         )
         if not (reaches_fence or reaches_listed or on_conn_only):
             problems.append(f"(3) {dotted}: reaches no fence")
-        for f in reach:
-            for opener in OPENS:
-                for call in _calls(module, f"{PG}.{opener}"):
-                    if module.enclosing(call) == f:
-                        problems.append(f"(4) {dotted}: {owner}.{f} opens pg.{opener}(")
+        for opener in OPENS:
+            for call in _calls(module, f"{PG}.{opener}"):
+                if (f := module.enclosing(call)) in reach:
+                    problems.append(f"(4) {dotted}: {owner}.{f} opens pg.{opener}(")
         callers = {owner, *leader_writes[dotted]}
         for other in _references(modules, dotted):
             if other not in callers:
                 problems.append(f"(5) {dotted}: referenced from {other}")
+    owners = {dotted.rpartition(".")[0] for dotted in listed}
     for module in modules.values():
+        if not any(module.imports(owner) for owner in owners):
+            continue
         for call in (n for n in ast.walk(module.tree) if isinstance(n, ast.Call)):
             target = module.resolve(call.func)
             if target not in listed:
@@ -327,13 +337,20 @@ def census(
 
 @cache
 def _tree() -> dict[str, Module]:
+    """The scanned modules a rule can apply to. One whose text names neither
+    `election_fence` nor the module of a listed write or a NOT_PICKS entry holds no fence
+    site and references none of them, so it is not parsed."""
+    owners = {d.rpartition(".")[0] for d in [*registry.LEADER_WRITES, *registry.NOT_PICKS]}
+    words = {"election_fence", *(owner.rpartition(".")[2] for owner in owners)}
     sources = {}
     for top in SCANNED:
         for path in sorted((REPO / top).rglob("*.py")):
             parts = path.relative_to(REPO).with_suffix("").parts
             if parts[-1] == "__init__":
                 parts = parts[:-1]
-            sources[".".join(parts)] = path.read_text()
+            name, text = ".".join(parts), path.read_text()
+            if name in owners or any(word in text for word in words):
+                sources[name] = text
     return parse(sources)
 
 
@@ -360,9 +377,11 @@ def test_the_tree_keeps_the_census() -> None:
     assert not problems, "\n".join(problems)
 
 
-def test_every_named_write_exists_and_is_named_once() -> None:
+def test_every_named_write_resolves_and_sits_in_one_map() -> None:
     assert not set(registry.LEADER_WRITES) & set(registry.UNFENCED_LEADER_WRITES)
-    for dotted in [*registry.LEADER_WRITES, *registry.UNFENCED_LEADER_WRITES]:
+    for dotted in registry.LEADER_WRITES:
+        assert callable(_resolve(dotted)), dotted
+    for dotted in registry.UNFENCED_LEADER_WRITES:
         _resolve(dotted)
     for callers in registry.LEADER_WRITES.values():
         for caller in callers:
@@ -456,6 +475,19 @@ def test_a_fence_no_listed_function_reaches_is_refused() -> None:
     assert _problems(reached, listed=listed) == []
 
 
+def test_a_fence_only_its_own_cycle_reaches_is_refused() -> None:
+    store = _STORE + (
+        "\n\nasync def _ping(n) -> None:\n"
+        "    await pg.execute('DELETE', *election_fence.fence_args())\n"
+        "    await _pong(n)\n"
+        "\n\nasync def _pong(n) -> None:\n    await _ping(n - 1)\n"
+    )
+    assert "(2) fake.store._ping: no listed function reaches it" in _problems(store)
+    reached = store + "\n\nasync def outer() -> None:\n    await _pong(3)\n"
+    listed = {**_LISTED, "fake.store.outer": ("fake.worker",)}
+    assert _problems(reached, listed=listed) == []
+
+
 def test_a_listed_write_that_reaches_no_fence_is_refused() -> None:
     store = _STORE + "\n\nasync def bare() -> None:\n    await pg.execute('DELETE')\n"
     listed = {**_LISTED, "fake.store.bare": ()}
@@ -488,8 +520,3 @@ def test_a_skip_locked_holder_neither_listed_nor_named_is_refused() -> None:
     not_picks = {"fake.store.STATEMENT": "x", "fake.store.OTHER": "y"}
     problems = _problems(not_picks=not_picks)
     assert problems == ["(6) fake.store.OTHER: neither listed nor in UNFENCED_LEADER_WRITES"]
-
-
-@pytest.mark.parametrize("dotted", sorted(registry.LEADER_WRITES))
-def test_each_listed_write_is_a_function(dotted: str) -> None:
-    assert callable(_resolve(dotted))

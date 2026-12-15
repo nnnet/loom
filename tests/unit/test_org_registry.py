@@ -1157,9 +1157,9 @@ async def test_the_leader_sweeps_reader_rows_on_a_cell_whatever_clickhouse_does(
 async def test_a_reader_sweep_whose_term_has_ended_deletes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The deferred sweep carries the token of the beat that decided to sweep, read when
-    the beat started: once a later term has taken the election's row, its fence matches
-    nothing and it rolls back before the delete."""
+    """The deferred sweep carries the term `tick` was given, the beat's that decided to
+    sweep: once a later term has taken the election's row, its fence matches nothing and
+    it rolls back before the delete."""
     sent: list[Any] = []
 
     class _Taken:
