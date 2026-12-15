@@ -25,6 +25,7 @@ import pytest
 
 from server.auth import attempts, pg_attempts
 from server.core import pg, pg_copy
+from server.core.single_flight import SingleFlight
 from server.settings import settings
 from server.workers import pass_context
 from tests.integration._pg_database import own_database
@@ -43,6 +44,7 @@ async def admin(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
         monkeypatch.setattr(settings, "pg_dsn", dsn)
         monkeypatch.setattr(pg, "_expected", None)
         monkeypatch.setattr(attempts, "_blocks", {})
+        monkeypatch.setattr(attempts, "_takes", SingleFlight())
         monkeypatch.setattr(attempts, "_refused_at", {})
         attempts._known_over.clear()
         conn = await asyncpg.connect(dsn)
@@ -134,14 +136,16 @@ async def test_slots_past_the_window_drop_out(admin: Any) -> None:
 
 
 async def test_concurrent_processes_never_admit_past_the_limit(admin: Any) -> None:
-    """Twenty processes, each with its own blocks, admit new keys at once."""
+    """Twenty processes, each with its own blocks and takes in flight, admit new keys at
+    once, so Postgres sees their takes on the kind's row together."""
     limit = 300
 
     async def process() -> int:
         admitted = 0
         blocks: dict[str, attempts._Block] = {}
+        takes: SingleFlight[str, None] = SingleFlight()
         for _ in range(40):
-            attempts._blocks = blocks  # this process's state
+            attempts._blocks, attempts._takes = blocks, takes  # this process's state
             if await attempts.admit_new("login.address", 900, limit):
                 admitted += 1
             await asyncio.sleep(0)
