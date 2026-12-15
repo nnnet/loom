@@ -8,10 +8,11 @@ transaction, then drops each partition whose hour ended `keep()` or more ago
 (`pg_journal.drop_past`): the rows a delivery still points at are carried forward into
 the current hour, a partition a delivery still points at after that is kept, and each
 namespace's floor is raised to the partition's highest seq before it is detached. The
-redaction rows past the horizon go with the drops. Every DDL waits at most 100 ms for a
-lock; a refused one ends its step, and the next pass, 10 seconds later, tries it again.
-Two passes at once are harmless: the second finds each partition the first made, and
-skips the drops while the first holds them.
+redaction rows past the horizon go with the drops, which wait until this process adopted
+the deployment's setting overrides, the horizon's among them. Every DDL waits at most 100 ms
+for a lock; a refused one ends its step, and the next pass, 10 seconds later, tries it
+again. Two passes at once are harmless: the second finds each partition the first made,
+and skips the drops while the first holds them.
 
 Each pass that reads the tables reports, for the gauges, how far ahead the partitions run
 and how long past the horizon the oldest one's hour ended, as its adds left them, also when
@@ -26,7 +27,7 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 
-from server.core import idempotency
+from server.core import idempotency, settings_overrides
 from server.memory.store import pg_journal
 from server.memory.store.payload_horizon import effective_horizon_minutes
 from server.observability import pg_pipeline
@@ -56,7 +57,9 @@ async def run_pass() -> dict[str, int]:
         if pg_journal.partition_name(h) not in found.attached
     ]
     kept = keep()
-    past = pg_journal.behind(found.now, found.tables, kept)
+    # The horizon's settings are LIVE: until this process adopted the deployment's
+    # overrides, it reads the values it started with, so nothing is dropped yet.
+    past = pg_journal.behind(found.now, found.tables, kept) if settings_overrides.adopted() else []
     outcome = {"added": 0, "dropped": 0, "refused": 0}
     added: set[str] = set()
     if not due and not past:

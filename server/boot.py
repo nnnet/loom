@@ -407,7 +407,8 @@ async def start_postgres(ch: Any) -> None:
     their fence, the provider configuration lock, is a `loom.leases` row, and Postgres's
     own migrations take no lease. Then each delivery an older build wrote is pointed at a
     journal copy of its revision (`pg_memory.point_old_deliveries`), before this process's
-    workers start."""
+    workers start, and a process that migrates makes a delivery's `committed_at` NOT NULL
+    (`pg_journal.require_commit_times`)."""
     from server.core import pg, pg_profile
 
     global SKIPPED_PG_MIGRATIONS
@@ -420,6 +421,8 @@ async def start_postgres(ch: Any) -> None:
         # exist before this process's first commit, whether a worker keeps them or not.
         await pg_journal.prepare()
         await pg_memory.point_old_deliveries()
+        if settings.boot_migrate:
+            await pg_journal.require_commit_times()
 
 
 async def require_storage_authority(ch: Any) -> None:

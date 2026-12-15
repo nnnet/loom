@@ -483,6 +483,34 @@ def test_doctor_refuses_a_postgres_of_another_deployment(monkeypatch: pytest.Mon
     ]
 
 
+@pytest.mark.parametrize("dsn", ["", "postgresql://cell/x"], ids=["no dsn", "pre-copy dsn"])
+def test_the_clickhouse_authority_refuses_the_cell_checks_before_any_read(
+    monkeypatch: pytest.MonkeyPatch, dsn: str
+) -> None:
+    """The boot refuses LOOM_CELL under the ClickHouse authority, and so does the doctor,
+    before it reads either store: a Postgres a pre-copy bound to ClickHouse's deployment id
+    would pass the deployment check."""
+    from server.cli import doctor_cell
+    from server.core import cell, pg_profile
+
+    reads: list[str] = []
+
+    async def _recorded(_ch: Any) -> dict[str, Any]:
+        reads.append("clickhouse")
+        return {"authority": "clickhouse", "deployment_id": "d", "epoch": 1}
+
+    async def _session() -> Any:
+        reads.append("postgres")
+
+    monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    monkeypatch.setattr(settings, "pg_dsn", dsn)
+    monkeypatch.setattr(pg_profile, "recorded_authority", _recorded)
+    monkeypatch.setattr(doctor_cell, "_marked_session", _session)
+    rows = asyncio.run(doctor_cell._checks(object()))
+    assert rows == [("cell_deployment", "FAIL", "deployment check refused: " + cell.NEEDS_POSTGRES)]
+    assert reads == []
+
+
 def test_doctor_names_a_postgres_that_never_answers_once(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.cli import doctor_cell
 

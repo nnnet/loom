@@ -53,7 +53,7 @@ async def test_the_memory_backlog_counts_pending_and_parked_deliveries(org_call:
     ns = f"pl-{uuid.uuid4().hex[:8]}"
     await call("memory.set", {"namespace": ns, "agent": "a", "memory_key": "k", "value": "a fact"})
     seq = await pg.fetchval(
-        "SELECT max(seq) FROM loom.memory_revisions WHERE org = $1 AND namespace = $2", org, ns
+        "SELECT max(seq) FROM loom.memory_journal WHERE org = $1 AND namespace = $2", org, ns
     )
 
     async def owe(lease: str) -> None:

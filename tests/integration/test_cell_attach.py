@@ -878,31 +878,6 @@ async def test_doctor_names_the_same_holders_settings_and_subscriptions(cell_sto
 
 
 @pytest.mark.asyncio
-async def test_doctor_grades_the_postgres_payload_clearing_runs_on(
-    cell_stores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from server.cli import doctor_cell
-    from server.core import settings_overrides
-
-    # The cell tests call doctor_cell in-process on the loaded settings.
-    monkeypatch.setattr(settings, "pg_payload_clear_enabled", True)
-    try:
-        grade, detail = await doctor_cell._clearing_reads(cell_stores["ch"])
-    finally:
-        settings_overrides.adopt({})  # restores what the refresh applied
-    version = int(await pg.fetchval("SHOW server_version_num"))
-    vacuum = await pg.fetchval(
-        "SELECT setting::bigint FROM pg_settings WHERE name = 'autovacuum_work_mem'"
-    )
-    ready = version >= 170000 and vacuum >= 1024 * 1024
-    assert grade == ("PASS" if ready else "WARN"), detail
-    if version < 170000:
-        assert detail.startswith(f"Postgres {version // 10000}: below 17"), detail
-    if vacuum < 1024 * 1024:
-        assert "autovacuum_work_mem is " in detail, detail
-
-
-@pytest.mark.asyncio
 async def test_doctor_names_stray_orgs_smallest_tables_first(cell_stores) -> None:
     from server.cli import doctor_cell
 

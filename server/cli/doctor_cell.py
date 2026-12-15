@@ -4,10 +4,8 @@ sessions and on every session, the defects of the org triggers and the `loom.ten
 guard (`cell_triggers.missing`), and the point-in-time reads attach makes, run again on
 every doctor run: the login roles that can make an org held or lower the mode, and the
 role and database settings and subscriptions that pass an unchecked writer
-(`cell_attach_pg`), the Postgres version and vacuum memory payload clearing needs and
-the backup interval and horizon it clears with (`_clearing_reads`), and the org registry's
-(`_registry_reads`). `--stray-orgs` also reads the orgs the cell's stores hold without a
-tenancy row (`stray_org_checks`).
+(`cell_attach_pg`), and the org registry's (`_registry_reads`). `--stray-orgs` also reads
+the orgs the cell's stores hold without a tenancy row (`stray_org_checks`).
 
 A refusal (LOOM_STORAGE_AUTHORITY not postgres, ClickHouse access denied, no LOOM_PG_DSN,
 another recorded authority or a Postgres of another deployment) fails the doctor's exit and
@@ -120,89 +118,6 @@ async def _writer_reads(allowed_roles: tuple[str, ...]) -> list[tuple[str, str, 
     ]
 
 
-# autovacuum_work_mem is set only server-wide, so this session reads what autovacuum runs
-# with; not maintenance_work_mem, its fallback at -1, which a role or a DSN can change for
-# this session alone.
-_VACUUM_MEMORY = (
-    "SELECT current_setting('server_version_num')::int AS version, "
-    "(SELECT setting::bigint FROM pg_settings WHERE name = 'autovacuum_work_mem') "
-    "AS autovacuum_kb"
-)
-# The vacuum memory a cell sets (docs/operations/clickhouse-cloud.md), in kB.
-_CELL_VACUUM_KB = 1024 * 1024
-
-
-def _clearing_grade(
-    version_num: int,
-    autovacuum_kb: int,
-    *,
-    horizon: int,
-    configured: int,
-    horizon_setting: int,
-    horizon_source: str,
-    interval: int,
-    interval_source: str,
-) -> tuple[str, str]:
-    """Payload clearing on: the Postgres version and the vacuum memory a cell's write
-    rate needs, else the horizon in force and the backups it relies on. WARN, never
-    FAIL: both bound vacuum cost and a restore's fall back, not access."""
-    major = version_num // 10000
-    mb = autovacuum_kb // 1024
-    problems = []
-    if version_num < 170000:
-        problems.append(
-            f"Postgres {major}: below 17 a vacuum holds at most 1 GB (about 179M) of row ids, "
-            "so an anti-wraparound vacuum of a cell's ~200M cleared revisions makes two "
-            "index passes over five btrees, not one; upgrade the service or set "
-            "pg_payload_clear_enabled false"
-        )
-    if autovacuum_kb == -1:
-        problems.append("autovacuum_work_mem is unset (-1): set 1GB on the Postgres service")
-    elif autovacuum_kb < _CELL_VACUUM_KB:
-        problems.append(f"autovacuum_work_mem is {mb} MB: set 1GB on the Postgres service")
-    if problems:
-        return WARN, "; ".join(problems)
-    # With the horizon setting at 0 its own source is `default`, while the value in force
-    # is derived from the interval.
-    how = horizon_source if horizon_setting else "twice the interval plus 60"
-    if horizon > configured:
-        how += f", raised from {configured}"
-    return PASS, (
-        f"on: Postgres {major}, autovacuum_work_mem {mb} MB; horizon {horizon} minutes ({how}) "
-        f"at LOOM_CH_BACKUP_INTERVAL_MINUTES {interval} ({interval_source}): the ClickHouse "
-        f"service must back up every {interval} minutes and keep its last two backups, "
-        "which Loom cannot read"
-    )
-
-
-async def _clearing_reads(ch: Any) -> tuple[str, str]:
-    """The `cell_payload_clearing` grade, read as the workers clear: after the stored
-    overrides, since the interval and the horizon are LIVE and the worker clears only
-    once it adopted them. Run under the Postgres authority only, past `_deployment_check`."""
-    from server.core import pg, settings_overrides
-    from server.memory.store.payload_horizon import (
-        configured_horizon_minutes,
-        effective_horizon_minutes,
-    )
-    from server.settings import settings
-
-    if not settings.pg_payload_clear_enabled:
-        return PASS, "off: the journal keeps every payload"
-    await settings_overrides.refresh(ch=ch)
-    async with pg.dedicated(statement_timeout_ms=_STATEMENT_MS) as conn:
-        found = await conn.fetchrow(_VACUUM_MEMORY)
-    return _clearing_grade(
-        int(found["version"]),
-        int(found["autovacuum_kb"]),
-        horizon=effective_horizon_minutes(),
-        configured=configured_horizon_minutes(),
-        horizon_setting=settings.pg_payload_restore_horizon_minutes,
-        horizon_source=settings_overrides.row("pg_payload_restore_horizon_minutes")["source"],
-        interval=settings.ch_backup_interval_minutes,
-        interval_source=settings_overrides.row("ch_backup_interval_minutes")["source"],
-    )
-
-
 def _grades(
     state: str, marked: bool, marks_all: bool, defects: list[Any]
 ) -> list[tuple[str, str, str]]:
@@ -284,15 +199,10 @@ async def _checks(ch: Any, allowed_roles: tuple[str, ...] = ()) -> list[tuple[st
             (name, WARN, f"not read: {_reason(e)}")
             for name in ("cell_tenancy_privilege", "cell_unchecked_writers")
         ]
-    try:
-        clearing = await _bounded(_clearing_reads(ch))
-    except Exception as e:  # noqa: BLE001 — an unread line is named, not a failed run
-        clearing = (WARN, f"not read: {_reason(e)}")
     registry = await _registry_reads(ch)
     return (
         _grades(state, marked, marks_all, defects)
         + reads
-        + [("cell_payload_clearing", *clearing)]
         + registry
         + [_doctor_scim_token_check(settings, first)]
     )

@@ -163,8 +163,11 @@ async def test_an_erasure_page_deletes_the_keys_in_its_transaction_after_the_row
     keys = log.index(steps_pg.DELETE_CONTENT_KEYS_SQL)
     heads = next(i for i, s in enumerate(log) if "DELETE FROM loom.memory_current" in s)
     revisions = next(i for i, s in enumerate(log) if "DELETE FROM loom.memory_revisions" in s)
+    journal = next(i for i, s in enumerate(log) if "DELETE FROM loom.memory_journal" in s)
     assert log[0] == "BEGIN" and log[-1] == "COMMIT"
-    assert max(heads, revisions) < keys < len(log) - 1
-    # Only a key no head or revision of the memory still holds.
+    assert max(heads, revisions, journal) < keys < len(log) - 1
+    # Only a key no head or revision of the memory, in the journal or an older build's
+    # revisions, still holds.
     assert "NOT EXISTS (SELECT 1 FROM loom.memory_current" in steps_pg.DELETE_CONTENT_KEYS_SQL
-    assert "NOT EXISTS (SELECT 1 FROM loom.memory_revisions" in steps_pg.DELETE_CONTENT_KEYS_SQL
+    assert f"NOT EXISTS (SELECT 1 FROM ({steps_pg.HISTORY})" in steps_pg.DELETE_CONTENT_KEYS_SQL
+    assert "FROM loom.memory_journal" in steps_pg.HISTORY

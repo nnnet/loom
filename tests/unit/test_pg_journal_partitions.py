@@ -13,10 +13,11 @@ from typing import Any
 import asyncpg
 import pytest
 
-from server.core import pg
-from server.memory.store import pg_journal
+from server.core import pg, settings_overrides
+from server.memory.store import payload_horizon, pg_journal
 from server.memory.workers import pg_journal_partitions
 from server.observability import pg_pipeline
+from server.settings import settings
 
 NOW = datetime(2030, 3, 4, 5, 6, 7, tzinfo=UTC)
 
@@ -57,6 +58,32 @@ def test_a_partition_is_behind_once_its_hour_ended_the_horizon_ago() -> None:
     ]
     assert pg_journal.behind(NOW, names, 2 * hour) == ["memory_journal_2030030402"]
     assert pg_journal.behind(NOW, names, 3 * hour) == []
+
+
+@pytest.mark.parametrize(
+    ("configured", "interval", "expected"),
+    [
+        (0, 1440, 2 * 1440 + 60),  # auto: covers one failed backup
+        (10, 1440, 1440 + 60),  # under the backup interval plus the margin: raised
+        (5000, 1440, 5000),
+    ],
+)
+def test_the_horizon_is_never_under_the_backup_interval_plus_the_margin(
+    monkeypatch: pytest.MonkeyPatch, configured: int, interval: int, expected: int
+) -> None:
+    monkeypatch.setattr(settings, "pg_payload_restore_horizon_minutes", configured)
+    monkeypatch.setattr(settings, "ch_backup_interval_minutes", interval)
+    monkeypatch.setattr(pg, "insert_bound_s", lambda: 60.0)
+    assert payload_horizon.effective_horizon_minutes() == expected
+
+
+def test_the_horizon_is_never_under_the_insert_bound_plus_the_margin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "pg_payload_restore_horizon_minutes", 1)
+    monkeypatch.setattr(settings, "ch_backup_interval_minutes", 1)
+    monkeypatch.setattr(pg, "insert_bound_s", lambda: 3 * 3600.0 + 1)
+    assert payload_horizon.effective_horizon_minutes() == 181 + 60
 
 
 @pytest.mark.parametrize(("horizon_min", "kept_h"), [(780, 24), (1500, 25)])
@@ -138,6 +165,7 @@ def _store(
     for name in ("existing", "add_partition", "drop_past", "trim_redactions"):
         monkeypatch.setattr(pg_journal, name, getattr(journal, name))
     monkeypatch.setattr(pg_journal_partitions, "keep", lambda: keep)
+    monkeypatch.setattr(settings_overrides, "adopted", lambda: True)
 
 
 async def test_a_pass_adds_every_missing_hour_and_drops_the_past_ones(
@@ -163,6 +191,19 @@ async def test_a_pass_adds_every_missing_hour_and_drops_the_past_ones(
     assert await pg_journal_partitions.run_pass() == {"added": 0, "dropped": 0, "refused": 0}
     assert journal.tried == hours[1:]
     assert journal.dropping[-1] == [written]
+
+
+async def test_a_process_drops_nothing_before_it_adopted_the_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The horizon's settings are LIVE: before the overrides are adopted a pass adds the
+    hours ahead and drops no partition, however old."""
+    old = "memory_journal_2030030105"
+    journal = _Journal({old, *map(pg_journal.partition_name, pg_journal.hours_ahead(NOW)[1:])})
+    _store(monkeypatch, journal)
+    monkeypatch.setattr(settings_overrides, "adopted", lambda: False)
+    assert await pg_journal_partitions.run_pass() == {"added": 1, "dropped": 0, "refused": 0}
+    assert journal.dropping == [] and journal.trimmed == [] and old in journal.names
 
 
 async def test_a_caught_up_journal_takes_no_step(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -622,3 +663,84 @@ async def test_the_redaction_rows_past_the_horizon_are_deleted(
             (timedelta(hours=25),),
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("required", "checked", "steps"),
+    [
+        (
+            False,
+            False,
+            [
+                "ADD CONSTRAINT memory_deliveries_committed_at_set "
+                "CHECK (committed_at IS NOT NULL) NOT VALID",
+                "VALIDATE CONSTRAINT memory_deliveries_committed_at_set",
+                "ALTER COLUMN committed_at SET NOT NULL",
+                "DROP CONSTRAINT memory_deliveries_committed_at_set",
+            ],
+        ),
+        (
+            False,
+            True,
+            [
+                "VALIDATE CONSTRAINT memory_deliveries_committed_at_set",
+                "ALTER COLUMN committed_at SET NOT NULL",
+                "DROP CONSTRAINT memory_deliveries_committed_at_set",
+            ],
+        ),
+        (True, True, ["DROP CONSTRAINT memory_deliveries_committed_at_set"]),
+        (True, False, []),
+    ],
+)
+def test_a_deliverys_commit_time_becomes_required_from_where_a_boot_stopped(
+    required: bool, checked: bool, steps: list[str]
+) -> None:
+    """A boot stopped after any step resumes at the next: a CHECK left behind is
+    validated, or dropped once the column is NOT NULL, and a required column with no CHECK
+    takes no step."""
+    assert pg_journal.commit_time_steps(required, checked) == [
+        f"ALTER TABLE loom.memory_deliveries {step}" for step in steps
+    ]
+
+
+async def test_a_commit_time_step_refused_past_its_tries_leaves_the_rest_to_the_next_boot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each step waits the lock timeout and is tried five times; a lock still refused
+    after that is reported, not raised, and the migrations' lock is released."""
+    sent: list[str] = []
+    locks: list[str] = []
+
+    class _Conn:
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, bool]:
+            return {"required": False, "checked": False}
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            sent.append(sql)
+            if sql.startswith("ALTER TABLE"):
+                raise asyncpg.exceptions.LockNotAvailableError("canceling statement")
+            return ""
+
+    @contextlib.asynccontextmanager
+    async def session() -> AsyncIterator[_Conn]:
+        yield _Conn()
+
+    from server.core.schema import pg_migrate
+
+    async def lock(_conn: Any, key: int) -> None:
+        locks.append("lock")
+
+    async def unlock(_conn: Any, key: int) -> None:
+        locks.append("unlock")
+
+    async def no_wait(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(pg, "migration_session", session)
+    monkeypatch.setattr(pg, "sleep", no_wait)
+    monkeypatch.setattr(pg_migrate, "lock", lock)
+    monkeypatch.setattr(pg_migrate, "unlock", unlock)
+    assert await pg_journal.require_commit_times() is False
+    assert sent[0] == f"SET lock_timeout = '{pg_journal.LOCK_TIMEOUT}'"
+    assert sent[1:] == [pg_journal.commit_time_steps(False, False)[0]] * 5
+    assert locks == ["lock", "unlock"]

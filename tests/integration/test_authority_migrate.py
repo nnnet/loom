@@ -147,7 +147,7 @@ async def _write(org: str) -> dict[str, Any]:
         await handle_memory_delete(
             MemoryDeleteInput(org=org, namespace=ns, agent=AGENT, memory_key="k2")
         )
-    # A user's profile version, whose payload the clearing pass keeps.
+    # A user's profile version, whose payload a migrated revision keeps.
     await handle_memory_set(
         MemorySetInput(
             org=org,
@@ -275,18 +275,18 @@ async def _seq_order(org: str) -> None:
         assert keys == sorted(keys), ns
 
 
-async def _payloads_as_the_clearing_pass_keeps_them(org: str) -> None:
-    """A migrated revision keeps its payload exactly where `pg_memory.CLEARABLE` would
-    never clear it: no clearable payload, and the profile's kept."""
-    from server.memory.store.pg_memory import CLEARABLE
-
-    clearable = await pg.fetchval(
-        f"SELECT count(*) FROM loom.memory_revisions WHERE org = $1 AND {CLEARABLE}", org
+async def _payloads_kept_for_profiles_only(org: str) -> None:
+    """A migrated revision keeps its payload only for a user's profile version: no other
+    payload, and the profile's kept."""
+    others = await pg.fetchval(
+        "SELECT count(*) FROM loom.memory_revisions WHERE org = $1 AND row IS NOT NULL "
+        "AND NOT (row->>'agent' = '-' AND row->>'memory_type' = 'profile')",
+        org,
     )
     kept = await pg.fetchval(
         "SELECT count(*) FROM loom.memory_revisions WHERE org = $1 AND row IS NOT NULL", org
     )
-    assert clearable == 0 and kept >= 1, (clearable, kept)
+    assert others == 0 and kept >= 1, (others, kept)
 
 
 async def _heads(org: str) -> list[tuple[Any, ...]]:
@@ -312,7 +312,7 @@ async def test_a_precopy_serves_what_clickhouse_served(
     assert await _over_the_copy(monkeypatch, org) == over_clickhouse
     await _revisions_match(stores, org)
     await _seq_order(org)
-    await _payloads_as_the_clearing_pass_keeps_them(org)
+    await _payloads_kept_for_profiles_only(org)
 
     again = await _pass(stores)
     assert again.scopes == 0, "a pass recopied scopes nothing changed in"

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from server.cli import deliveries
-from server.core import pg, pg_lease
+from server.core import paths, pg, pg_lease
 from server.memory.store import pg_memory
 
 
@@ -77,3 +77,10 @@ async def test_the_release_leaves_out_what_reconcile_holds_and_cleared_payloads(
     ((sql, args),) = sent
     assert "lease_until = now(), attempts = 0" in sql and "lease_until = 'infinity'" in sql
     assert args == ("o", None, pg_lease.HELD_BY_RECONCILE, pg_memory.PAYLOAD_CLEARED)
+
+
+def test_the_operator_delete_names_the_park_the_code_writes() -> None:
+    """The operator's delete matches a nothing-to-send park by its `last_error` text: a
+    reworded PAYLOAD_CLEARED would leave it deleting nothing."""
+    page = paths.DOCS_DIR / "operations" / "postgres.md"
+    assert f"last_error = '{pg_memory.PAYLOAD_CLEARED}'" in page.read_text()

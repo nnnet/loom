@@ -1221,8 +1221,6 @@
  "pg_erasure_evidence_page_rows": 10000,
  "pg_erasure_page_rows": 2000,
  "pg_lease_margin_seconds": 1.0,
- "pg_payload_clear_enabled": false,
- "pg_payload_clear_interval_seconds": 60,
  "pg_payload_restore_horizon_minutes": 0,
  "pg_pool_max_size": 20,
  "pg_pool_min_size": 2,

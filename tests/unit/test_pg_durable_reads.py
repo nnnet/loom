@@ -35,7 +35,7 @@ _NOT_READS = {
         "claim_due", "defer_audits", "release", "renew", "sweep_settled", "claim_outbox",
         "drop_outbox", "fail_outbox", "sweep_erasure_evidence", "record_failure", "redact",
         "fold_usage", "republish_targets", "hold_for_republish", "hold", "release_held",
-        "clear_payloads", "release_unanswered", "hold_back", "release_parked", "sweep_staged",
+        "release_unanswered", "hold_back", "release_parked", "sweep_staged",
         "bfloat16_floats", "point_old_deliveries", "delete_pg_memory_keys",
     },
     "pg_documents": {
@@ -175,8 +175,6 @@ _CALLERS = {
     "server/memory/store/usage.py": "names the row a usage event or served row lands on "
     "(an id, never content); the id may name a first version a failover loses, or a row "
     "whose newest revision a failover loses",
-    "server/memory/workers/pg_payload_clear.py": "clears through its own commit, and only "
-    "revisions delivered a horizon ago that ClickHouse holds",
 }
 
 

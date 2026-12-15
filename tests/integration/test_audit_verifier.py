@@ -293,15 +293,6 @@ async def _owe(
 
     audit = {"migrated": True} if ts is None else _encoded(_row(org, ts, seq))
     memory_id, committed_at = uuid.uuid4(), await pg.fetchval("SELECT now()")
-    await pg.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
-        "content_sha256, actor, source_class, row, audit) VALUES ($1, 'n', $2, '-', $3, 1, "
-        "'', 'a', 'user', '{}'::jsonb, $4::jsonb)",
-        org,
-        seq,
-        memory_id,
-        audit,
-    )
     # The journal row the delivery points at, which holds the audit row it sends.
     await pg.execute(
         "INSERT INTO loom.memory_journal (org, namespace, seq, committed_at, user_id, agent, "

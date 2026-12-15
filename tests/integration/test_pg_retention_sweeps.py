@@ -90,17 +90,11 @@ async def _until_idle(worker: Any, cursor: str = "") -> tuple[dict[str, int], st
 
 
 async def _settled_deliveries(admin: Any, n: int, *, fenced: str | None = None) -> None:
-    """`n` revisions and their settled (taken-over) deliveries, leases a day old."""
-    await admin.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
-        "content_sha256, actor, source_class, row, audit) SELECT 'o', 'n', g, '-', "
-        "gen_random_uuid(), 1, 'h', 'a', 'user', '{}', '{}' FROM generate_series(1, $1) g",
-        n,
-    )
+    """`n` settled (taken-over) deliveries, leases a day old."""
     await admin.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_token, "
-        "lease_until, fenced_until) SELECT 'o', 'n', g, 0, 2, "
-        "now() - interval '1 day' + g * interval '1 millisecond', $2::timestamptz "
+        "lease_until, fenced_until, committed_at) SELECT 'o', 'n', g, 0, 2, "
+        "now() - interval '1 day' + g * interval '1 millisecond', $2::timestamptz, now() "
         "FROM generate_series(1, $1) g",
         n,
         None if fenced is None else await admin.fetchval(f"SELECT now() + interval '{fenced}'"),

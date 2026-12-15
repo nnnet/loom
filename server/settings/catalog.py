@@ -6680,22 +6680,16 @@ class StorageSettings(BaseModel):
     # Seconds between delivery and retention sweep passes that found nothing.
     pg_delivery_idle_interval_seconds: int = 10
     # Deliveries one publication lane pass claims (a tenth in outage mode), the audit rows
-    # one delivery pass publishes, the rows one retention sweep batch deletes, and the
-    # revisions one payload clearing batch checks.
+    # one delivery pass publishes, and the rows one retention sweep batch deletes.
     pg_delivery_batch_rows: int = Field(default=500, ge=1)
     # Seconds between a retention sweep's walks from the head of its index, which find the
     # rows left below its cursor (one a concurrent sweep skipped, a job saved with an
     # older time, a delivery settled after its lease).
     pg_sweep_rescan_seconds: Annotated[int, LIVE] = Field(default=600, ge=60)
-    # The pg_payload_clear worker: clears a revision's payload once every usable ClickHouse
-    # backup holds it. Turn it off before a ClickHouse restore (backup-and-recovery.md).
-    pg_payload_clear_enabled: bool = False
-    # Seconds between payload clearing passes.
-    pg_payload_clear_interval_seconds: int = Field(default=60, ge=1)
-    # Minutes between the starts of scheduled ClickHouse backups. The clearing horizon is
+    # Minutes between the starts of scheduled ClickHouse backups. The journal's horizon is
     # never under it plus 60.
     ch_backup_interval_minutes: Annotated[int, LIVE] = Field(default=1440, ge=1)
-    # Minutes a delivered revision keeps its payload: 0 is twice the backup interval plus 60;
+    # Minutes the memory journal keeps a revision: 0 is twice the backup interval plus 60;
     # under the interval plus 60 or the insert bound plus 60, it is raised to the larger.
     pg_payload_restore_horizon_minutes: Annotated[int, LIVE] = Field(default=0, ge=0)
     # Memories one Postgres commit of a `namespace.restore` writes; each batch commits

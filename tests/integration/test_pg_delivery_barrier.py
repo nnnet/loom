@@ -48,23 +48,9 @@ _DELIVERIES = {
 }
 
 
-async def _revisions(conn: Any, org: str, namespace: str, seqs: str, *args: Any) -> None:
-    """The revisions of `seqs` (a set-returning expression over `args` from $3), each with
-    the journal row its delivery points at."""
-    await conn.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, "
-        "version, content_sha256, actor, source_class, audit) "
-        f"SELECT $1, $2, s, '-', gen_random_uuid(), 1, 'x', 'a', 'derived', '{{}}'::jsonb "
-        f"FROM {seqs} s",
-        org,
-        namespace,
-        *args,
-    )
-    await _journal_rows(conn, org, namespace, seqs, *args)
-
-
 async def _journal_rows(conn: Any, org: str, namespace: str, seqs: str, *args: Any) -> None:
-    """The journal rows of `seqs`, committed now."""
+    """The journal rows of `seqs` (a set-returning expression over `args` from $3),
+    committed now."""
     await conn.execute(
         f"INSERT INTO loom.memory_journal ({pg_memory.JOURNAL_COLUMNS}) "
         "SELECT $1, $2, s, now(), '-', '', '', '', gen_random_uuid(), 1, 'x', 'a', 'derived', "
@@ -80,7 +66,7 @@ async def _seed(conn: Any) -> dict[tuple[str, str], int]:
     for org, namespaces in _DELIVERIES.items():
         for namespace, (settled, parked, owed) in namespaces.items():
             total = settled + parked + len(owed)
-            await _revisions(conn, org, namespace, "generate_series(1, $3::bigint)", total)
+            await _journal_rows(conn, org, namespace, "generate_series(1, $3::bigint)", total)
             # Settled: taken over, waiting for the sweep. Parked: an endless lease.
             await conn.execute(
                 "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_token, "
@@ -351,17 +337,6 @@ async def test_the_barrier_reads_one_owed_delivery_of_a_namespace_far_behind(
                 ORG,
                 generation,
             )
-            await conn.execute(
-                "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, "
-                "version, content_sha256, actor, source_class, audit) "
-                "SELECT $1, 'ns' || i, s, '-', gen_random_uuid(), 1, 'x', 'a', 'derived', "
-                "'{}'::jsonb FROM generate_series(1, 2000) i, generate_series(1, $2::bigint) s "
-                "UNION ALL SELECT $1, 'ns1', s, '-', gen_random_uuid(), 1, 'x', 'a', 'derived', "
-                "'{}'::jsonb FROM generate_series($2::bigint + 1, $3::bigint) s",
-                ORG,
-                settled,
-                generation,
-            )
             await _journal_rows(
                 conn, ORG, "ns1", "generate_series($3::bigint + 1, $4::bigint)", settled, generation
             )
@@ -419,27 +394,12 @@ async def test_a_search_barrier_finds_a_parked_write_through_its_index(
             # Parked deliveries of many other orgs, so a probe that reads every parked row
             # (the queue's index on lease_until) would read thousands.
             await conn.execute(
-                "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, "
-                "version, content_sha256, actor, source_class, audit) "
-                "SELECT 'f' || i, 'n', s, '-', gen_random_uuid(), 1, 'x', 'a', 'derived', "
-                "'{}'::jsonb FROM generate_series(1, 400) i, generate_series(1, 5) s"
-            )
-            await conn.execute(
                 "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, "
-                "lease_until, fenced_until) SELECT org, namespace, seq, 3, 'infinity', now() "
-                "FROM loom.memory_revisions"
+                "lease_until, fenced_until) SELECT 'f' || i, 'n', s, 3, 'infinity', now() "
+                "FROM generate_series(1, 400) i, generate_series(1, 5) s"
             )
 
             async def revision(org: str, namespace: str, seq: int, memory_id: str) -> None:
-                await conn.execute(
-                    "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, "
-                    "memory_id, version, content_sha256, actor, source_class, audit) "
-                    "VALUES ($1, $2, $3, '-', $4::uuid, $3, 'x', 'a', 'derived', '{}'::jsonb)",
-                    org,
-                    namespace,
-                    seq,
-                    memory_id,
-                )
                 await conn.execute(
                     f"INSERT INTO loom.memory_journal ({pg_memory.JOURNAL_COLUMNS}) "
                     "VALUES ($1, $2, $3, now(), '-', 'a', '-', 'k', $4::uuid, $3, 'x', 'a', "
@@ -579,32 +539,23 @@ async def test_the_oldest_owed_row_is_of_a_delivery_that_can_still_send_it(
             async def owe(
                 seq: int, hours: float, targets: int, lease: str, error: str = "", org: str = ORG
             ) -> None:
-                await conn.execute(
-                    "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, "
-                    "memory_id, version, content_sha256, actor, source_class, audit, "
-                    "committed_at) VALUES ($1, 'a', $2, '-', gen_random_uuid(), 1, 'x', 'a', "
-                    "'derived', '{}'::jsonb, now() - make_interval(secs => $3))",
-                    org,
-                    seq,
-                    hours * 3600,
-                )
-                # Pointed at its commit, as the commit stamps it.
+                # Stamped with its commit's time, as the commit stamps it.
                 await conn.execute(
                     "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, "
                     "lease_until, fenced_until, last_error, committed_at) "
-                    f"SELECT $1, 'a', $2, $3, {lease}, now() - interval '1 day', $4, "
-                    "committed_at FROM loom.memory_revisions WHERE org = $1 AND namespace = 'a' "
-                    "AND seq = $2",
+                    f"VALUES ($1, 'a', $2, $3, {lease}, now() - interval '1 day', $4, "
+                    "now() - make_interval(secs => $5))",
                     org,
                     seq,
                     targets,
                     error,
+                    hours * 3600,
                 )
 
             async def committed(seq: int) -> datetime:
                 return to_naive_utc(
                     await conn.fetchval(
-                        "SELECT committed_at FROM loom.memory_revisions WHERE seq = $1", seq
+                        "SELECT committed_at FROM loom.memory_deliveries WHERE seq = $1", seq
                     )
                 )
 

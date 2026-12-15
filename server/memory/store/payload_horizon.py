@@ -1,8 +1,8 @@
-"""The payload restore horizon: how long after ClickHouse came to hold a revision the
-Postgres authority keeps its payload, so a restore from any ClickHouse backup a restore may
-use finds it again (docs/architecture/storage-authority.md, "Payload clearing"). The payload
-clearing worker clears past it; the journal's partition worker reports how far past it the
-oldest partition's hour ended."""
+"""The restore horizon: how long after ClickHouse came to hold a revision the Postgres
+authority's journal keeps it, so a restore from any ClickHouse backup a restore may use
+finds it again (docs/operations/backup-and-recovery.md, "The Postgres journal and a
+ClickHouse restore"). The journal's partition worker drops the partitions past it and
+reports how far past it the oldest partition's hour ended."""
 
 from __future__ import annotations
 

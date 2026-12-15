@@ -29,16 +29,16 @@ log = logging.getLogger(__name__)
 
 
 async def hold(after: datetime) -> int:
-    """Owe again every memory revision committed after `after`, held parked; returns how
-    many it marked."""
+    """Owe again every memory revision committed or delivered after `after`, held parked
+    (`pg_memory.hold_for_republish`); returns how many it marked."""
     return await pg_memory.hold_for_republish(after)
 
 
 async def hold_heads_behind(ch: Any, *, page: int = 2000) -> int:
     """After a ClickHouse restore, owe again every Postgres head ClickHouse holds at an
-    older version, or not at all: a revision committed before the point and published
-    after it (a backlog, a ClickHouse outage) is in neither the restored copy nor `hold`'s
-    window. Every head is compared, a page at a time; returns how many it held."""
+    older version, or not at all: `hold` owes what was delivered after the point, and a
+    backup read on a replica that lagged the one a delivery reached lacks a head delivered
+    before it. Every head is compared, a page at a time; returns how many it held."""
     from server.memory.store.rows import identity_key
 
     held = 0

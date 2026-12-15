@@ -63,12 +63,13 @@ async def _authority_reasons(pg_conn: Any, org: str) -> dict[str, list[str]]:
         table: [
             row["reason"]
             for row in await pg_conn.fetch(
-                f"SELECT row->>'rejection_reason' AS reason FROM loom.{table} WHERE org = $1 "
-                "AND coalesce(row->>'rejection_reason', '') <> '' ORDER BY version",
+                f"SELECT {stored}->>'rejection_reason' AS reason FROM loom.{table} "
+                f"WHERE org = $1 AND coalesce({stored}->>'rejection_reason', '') <> '' "
+                "ORDER BY version",
                 org,
             )
         ]
-        for table in ("memory_current", "memory_revisions")
+        for table, stored in (("memory_current", "row"), ("memory_journal", "payload->'row'"))
     }
 
 
@@ -186,21 +187,21 @@ async def test_a_redaction_clears_the_reason_in_the_postgres_heads_and_journal(
     first, second = _rejected(history, TEXT), _rejected(history, OTHER)
     assert await _authority_reasons(pg_conn, store.org) == {
         "memory_current": [OTHER_REASON],
-        "memory_revisions": [REASON, OTHER_REASON, OTHER_REASON],
+        "memory_journal": [REASON, OTHER_REASON, OTHER_REASON],
     }
 
     named = {"memory_id": wrote["memory_id"], "version": first["version_text"]}
     assert (await store.ok("memory.redact", **named, reason="quoted a figure"))["redacted"]
     assert await _authority_reasons(pg_conn, store.org) == {
         "memory_current": [OTHER_REASON],
-        "memory_revisions": [OTHER_REASON, OTHER_REASON],
+        "memory_journal": [OTHER_REASON, OTHER_REASON],
     }
 
     named["version"] = second["version_text"]
     assert (await store.ok("memory.redact", **named, reason="quoted a figure"))["redacted"]
     assert await _authority_reasons(pg_conn, store.org) == {
         "memory_current": [],
-        "memory_revisions": [],
+        "memory_journal": [],
     }
 
 

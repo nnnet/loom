@@ -367,18 +367,9 @@ _WORKERS: tuple[_Worker, ...] = (
         idle_interval="pg_delivery_idle_interval_seconds",
         runs_under="postgres",
     ),
-    # Clears the payloads of the Postgres authority's revisions every ClickHouse backup
-    # holds.
-    _Worker(
-        "pg_payload_clear",
-        "server.memory.workers.pg_payload_clear",
-        "pg_payload_clear_enabled",
-        "pg_payload_clear_interval_seconds",
-        runs_under="postgres",
-    ),
     # Always on under the Postgres authority: the memory journal's hourly partitions, 48 h
-    # ahead, and the drop of empty past ones. Every 10 s, which is how soon a partition whose
-    # lock was refused is tried again.
+    # ahead, and the drop of those past its horizon. Every 10 s, which is how soon a
+    # partition whose lock was refused is tried again.
     _Worker(
         "pg_journal_partitions",
         "server.memory.workers.pg_journal_partitions",
@@ -1110,8 +1101,7 @@ ORG_FREE_WORKERS: dict[str, str] = {
     "namespace_gc": "erases idle bench namespaces: a deletion",
     "pg_retention_sweep": "deletes rows past their retention, by age",
     "knowledge_pg_retention_sweep": "deletes rows past their retention, by age",
-    "pg_payload_clear": "drops payloads ClickHouse's history holds: a deletion",
-    "pg_journal_partitions": "adds and drops the journal's empty hourly partitions; no org's rows",
+    "pg_journal_partitions": "adds the journal's hourly partitions and drops them by age",
     "orphan_vector_reconcile": "tombstones vectors whose memory is gone: a deletion",
     "delete_version_check": "finishes deletes their writers asked for",
     "erasure_recovery": "resumes erasures their writers asked for: a deletion",
@@ -1323,7 +1313,6 @@ NOT_PICKS: dict[str, str] = {
     "server.knowledge.store.pg_documents.sweep_settled": "deletes settled deliveries",
     "server.knowledge.store.pg_jobs._EXPIRE": "deletes expired jobs",
     "server.knowledge.store.pg_jobs._TAKE": "takes by key a job `pg_jobs.due` read",
-    "server.memory.store.pg_memory.clear_payloads": "drops payloads ClickHouse holds",
     "server.memory.store.pg_memory.sweep_erasure_evidence": "deletes old evidence",
     "server.memory.store.pg_memory.sweep_settled": "deletes settled deliveries",
     "server.memory.store.pg_memory.sweep_staged": "deletes staged vectors no delivery owes",

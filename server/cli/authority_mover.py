@@ -632,8 +632,8 @@ def committed_at(stored: Mapping[str, Any]) -> datetime:
 
 def revision(stored: Mapping[str, Any]) -> dict[str, Any]:
     """The `loom.memory_revisions` row a migrated version becomes. The payload is kept
-    only where the payload clearing pass keeps it (`pg_memory.CLEARABLE` excludes a
-    user's profile versions); ClickHouse's history holds every other one. The typed
+    only for a user's profile version, which a redaction of the memory it was folded from
+    matches on; ClickHouse's history holds every other one. The typed
     metadata columns are what the table's trigger derives from the payload, so a
     cleared revision has them too. Its `seq` is assigned in Postgres, in the scope's
     `SEQ_ORDER`."""

@@ -234,14 +234,24 @@ async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
         calls.append("pointed")
         return 0
 
+    async def require() -> bool:
+        calls.append("required")
+        return True
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_profile, "check_recorded_deployment", check)
     monkeypatch.setattr(pg_profile, "start", start)
     monkeypatch.setattr(pg_journal, "prepare", prepare)
     monkeypatch.setattr(pg_memory, "point_old_deliveries", point)
+    monkeypatch.setattr(pg_journal, "require_commit_times", require)
     monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
     await boot.start_postgres(ch)
-    # Each older build's delivery is pointed at the journal once its partition exists.
+    # Each older build's delivery is pointed at the journal once its partition exists, and a
+    # delivery's commit time is required once every one is pointed.
+    assert calls == [("checked", ch), "started", "prepared", "pointed", "required"]
+    calls.clear()
+    monkeypatch.setattr(boot.settings, "boot_migrate", False)
+    await boot.start_postgres(ch)  # a process that does not migrate leaves the column
     assert calls == [("checked", ch), "started", "prepared", "pointed"]
 
     async def refuse(client: object) -> None:

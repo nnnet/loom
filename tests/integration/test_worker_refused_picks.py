@@ -34,12 +34,6 @@ async def _seed(conn: Any) -> None:
     for age, org in enumerate([ACTIVE, HELD, GONE], start=1):
         due = f"now() - interval '{age} hours'"
         await conn.execute(
-            "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, "
-            "version, content_sha256, actor, source_class, audit) "
-            "VALUES ($1, 'n', 1, '-', gen_random_uuid(), 1, 'x', 'a', 'derived', '{}'::jsonb)",
-            org,
-        )
-        await conn.execute(
             "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until) "
             f"VALUES ($1, 'n', 1, 1, {due})",
             org,

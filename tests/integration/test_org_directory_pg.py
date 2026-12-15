@@ -1238,18 +1238,11 @@ async def test_a_restore_that_rewound_a_suspension_carries_it_back(first_cell: A
 
 
 async def _seed(org: str, *, counters: int, audit: dict[str, Any] | None = None) -> None:
-    """Rows of `org` in five of the cell's batch tables: one revision whose delivery owes
-    its audit row (`audit`, else one naming only its hash), `counters` usage counters, the
-    16 shards of its memories count, a write stamp and an idempotency fence."""
+    """Rows of `org` in five of the cell's batch tables: one journal row whose delivery
+    owes its audit row (`audit`, else one naming only its hash), `counters` usage counters,
+    the 16 shards of its memories count, a write stamp and an idempotency fence."""
     audit_sql = "coalesce($2::jsonb, jsonb_build_object('row_hash', $1 || '-1'))"
     committed_at = await pg.fetchval("SELECT now()")
-    await pg.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
-        "content_sha256, actor, source_class, row, audit) VALUES ($1, 'ns', 1, '-', "
-        f"gen_random_uuid(), 1, 'h', 'a', 'direct', '{{}}'::jsonb, {audit_sql})",
-        org,
-        audit,
-    )
     # The journal row the delivery points at, which holds the audit row it owes.
     await pg.execute(
         "INSERT INTO loom.memory_journal (org, namespace, seq, committed_at, user_id, agent, "
@@ -1336,7 +1329,7 @@ async def test_a_deletion_retires_the_name_erases_the_cells_rows_and_frees_the_s
     assert await org_registry.work_refused() == ["acme"]
 
     # The job's Postgres step, in batches of 100: acme's rows go, other's stay; the
-    # revision's owed audit row moves to the outbox.
+    # delivery's owed audit row moves to the outbox.
     for org, n in (("acme", 150), ("other", 3)):
         await _seed(org, counters=n)
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)

@@ -637,24 +637,21 @@ parameters on the command line:
 clickhouse-client --param_org='<org>' --param_ns='<namespace>' --queries-file pending-edits.sql
 ```
 
-Under the [Postgres memory authority](./postgres.md), read the revision journal,
-`loom.memory_revisions`. A revision keeps its key and status in typed columns, and one
-written before those columns existed has them NULL with its payload in place, so the
-statement takes each from the column or, when it is NULL, from `row`
-([revision metadata](../architecture/storage-authority.md#revision-metadata)):
+Under the [Postgres memory authority](./postgres.md), the ClickHouse statement counts every
+version once delivered. The revision journal, `loom.memory_journal`, holds every version
+committed within its horizon, delivered or not
+([the journal](../architecture/storage-authority.md#the-journal-and-the-vector-stage)); a
+version keeps its key in typed columns and its status in the payload's row:
 
 ```sql
 SELECT count(*) AS proposed_keys,
        count(*) FILTER (WHERE texts > 1) AS edited_while_pending
 FROM (
-    SELECT coalesce(agent, row->>'agent') AS agent,
-           user_id,
-           coalesce(session_id, row->>'session_id') AS session_id,
-           coalesce(memory_key, row->>'memory_key') AS memory_key,
+    SELECT agent, user_id, session_id, memory_key,
            count(DISTINCT content_sha256) AS texts
-    FROM loom.memory_revisions
+    FROM loom.memory_journal
     WHERE org = :'org' AND namespace = :'ns'
-      AND coalesce(status, row->>'status', 'active') = 'proposed'
+      AND payload->'row'->>'status' = 'proposed'
       AND content_sha256 ~ '^[0-9a-f]{64}$'
     GROUP BY 1, 2, 3, 4
 ) AS keys;
@@ -664,8 +661,8 @@ FROM (
 psql "$LOOM_PG_DSN" -v org='<org>' -v ns='<namespace>' -f pending-edits-journal.sql
 ```
 
-Under that authority the ClickHouse statement answers the same for every revision already
-delivered; the journal is the one to trust, since ClickHouse's history follows it.
+The journal statement counts the versions of its horizon only; the ClickHouse statement
+counts older ones too, and misses only a version not yet delivered.
 
 What the figure says and does not say:
 

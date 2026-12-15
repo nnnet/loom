@@ -517,7 +517,7 @@ async def test_a_delivery_that_has_not_cleared_refuses_the_read(control_plane_ur
         await inserts.insert_memory_versions([behind], publish_now=False)
         lease = (
             "UPDATE loom.memory_deliveries SET {} WHERE org = $1 AND namespace = $2 "
-            "AND NOT settled AND seq = (SELECT max(seq) FROM loom.memory_revisions "
+            "AND NOT settled AND seq = (SELECT max(seq) FROM loom.memory_journal "
             "WHERE org = $1 AND namespace = $2) RETURNING seq"
         )
         # A writer still publishing: the read waits for it, no longer than its bound.

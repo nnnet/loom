@@ -54,13 +54,23 @@ from server.memory.domain.content_keys import key_sql, open_row
 from server.memory.domain.head_row import TYPED_HEAD_FIELDS, head_row
 from server.memory.domain.pg_followers import (
     DELETE_CONTENT_KEYS_SQL,
-    UNMARKED_CTE,
+    HISTORY,
     delete_followers_sql,
+    delete_revisions_sql,
     evidence_cte,
 )
 from server.settings import settings
 
 log = logging.getLogger(__name__)
+
+# A memory's rows a page removes beside its head: its revisions (`HISTORY`), and its
+# redaction rows, which outlive its journal rows by up to the horizon
+# (`pg_journal.trim_redactions`), so a memory whose head and journal rows are gone is still
+# found by them.
+_ROWS = (
+    f"{HISTORY} UNION ALL SELECT org, namespace, user_id, memory_id, NULL "
+    "FROM loom.memory_redactions"
+)
 
 # The consolidated heads a page's user rows fed, under any identity, with their revision
 # counts: tagged `consolidated` and `src:<key>` with a key the user ($4) holds in the
@@ -70,13 +80,16 @@ log = logging.getLogger(__name__)
 # each consolidated head's tags are expanded once per page. It reads every consolidated
 # head of the cut's namespaces, so its cost grows with those namespaces until the tags
 # have an index.
-_DEPENDENTS = """
+_DEPENDENTS = f"""
 WITH cut AS (SELECT * FROM unnest($2::text[], $3::uuid[]) AS p(namespace, memory_id)),
 mine AS (
     SELECT DISTINCT namespace, 'src:' || k AS tag FROM (
         SELECT c.namespace, c.memory_key AS k FROM loom.memory_current c JOIN cut
         USING (namespace, memory_id)
         WHERE c.org = $1 AND c.memory_id = ANY($3::uuid[]) AND c.user_id = $4
+        UNION SELECT r.namespace, r.memory_key FROM loom.memory_journal r
+        JOIN cut USING (namespace, memory_id)
+        WHERE r.org = $1 AND r.memory_id = ANY($3::uuid[]) AND r.user_id = $4
         UNION SELECT r.namespace, coalesce(r.memory_key, r.row->>'memory_key')
         FROM loom.memory_revisions r JOIN cut USING (namespace, memory_id)
         WHERE r.org = $1 AND r.memory_id = ANY($3::uuid[]) AND r.user_id = $4) AS keys),
@@ -88,7 +101,7 @@ hits AS (
     SELECT DISTINCT h.namespace, h.memory_id FROM tagged h
     JOIN mine ON (mine.namespace, mine.tag) = (h.namespace, h.tag)
     WHERE (h.namespace, h.memory_id) NOT IN (SELECT namespace, memory_id FROM cut))
-SELECT h.namespace, h.memory_id, (SELECT count(*) FROM loom.memory_revisions r
+SELECT h.namespace, h.memory_id, (SELECT count(*) FROM ({_ROWS}) r
     WHERE r.org = $1 AND r.memory_id = h.memory_id AND r.namespace = h.namespace) AS n
 FROM hits h
 """
@@ -244,11 +257,10 @@ async def _erase_page(
             listed = "(SELECT * FROM unnest($5::text[], $6::uuid[]))"
             where_c += f" AND (user_id = $4 OR (namespace, memory_id) IN {listed})"
             where_r += f" AND (r.user_id = $4 OR (r.namespace, r.memory_id) IN {listed})"
-        # Locks in a commit's order: heads by key (`_KEY_ORDER`), then generations, then
-        # the page's deliveries by seq, found by the journal rows they point at, locked
-        # before their leases are read so a claim cannot take one between the read and the
-        # delete (`claim_due` skips locked rows). A delivery pointing at no journal row has
-        # nothing to send, and the revisions' delete below locks it all the same.
+        # Locks in a commit's order: heads by key (`_KEY_ORDER`), then generations, then the
+        # page's deliveries by seq, found by their revisions' seqs, locked before their
+        # leases are read so a claim cannot take one between the read and the delete
+        # (`claim_due` skips locked rows).
         await conn.execute(
             f"SELECT 1 FROM loom.memory_current WHERE {where_c} {_KEY_ORDER} FOR UPDATE",
             *args,
@@ -259,26 +271,12 @@ async def _erase_page(
         bumped = names if user_id is None else sorted({ns for ns, _ in pairs})
         await conn.execute(_BUMP_SCOPES, org, bumped)
         await conn.execute(
-            "SELECT 1 FROM loom.memory_deliveries d JOIN loom.memory_journal r "
-            "ON (r.org, r.namespace, r.seq, r.committed_at) "
-            f"= (d.org, d.namespace, d.seq, d.committed_at) WHERE {where_r} "
+            "SELECT 1 FROM loom.memory_deliveries d WHERE (d.org, d.namespace, d.seq) IN ("
+            f"SELECT r.org, r.namespace, r.seq FROM ({HISTORY}) r WHERE {where_r}) "
             "ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d",
             *args,
         )
         await _capture_history(conn, where_r, where_c, args, user_id)
-        # The page's journal rows, staged vectors and redaction rows go with its memories.
-        follow = await conn.fetchval(delete_followers_sql(where_r), *args)
-        # The deliveries go with their revisions (ON DELETE CASCADE). This statement locks
-        # them and reads their leases, any committed since the locks above included, and
-        # moves the audit rows ClickHouse lacks to the outbox: the audit trail outlives the
-        # memory. Each removed id is kept as deletion evidence, refused at a commit. The
-        # unconfirmed markers of the revisions go with them (`server.core.unconfirmed`).
-        bound = f"${len(args) + 1}"
-        # With no delivery removed, no publisher is left to wait for.
-        quiet_at = (
-            "coalesce((SELECT now() + make_interval(secs => max(left_s) + "
-            f"{bound}) FROM held HAVING count(*) > 0), now())"
-        )
         # The page's counter rows go with its memory ids, locked in key order as the usage
         # fold locks them (`pg_memory.fold_usage`); a racing fold's row goes with the id's
         # evidence (`pg_memory.sweep_erasure_evidence`).
@@ -289,22 +287,21 @@ async def _erase_page(
             "FOR UPDATE OF u)",
             *args[:3],
         )
+        # The deliveries go with their revisions, before the journal rows that find them,
+        # each owed audit row moved to the outbox, its leases read (any committed since the
+        # locks above included) and each removed id kept as deletion evidence, refused at a
+        # commit. The unconfirmed markers of the revisions go with them
+        # (`server.core.unconfirmed`).
         removed = await conn.fetchrow(
-            f"WITH gone AS (DELETE FROM loom.memory_revisions r WHERE {where_r} "
-            "RETURNING org, namespace, seq, memory_id, audit), "
-            f"held AS (SELECT {pg.LEASE_LEFT_S} AS left_s, d.targets, gone.org, "
-            "  gone.namespace, gone.audit FROM loom.memory_deliveries d "
-            f"  JOIN gone USING (org, namespace, seq) FOR UPDATE OF d), {evidence_cte(quiet_at)}, "
-            f"{UNMARKED_CTE}, "
-            "outbox AS (INSERT INTO loom.audit_outbox (org, namespace, row_hash, audit, due_at) "
-            "  SELECT org, namespace, audit->>'row_hash', audit, "
-            f"    now() + make_interval(secs => greatest(left_s, 0) + {bound}) "
-            f"  FROM held WHERE targets & {_AUDIT_ROW} <> 0 ON CONFLICT DO NOTHING) "
-            "SELECT (SELECT count(*) FROM gone) AS n, "
-            "  coalesce((SELECT array_agg(left_s) FROM held), '{}') AS left_s",
+            delete_revisions_sql(
+                where_r, f"${len(args) + 1}", lease_left=pg.LEASE_LEFT_S, audit_row=_AUDIT_ROW
+            ),
             *args,
             pg.insert_bound_s(),
         )
+        # The page's journal rows, staged vectors and redaction rows go with its memories,
+        # each id kept as evidence.
+        follow = await conn.fetchval(delete_followers_sql(where_r), *args)
         heads = await conn.fetchrow(
             f"WITH gone AS (DELETE FROM loom.memory_current WHERE {where_c} "
             "RETURNING org, namespace, memory_id, row->>'tombstoned_at' AS tombstoned_at), "
@@ -347,9 +344,10 @@ async def _candidates(
     conn: Any, org: str, names: list[str], user_id: str | None, limit: int
 ) -> tuple[list[tuple[tuple[str, UUID], int]], bool]:
     """Up to `limit` of the scope's own memories, each a (namespace, memory_id) pair with
-    its revision count: heads, then, if fewer, memories whose head is gone. Read from
-    what the scope still holds, never from a cursor, so a rerun or another build resumes
-    where any run stopped. True with them when the reads found every memory left."""
+    its count of rows beside its head (`_ROWS`): heads, then, if fewer, memories whose head
+    is gone. Read from what the scope still holds, never from a cursor, so a rerun or
+    another build resumes where any run stopped. True with them when the reads found every
+    memory left."""
     if user_id is None:
         scope_args: list[Any] = [names]
         scope_c = "namespace = ANY($2::text[])"
@@ -372,7 +370,7 @@ async def _candidates(
         # Rows, not distinct pairs, so the read stops at `limit` however the memories'
         # revisions spread.
         found = await conn.fetch(
-            f"SELECT r.namespace, r.memory_id FROM loom.memory_revisions r "
+            f"SELECT r.namespace, r.memory_id FROM ({_ROWS}) r "
             f"WHERE r.org = $1 AND {scope_r} AND NOT EXISTS (SELECT 1 FROM "
             "loom.memory_current c WHERE c.org = r.org AND c.memory_id = r.memory_id "
             f"AND c.namespace = r.namespace{no_head}) LIMIT $3",
@@ -384,7 +382,7 @@ async def _candidates(
         # Each memory once, in the order read.
         pairs += list(dict.fromkeys((f["namespace"], f["memory_id"]) for f in found))
     counts = await conn.fetch(
-        "SELECT (SELECT count(*) FROM loom.memory_revisions r WHERE r.org = $1 "
+        f"SELECT (SELECT count(*) FROM ({_ROWS}) r WHERE r.org = $1 "
         "AND r.memory_id = p.memory_id AND r.namespace = p.namespace) AS n "
         "FROM unnest($2::text[], $3::uuid[]) WITH ORDINALITY AS p(namespace, memory_id, i) "
         "ORDER BY p.i",
@@ -434,6 +432,11 @@ async def _capture_history(
         "r.user_id, coalesce(r.memory_key, r.row->>'memory_key', '') AS memory_key "
         f"FROM loom.memory_revisions r WHERE {where_r}"
     )
+    # A journal row is stored as a head is: its typed columns and the rest of its row.
+    journal = (
+        f"SELECT {', '.join('r.' + f for f in TYPED_HEAD_FIELDS)}, r.payload->'row' AS row, "
+        f"{key_sql('r')} AS content_key FROM loom.memory_journal r WHERE {where_r}"
+    )
     heads = (
         f"SELECT {', '.join(TYPED_HEAD_FIELDS)}, row, {key_sql('c')} AS content_key "
         f"FROM loom.memory_current c WHERE {where_c}"
@@ -448,9 +451,10 @@ async def _capture_history(
 
     async for source in conn.cursor(revisions, *args):
         await add(dict(source))
-    async for source in conn.cursor(heads, *args):
-        # A head's payload is its row, opened, with its typed columns laid over it.
-        await add({**dict(source), "row": head_row(source)})
+    for stored in (journal, heads):
+        async for source in conn.cursor(stored, *args):
+            # The payload is its row, opened, with its typed columns laid over it.
+            await add({**dict(source), "row": head_row(source)})
     await capture(batch)
 
 
@@ -1021,8 +1025,8 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "back, by the sweep of the id's deletion evidence."
     ),
     "loom.memory_deliveries": (
-        "which targets a revision still owes, by (org, namespace, seq); deleted with "
-        "the revision it references (ON DELETE CASCADE)."
+        "which targets a revision still owes, by (org, namespace, seq), and the commit time "
+        "naming its journal row; deleted with its revision (`_erase_page`)."
     ),
     "loom.memory_journal_floor": (
         "per namespace, the highest seq of a dropped journal partition; no content; erasure "
@@ -1070,10 +1074,12 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
 # The Postgres tables a namespace's memory, knowledge documents, ingestion jobs, datasets,
 # source worker metadata or jobs live in, which the in-use check reads. A redaction's row is
 # not among them: it would hold the namespace in use for the journal's horizon after its
-# last memory went. Nor is the journal: each of its rows has its revision, and a statement
-# on it plans and locks every hourly partition.
+# last memory went. The journal is: a namespace whose memories all left their heads holds
+# its revisions there alone, and a read of it plans and locks every hourly partition
+# (storage-authority.md, "The journal and the vector stage").
 PG_IN_USE_TABLES = (
     "loom.memory_current",
+    "loom.memory_journal",
     "loom.memory_revisions",
     "loom.memory_vector_stage",
     "loom.knowledge_heads",
@@ -1129,9 +1135,9 @@ async def pg_residue(
     census = pg_census(scope_type)
     names = [s for s in spellings if not pg.unstorable(s)]
     async with pg.dedicated(session_class="long") as conn:
-        # The journal's and the redactions' rows count though neither holds a namespace in
-        # use. A job has no user column: it is counted below.
-        for table in (*PG_IN_USE_TABLES, "loom.memory_journal", "loom.memory_redactions"):
+        # The redactions' rows count though they hold no namespace in use. A job has no user
+        # column: it is counted below.
+        for table in (*PG_IN_USE_TABLES, "loom.memory_redactions"):
             if "pg:" + table not in census or table == "loom.jobs":
                 continue
             if scope_type != "namespace" and table in _PG_DOCUMENT_TABLES:

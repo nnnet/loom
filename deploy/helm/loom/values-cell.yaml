@@ -35,11 +35,8 @@ settingsFile:
   # Full-precision search past 25,000 vector rows misses 200 ms; after the recall probe
   # passes, its printed ceiling.
   namespace_scan_ceiling_rows: 25000
-  # The journal keeps metadata only past the horizon, about half its size at a cell's
-  # write rate; needs Postgres 17+ and two kept ClickHouse backups (clickhouse-cloud.md).
-  # Under the ClickHouse authority its passes are idle.
-  pg_payload_clear_enabled: true
-  # The ClickHouse service's backup frequency: never set below it.
+  # The ClickHouse service's backup frequency: never set below it. Under the Postgres
+  # authority the memory journal keeps two intervals and an hour (clickhouse-cloud.md).
   ch_backup_interval_minutes: 1440
   # One row per op in agent_events and agent_events_private, kept 90 days rather than
   # forever. This is the table default, not a cap: a namespace's own retention_days, or

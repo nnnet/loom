@@ -22,10 +22,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, NamedTuple
 
 from server.core import pg, unconfirmed
-from server.memory.store.pg_memory import JOURNAL_COLUMNS
+from server.memory.store.pg_memory import COPIED_NOW, JOURNAL_COLUMNS
 
 log = logging.getLogger(__name__)
 
@@ -219,14 +220,11 @@ def _carry_forward(name: str) -> str:
     and point the deliveries at the copies, which `_LOCK_POINTING` locked; and copy there
     the marked revisions the partition alone holds (`_marked`). The rows are read from the
     partition's own table."""
-    copied = ", ".join(
-        "now()" if col == "committed_at" else f"j.{col}" for col in JOURNAL_COLUMNS.split(", ")
-    )
     return (
         f"WITH owed AS (SELECT d.org, d.namespace, d.seq, d.committed_at FROM {_POINTING}), "
-        f"copied AS (INSERT INTO loom.memory_journal ({JOURNAL_COLUMNS}) SELECT {copied} "
+        f"copied AS (INSERT INTO loom.memory_journal ({JOURNAL_COLUMNS}) SELECT {COPIED_NOW} "
         f"FROM loom.{name} j JOIN owed o ON (j.org, j.namespace, j.seq, j.committed_at) "
-        f"= (o.org, o.namespace, o.seq, o.committed_at) UNION ALL SELECT {copied} "
+        f"= (o.org, o.namespace, o.seq, o.committed_at) UNION ALL SELECT {COPIED_NOW} "
         f"FROM ({_marked(name)}) j ON CONFLICT DO NOTHING) "
         "UPDATE loom.memory_deliveries d SET committed_at = now() FROM owed o "
         "WHERE (d.org, d.namespace, d.seq) = (o.org, o.namespace, o.seq)"
@@ -303,6 +301,65 @@ async def _drop(conn: Any, name: str) -> bool:
             return False
         await conn.execute(_raise_floor(name))
         await conn.execute(f"DROP TABLE loom.{name}")
+    return True
+
+
+# `memory_deliveries.committed_at`'s CHECK while it becomes NOT NULL, and what is done:
+# whether the column is NOT NULL and whether the CHECK is there.
+_COMMIT_TIME_CHECK = "memory_deliveries_committed_at_set"
+_COMMIT_TIME_STATE = (
+    "SELECT a.attnotnull AS required, EXISTS (SELECT 1 FROM pg_constraint c "
+    "WHERE c.conrelid = a.attrelid AND c.conname = $1) AS checked FROM pg_attribute a "
+    "WHERE a.attrelid = 'loom.memory_deliveries'::regclass AND a.attname = 'committed_at'"
+)
+
+
+def commit_time_steps(required: bool, checked: bool) -> list[str]:
+    """What is left of making `memory_deliveries.committed_at` NOT NULL: a CHECK added NOT
+    VALID, validated (which blocks no write), then SET NOT NULL, which the validated CHECK
+    spares its scan, then the CHECK dropped."""
+    steps = []
+    if not required:
+        if not checked:
+            steps.append(
+                f"ADD CONSTRAINT {_COMMIT_TIME_CHECK} CHECK (committed_at IS NOT NULL) NOT VALID"
+            )
+        steps += [
+            f"VALIDATE CONSTRAINT {_COMMIT_TIME_CHECK}",
+            "ALTER COLUMN committed_at SET NOT NULL",
+        ]
+    if steps or checked:
+        steps.append(f"DROP CONSTRAINT {_COMMIT_TIME_CHECK}")
+    return [f"ALTER TABLE loom.memory_deliveries {step}" for step in steps]
+
+
+async def require_commit_times() -> bool:
+    """Make `memory_deliveries.committed_at` NOT NULL (`commit_time_steps`) once every
+    delivery an older build wrote points at the journal (`pg_memory.point_old_deliveries`):
+    a server's boot, under the Postgres migrations' lock, so one boot does it and the
+    others find it done. Each step waits LOCK_TIMEOUT at most for its lock, so a commit
+    queued behind it waits no longer, and is tried five times; one still refused is left
+    to the next boot, since every writer sets the column. Whether the column is NOT NULL."""
+    import asyncpg
+
+    from server.core.schema import pg_migrate
+
+    async with pg.migration_session() as conn:
+        await pg_migrate.lock(conn, pg_migrate.LOCK_KEY)
+        try:
+            await conn.execute(f"SET lock_timeout = '{LOCK_TIMEOUT}'")
+            state = await conn.fetchrow(_COMMIT_TIME_STATE, _COMMIT_TIME_CHECK)
+            for step in commit_time_steps(state["required"], state["checked"]):
+                await pg.retry_lock_waits(
+                    "memory_deliveries.committed_at", partial(conn.execute, step)
+                )
+        except asyncpg.exceptions.LockNotAvailableError:
+            log.warning(
+                "memory_deliveries.committed_at: a lock was not taken; the next boot tries again"
+            )
+            return False
+        finally:
+            await pg_migrate.unlock(conn, pg_migrate.LOCK_KEY)
     return True
 
 

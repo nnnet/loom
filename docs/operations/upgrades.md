@@ -468,13 +468,11 @@ Upgrading to the first release after 1.4 does not roll: it is
    ([rolling upgrades](../architecture/rolling-upgrades.md), rule 23);
    `LOOM_DOCUMENT_OBJECT_STORE=s3`, since the previous build reads a bucket row's empty
    `data` and answers its download `410 BLOB_GONE` (rule 9); and
-   `LOOM_PG_PAYLOAD_CLEAR_ENABLED`, no sooner than one clearing horizon after the new
-   build serves alone, since the previous build does not stamp a late delivery (rule 43);
-   and `LOOM_CODE_COMPILER_SHARE_MIRROR_PACKS`, since the previous build's git jobs
-   could write the mirror's packs through a tier checkout (rule 64). Save a local
-   embedder in Admin › Models only then as well, when the previous build cannot read
-   one: a process of that build refuses to start on one, and one already running stops
-   applying model changes (rule 177).
+   `LOOM_CODE_COMPILER_SHARE_MIRROR_PACKS`, since the previous build's git jobs could write
+   the mirror's packs through a tier checkout (rule 64). Save a local embedder in Admin ›
+   Models only then as well, when the previous build cannot read one: a process of that
+   build refuses to start on one, and one already running stops applying model changes
+   (rule 177).
 9. A deployment with `LOOM_CODE_ASK_MEMORY_NAMESPACE` set, now or at any time before,
    that moves from a build whose cached `code.ask` answers do not name the memory they
    quoted (one before `086_code_answer_memory_scope.sql`) to one that does, a roll
@@ -1442,24 +1440,6 @@ A build that does not read an entry's `indexer` treats an entry of
 remote, and indexes the entry from its indexed commit once it has one, or reports its
 fetch tier failing where it cannot reach the remote. Remove such an entry before the
 rollback to avoid the clone (rule 152).
-Turn `LOOM_PG_PAYLOAD_CLEAR_ENABLED` off before rolling back, and on again no sooner
-than one clearing horizon after the newer build serves alone again; once a clearing pass
-has run, run `loom reconcile` only with a build that carries
-`010_revision_delivered_at.sql`, start the deployment on that build after it, and roll
-back only once the newer build owes no claimable delivery for a cleared revision, which
-this returns as 0 (rule 43):
-
-```sql
-SELECT count(*) FROM loom.memory_deliveries d
-JOIN loom.memory_revisions r USING (org, namespace, seq)
-WHERE r.row IS NULL AND NOT d.settled AND d.lease_until <> 'infinity';
-```
-
-Until it does, let the newer build deliver them. The previous build never claims a
-parked delivery, so a parked one may stay. While the previous build serves, a retry
-leaves out the cleared revisions
-([Postgres operations](postgres.md#what-the-boot-checks)), and no `loom reconcile` runs:
-it would release reconcile's holds to the previous build.
 Before rolling a prepared cell (one with a `loom.cell_first` row) back to a build
 without the [cell](../architecture/cells.md) org triggers, stop every pod of the newer
 build, then run only the trigger drop of

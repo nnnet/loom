@@ -131,11 +131,12 @@ class Batch:
     leased: bool = False
 
 
-# In the order the job walks them: the revisions first, whose deliveries go with them by
-# ON DELETE CASCADE, leaving their leases and audit rows behind (`delete_pg_batch`).
+# In the order the job walks them: the deliveries first, each one's lease and audit row left
+# behind (`delete_pg_batch`), then the revisions an older build wrote, which hold the audit
+# row of a delivery that points at no journal row.
 PG_ORG_BATCHES: tuple[Batch, ...] = (
-    Batch("loom.memory_revisions", (("namespace", "text"), ("seq", "bigint")), leased=True),
     Batch("loom.memory_deliveries", (("namespace", "text"), ("seq", "bigint")), leased=True),
+    Batch("loom.memory_revisions", (("namespace", "text"), ("seq", "bigint"))),
     Batch("loom.memory_unconfirmed", (("namespace", "text"), ("id", "bigint"))),
     Batch(
         "loom.memory_current",
@@ -365,8 +366,9 @@ async def object_residue(org: str) -> int:
 def _batch_sql(batch: Batch, after: Sequence[str] | None) -> str:
     """The statement that deletes the next rows of one org ($1, at most $2) in `batch`'s
     table, past the key `after` ($3...), and answers how many, the largest lease left of a
-    delivery among them, and the last key, as text. A memory revision's delivery owing its
-    audit row moves the row to the outbox ($B, the insert bound), as an erasure does."""
+    delivery among them, and the last key, as text. A memory delivery owing its audit row
+    moves the row, read from the journal row it points at or else the revision an older
+    build wrote, to the outbox ($B, the insert bound), as an erasure does."""
     keys = [k for k, _ in batch.keys]
     if not keys:
         return (
@@ -387,20 +389,23 @@ def _batch_sql(batch: Batch, after: Sequence[str] | None) -> str:
         f"ORDER BY org, {cols} LIMIT $2)"
     )
     joined = " AND ".join(f"d.{k} = b.{k}" for k in keys)
-    if batch.table == "loom.memory_revisions":
+    if batch.table == "loom.memory_deliveries":
         bound = f"${len(keys) + 3 if after is not None else 3}"
         return (
             f"WITH {pick}, "
-            f"gone AS (DELETE FROM loom.memory_revisions d USING batch b WHERE d.org = $1 "
-            f"AND {joined} RETURNING d.org, d.namespace, d.seq, d.audit), "
-            f"held AS (SELECT {pg.LEASE_LEFT_S} AS left_s, d.targets, gone.org, "
-            "gone.namespace, gone.audit FROM loom.memory_deliveries d "
-            "JOIN gone USING (org, namespace, seq) FOR UPDATE OF d), "
+            f"gone AS (DELETE FROM loom.memory_deliveries d USING batch b WHERE d.org = $1 "
+            f"AND {joined} RETURNING d.org, d.namespace, d.seq, d.committed_at, d.targets, "
+            f"{pg.LEASE_LEFT_S} AS left_s), "
+            "held AS (SELECT gone.*, coalesce(j.payload->'audit', r.audit) AS audit FROM gone "
+            "LEFT JOIN loom.memory_journal j ON (j.org, j.namespace, j.seq, j.committed_at) "
+            "= (gone.org, gone.namespace, gone.seq, gone.committed_at) "
+            "LEFT JOIN loom.memory_revisions r "
+            "ON (r.org, r.namespace, r.seq) = (gone.org, gone.namespace, gone.seq)), "
             "outbox AS (INSERT INTO loom.audit_outbox (org, namespace, row_hash, audit, due_at) "
             "SELECT org, namespace, audit->>'row_hash', audit, "
-            f"now() + make_interval(secs => greatest(left_s, 0) + {bound}) "
-            f"FROM held WHERE targets & {AUDIT_ROW} <> 0 ON CONFLICT DO NOTHING) "
-            "SELECT (SELECT count(*) FROM gone) AS n, (SELECT max(left_s) FROM held) AS left_s, "
+            f"now() + make_interval(secs => greatest(left_s, 0) + {bound}) FROM held "
+            f"WHERE targets & {AUDIT_ROW} <> 0 AND audit IS NOT NULL ON CONFLICT DO NOTHING) "
+            "SELECT (SELECT count(*) FROM gone) AS n, (SELECT max(left_s) FROM gone) AS left_s, "
             f"{last} AS last"
         )
     lease = pg.LEASE_LEFT_S if batch.leased else "NULL::float8"
@@ -424,7 +429,7 @@ async def delete_pg_batch(
     transaction: the rows deleted, the largest lease a removed delivery had left (None for
     none), and the last key deleted, the next batch's `after` (None once none was)."""
     args: list[Any] = [org, limit, *(after or [])]
-    if batch.table == "loom.memory_revisions":
+    if batch.table == "loom.memory_deliveries":
         args.append(pg.insert_bound_s())
     row = await conn.fetchrow(_batch_sql(batch, after), *args)
     left = None if row["left_s"] is None else float(row["left_s"])

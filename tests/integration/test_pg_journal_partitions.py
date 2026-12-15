@@ -4,8 +4,9 @@ ahead with the journal's keys and settings, a partition added beside an open wri
 refused while the journal's lock is held and added by the next pass, a table left out of
 the journal attached again, the partitions past the horizon dropped beside an open read
 with each namespace's floor raised, a delivery's row carried forward before its partition
-is dropped, a marked revision carried forward, the lost-version rule across a key's
-memories, a pending detach finished before an older partition's, and two passes at once."""
+is dropped, a marked revision carried forward, a late delivery's row copied into the hour
+it was emptied in, the lost-version rule across a key's memories, a pending detach
+finished before an older partition's, and two passes at once."""
 
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from server.core import pg
+from server.core import pg, settings_overrides
 from server.memory.store import pg_journal
 from server.memory.workers import pg_journal_partitions
 from server.settings import settings
@@ -36,8 +37,10 @@ async def conn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
         monkeypatch.setattr(settings, "pg_dsn", target)
         monkeypatch.setattr(settings, "storage_authority", "postgres")
         monkeypatch.setattr(settings, "cell", "")
-        # An hour of horizon: a partition two hours old is past it.
+        # An hour of horizon: a partition two hours old is past it. The pass drops only
+        # once the process adopted the deployment's overrides, as a server's does at boot.
         monkeypatch.setattr(pg_journal_partitions, "keep", lambda: timedelta(hours=1))
+        monkeypatch.setattr(settings_overrides, "adopted", lambda: True)
         c = await asyncpg.connect(target)
         try:
             yield c
@@ -125,11 +128,6 @@ async def test_a_row_a_delivery_points_at_is_carried_forward_before_its_partitio
     old, at = await _past(conn, 3)
     await _row(conn, f"'{at.isoformat()}'", seq=4)
     await conn.execute(
-        "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, version, "
-        "content_sha256, actor, source_class, row, audit) VALUES ('o', 'n', 4, 'u', "
-        "gen_random_uuid(), 1, '', 't', 'asserted', '{}', '{}')"
-    )
-    await conn.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until, "
         "committed_at) VALUES ('o', 'n', 4, 1, now() + interval '1 hour', $1)",
         at,
@@ -182,6 +180,48 @@ async def test_a_marked_revision_the_partition_alone_holds_is_carried_forward(
     assert [(r["seq"], r["memory_id"]) for r in left if r["seq"] == 4] == [(4, newest)]
     assert [r["seq"] for r in left] == [4, 5]
     assert await _floor(conn) == 6
+
+
+async def test_a_delivery_emptied_in_a_later_hour_copies_its_row_into_the_current_hour(
+    conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partition drops by the hour its rows name: a delivery emptied in a later hour than
+    its row's has the row copied into the current hour, so the journal keeps the revision
+    for the horizon after ClickHouse got it and the drop of the commit's partition leaves
+    the copy. One emptied in its row's own hour is not copied."""
+    from server.core import unconfirmed
+    from server.memory.store import pg_memory
+
+    async def one_server() -> None:
+        return None
+
+    # A ClickHouse of one server: a clear leaves no unconfirmed marker.
+    monkeypatch.setattr(unconfirmed, "listing", one_server)
+    assert (await pg_journal_partitions.run_pass())["added"] == 49
+    old, at = await _past(conn, 3)
+    await _row(conn, f"'{at.isoformat()}'", seq=4)
+    await _row(conn, "now()", seq=5)
+    await conn.execute(
+        "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_token, "
+        "lease_until, committed_at) SELECT org, namespace, seq, $1, $2, "
+        "now() + interval '1 hour', committed_at FROM loom.memory_journal",
+        pg_memory.MEMORY_ROW,
+        pg_memory.FIRST_TOKEN,
+    )
+    await pg_memory.complete(
+        [("o", "n", 4), ("o", "n", 5)], pg_memory.MEMORY_ROW, tokens=pg_memory.FIRST_TOKEN
+    )
+    assert await conn.fetchval("SELECT count(*) FROM loom.memory_deliveries") == 0
+    rows = await conn.fetch(
+        "SELECT seq, committed_at FROM loom.memory_journal ORDER BY seq, committed_at"
+    )
+    now = await conn.fetchval("SELECT now()")
+    assert [r["seq"] for r in rows] == [4, 4, 5]
+    assert rows[0]["committed_at"] == at and now - rows[1]["committed_at"] < timedelta(minutes=5)
+    assert await pg_journal_partitions.run_pass() == {"added": 0, "dropped": 1, "refused": 0}
+    assert await conn.fetchval("SELECT to_regclass($1)", f"loom.{old}") is None
+    left = await conn.fetch("SELECT seq FROM loom.memory_journal ORDER BY seq")
+    assert [r["seq"] for r in left] == [4, 5]
 
 
 async def test_a_carry_forward_behind_a_redaction_copies_the_row_it_scrubbed(

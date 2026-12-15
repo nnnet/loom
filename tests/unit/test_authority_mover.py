@@ -131,7 +131,7 @@ def test_a_revision_keeps_only_a_profile_payload_and_always_its_metadata() -> No
     assert set(fact) == set(mover.REVISION_COLUMNS)
     profile = mover.revision(mover.stored_row(_ch_row(agent="-", memory_type="profile")))
     assert profile["row"] is not None and profile["row"]["memory_type"] == "profile"
-    # An agent's own `profile` row is cleared, as `pg_memory.CLEARABLE` clears it.
+    # An agent's own `profile` row is cleared: only a user's profile keeps its payload.
     agents = mover.revision(mover.stored_row(_ch_row(agent="a", memory_type="profile")))
     assert agents["row"] is None
 

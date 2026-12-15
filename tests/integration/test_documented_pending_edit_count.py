@@ -2,7 +2,7 @@
 run as the page holds them.
 
 Versions are written straight into `loom.memory` (the history view copies each into
-`loom.memory_versions`) and, for the Postgres form, into `loom.memory_revisions` of a
+`loom.memory_versions`) and, for the Postgres form, into `loom.memory_journal` of a
 database the test creates, so the versions counted are exactly the ones listed here.
 Every run is read-only: `readonly = 1` on ClickHouse, a `READ ONLY` transaction on
 Postgres.
@@ -130,10 +130,10 @@ def test_an_empty_namespace_counts_nothing(ch_client: Any) -> None:
 
 
 async def test_the_postgres_form_counts_the_same() -> None:
-    """The journal form answers what the ClickHouse form answers for the same versions,
-    two of them revisions with no typed columns, as a build that predates the columns
-    wrote them."""
+    """The journal form answers what the ClickHouse form answers for the same versions."""
     import asyncpg
+
+    from server.memory.store.pg_memory import JOURNAL_COLUMNS
 
     org, other_org = unique_org("pending-edits"), unique_org("pending-edits")
     rows = _versions(org, EDITED_PINNED_AND_SINGLE + THE_REST) + _versions(other_org, OTHER_ORG)
@@ -147,14 +147,16 @@ async def test_the_postgres_form_counts_the_same() -> None:
             for r in rows:
                 scope = (r["org"], r["namespace"])
                 seqs[scope] = seqs.get(scope, 0) + 1
-                payload = {k: r[k] for k in ("agent", "session_id", "memory_key", "status")}
+                payload = {"row": {k: r[k] for k in ("status", "pinned", "value")}, "audit": {}}
                 await conn.execute(
-                    "INSERT INTO loom.memory_revisions (org, namespace, seq, user_id, memory_id, "
-                    "version, content_sha256, actor, source_class, request_id, row, audit) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, '{}'::jsonb)",
+                    f"INSERT INTO loom.memory_journal ({JOURNAL_COLUMNS}) VALUES ($1, $2, $3, "
+                    "now(), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)",
                     *scope,
                     seqs[scope],
                     r["user_id"],
+                    r["agent"],
+                    r["session_id"],
+                    r["memory_key"],
                     r["memory_id"],
                     r["version"],
                     r["content_sha256"],
@@ -163,26 +165,6 @@ async def test_the_postgres_form_counts_the_same() -> None:
                     uuid.uuid4().hex,
                     json.dumps(payload),
                 )
-            # The only proposed version of one key and the second text of another lose
-            # their typed columns. The trigger fires on `row` alone, so it refills none.
-            stripped = await conn.execute(
-                "UPDATE loom.memory_revisions SET agent = NULL, session_id = NULL, "
-                "memory_key = NULL, status = NULL WHERE org = $1 AND namespace = $2 "
-                "AND ((row->>'memory_key' = 'parking') OR (row->>'memory_key' = 'badge_office' "
-                "AND version = (SELECT max(version) FROM loom.memory_revisions "
-                "WHERE org = $1 AND namespace = $2 AND row->>'memory_key' = 'badge_office')))",
-                org,
-                NS,
-            )
-            assert stripped == "UPDATE 2"
-            assert (
-                await conn.fetchval(
-                    "SELECT count(*) FROM loom.memory_revisions WHERE org = $1 "
-                    "AND status IS NULL AND memory_key IS NULL AND row IS NOT NULL",
-                    org,
-                )
-                == 2
-            )
             async with conn.transaction(readonly=True):
                 assert await conn.fetchval("SHOW transaction_read_only") == "on"
                 answer = await conn.fetchrow(statement, org, NS)

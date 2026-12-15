@@ -38,8 +38,8 @@ pytestmark = pytest.mark.asyncio
 _SEQUENTIAL = {"select_sequential_consistency": 1}
 # The ClickHouse tables one org's memory lives in, the copy a drill restores.
 _CH_TABLES = ("memory", "memory_versions", "memory_embeddings", "erasure_requests")
-# The Postgres tables that hold an org's rows, parents first (memory_deliveries refers to
-# memory_revisions). The journal is what the readers of a revision read.
+# The Postgres tables that hold an org's rows. The journal holds the revisions; the
+# revisions table holds only what an older build wrote.
 _PG_TABLES = (
     "scope_generations",
     "memory_revisions",
@@ -801,14 +801,16 @@ async def test_a_held_delivery_parked_out_of_attempts_is_owed_in_full_again(
     await o.set("u1", "k1", "a parked delivery")
     await _settled(o.org)
     seq = await pg.fetchval(
-        "SELECT max(seq) FROM loom.memory_revisions WHERE org = $1 AND namespace = $2",
+        "SELECT max(seq) FROM loom.memory_journal WHERE org = $1 AND namespace = $2",
         o.org,
         o.ns,
     )
     await pg.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until, "
-        "fenced_until, attempts, held, last_error) "
-        "VALUES ($1, $2, $3, $4, 'infinity', now(), 99, true, 'ClickHouse refused')",
+        "fenced_until, attempts, held, last_error, committed_at) "
+        "VALUES ($1, $2, $3, $4, 'infinity', now(), 99, true, 'ClickHouse refused', "
+        "(SELECT max(committed_at) FROM loom.memory_journal j "
+        "WHERE (j.org, j.namespace, j.seq) = ($1, $2, $3)))",
         o.org,
         o.ns,
         seq,

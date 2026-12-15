@@ -102,16 +102,15 @@ def test_a_cell_requires_codes_and_holds_codes_first_off_in_both_modes(
     [helm_cell_values.CELL, helm_cell_values.CLICKHOUSE_ONLY_CELL],
     ids=["postgres cell", "clickhouse-only cell"],
 )
-def test_the_overlay_sets_the_clearing_switch_a_daily_backup_and_the_derived_horizon(
+def test_the_overlay_sets_a_daily_backup_and_the_derived_horizon(
     tmp_path: Path, overlays: tuple[str, ...]
 ) -> None:
-    """The Postgres cell clears with these; on the ClickHouse-only deployment the switch
-    is inert, as the clearing worker runs only under Postgres
+    """The Postgres cell's journal keeps its horizon from these; on the ClickHouse-only
+    deployment they are inert, as only the Postgres authority keeps a journal
     (docs/operations/clickhouse-cloud.md)."""
     path = tmp_path / "loom.yaml"
     path.write_text(helm_cell_values.cell_settings_file(overlays))
     loaded = Settings.model_validate(read_settings_file(str(path), set(Settings.model_fields)))
-    assert loaded.pg_payload_clear_enabled is True
     assert loaded.ch_backup_interval_minutes == 1440
     assert loaded.pg_payload_restore_horizon_minutes == 0
 

@@ -128,7 +128,7 @@ def _around_writes(
 async def _seqs() -> dict[str, int]:
     """Each request's last revision seq."""
     rows = await pg.fetch(
-        "SELECT request_id, max(seq) AS seq FROM loom.memory_revisions "
+        "SELECT request_id, max(seq) AS seq FROM loom.memory_journal "
         "WHERE org = $1 AND namespace = $2 GROUP BY request_id",
         ORG,
         NS,

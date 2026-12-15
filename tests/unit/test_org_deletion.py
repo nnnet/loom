@@ -115,17 +115,37 @@ def test_every_org_keyed_postgres_table_has_an_org_scope_class() -> None:
 
 
 def test_a_batch_reads_one_org_in_key_order_past_its_cursor() -> None:
-    revisions = org_scope.PG_ORG_BATCHES[0]
-    first = org_scope._batch_sql(revisions, None)
+    deliveries = org_scope.PG_ORG_BATCHES[0]
+    first = org_scope._batch_sql(deliveries, None)
     assert "WHERE org = $1 ORDER BY org, namespace, seq LIMIT $2" in first
     assert "make_interval(secs => greatest(left_s, 0) + $3)" in first
-    after = org_scope._batch_sql(revisions, ["ns", "7"])
+    after = org_scope._batch_sql(deliveries, ["ns", "7"])
     assert "(namespace, seq) > ($3::text::text, $4::text::bigint)" in after
     assert "+ $5)" in after  # the insert bound follows the cursor
     fences = next(b for b in org_scope.PG_ORG_BATCHES if not b.keys)
     assert "DELETE FROM loom.idempotency_fences WHERE org = $1" in org_scope._batch_sql(
         fences, None
     )
+
+
+def test_a_deliveries_batch_moves_the_audit_row_of_the_journal_row_each_points_at() -> None:
+    """No foreign key deletes a delivery with its revision: the deliveries' own batch does,
+    first, and each one owing its audit row moves the row its journal row holds, or else
+    the one of the revision an older build wrote, to the outbox. The revisions' batch after
+    it is a plain delete."""
+    deliveries, revisions = org_scope.PG_ORG_BATCHES[:2]
+    assert deliveries.table == "loom.memory_deliveries" and deliveries.leased
+    sql = org_scope._batch_sql(deliveries, ["ns", "7"])
+    assert "DELETE FROM loom.memory_deliveries d USING batch b" in sql
+    assert "coalesce(j.payload->'audit', r.audit) AS audit" in sql
+    assert (
+        "LEFT JOIN loom.memory_journal j ON (j.org, j.namespace, j.seq, j.committed_at) "
+        "= (gone.org, gone.namespace, gone.seq, gone.committed_at)"
+    ) in sql
+    assert "INSERT INTO loom.audit_outbox" in sql
+    assert "+ $5)" in sql  # the insert bound follows the cursor
+    assert revisions.table == "loom.memory_revisions" and not revisions.leased
+    assert "audit_outbox" not in org_scope._batch_sql(revisions, ["ns", "7"])
 
 
 def test_the_batch_moves_audit_rows_by_the_deliveries_audit_bit() -> None:
