@@ -17,7 +17,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from server.core import instances, org_quota, pg
+from server.core import election_fence, instances, org_quota, pg
 from server.core.errors import QuotaExceededError
 
 # The ClickHouse marker migration of the first build whose commits apply deltas: the
@@ -104,10 +104,11 @@ UNION ALL
 LIMIT $2
 """
 # An older build's commits change heads uncounted: no sum counted before its last commit
-# is checked.
+# is checked. Leader-only (`LEADER_WRITES`): fenced by the workers election's term.
 _UNCOUNT = (
     "UPDATE loom.org_usage_counts SET counted_at = NULL "
-    "WHERE shard = 0 AND counted_at < now() - make_interval(secs => $1)"
+    "WHERE shard = 0 AND counted_at < now() - make_interval(secs => $1) "
+    f"AND {election_fence.fence(2, 3)}"
 )
 
 
@@ -183,7 +184,8 @@ async def uncount(older_than_s: float) -> int:
     """Mark not counted every org counted more than `older_than_s` seconds ago (all of
     them when it is negative), so its limit is not checked until it is counted again;
     the number of orgs and units marked."""
-    return int((await pg.execute(_UNCOUNT, float(older_than_s))).split()[-1])
+    done = await pg.execute(_UNCOUNT, float(older_than_s), *election_fence.fence_args())
+    return int(done.split()[-1])
 
 
 async def recount(org: str, unit: str, *, timeout_s: float) -> int | None:

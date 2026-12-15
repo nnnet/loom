@@ -1,7 +1,11 @@
 """The org_delete job's records (docs/architecture/cells.md, "Deleting an org"): Postgres's
 `loom.org_deletions` on a cell, ClickHouse's with no router (`org_admins.local`), each row
 rewritten whole by the job alone, and the reads of the orgs it has to delete: a cell's
-`loom.orgs`, never the router's directory, or with no router `loom.org_directory`.
+`loom.orgs`, never the router's directory, or with no router `loom.org_directory`. The
+job's Postgres writes are fenced by the workers election's term (`LEADER_WRITES`), so a
+pass of a deposed term cannot write an older step or cursor over a later term's: a
+pooled one carries the fence, and one on the `conn` of a batch's transaction is fenced by
+that transaction (`election_fence.transaction()`).
 
 The job writes nothing to `erasure_requests` or `erasure_ledger`, which the build before
 this one reads and could not judge an org's deletion by."""
@@ -13,7 +17,7 @@ import json
 from datetime import datetime
 from typing import Any
 
-from server.core import org_admins, pg
+from server.core import election_fence, org_admins, pg
 from server.core.ch import get_client, sequential_reads
 from server.core.datetimes import as_aware_utc, to_naive_utc
 
@@ -155,7 +159,8 @@ async def start(org: str, d_s: float) -> Deletion:
         return record
     await pg.execute(
         "INSERT INTO loom.org_deletions (org, stop_from, d_s, step) "
-        "VALUES ($1, clock_timestamp(), $2, $3) ON CONFLICT (org) DO UPDATE SET "
+        f"SELECT $1, clock_timestamp(), $2, $3 WHERE {election_fence.fence(5, 6)} "
+        "ON CONFLICT (org) DO UPDATE SET "
         "stop_from = excluded.stop_from, d_s = excluded.d_s, step = excluded.step, "
         "cursor = NULL, quiet_at = NULL, rounds = 0, final_sums = NULL, completed_at = NULL "
         "WHERE loom.org_deletions.step = $4",
@@ -163,8 +168,11 @@ async def start(org: str, d_s: float) -> Deletion:
         d_s,
         WAIT,
         CANCELLED,
+        *election_fence.fence_args(),
     )
     row = await pg.fetchrow(f"SELECT {_PG_COLUMNS} FROM loom.org_deletions WHERE org = $1", org)
+    if row is None:  # the fence matched nothing
+        raise election_fence.TermEnded(f"org {org!r}: its deletion was not started")
     return _pg_row(row)
 
 
@@ -173,11 +181,13 @@ _PG_SAVE = (
     "rounds = $6, final_sums = coalesce(final_sums, $7::jsonb), completed_at = $8 "
     "WHERE org = $1"
 )
+_PG_SAVE_FENCED = f"{_PG_SAVE} AND {election_fence.fence(9, 10)}"
 
 
 async def save(record: Deletion, conn: Any = None) -> None:
-    """Write `record` whole; on a cell on `conn` when given, inside its transaction. On a
-    cell the meter totals are kept from the first write that had them."""
+    """Write `record` whole; on a cell on `conn` when given, inside its transaction, which
+    `election_fence.transaction()` opened, else fenced by the workers election's term. On
+    a cell the meter totals are kept from the first write that had them."""
     if org_admins.local():
         record.version += 1
         row = {c: getattr(record, c) for c in _CH_COLUMNS}
@@ -200,13 +210,13 @@ async def save(record: Deletion, conn: Any = None) -> None:
     if conn is not None:
         await conn.execute(_PG_SAVE, *args)
     else:
-        await pg.execute(_PG_SAVE, *args)
+        await pg.execute(_PG_SAVE_FENCED, *args, *election_fence.fence_args())
 
 
 async def raise_quiet(conn: Any, org: str, left_s: float | None) -> datetime:
-    """In a batch's transaction: the record's quiet time moves to at least when the
-    publisher of a delivery the batch removed can land nothing more (its lease left plus
-    the insert bound). The new quiet time."""
+    """In a batch's transaction (`election_fence.transaction()`): the record's quiet time
+    moves to at least when the publisher of a delivery the batch removed can land nothing
+    more (its lease left plus the insert bound). The new quiet time."""
     value: datetime = await conn.fetchval(
         "UPDATE loom.org_deletions SET quiet_at = GREATEST(quiet_at, now() + "
         "make_interval(secs => greatest($2::float8, 0) + $3)) WHERE org = $1 "

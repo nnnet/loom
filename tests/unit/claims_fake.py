@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
-from server.core import leases, pg
+from server.core import election_fence, leases, pg
 from server.core.pg import PostgresUnavailableError
 from tests.unit.clock_fake import ManualClock
 
@@ -531,6 +531,10 @@ class FakeLeaseRows:
                     del self.rows[name]
         elif sql == leases.ROW_SWEEP:
             self.sent.append("sweep")
+            unfenced, token = args
+            election = self.rows.get(election_fence.ELECTION)
+            if not unfenced and (election is None or election["token"] != token):
+                return "DELETE 0"  # the fence matched nothing
             now = self.now()
             for name, row in list(self.rows.items()):
                 if row["renewed"] + row["ttl"] < now - 3600:

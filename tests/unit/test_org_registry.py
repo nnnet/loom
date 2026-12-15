@@ -20,7 +20,7 @@ import pytest
 
 from server.auth import tenancy
 from server.auth.jwt import AuthInfo
-from server.core import background, cell, instances, org_registry, pg
+from server.core import background, cell, election_fence, instances, org_registry, pg
 from server.core.errors import (
     BackendUnavailableError,
     OrgNotFoundError,
@@ -1115,8 +1115,14 @@ async def test_the_leader_sweeps_reader_rows_on_a_cell_whatever_clickhouse_does(
     """A failed Postgres sweep leaves the ClickHouse sweeps alone, and a failed ClickHouse
     beat leaves the Postgres sweep to run; a failed sweep waits for the next window."""
     swept: list[str] = []
+    fences: list[tuple[Any, ...]] = []
 
     class _Down:
+        async def fetchval(self, sql: str, *args: Any) -> bool:
+            swept.append("fence")
+            fences.append(args)
+            return True
+
         async def execute(self, sql: str) -> str:
             swept.append(sql)
             if sql == org_registry._SWEEP_READERS:
@@ -1133,16 +1139,50 @@ async def test_the_leader_sweeps_reader_rows_on_a_cell_whatever_clickhouse_does(
     monkeypatch.setattr(instances.deployment_config, "publish", AsyncMock())
     instances._reset_for_tests()
     keeper = _Keeper(up=clickhouse_up)
-    await instances.tick(keeper, leader=True)
+    await instances.tick(keeper, term=election_fence.Term(7))
     assert await background.drain_task_sets(timeout_s=1)
-    # The delete commits without waiting for a synchronous standby.
-    sweep = [org_registry.LOCAL_COMMIT, org_registry._SWEEP_READERS]
+    # Fenced by the beat's term first; the delete commits without waiting for a synchronous
+    # standby.
+    sweep = ["fence", org_registry.LOCAL_COMMIT, org_registry._SWEEP_READERS]
     assert swept == (sweep if holds else [])
+    assert fences == ([(False, 7)] if holds else [])
     assert keeper.swept == (["loom.instances", "loom.cell_heartbeats"] if clickhouse_up else [])
-    await instances.tick(keeper, leader=True)
-    await instances.tick(keeper, leader=False)
+    await instances.tick(keeper, term=election_fence.Term(7))
+    await instances.tick(keeper, term=None)
     assert await background.drain_task_sets(timeout_s=1)
-    assert len(swept) == (2 if holds else 0)
+    assert len(swept) == (3 if holds else 0)
+
+
+@pytest.mark.asyncio
+async def test_a_reader_sweep_whose_term_has_ended_deletes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deferred sweep carries the token of the beat that decided to sweep, read when
+    the beat started: once a later term has taken the election's row, its fence matches
+    nothing and it rolls back before the delete."""
+    sent: list[Any] = []
+
+    class _Taken:
+        async def fetchval(self, sql: str, *args: Any) -> bool:
+            sent.append(args)
+            return False
+
+        async def execute(self, sql: str) -> str:
+            sent.append(sql)
+            return "DELETE 1"
+
+    @contextlib.asynccontextmanager
+    async def _transaction() -> AsyncIterator[_Taken]:
+        yield _Taken()
+
+    monkeypatch.setattr(org_registry, "_holds", True)
+    monkeypatch.setattr(pg, "transaction", _transaction)
+    monkeypatch.setattr(instances.deployment_config, "check", AsyncMock())
+    monkeypatch.setattr(instances.deployment_config, "publish", AsyncMock())
+    instances._reset_for_tests()
+    await instances.tick(_Keeper(up=True), term=election_fence.Term(41))
+    assert await background.drain_task_sets(timeout_s=1)
+    assert sent == [(False, 41)]
 
 
 @pytest.mark.asyncio
@@ -1161,7 +1201,7 @@ async def test_a_stalled_sweep_never_holds_the_beat(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(instances.deployment_config, "check", AsyncMock())
     monkeypatch.setattr(instances.deployment_config, "publish", AsyncMock())
     instances._reset_for_tests()
-    await asyncio.wait_for(instances.tick(_Keeper(up=True), leader=True), timeout=1)
+    await asyncio.wait_for(instances.tick(_Keeper(up=True), term=election_fence.Term(7)), timeout=1)
     stalled.set()
     assert await background.drain_task_sets(timeout_s=1)
 

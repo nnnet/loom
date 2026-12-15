@@ -26,13 +26,18 @@ a stopped worker already sent still lands; its pass stops at its next
 `pass_context.check_stop()`.
 
 Under the Postgres authority each take draws a token from `loom.lease_tokens`, larger for
-every later term (`SupervisorLease.token`, which a workers child gets beside its deadline);
-no write checks it. The round whose renewal finds no row ends the term and takes none, so
-the workers stop before a later round takes a larger token. A term's renewals and release
-run on a session of its own (`pg.open_election`), takes and the holder read on the pool.
-Every call runs on the serving loop and is cut at T/12 (`row_call_timeout_s`), its wait for
-that loop included. One holder at a time needs `LOOM_PG_DURABILITY=synchronous`; the rest
-is in docs/architecture/failure-and-recovery.md ("Background workers").
+every later term (`SupervisorLease.term()`, which a workers child gets beside its deadline).
+A pass captures the term it starts in and a leader duty the term of the beat that ran it
+(`leading_term`). Each leader-only Postgres write (`LEADER_WRITES` in
+`server/workers/registry.py`) carries that token under a key-share lock on the row
+(`server.core.election_fence`): it matches nothing once a later term took the row, and a
+take waits for those still running. The round whose renewal finds no row ends the term and
+takes none, so the workers stop before a later round takes a larger token. A term's
+renewals and release run on a session of its own (`pg.open_election`), takes and the holder
+read on the pool. Every call runs on the serving loop and is cut at T/12
+(`row_call_timeout_s`), its wait for that loop included. One holder at a time, and a token
+of its own per term, need `LOOM_PG_DURABILITY=synchronous`; the rest is in
+docs/architecture/failure-and-recovery.md ("Background workers").
 
 A process stands aside (a holder stops its workers, then gives the key up; a
 contender does not ask) while it drains after SIGTERM, while its configuration
@@ -66,7 +71,8 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, Protocol
 
-from server.core import cell, deployment_config, instances, pg, readiness
+from server.core import cell, deployment_config, election_fence, instances, pg, readiness
+from server.core.election_fence import Term
 from server.core.errors import error_kind
 from server.core.leases import RowLease, default_holder, has_live_holder
 from server.core.schema.migrate_lease import (
@@ -79,7 +85,7 @@ from server.settings import settings
 
 log = logging.getLogger("loom.workers.leader")
 
-LEASE_NAME = "workers_supervisor"
+LEASE_NAME = election_fence.ELECTION
 # A process that gave the lease up contends again this long later.
 GIVE_UP_COOLDOWN_S = 300.0
 
@@ -96,6 +102,8 @@ class WorkersLease(Protocol):
     def remaining_s(self) -> float: ...
 
     def fresh(self) -> bool: ...
+
+    def term(self) -> Term: ...
 
 
 class _ElectionLock(Protocol):
@@ -264,6 +272,11 @@ class SupervisorLease:
         under ClickHouse-only."""
         lock = self._lock
         return lock.token if self.held and lock is not None else None
+
+    def term(self) -> Term:
+        """The term a pass or duty starting now runs in: the held term's token, fenced in
+        `auto`; `on` mode has no election, so its writes are unfenced."""
+        return Term(self.token, fenced=self.mode == "auto")
 
     def release(self) -> None:
         with self._mutex:
@@ -660,6 +673,18 @@ def leads_deployment() -> bool:
     return bool(settings.deployment) and lease is not None and lease.held
 
 
+def leading_term() -> Term | None:
+    """The term a leader duty starting now runs in: this process's lease's while it leads
+    the deployment (`leads_deployment`) and, under the Postgres authority, the lease is
+    fresh; else None. Under ClickHouse-only it follows `leads_deployment` alone."""
+    lease = current()
+    if lease is None or not leads_deployment():
+        return None
+    if pg.enabled() and not lease.fresh():
+        return None
+    return lease.term()
+
+
 def advertised_lease() -> str:
     """The lease this process's instance row names ('' when it does not contend)."""
     lease = current()
@@ -680,6 +705,7 @@ __all__ = [
     "holder_live",
     "keep_lease",
     "lease_config",
+    "leading_term",
     "leads_deployment",
     "newer_build",
     "read_holder",

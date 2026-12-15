@@ -47,6 +47,7 @@ from typing import Any
 
 from server.core import cell, cell_router, deployment_config, org_registry, pg, readiness
 from server.core.ch import heartbeat_slot, query_tag, set_query_tag
+from server.core.election_fence import Term
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -387,11 +388,14 @@ async def _prune(ch: Any) -> None:
         log.warning("cell heartbeat sweep failed: %s", e)
 
 
-async def tick(ch: Any, *, leader: bool) -> None:
+async def tick(ch: Any, *, term: Term | None) -> None:
     """One beat: write the row, and under the Postgres authority the cell row, read the
     live ones, read what `on_beat` reads (the workers lease), compare this process with
     the published configuration and, on the leader, publish this one when the deployment
-    has moved to it and sweep old keys. Never raises."""
+    has moved to it and sweep old keys. `term` is the workers election's term when this
+    process leads (`leader.leading_term()`, read once at the beat's start), else None: the
+    leader's sweeps run in it, so a beat that outlives its term writes nothing to
+    Postgres. Never raises."""
     live: list[dict[str, Any]] | None = None
     try:
         with heartbeat_slot():
@@ -413,11 +417,12 @@ async def tick(ch: Any, *, leader: bool) -> None:
         except Exception as e:  # noqa: BLE001 — a missed cell beat must not stop the loop
             log.warning("cell heartbeat failed: %s: %s", type(e).__name__, e)
     await deployment_config.check(ch)
-    if leader and live is not None:
+    if term is None:
+        return
+    if live is not None:
         await deployment_config.publish(ch, live=live, published_by=_label)
         await _prune(ch)  # each table's sweep catches its own failure
-    if leader:
-        org_registry.sweep_readers()  # Postgres, in a task of its own
+    org_registry.sweep_readers(term)  # Postgres, in a task of its own
 
 
 async def publish_config(ch: Any) -> None:
@@ -435,31 +440,32 @@ async def publish_config(ch: Any) -> None:
         await deployment_config.publish(ch, live=live, published_by=_label)
 
 
-async def _loop(ch: Any, is_leader: Callable[[], bool]) -> None:
+async def _loop(ch: Any, leading: Callable[[], Term | None]) -> None:
     set_query_tag(QUERY_TAG)
     while True:
         await asyncio.sleep(float(settings.instance_heartbeat_seconds))
-        await tick(ch, leader=is_leader())
+        await tick(ch, term=leading())
 
 
 async def start(
     ch: Any,
-    is_leader: Callable[[], bool],
+    leading: Callable[[], Term | None],
     *,
     label: str,
     workers_lease: Callable[[], str] = _no_lease,
     on_beat: Callable[[Any], Awaitable[None]] = _no_read,
 ) -> asyncio.Task[None]:
-    """Beat and check once before the process serves, then on a timer. `label`
-    is the process's LOOM_INSTANCE_LABEL; `workers_lease` says, at each beat,
+    """Beat and check once before the process serves, then on a timer. `leading` gives,
+    at each beat, the term this process leads the deployment in (None when it does not);
+    `label` is the process's LOOM_INSTANCE_LABEL; `workers_lease` says, at each beat,
     the lease it contends for ('' when none); `on_beat` is a read each beat runs."""
     global _label, _workers_lease, _on_beat
     _label = label
     _workers_lease = workers_lease
     _on_beat = on_beat
     with query_tag(QUERY_TAG):
-        await tick(ch, leader=is_leader())
-    return asyncio.create_task(_loop(ch, is_leader), name="loom-instance-heartbeat")
+        await tick(ch, term=leading())
+    return asyncio.create_task(_loop(ch, leading), name="loom-instance-heartbeat")
 
 
 # A shutdown's stop write gets this long: past it the row ages out instead.

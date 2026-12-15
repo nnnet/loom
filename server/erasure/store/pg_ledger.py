@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from server.core import pg
+from server.core import election_fence, pg
 from server.core.ch import sequential_reads
 from server.core.datetimes import as_aware_utc, to_naive_utc
 from server.core.repo_base import _CHClient, _default_client
@@ -171,7 +171,8 @@ async def backfill(limit: int, *, ch: _CHClient | None = None) -> int:
     copied in, with their terminal state: the erasures only ClickHouse records (an
     earlier build's, or one a process of the previous build ran during a rolling
     upgrade); then the terminal state of up to `limit` rows still open here after
-    `_OPEN_CHECK_AFTER`, where ClickHouse records one. Returns how many rows it wrote."""
+    `_OPEN_CHECK_AFTER`, where ClickHouse records one. Returns how many rows it wrote.
+    Leader-only: its writes are fenced by the workers election's term."""
     # Sequential: an abandonment a lagging replica still reads, copied here, would undo
     # the `reopen` of a saga that runs again.
     with sequential_reads():
@@ -224,7 +225,7 @@ async def _upsert(rows: Sequence[Mapping[str, Any]]) -> int:
         "requester, urgency, requested_at, completed_at, abandoned_at, mirror_marked) "
         "SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::text[], $5::bool[], "
         "$6::text[], $7::text[], $8::timestamptz[], $9::timestamptz[], $10::timestamptz[], "
-        "$11::bool[]) "
+        f"$11::bool[]) WHERE {election_fence.fence(12, 13)} "
         "ON CONFLICT (org, id) DO UPDATE SET "
         "completed_at = COALESCE(l.completed_at, EXCLUDED.completed_at), "
         "abandoned_at = CASE WHEN COALESCE(l.completed_at, EXCLUDED.completed_at) IS NULL "
@@ -244,6 +245,7 @@ async def _upsert(rows: Sequence[Mapping[str, Any]]) -> int:
         [as_aware_utc(v) for v in cols[8]],
         [as_aware_utc(v) for v in cols[9]],
         [bool(v) for v in cols[10]],
+        *election_fence.fence_args(),
     )
     return int(done.split()[-1])
 
@@ -369,16 +371,19 @@ async def _rows(where: str, *args: Any) -> list[dict[str, Any]]:
 async def sweep(limit: int) -> int:
     """Delete up to `limit` rows requested more than LOOM_ERASURE_LEDGER_DAYS ago, an
     unfinished one (running or abandoned) only once ClickHouse's ledger TTL would drop it:
-    ClickHouse's fences hold on such a row until then."""
+    ClickHouse's fences hold on such a row until then. Leader-only: fenced by the workers
+    election's term."""
     n = await pg.fetchval(
         "WITH gone AS (DELETE FROM loom.erasure_ledger WHERE ctid IN ("
         "  SELECT ctid FROM loom.erasure_ledger "
         "  WHERE requested_at < now() - make_interval(days => $1) "
         "  AND (completed_at IS NOT NULL OR requested_at < now() - make_interval(days => $3)) "
+        f"  AND {election_fence.fence(4, 5)} "
         "  ORDER BY requested_at LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING 1) "
         "SELECT count(*) FROM gone",
         settings.erasure_ledger_days,
         limit,
         LEDGER_TTL_DAYS,
+        *election_fence.fence_args(),
     )
     return int(n)

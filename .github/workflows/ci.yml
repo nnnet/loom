@@ -1750,6 +1750,7 @@ jobs:
           tests/integration/test_budget_warning_claims_pg.py
           tests/integration/test_lease_rows_pg.py
           tests/integration/test_supervisor_election_pg.py
+          tests/integration/test_election_fence_pg.py
           tests/integration/test_jobs_pg.py
           tests/integration/test_knowledge_job_leases_pg.py
           tests/integration/test_instance_transfers_pg.py

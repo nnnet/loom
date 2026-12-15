@@ -511,7 +511,12 @@ before its lease loop runs) stops at the pass's next `pass_context.check_stop()`
 long loops call between batches: the ingest legs, the SCIP delta rounds, `code_pr_history`,
 `code_graph_stats` and `entity_communities`. It raises once the pass was stopped or the
 lease is no longer fresh, so the pass sends no further write. A statement already sent still
-lands: a KeeperMap key has no fencing token, and no write checks the Postgres row's.
+lands, as every ClickHouse write does: a KeeperMap key has no fencing token. Under the
+Postgres authority the leader-only Postgres writes (`LEADER_WRITES` in
+`server/workers/registry.py`: the retention sweeps, the ledger backfill, the reader sweep,
+the org_delete job's records and batches, among others) carry the token of the term their
+pass or duty started in, and match nothing once a later term has taken the row
+(`server/core/election_fence.py`); a take waits for those still running.
 
 Under the Postgres authority each take draws a token from `loom.lease_tokens`, larger for
 every later term, and the holder passes it to its workers child. Takes and every process's

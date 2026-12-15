@@ -315,6 +315,18 @@ def _record_loom_requests() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _writes_run_as_an_on_process() -> Iterator[None]:
+    """A pass or a leader write a test runs in this process carries no workers election
+    term, as in an `on` process (`server.core.election_fence`); a test of the fence binds
+    its own."""
+    from server.core import election_fence
+
+    election_fence.bind(election_fence.UNFENCED)
+    yield
+    election_fence.bind(election_fence.NO_TERM)
+
+
+@pytest.fixture(autouse=True)
 def isolated_retirement_gate() -> Iterator[None]:
     """Each test owns a fresh process gate; shutdown stays permanent within it."""
     from server.core import retirement

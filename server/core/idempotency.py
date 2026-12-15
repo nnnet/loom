@@ -29,7 +29,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
 
-from server.core import leases, pg
+from server.core import election_fence, leases, pg
 from server.core.background import TaskSet
 from server.core.ch import get_client, own_write_reads
 from server.core.datetimes import naive_utc_now
@@ -479,15 +479,18 @@ async def _pg_store(
 async def sweep_expired(limit: int, after: datetime | None = None) -> tuple[int, datetime | None]:
     """Delete up to `limit` idempotency keys past their retention, oldest first from
     `after` (the retention worker's cursor; None: the head of the index): a retry with
-    one of them runs as a new request. Returns how many, and the latest expiry deleted."""
+    one of them runs as a new request. Returns how many, and the latest expiry deleted.
+    Leader-only: fenced by the workers election's term."""
     row = await pg.fetchrow(
         "WITH gone AS (DELETE FROM loom.idempotency WHERE ctid IN ("
         "  SELECT ctid FROM loom.idempotency WHERE expires_at < now() "
         "  AND expires_at >= coalesce($2::timestamptz, '-infinity') "
+        f"  AND {election_fence.fence(3, 4)} "
         "  ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING expires_at) "
         "SELECT count(*), max(expires_at) FROM gone",
         limit,
         after,
+        *election_fence.fence_args(),
     )
     return int(row[0]), row[1]
 

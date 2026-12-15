@@ -24,7 +24,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
-from server.core import ch_params, org_names, pg
+from server.core import ch_params, election_fence, org_names, pg
 from server.core.errors import BackendUnavailableError, caller_text
 from server.core.polled_copy import PolledCopy
 from server.core.provider_process import process_identity
@@ -482,22 +482,25 @@ async def required(conn: Any) -> bool:
     return bool(await conn.fetchval(_REQUIRED))
 
 
-def sweep_readers() -> None:
+def sweep_readers(term: election_fence.Term) -> None:
     """Delete reader rows a day old, at most once per `SWEEP_EVERY_S`, in a task apart from
-    the heartbeat leader's beat that calls it."""
+    the heartbeat leader's beat that calls it, fenced by `term`, the beat's."""
     global _swept_at
     if not _holds or time.monotonic() - _swept_at < SWEEP_EVERY_S:
         return
     _swept_at = time.monotonic()
     from server.core.background import create_deferred_task
 
-    create_deferred_task(_sweep(), name="cell-reader-sweep")
+    create_deferred_task(_sweep(term), name="cell-reader-sweep")
 
 
-async def _sweep() -> None:
+async def _sweep(term: election_fence.Term) -> None:
     try:
-        async with pg.transaction() as conn:
-            await conn.execute(LOCAL_COMMIT)
-            await conn.execute(_SWEEP_READERS)
+        with election_fence.bound(term):
+            async with election_fence.transaction() as conn:
+                await conn.execute(LOCAL_COMMIT)
+                await conn.execute(_SWEEP_READERS)
+    except election_fence.TermEnded:
+        log.info("cell reader sweep skipped: the beat's term has ended")
     except Exception as e:  # noqa: BLE001 — a later sweep retries
         log.warning("cell reader sweep failed: %s", e)

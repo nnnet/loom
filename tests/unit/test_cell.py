@@ -707,7 +707,7 @@ def test_a_clickhouse_only_tick_builds_no_cell_row(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(settings, "storage_authority", "clickhouse")
     monkeypatch.setattr(instances.deployment_config, "check", _nothing)
     monkeypatch.setattr(instances, "cell_row", _cell_row)
-    asyncio.run(instances.tick(_CH(), leader=False))
+    asyncio.run(instances.tick(_CH(), term=None))
     assert (written, called) == ([instances.TABLE], [])
 
 
@@ -728,7 +728,7 @@ def test_a_failed_instance_beat_still_writes_the_cell_beat(monkeypatch: pytest.M
 
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(instances.deployment_config, "check", _nothing)
-    asyncio.run(instances.tick(_CH(), leader=False))
+    asyncio.run(instances.tick(_CH(), term=None))
     assert written == [instances.CELL_TABLE]
 
 

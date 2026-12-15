@@ -662,7 +662,8 @@ async def test_erasure_evidence_is_swept_after_its_hours(monkeypatch: pytest.Mon
     monkeypatch.setattr(settings, "pg_erasure_evidence_hours", 6)
     seen = _fetchrow(monkeypatch, (3, T0))
     assert await pg_memory.sweep_erasure_evidence(50) == (3, T0)
-    assert seen[0][1] == (6, 50, None)
+    # The last two arguments are the fence's: no term outside a pass.
+    assert seen[0][1] == (6, 50, None, False, None)
     assert "counters AS (DELETE FROM loom.memory_usage_counters" in seen[0][0]
 
 

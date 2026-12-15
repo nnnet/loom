@@ -661,7 +661,7 @@ class _Accounts:
         monkeypatch.setattr(org_delete.org_admins, "local", lambda: False)
         monkeypatch.setattr(org_delete, "revoke_for_org", self.revoke)
         monkeypatch.setattr(org_scope, "delete_pg_batch", self.batch)
-        monkeypatch.setattr(org_delete.pg, "transaction", self.transaction)
+        monkeypatch.setattr(org_delete.election_fence, "transaction", self.transaction)
 
     async def revoke(self, org: str, *, wait_s: float) -> int:
         assert wait_s > 0

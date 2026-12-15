@@ -1426,3 +1426,71 @@ def test_under_clickhouse_the_lease_keeps_its_keeper_key_and_no_token() -> None:
     lease.step()
     assert lease.held and lease.token is None and lease.reason.endswith("(keeper)")
     assert any("_migration_lock" in sql for sql, _p in ch.commands)
+
+
+# -- the election's term fences the leader-only Postgres writes ------------------------
+
+
+async def test_the_election_takes_only_by_row_take_which_names_the_key(
+    postgres: _Postgres,
+) -> None:
+    """A take of the expired row must wait for the deposed term's fenced writes, which hold
+    the row FOR KEY SHARE: ROW_TAKE's update names `name`, a key column, so Postgres locks
+    the row FOR UPDATE. The asking takes (ROW_INSERT, ROW_TAKEOVER) would not wait."""
+    from server.core import leases
+
+    update = leases.ROW_TAKE.split("DO UPDATE", 1)[1]
+    assert "SET name = excluded.name," in " ".join(update.split())
+    first, second = postgres.lease(), postgres.lease()
+    await postgres.step(first)
+    await postgres.step(second)
+    await postgres.step(second, TTL + 1)  # a takeover of the expired row
+    assert second.held and set(postgres.pooled) == {"take"}
+
+
+async def test_the_held_term_is_fenced_and_ends_with_the_lease(postgres: _Postgres) -> None:
+    from server.core.election_fence import NO_TERM, Term
+
+    lease = postgres.lease()
+    assert lease.term() == NO_TERM
+    await postgres.step(lease)
+    assert lease.term() == Term(postgres.rows.token(leader.LEASE_NAME))
+    await asyncio.to_thread(lease.release)
+    assert lease.term() == NO_TERM
+
+
+@pytest.mark.parametrize("postgres_mode", [True, False])
+def test_a_duty_runs_in_the_leaders_term_and_under_postgres_only_while_fresh(
+    monkeypatch: pytest.MonkeyPatch, postgres_mode: bool
+) -> None:
+    """Under ClickHouse-only `leading_term` follows `leads_deployment` alone, so a beat
+    past lose_after with `held` still True publishes and prunes as before; under Postgres
+    such a beat runs no duty."""
+    from server.core import pg
+    from server.core.election_fence import Term
+    from server.settings import settings
+
+    class _Stale(SupervisorLease):
+        def __init__(self) -> None:
+            super().__init__("auto")
+            self.held = True
+            self.is_fresh = True
+
+        @property
+        def token(self) -> int | None:
+            return 5
+
+        def fresh(self) -> bool:
+            return self.is_fresh
+
+    lease = _Stale()
+    monkeypatch.setattr(pg, "enabled", lambda: postgres_mode)
+    monkeypatch.setattr(settings, "deployment", True)
+    monkeypatch.setattr(leader, "_CURRENT", lease)
+    assert leader.leading_term() == Term(5)
+    lease.is_fresh = False  # past lose_after, before the step that clears `held`
+    assert leader.leading_term() == (None if postgres_mode else Term(5))
+    lease.held = False
+    assert leader.leading_term() is None
+    monkeypatch.setattr(leader, "_CURRENT", None)
+    assert leader.leading_term() is None

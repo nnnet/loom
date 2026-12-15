@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.core import org_registry
+from server.core import election_fence, org_registry
 
 log = logging.getLogger(__name__)
 
@@ -115,10 +115,19 @@ _current: contextvars.ContextVar[PassContext | None] = contextvars.ContextVar(
 
 
 def begin(worker: str, *, resume_cursor: str = "") -> PassContext:
-    """Bind a fresh context for `worker`'s pass to the current task."""
+    """Bind a fresh context for `worker`'s pass to the current task, with the workers
+    election's term as it stands now: the pass's leader-only Postgres writes carry it to
+    the end (`server.core.election_fence`), its threads included, never a later term's.
+    With no lease set (a CLI or bench process) it binds nothing: such a process runs no
+    term, and a fenced write there matches nothing."""
     ctx = PassContext(worker=worker, resume_cursor=str(resume_cursor or "")[:MAX_CURSOR])
     _current.set(ctx)
     org_registry.begin_pass(worker)
+    from server.workers import leader
+
+    lease = leader.current()
+    if lease is not None:
+        election_fence.bind(lease.term())
     return ctx
 
 

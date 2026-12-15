@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from server.core import pg
+from server.core import election_fence, pg
 from server.core.background import TaskSet
 from server.core.ch_params import chunks
 from server.core.datetimes import as_aware_utc
@@ -468,6 +468,11 @@ class Lease:
 # A take whose snapshot holds a live row writes nothing: it draws no token and locks no
 # row. Otherwise ON CONFLICT decides a race with another take. `holder` is the snapshot's:
 # who keeps a live row, the previous holder of a row taken over, or None.
+#
+# Setting `name`, a key column, to its own value makes the takeover lock the row FOR UPDATE
+# rather than FOR NO KEY UPDATE, so it waits for the key-share lock of every fenced write of
+# the term it replaces (`server.core.election_fence`); a renewal sets no key column and
+# waits for none.
 ROW_TAKE = """
 WITH taken AS (
     INSERT INTO loom.leases AS l (name, holder, nonce, token, acquired_at, renewed_at, ttl_s)
@@ -477,7 +482,8 @@ WITH taken AS (
         WHERE name = $1 AND renewed_at + make_interval(secs => ttl_s) >= now()
     )
     ON CONFLICT (name) DO UPDATE
-    SET holder = excluded.holder, nonce = excluded.nonce, token = excluded.token,
+    SET name = excluded.name, holder = excluded.holder, nonce = excluded.nonce,
+        token = excluded.token,
         acquired_at = excluded.acquired_at, renewed_at = excluded.renewed_at,
         ttl_s = excluded.ttl_s
     WHERE l.renewed_at + make_interval(secs => l.ttl_s) < now()
@@ -540,9 +546,11 @@ ROW_LIVE_COUNT = (
     "SELECT count(*) FROM loom.leases "
     "WHERE starts_with(name, $1) AND renewed_at + make_interval(secs => ttl_s) >= now()"
 )
+# Leader-only (`LEADER_WRITES`): fenced by the workers election's term.
 ROW_SWEEP = (
     "DELETE FROM loom.leases "
-    "WHERE renewed_at + make_interval(secs => ttl_s) < now() - interval '1 hour'"
+    "WHERE renewed_at + make_interval(secs => ttl_s) < now() - interval '1 hour' "
+    f"AND {election_fence.fence(1, 2)}"
 )
 ROW_TOKENS_PAST_RESTORE = (
     "SELECT setval('loom.lease_tokens', GREATEST(last_value, "
@@ -912,8 +920,9 @@ class _Rows:
         return wave
 
     async def sweep(self) -> int:
-        """Delete the dead rows (`ROW_SWEEP`); the tables swept."""
-        await pg.execute(ROW_SWEEP)
+        """Delete the dead rows (`ROW_SWEEP`) in the current election term; the tables
+        swept."""
+        await pg.execute(ROW_SWEEP, *election_fence.fence_args())
         return 1
 
 

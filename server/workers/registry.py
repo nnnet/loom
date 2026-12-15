@@ -1315,3 +1315,83 @@ NOT_PICKS: dict[str, str] = {
     "server.memory.store.pg_memory.sweep_settled": "deletes settled deliveries",
     "server.memory.store.pg_memory.sweep_staged": "deletes staged vectors no delivery owes",
 }
+
+_MEMORY_RETENTION = ("server.memory.workers.pg_retention_sweep",)
+_KNOWLEDGE_RETENTION = ("server.knowledge.workers.pg_retention_sweep",)
+_ORG_DELETE = ("server.erasure.app.org_delete",)
+
+# The Postgres writes only leader-run code sends (a worker pass or a leader duty, never a
+# request, a CLI, a bench or a gate), each with the modules that may reference it: every
+# function on the path from a worker or a duty to a statement fenced by the workers
+# election's term (`server.core.election_fence`), so a deposed term's write matches nothing.
+# tests/unit/test_election_fence_census.py holds the forms and the references.
+LEADER_WRITES: dict[str, tuple[str, ...]] = {
+    "server.core.leases.sweep_dead_keys": ("server.workers.keeper_sweep",),
+    "server.core.org_registry.sweep_readers": ("server.core.instances",),
+    "server.erasure.store.pg_ledger.sweep": ("server.erasure.workers.recovery",),
+    "server.erasure.store.pg_ledger.backfill": ("server.erasure.workers.recovery",),
+    "server.memory.store.pg_memory.clear_payloads": ("server.memory.workers.pg_payload_clear",),
+    "server.memory.store.pg_memory.fold_usage": (
+        "server.memory.workers.usage_fold",
+        "server.memory.workers.usage_reconcile",
+    ),
+    "server.core.idempotency.sweep_expired": _MEMORY_RETENTION,
+    "server.memory.store.pg_memory.sweep_erasure_evidence": _MEMORY_RETENTION,
+    "server.memory.store.pg_memory.sweep_settled": _MEMORY_RETENTION,
+    "server.knowledge.store.pg_documents.sweep_erasure_evidence": _KNOWLEDGE_RETENTION,
+    "server.knowledge.store.pg_documents.sweep_settled": _KNOWLEDGE_RETENTION,
+    "server.knowledge.store.pg_jobs.expire": _KNOWLEDGE_RETENTION,
+    # In the instance_transfers worker's pass (`_clear_leftovers`).
+    "server.identity.store.pg_transfers.sweep": ("server.cli.instance_jobs",),
+    "server.core.jobs.sweep_expired": ("server.identity.store.pg_transfers",),
+    # No caller yet: a first one is named here.
+    "server.core.jobs.sweep": (),
+    "server.core.jobs.sweep_enqueued": (),
+    "server.core.usage_counts.uncount": ("server.identity.workers.org_usage_recount",),
+    "server.identity.store.org_replica.require": ("server.identity.workers.org_backfill",),
+    "server.identity.store.org_replica.mark_backfilled": ("server.identity.workers.org_backfill",),
+    "server.erasure.app.org_delete.run": ("server.erasure.workers.org_delete",),
+    "server.erasure.store.org_deletions.start": _ORG_DELETE,
+    "server.erasure.store.org_deletions.save": _ORG_DELETE,
+    # These two write only on the `conn` of the batch's fenced transaction.
+    "server.erasure.store.org_deletions.raise_quiet": _ORG_DELETE,
+    "server.erasure.store.org_scope.delete_pg_batch": _ORG_DELETE,
+}
+
+# The Postgres writes leader-run code sends that LEADER_WRITES leaves out, and why: (a) a
+# sender that runs no term sends it too, and a fence would make it match nothing; (b) a
+# claim of its own orders it against a later writer; (c) DDL whose overlapping passes are
+# harmless. A new leader-only write is fenced, or named here with its reason.
+UNFENCED_LEADER_WRITES: dict[str, str] = {
+    "server.memory.store.pg_memory.claim_due": (
+        "(a) `loom reconcile` claims deliveries too; (b) a SKIP LOCKED claim and its lease"
+    ),
+    "server.memory.store.pg_memory.complete": "(a, b) the completion of a `claim_due` claim",
+    "server.knowledge.store.pg_documents.claim_due": (
+        "(a) `loom reconcile` claims deliveries too; (b) a SKIP LOCKED claim and its lease"
+    ),
+    "server.knowledge.store.pg_documents.complete": (
+        "(a, b) the completion of a `claim_due` claim, by its token"
+    ),
+    "server.identity.store.org_replica.apply": (
+        "(a) `loom cell restore` sends it too; a row lands only above the version held, and "
+        "the cursor moves only forward within a generation"
+    ),
+    "server.core.usage_counts.recount": (
+        "(a) `loom org-usage recount` sends it too; an advisory lock orders recounts of a pair"
+    ),
+    "server.erasure.store.pg_ledger.abandon": (
+        "(a) the erasure replay sends it too; it writes only a row neither completed nor abandoned"
+    ),
+    "server.identity.store.pg_transfers.fail": "(a) a request's write a worker reaches too",
+    "server.memory.store.pg_memory.claim_outbox": "(b) the claim's `due_at` bound",
+    "server.memory.store.pg_memory.drop_outbox": "(b) under a `claim_outbox` claim",
+    "server.memory.store.pg_memory.fail_outbox": "(b) under a `claim_outbox` claim",
+    "server.core.jobs._TAKE": "(b) a job's claim: a run writes under the job's token",
+    "server.core.jobs.renewed": "(b) a run's writes, each under the job's token",
+    "server.knowledge.store.pg_jobs._TAKE": "(b) a job's claim, by its lease",
+    "server.cli.instance_jobs._run": "(b) a ledger transfer's run, under its lease",
+    "server.memory.store.pg_journal.add_partition": "(c) DDL: two passes at once are harmless",
+    "server.memory.store.pg_journal.drop_empty": "(c) DDL: two passes at once are harmless",
+    "server.core.scan_slots.CLAIM_SQL": "no leader write: a search's scan slot",
+}

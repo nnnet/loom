@@ -165,8 +165,9 @@ full stop covers it.
    replica cannot verify yet.
 6. **Workers:** one leader runs them, elected by a lease: a KeeperMap key under
    ClickHouse-only, a `loom.leases` row under the Postgres authority. Workers stay
-   idempotent under one overlapping in-flight statement, since no write checks a fencing
-   token. An older build leaves the lease to a newer one only when their schema versions
+   idempotent under one overlapping in-flight statement: only the leader-only Postgres
+   writes check the election's token (`LEADER_WRITES`), and no ClickHouse write does. An
+   older build leaves the lease to a newer one only when their schema versions
    differ (each build's last migration number): a code-only release never hands over, and
    the old leader keeps the workers until it stops. Either way the order replicas are
    replaced in does not matter.

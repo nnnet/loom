@@ -10,8 +10,12 @@ import pytest
 
 from server.core import deployment_config as dc
 from server.core import instances, ratelimit
+from server.core.election_fence import UNFENCED
 from server.core.ratelimit import Limit, Limiter
 from server.settings import settings
+
+# The term of a process that leads the deployment (`leader.leading_term()`).
+_LEADING = UNFENCED
 
 
 class _Ch:
@@ -71,7 +75,7 @@ def _fresh(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 def test_a_beat_writes_this_process_row_with_its_fingerprints() -> None:
     ch = _Ch()
-    asyncio.run(instances.tick(ch, leader=False))
+    asyncio.run(instances.tick(ch, term=None))
     row = ch.rows[instances.instance_id()]
     assert row["deployment"] == 1 and row["stopped"] == 0
     assert row["build_commit"] == settings.build_commit
@@ -83,7 +87,7 @@ def test_a_beat_writes_this_process_row_with_its_fingerprints() -> None:
 def test_a_postgres_beat_writes_its_cell_row(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     ch = _Ch()
-    asyncio.run(instances.tick(ch, leader=False))
+    asyncio.run(instances.tick(ch, term=None))
     assert set(ch.cell_rows[instances.instance_id()]) == {
         "instance_id",
         "cell",
@@ -106,7 +110,7 @@ def test_a_draining_or_drifted_process_takes_no_rate_limit_share(
 
 def test_a_stopped_process_stops_counting() -> None:
     ch = _Ch()
-    asyncio.run(instances.tick(ch, leader=False))
+    asyncio.run(instances.tick(ch, term=None))
     assert asyncio.run(instances.read_live(ch))
     asyncio.run(instances.stop(ch))
     assert asyncio.run(instances.read_live(ch)) == []
@@ -117,7 +121,7 @@ def test_the_replica_count_is_the_live_hosts() -> None:
     others = [
         {"instance_id": f"i{n}", "host": f"h{n}", "config_fp": "", "serving": 1} for n in (1, 2)
     ]
-    asyncio.run(instances.tick(_Ch(others), leader=False))
+    asyncio.run(instances.tick(_Ch(others), term=None))
     assert instances.live_hosts() == 3
     assert ratelimit.replica_count() == 3
     assert ratelimit.effective_divisor(shared=True) == 3
@@ -126,7 +130,7 @@ def test_the_replica_count_is_the_live_hosts() -> None:
 def test_two_workers_of_one_host_are_one_replica(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "web_workers", 2)
     twin = [{"instance_id": "w2", "host": instances._host(), "config_fp": "", "serving": 1}]
-    asyncio.run(instances.tick(_Ch(twin), leader=False))
+    asyncio.run(instances.tick(_Ch(twin), term=None))
     assert ratelimit.replica_count() == 1
     assert ratelimit.effective_replicas() == 2
 
@@ -134,7 +138,7 @@ def test_two_workers_of_one_host_are_one_replica(monkeypatch: pytest.MonkeyPatch
 def test_a_workers_host_that_serves_no_traffic_is_not_a_replica() -> None:
     """One web host and one workers-only host: the web host keeps its whole cap."""
     workers = [{"instance_id": "w", "host": "workers-host", "config_fp": "", "serving": 0}]
-    asyncio.run(instances.tick(_Ch(workers), leader=False))
+    asyncio.run(instances.tick(_Ch(workers), term=None))
     assert instances.live_hosts() == 1
     assert ratelimit.effective_divisor(shared=True) == 1
     assert ratelimit.effective_divisor(shared=False) == 1
@@ -143,7 +147,7 @@ def test_a_workers_host_that_serves_no_traffic_is_not_a_replica() -> None:
 def test_a_process_that_serves_no_traffic_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "serves_traffic", False)
     ch = _Ch()
-    asyncio.run(instances.tick(ch, leader=False))
+    asyncio.run(instances.tick(ch, term=None))
     assert ch.rows[instances.instance_id()]["serving"] == 0
     assert instances.live_hosts() is None  # nothing serving was read: the setting counts
 
@@ -154,17 +158,17 @@ def test_each_beat_names_the_lease_the_process_contends_for_then(
     contends = ["workers_supervisor"]
     monkeypatch.setattr(instances, "_workers_lease", lambda: contends[0])
     ch = _Ch()
-    asyncio.run(instances.tick(ch, leader=False))
+    asyncio.run(instances.tick(ch, term=None))
     assert ch.rows[instances.instance_id()]["workers_lease"] == "workers_supervisor"
     contends[0] = ""  # it gave the lease up, or began draining
-    asyncio.run(instances.tick(ch, leader=False))
+    asyncio.run(instances.tick(ch, term=None))
     assert ch.rows[instances.instance_id()]["workers_lease"] == ""
 
 
 def test_the_setting_is_the_floor_and_the_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "replica_count", 4)
     assert ratelimit.replica_count() == 4  # never read
-    asyncio.run(instances.tick(_Ch(), leader=False))
+    asyncio.run(instances.tick(_Ch(), term=None))
     assert ratelimit.replica_count() == 4  # one live host, floored
     read_at, rows = instances._live or (0.0, [])
     instances._live = (read_at - instances.live_window_s() - 1, rows * 9)
@@ -175,7 +179,7 @@ def test_the_setting_is_the_floor_and_the_fallback(monkeypatch: pytest.MonkeyPat
 def test_outside_the_deployment_the_setting_alone_counts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "deployment", False)
     others = [{"instance_id": "x", "host": "elsewhere", "config_fp": "", "serving": 1}]
-    asyncio.run(instances.tick(_Ch(others), leader=False))
+    asyncio.run(instances.tick(_Ch(others), term=None))
     assert ratelimit.replica_count() == 1
 
 
@@ -217,10 +221,10 @@ def test_a_beat_flags_drift_and_the_leader_replaces_only_a_snapshot_it_agrees_wi
     ch = _Ch()
     stored = dc.snapshot(settings.model_copy(update={"embedding_dim": 7}))
     ch.config = stored
-    asyncio.run(instances.tick(ch, leader=False))
+    asyncio.run(instances.tick(ch, term=None))
     assert any("LOOM_EMBEDDING_DIM" in p for p in dc.drift())
     # A drifted leader keeps the deployment's snapshot: `loom deployment publish` replaces it.
-    asyncio.run(instances.tick(ch, leader=True))
+    asyncio.run(instances.tick(ch, term=_LEADING))
     assert ch.config == stored and dc.drift()
     # The leader sweeps old keys of both tables, under the ClickHouse authority too: an
     # older build there still writes cell beats.
@@ -228,7 +232,7 @@ def test_a_beat_flags_drift_and_the_leader_replaces_only_a_snapshot_it_agrees_wi
     assert any("loom.cell_heartbeats DELETE" in sql for sql in ch.executed)
     # No other live instance runs the stored one: the leader adopts its own.
     ch.config = {**dc.snapshot(settings), "note": "another build's snapshot"}
-    asyncio.run(instances.tick(ch, leader=True))
+    asyncio.run(instances.tick(ch, term=_LEADING))
     assert ch.config == dc.snapshot(settings) and dc.drift() == []
 
 
@@ -237,7 +241,7 @@ def test_a_failed_beat_never_raises() -> None:
         async def insert(self, table: str, rows: list[dict[str, Any]], **_: Any) -> None:
             raise ConnectionError("down")
 
-    asyncio.run(instances.tick(_Down(), leader=True))
+    asyncio.run(instances.tick(_Down(), term=_LEADING))
     asyncio.run(instances.stop(_Down()))
 
 
@@ -260,7 +264,7 @@ def test_the_boot_beat_and_the_stop_carry_the_heartbeat_tag() -> None:
 
     async def _boot_and_stop() -> str:
         ch = _Tagged()
-        task = await instances.start(ch, lambda: False, label="t")
+        task = await instances.start(ch, lambda: None, label="t")
         task.cancel()
         await instances.stop(ch)
         return current_query_tag()
@@ -288,7 +292,7 @@ def test_a_failing_beat_read_is_logged_once_and_the_beat_goes_on(
     monkeypatch.setattr(instances, "read_live", quiet)
     monkeypatch.setattr(dc, "check", check)
     with caplog.at_level("WARNING"):
-        asyncio.run(instances.tick(object(), leader=False))
+        asyncio.run(instances.tick(object(), term=None))
     assert checked == [True]
     (failed,) = [r.getMessage() for r in caplog.records if "beat read failed" in r.getMessage()]
     assert "TimeoutError" in failed
@@ -309,7 +313,7 @@ def test_a_beat_that_missed_clickhouse_runs_no_beat_read(monkeypatch: pytest.Mon
     monkeypatch.setattr(instances, "_on_beat", read)
     monkeypatch.setattr(instances, "beat", down)
     monkeypatch.setattr(dc, "check", quiet)
-    asyncio.run(instances.tick(object(), leader=False))
+    asyncio.run(instances.tick(object(), term=None))
     assert reads == []
 
 
@@ -356,7 +360,7 @@ def test_tick_and_stop_keep_beating_when_the_request_pool_is_full(
         client = ch_mod.CHClient()
         driver = _Driver()
         client._client = driver  # type: ignore[assignment]
-        await instances.tick(client, leader=False)
+        await instances.tick(client, term=None)
         assert len(instances.live_rows()) == 1
 
         # Hold every request pool slot.
@@ -377,7 +381,7 @@ def test_tick_and_stop_keep_beating_when_the_request_pool_is_full(
             for _ in range(3):
                 driver.sent.clear()
                 await asyncio.sleep(settings.instance_heartbeat_seconds + 0.02)
-                await instances.tick(client, leader=False)
+                await instances.tick(client, term=None)
                 assert len(instances.live_rows()) == 1
                 assert f"INSERT {instances.TABLE}" in driver.sent
                 assert f"INSERT {instances.CELL_TABLE}" in driver.sent
@@ -445,7 +449,7 @@ def test_configuration_read_overlap_does_not_starve_heartbeat_writes(
             # Disable deployment check inside tick so tick itself does not also block on
             # the held deployment_config read while we assert both heartbeat writes land.
             monkeypatch.setattr(settings, "deployment", False)
-            await instances.tick(client, leader=False)
+            await instances.tick(client, term=None)
             assert instances.TABLE in driver.inserts
             assert instances.CELL_TABLE in driver.inserts
             assert len(instances.live_rows()) == 1
@@ -486,7 +490,7 @@ def test_stale_publish_config_read_does_not_clobber_newer_live_rows(
         publish_task = asyncio.create_task(instances.publish_config(ch))
         await asyncio.wait_for(stale_started.wait(), timeout=2.0)
         try:
-            await instances.tick(ch, leader=False)
+            await instances.tick(ch, term=None)
             assert [r["instance_id"] for r in instances.live_rows()] == ["fresh"]
         finally:
             release_stale.set()

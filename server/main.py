@@ -264,7 +264,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     track(
         await _instances.start(
             ch,
-            _leader.leads_deployment,
+            _leader.leading_term,
             label=_instance_mod.instance_label() or "",
             workers_lease=_leader.advertised_lease,
             on_beat=boot.refresh_instance_state,

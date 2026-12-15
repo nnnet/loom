@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from server.auth import local_orgs, tenancy
-from server.core import org_admins, org_registry, pg
+from server.core import election_fence, org_admins, org_registry, pg
 from server.core.errors import caller_text
 from server.erasure.app import backends
 from server.erasure.store import org_deletions as store
@@ -167,7 +167,8 @@ async def _pg_batches(work: _Pass) -> None:
             if work.left_s() <= 0:
                 return
             batch = org_scope.PG_ORG_BATCHES[place["table"]]
-            async with pg.transaction() as conn:
+            # Fenced: a pass of a deposed term writes no batch, cursor or quiet time.
+            async with election_fence.transaction() as conn:
                 n, left, last = await org_scope.delete_pg_batch(
                     conn, record.org, batch, place["after"], limit
                 )

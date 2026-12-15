@@ -31,6 +31,8 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
+from server.core import pg
+from server.core.election_fence import Term
 from server.core.errors import error_kind
 from server.settings import settings
 from server.workers import leader
@@ -395,6 +397,11 @@ class ChildLease:
 
     def fresh(self) -> bool:
         return self.remaining_s() > 0
+
+    def term(self) -> Term:
+        """The parent's term as its last line gave it. A child runs only under an `auto`
+        holder, and a new term stops it first, so it sees one token."""
+        return Term(self.token, fenced=pg.enabled())
 
 
 def read_deadlines(fd: int, lease: ChildLease, on_eof: Callable[[], None]) -> None:
