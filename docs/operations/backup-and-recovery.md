@@ -547,14 +547,22 @@ On the Helm chart ([Kubernetes](kubernetes.md)), with release `loom`:
   again: a memory written and erased after that point keeps its refusals in Postgres alone,
   which a later Postgres restore to a point between the write and the erasure loses
   ([rolling-upgrade rule 265](../architecture/rolling-upgrades.md#the-rules));
-- after a Postgres restore: runs the erasures' Postgres steps and the replay answers'
-  on the restored copy, and every redaction ClickHouse records after the point; a
-  redacted version that is the copy's live head again (the write that replaced it was
-  lost) is scrubbed in place. What was written after the point is lost, as with any
-  point-in-time restore; ClickHouse still holds copies of it. Search serves none under a
-  key Postgres no longer holds; under a key it still holds, a hit and `memory.history`
-  can show the lost rewrite
-  ([storage authority](../architecture/storage-authority.md#erasure)).
+- after a Postgres restore: runs the erasures' Postgres steps and the replay answers' on the
+  restored copy, with a user erasure's `chunk_vectors.drop`, whose two resets of the
+  document vector index are Postgres rows the restore may have undone, and every redaction
+  ClickHouse records after the point; a redacted version that is the copy's live head again
+  (the write that replaced it was lost) is scrubbed in place. What was written after the
+  point is lost, as with any point-in-time restore; ClickHouse still holds copies of it.
+  Search serves none under a key Postgres no longer holds; under a key it still holds, a hit
+  and `memory.history` can show the lost rewrite ([storage
+  authority](../architecture/storage-authority.md#erasure)).
+- after a restore of either store, once the erasures ran: resets every document vector index
+  with the reason `restore`, in one Postgres statement. The index's state is in Postgres and
+  its partitions in ClickHouse, so a restore of one leaves the other out of step; searches
+  scan until each index is built again ([the state
+  table](../architecture/clickhouse.md#the-index-row-is-written-first)). An index whose
+  erasure is still open keeps that erasure's pending reset, and is built again once the
+  recovery worker finishes the erasure.
 
 A dataset's rows are in ClickHouse alone, and only an ingest builds them: after a
 ClickHouse restore, a dataset whose rows were written after the point (a publish, or an

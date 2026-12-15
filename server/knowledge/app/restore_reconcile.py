@@ -1,6 +1,7 @@
 """The knowledge plane's part of `loom reconcile` (`server/cli/restore.py`): after a
 ClickHouse restore, every document head ClickHouse lost is owed again, held parked until
-the erasures ran, then released for publication."""
+the erasures ran, then released for publication; after a restore of either store, every
+document vector index is built again."""
 
 from __future__ import annotations
 
@@ -8,6 +9,9 @@ import logging
 from datetime import datetime
 from typing import Any
 
+from server.core.vectors.index import domain as vi
+from server.core.vectors.index import state as index_state
+from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.knowledge.store import pg_datasets, pg_documents
 
 log = logging.getLogger(__name__)
@@ -41,6 +45,17 @@ async def hold_documents_behind(ch: Any, *, page: int = 2000) -> int:
         ]
         held += await pg_documents.hold_heads(behind)
         after = keys[-1]
+
+
+async def reset_document_indexes() -> None:
+    """Ask every document vector index to be built again, once the erasures ran again. Under
+    the Postgres authority the index's state is in Postgres and its partitions in
+    ClickHouse, so a restore of either leaves `ready` rows that vouch for partitions they no
+    longer describe. The reset is not written over an erasure's pending drop: that erasure,
+    still open, writes its own once its drop is done."""
+    await index_state.request_reset_every_index(
+        DOCUMENT_INDEX, vi.RESET_RESTORE, actor="process:reconcile"
+    )
 
 
 async def held_sources() -> list[dict[str, Any]]:

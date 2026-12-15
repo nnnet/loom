@@ -321,6 +321,13 @@ async def _reconcile(
     ):
         return 1
     failed = await _erasures(store, point, erasures, still_open, steps)
+    # After the erasures: a replay's `drop: done` reset first replaces the pending one,
+    # which this reset leaves alone.
+    with _timed(steps, "index_reset"):
+        if await _run_entry(knowledge_reconcile.reset_document_indexes()) == "failed":
+            failed += 1
+        else:
+            print("  document vector indexes: each asked to be built again")
     if store == "clickhouse":
         with _timed(steps, "publish") as step:
             memory = await restore_reconcile.publish_held()
@@ -347,7 +354,8 @@ async def _reconcile(
                 print(f"  org deletion reopened: {org}")
     if failed:
         print(
-            f"loom reconcile: {failed} erasure(s) or redaction(s) did not complete; run again",
+            f"loom reconcile: {failed} erasure(s), redaction(s) or index resets did not "
+            "complete; run again",
             file=sys.stderr,
         )
         return 1

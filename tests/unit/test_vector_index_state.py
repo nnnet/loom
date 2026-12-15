@@ -61,8 +61,11 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/knowledge/app/vector_search_option.py",
             "server/memory/app/vector_index_build.py",
         },
-        # the embedding rebuild's publication
-        "request_reset_every_index": {"server/insights/app/provider_rebuild_backend.py"},
+        # the embedding rebuild's publication, and `loom reconcile` after a restore
+        "request_reset_every_index": {
+            "server/insights/app/provider_rebuild_backend.py",
+            "server/knowledge/app/restore_reconcile.py",
+        },
     },
     # the index build, which alone says what an index is; core's state module sends the
     # document index's to Postgres under its authority

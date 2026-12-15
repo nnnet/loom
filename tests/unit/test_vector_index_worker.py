@@ -1527,6 +1527,39 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return reasons
 
 
+async def test_a_build_begun_on_a_restore_reset_is_counted_as_a_restore(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`loom reconcile` asks every document index to be built again with the reason
+    `restore`: the build that answers adds one to `loom.vector_index.builds` under it."""
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+    monkeypatch.setattr(engine, "_BUILDS", None)
+    ch.add(1, 2)
+    ch.method(vi.HNSW)
+    ch.ready(reset=5)
+    ch._row(SCOPE).update(reset=9, reset_reason=vi.RESET_RESTORE)
+    try:
+        await build.run_once()
+        points = [
+            (dict(point.attributes or {}), point.value)
+            for resource in reader.get_metrics_data().resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == "loom.vector_index.builds"
+            for point in metric.data.data_points
+        ]
+    finally:
+        provider.shutdown()
+    assert ch.written()[0] == vi.BUILDING
+    assert points == [({"index": DOCUMENT_INDEX.index_name, "reason": vi.RESET_RESTORE}, 1)]
+
+
 async def test_a_purge_request_newer_than_the_build_rebuilds_at_the_audit(
     ch: _CH, monkeypatch: pytest.MonkeyPatch
 ) -> None:

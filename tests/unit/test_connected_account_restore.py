@@ -189,6 +189,7 @@ def _unrelated_restore_participants(monkeypatch, before_publish):
     monkeypatch.setattr(knowledge_restore, "hold_documents_behind", zero)
     monkeypatch.setattr(knowledge_restore, "held_sources", empty)
     monkeypatch.setattr(knowledge_restore, "dataset_sources_lost", empty)
+    monkeypatch.setattr(knowledge_restore, "reset_document_indexes", zero)
     monkeypatch.setattr(knowledge_restore, "publish_held", publish)
 
 

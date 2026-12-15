@@ -20,16 +20,18 @@ Postgres in `loom.erasure_ledger`, ClickHouse in `loom.erasure_requests`.
   `erasure.completed` audit row (actor REPLAY_ACTOR) once all ran. After a Postgres
   restore only the Postgres steps run, on the restored copy, which holds nothing written
   after the point, and the `loom.erasure_ledger` row is completed once they ran;
-  ClickHouse's row and audit trail are as they were. Either way the replay answers' step
-  runs too: it drops the org's whole cache, in both stores, as in any erasure. A step
-  that fails is reported, and the reconcile is run again; the next run selects the
-  erasure again from the other store.
+  ClickHouse's row and audit trail are as they were; a user erasure's `chunk_vectors.drop`
+  runs then too, since its resets of the document vector index are Postgres rows the ledger
+  row does not record (`PG_USER_STEPS`). Either way the replay answers' step runs too: it
+  drops the org's whole cache, in both stores, as in any erasure. A step that fails is
+  reported, and the reconcile is run again; the next run selects the erasure again from the
+  other store.
 - An erasure with no terminal state is left to the recovery worker (`requeue`): after a
   ClickHouse restore its checkpoint is written again with every step to run but the
   Postgres ones the ledger records as committed (when the restored row shows it ended,
   completed or abandoned, the ledger row is marked so instead); after a Postgres
-  restore its ledger row, and its checkpoint with the Postgres steps the restore undid
-  and both refusal captures reopened.
+  restore its ledger row, and its checkpoint with the Postgres steps the restore undid, a
+  user erasure's `chunk_vectors.drop` and both refusal captures reopened.
 - After a Postgres restore, before either runs, the refusal rows the captures of each
   erasure the other store lists recorded, or of one it records as abandoned since the
   point or left pending by a replay, are copied back from ClickHouse's
@@ -102,6 +104,18 @@ async def still_open(restored: Restored) -> list[dict[str, Any]]:
 # with a Postgres copy), which a Postgres restore undoes.
 PG_STEPS = PG_ONLY_STEPS | {"idempotency.delete"}
 
+# A user saga's too: its `chunk_vectors.drop` writes a `drop: pending` reset of the document
+# vector index before the partition drop and a `drop: done` reset after it, Postgres rows
+# that mark nothing in `pg_steps`. A restore between the two brings the pending one back,
+# and the build waits on it until the step runs again.
+PG_USER_STEPS = PG_STEPS | {"chunk_vectors.drop"}
+
+
+def _pg_steps(scope_type: str) -> frozenset[str]:
+    """The steps of a scope's saga a Postgres restore undoes."""
+    return PG_USER_STEPS if scope_type == "user_id" else PG_STEPS
+
+
 # The refusal captures. Under the Postgres authority their rows are Postgres rows, one
 # transaction a page, so a Postgres restore can undo some while ClickHouse's checkpoint
 # still lists the step.
@@ -145,7 +159,7 @@ def _replayed(scope_type: str, restored: Restored) -> list[tuple[str, Any]]:
     if restored == "clickhouse":
         left_out = PG_AUTHORITY_STEPS | CH_AUTHORITY_STEPS
         return [(n, step) for n, step in steps if n not in left_out]
-    return [(n, step) for n, step in steps if n in PG_STEPS]
+    return [(n, step) for n, step in steps if n in _pg_steps(scope_type)]
 
 
 def _request(
@@ -303,7 +317,7 @@ async def requeue(entry: Mapping[str, Any], restored: Restored, point: datetime)
         # The captures run again: the scope's intake is still blocked, so a rerun refuses
         # no later write. A refusal the restore undid whose rows a later step removed is
         # among those `copy_refusals` copied back before this runs.
-        steps = sorted((done - PG_STEPS - _CAPTURES) | kept)
+        steps = sorted((done - _pg_steps(input.scope_type) - _CAPTURES) | kept)
         row["attempts"] = int(entry.get("attempts") or 1)
     else:
         # The erasure ended before the point, but its Postgres ledger row missed it (a
