@@ -8,7 +8,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from server.core.naming import NAMESPACE_MAX_LEN
+from server.knowledge.api.models_discussion import DiscussionHit
 from server.knowledge.api.models_query import MAX_LIST_BYTES
+from server.knowledge.domain.discussion import CitedSpan
 
 MAX_CITATIONS = 50  # not a setting: the wire contract's bound
 MAX_QUOTE_CHARS = 2000  # not a setting: the wire contract's bound
@@ -132,6 +134,13 @@ class KnowledgeCitationsCheckInput(BaseModel):
             f"The citations to check, 1 to {MAX_CITATIONS}; each answers at the same position."
         ),
     )
+    include_turns: bool = Field(
+        default=False,
+        description=(
+            "List every turn a found quote of a meeting or chat covers, up to 20, instead "
+            "of the first and last; default false."
+        ),
+    )
 
 
 class CitationAnswer(BaseModel):
@@ -168,6 +177,13 @@ class CitationAnswer(BaseModel):
             "it as `ref.sha256`."
         ),
     )
+    discussion: DiscussionHit | None = Field(
+        default=None,
+        description=(
+            "Who said the quoted words and when, for a `found` quote of a meeting or chat, "
+            "each turn's char range in the document's text; null otherwise."
+        ),
+    )
     # Not on the wire: the `content_sha256` of the document row a `found` answer was
     # compared with, for a caller inside the server that keeps a reference to it.
     _doc_sha256: str = PrivateAttr(default="")
@@ -184,6 +200,11 @@ class CitationAnswer(BaseModel):
     # `found` answer only for a caller inside the server that asked for passages.
     _passage: str = PrivateAttr(default="")
     _quote_spans: list[list[int]] = PrivateAttr(default_factory=list)
+    # Not on the wire: where a `found` quote of a meeting or chat stands in the document's
+    # text (None when its words cannot be placed), then that place with the document's
+    # fields, which `discussion` is built from.
+    _quote_doc_span: tuple[int, int] | None = PrivateAttr(default=None)
+    _cited: CitedSpan | None = PrivateAttr(default=None)
 
 
 class KnowledgeCitationsCheckOutput(BaseModel):

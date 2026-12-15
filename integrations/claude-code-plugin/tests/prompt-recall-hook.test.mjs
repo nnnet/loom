@@ -71,7 +71,10 @@ async function fixture(t, response, mode = "first", switches = {}) {
 
 for (const [name, response] of [
   ["an abstaining answer", { blocks: [], section_meta: { memories: { abstain: true } } }],
-  ["a low-confidence answer", { ...PACK, section_meta: { memories: { retrieval_confidence: 0.2 } } }],
+  [
+    "a low-confidence answer",
+    { ...PACK, section_meta: { memories: { citations: ["memory:n/k"], retrieval_confidence: 0.2 } } },
+  ],
 ]) {
   test(`first-prompt recall spends one request after ${name}`, async (t) => {
     const { requests, run } = await fixture(t, response);

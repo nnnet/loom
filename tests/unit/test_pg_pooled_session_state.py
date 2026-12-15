@@ -29,6 +29,8 @@ _DEDICATED = {
     "server/core/schema/pg_migrate.py": 4,  # the migration session (`pg.dedicated`)
     "server/core/schema/pg_online_index.py": 2,  # the migration session (`pg.dedicated`)
     "server/core/usage_counts.py": 1,  # the recount lock (`pg.dedicated`)
+    # The boot's carry of the transfer ledger (`pg.migration_session`)
+    "server/identity/store/pg_transfers.py": 1,
     "server/knowledge/store/pg_source_lock.py": 3,  # the source lease (`pg.lock_session`)
     "server/memory/store/pg_journal.py": 2,  # the journal partitions' drops (`pg.dedicated`)
 }

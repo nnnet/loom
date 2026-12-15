@@ -9,13 +9,9 @@ from typing import Any
 import httpx
 import pytest
 
+from server.core.errors import ProviderUnavailableError
 from server.llm.client import LLMResult
-from server.llm.fallback import (
-    FallbackLLMClient,
-    hands_over,
-    is_provider_outage,
-    request_rejected,
-)
+from server.llm.fallback import FallbackLLMClient, hands_over, request_rejected
 from server.observability import degradations
 
 
@@ -52,24 +48,42 @@ def _http_error(status: int) -> httpx.HTTPStatusError:
     )
 
 
+def _down(last: BaseException) -> ProviderUnavailableError:
+    """What a provider client raises once its retries end on `last`."""
+    down = ProviderUnavailableError("did not answer", provider="fake", model="strong")
+    down.__cause__ = last
+    return down
+
+
 @pytest.mark.parametrize(
-    "exc, outage",
+    "exc, over",
     [
-        (_http_error(429), True),
-        (_http_error(503), True),
-        (_http_error(500), True),
-        (_http_error(529), True),  # Anthropic "overloaded", which its client retries
-        (httpx.ConnectTimeout("t"), True),
-        (httpx.ReadError("r"), True),
-        (TimeoutError(), True),
-        (_http_error(400), False),
+        # What the client's retries could not clear.
+        (_down(_http_error(429)), True),
+        (_down(_http_error(503)), True),
+        (_down(_http_error(529)), True),  # Anthropic "overloaded", which its client retries
+        (_down(httpx.ConnectTimeout("t")), True),
+        (_down(httpx.ReadError("r")), True),
+        (_down(TimeoutError()), True),
+        # A request the provider rejected for what it carries.
+        (_http_error(400), True),
+        (_http_error(413), True),
+        (_http_error(422), True),
+        # Raised raw, a retryable status or a timeout did not come from a client's retries.
+        (_http_error(503), False),
+        (TimeoutError(), False),
+        # A configuration error.
         (_http_error(401), False),
+        (_http_error(403), False),
         (_http_error(404), False),
+        # Any other failure, such as an answer that does not parse.
         (ValueError("bad json"), False),
     ],
 )
-def test_outage_predicate_matches_the_providers_retry_class(exc, outage) -> None:
-    assert is_provider_outage(exc) is outage
+def test_hands_over_on_an_outage_or_a_rejected_request(exc, over) -> None:
+    assert hands_over(exc) is over
+    # A rejected request is the part of the class that is not an outage.
+    assert request_rejected(exc) is (over and not isinstance(exc, ProviderUnavailableError))
 
 
 async def test_primary_answers_when_healthy() -> None:
@@ -86,12 +100,13 @@ async def test_outage_falls_through_to_secondary_and_is_counted(monkeypatch) -> 
 
     recorded: list[dict[str, Any]] = []
     monkeypatch.setattr(metrics, "record_llm_fallback", lambda **kw: recorded.append(kw))
-    p, s = _Client("strong", raise_exc=_http_error(503)), _Client("cheap")
+    p, s = _Client("strong", raise_exc=_down(_http_error(503))), _Client("cheap")
     fb = FallbackLLMClient(p, s)
     res = await fb.complete("sys", "user", max_tokens=99)
     # The served model rides the result so cost and audit attribute to it.
     assert res.model == "cheap" and res.text == "from cheap"
     assert p.calls == 1 and s.calls == 1 and fb.fallbacks == 1
+    # The reason is the status the client's last try ended on.
     assert recorded == [{"from_model": "strong", "to_model": "cheap", "reason": "http_503"}]
     # The answer names the model that stood in, for `memory.ask` and `code.ask` alike.
     assert degradations.current() == ["llm: fallback_model_answered (http_503)"]
@@ -100,10 +115,10 @@ async def test_outage_falls_through_to_secondary_and_is_counted(monkeypatch) -> 
 async def test_a_secondary_that_fails_too_claims_no_answer() -> None:
     degradations.begin()
     p, s = (
-        _Client("strong", raise_exc=_http_error(503)),
-        _Client("cheap", raise_exc=_http_error(503)),
+        _Client("strong", raise_exc=_down(_http_error(503))),
+        _Client("cheap", raise_exc=_down(_http_error(503))),
     )
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderUnavailableError):
         await FallbackLLMClient(p, s).complete("sys", "user")
     assert s.calls == 1 and degradations.current() == []
 
@@ -119,10 +134,11 @@ async def test_configuration_errors_do_not_fall_back() -> None:
 
 
 async def test_secondary_failure_propagates() -> None:
-    p = _Client("strong", raise_exc=_http_error(503))
-    s = _Client("cheap", raise_exc=_http_error(502))
-    with pytest.raises(httpx.HTTPStatusError):
+    p = _Client("strong", raise_exc=_down(_http_error(503)))
+    s = _Client("cheap", raise_exc=_down(_http_error(502)))
+    with pytest.raises(ProviderUnavailableError) as raised:
         await FallbackLLMClient(p, s).complete("sys", "user")
+    assert raised.value is s.raise_exc
 
 
 def test_selector_wraps_when_the_setting_names_another_model(monkeypatch) -> None:
@@ -178,30 +194,6 @@ def _http_error_with_body(status: int, body: dict) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError(f"{status}", request=req, response=resp)
 
 
-@pytest.mark.parametrize(
-    "exc, over",
-    [
-        (_http_error(400), True),
-        (_http_error(413), True),
-        (_http_error(422), True),
-        (_http_error(429), True),
-        (_http_error(503), True),
-        (httpx.ReadError("r"), True),
-        (_http_error(401), False),
-        (_http_error(403), False),
-        (_http_error(404), False),
-        (ValueError("bad json"), False),
-    ],
-)
-def test_hand_over_predicate_adds_the_rejected_request_class(exc, over) -> None:
-    assert hands_over(exc) is over
-    # A rejected request is the part of the class that is not an outage.
-    assert request_rejected(exc) is (over and not is_provider_outage(exc))
-    # The outage predicate itself is unchanged: 400 is not an outage.
-    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (400, 413, 422):
-        assert is_provider_outage(exc) is False
-
-
 async def test_rejected_request_is_answered_by_the_secondary_with_the_body_code(
     monkeypatch,
 ) -> None:
@@ -250,6 +242,6 @@ async def test_a_broken_metric_does_not_cost_the_answer(monkeypatch) -> None:
         raise RuntimeError("meter down")
 
     monkeypatch.setattr(metrics, "record_llm_fallback", _boom)
-    p, s = _Client("strong", raise_exc=_http_error(503)), _Client("cheap")
+    p, s = _Client("strong", raise_exc=_down(_http_error(503))), _Client("cheap")
     res = await FallbackLLMClient(p, s).complete("sys", "user")
     assert res.model == "cheap"

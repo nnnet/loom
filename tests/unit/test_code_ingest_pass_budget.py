@@ -230,6 +230,14 @@ class _StateRepo:
         self.state[key] = value
         self.writes.append((key, value))
 
+    async def repair_clock(self) -> int:
+        return 1
+
+    async def set_repair_done(
+        self, org: str, ns: str, head: str, paths: list[str], at: Any = None
+    ) -> None:
+        return None
+
 
 def _wire_commits(monkeypatch: pytest.MonkeyPatch, clock: _Clock, cost: float) -> list[str]:
     import server.code.app.index.denylist as dl

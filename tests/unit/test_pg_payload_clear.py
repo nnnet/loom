@@ -12,7 +12,7 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server.core import paths, pg, settings_overrides
 from server.core.errors import BackendTimeoutError, BackendUnavailableError, OverloadedError
-from server.memory.store import history, pg_memory
+from server.memory.store import history, payload_horizon, pg_memory
 from server.memory.workers import pg_payload_clear
 from server.settings import settings
 from server.workers import pass_context
@@ -62,7 +62,7 @@ def test_the_horizon_is_never_under_the_backup_interval_plus_the_margin(
     monkeypatch.setattr(settings, "pg_payload_restore_horizon_minutes", configured)
     monkeypatch.setattr(settings, "ch_backup_interval_minutes", interval)
     monkeypatch.setattr(pg, "insert_bound_s", lambda: 60.0)
-    assert pg_payload_clear.effective_horizon_minutes() == expected
+    assert payload_horizon.effective_horizon_minutes() == expected
 
 
 def test_the_horizon_is_never_under_the_insert_bound_plus_the_margin(
@@ -71,7 +71,7 @@ def test_the_horizon_is_never_under_the_insert_bound_plus_the_margin(
     monkeypatch.setattr(settings, "pg_payload_restore_horizon_minutes", 1)
     monkeypatch.setattr(settings, "ch_backup_interval_minutes", 1)
     monkeypatch.setattr(pg, "insert_bound_s", lambda: 3 * 3600.0 + 1)
-    assert pg_payload_clear.effective_horizon_minutes() == 181 + 60
+    assert payload_horizon.effective_horizon_minutes() == 181 + 60
 
 
 @pytest.fixture

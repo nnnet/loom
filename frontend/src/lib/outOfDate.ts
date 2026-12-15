@@ -5,7 +5,7 @@ import type { MemoryDetail } from "../api";
 import type { EventCoverage, MemoryHealth } from "../api/maintenance";
 import { parseChTime } from "./chTime";
 import { eventPhrase, utcDate } from "./eventPhrase";
-import { actorName } from "./tasks";
+import { actorName } from "./grantSubject";
 
 // ===== The Memory inspector =====
 

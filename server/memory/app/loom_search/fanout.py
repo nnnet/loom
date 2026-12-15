@@ -439,6 +439,7 @@ async def search_sections(
     reviewed_only: bool = False,
     phrase: str | None = None,
     include_scoped: bool = False,
+    include_turns: bool = False,
 ) -> dict[str, Any]:
     """The assembled loom_search payload for `query` addressed to
     (`org`, `namespace`); every leg reads the namespaces `namespaces_to_search`
@@ -470,8 +471,7 @@ async def search_sections(
     mem_input = MemorySearchInput(
         org=org,
         namespace=namespace,
-        # Cross-agent: searches span what every tool wrote (Loom's shared-
-        # across-tools value prop); single-agent scoping would miss most hits.
+        # Cross-agent: a search spans what every tool wrote; one agent's would miss most hits.
         agent="*",
         query=query,
         top_k=top_k,
@@ -486,9 +486,8 @@ async def search_sections(
         page=page,
         floor_mode=floor_mode(),
         quality_filter=True,
-        # The memory section is the reader block memory.ask reads (dated, in ask
-        # order, whole excerpts). It is rebuilt below from the rows kept; this
-        # search's render supplies the reader_instructions.
+        # The memory section is memory.ask's reader block (dated, in ask order, whole
+        # excerpts), rebuilt below from the rows kept; this render gives its instructions.
         render="reader",
         reviewed_only=reviewed_only,
     )
@@ -499,6 +498,7 @@ async def search_sections(
         top_k=top_k,
         tags=tags,
         namespace_scope=namespace_scope,
+        include_turns=include_turns,
     )
     exact_text = phrase is not None or recipe == "verbatim"
     conv_input = (

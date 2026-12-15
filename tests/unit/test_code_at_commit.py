@@ -1115,6 +1115,7 @@ def test_over_http_an_unknown_commit_is_a_422_and_an_unreadable_mirror_a_503(
     r = client.post("/v1/code.tests_for", json={**ask, "at_commit": "d" * 40})
     assert r.status_code == 422, r.text
     assert "is not a commit the indexed head contains" in r.text
+    assert r.json()["detail"]["reason"] == "outside_indexed_head"
     _serve(monkeypatch, str(tmp_path / "absent.git"), head=mirror["head"])
     r = client.post("/v1/code.tests_for", json={**ask, "at_commit": mirror["old"]})
     assert r.status_code == 503, r.text

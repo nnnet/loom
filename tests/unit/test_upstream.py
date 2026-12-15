@@ -6,6 +6,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from server.memory.domain.decision_schema import SCHEMA_NAME
 from server.memory.domain.expire_reasons import ANONYMIZED_SHA
 from server.memory.domain.upstream import (
@@ -231,7 +233,29 @@ def test_a_confirmed_verification_moves_the_reference_time() -> None:
         [dep(10, verified_by="human:dana", verified_at=at(40), verified_sha256="d1")]
     )
     run = content_run(states, SameClaims(), dependent=True)
-    assert run is not None and reference_time(EDGE, run) == at(40)
+    assert run is not None
+    assert reference_time(EDGE, run) == at(40) + timedelta(seconds=1, microseconds=-1)
+
+
+@pytest.mark.parametrize("into_second", [timedelta(0), timedelta(microseconds=999_999)])
+@pytest.mark.parametrize(("verified", "settled"), [(0, True), (-1, False), (1, True)])
+def test_a_verification_settles_a_change_of_its_own_second(
+    into_second: timedelta, verified: int, settled: bool
+) -> None:
+    """`verified_at` is stored to the second, the upstream's event time to the
+    microsecond: a verify in the second of the change, or a later one, settles it; a verify
+    a second before leaves the note."""
+    second = at(30)
+    change = second + into_second
+    upstream = rows(v(-10), v(30, "h2", version=int(change.timestamp() * 1e9), stamped_at=change))
+    verified_at = second + timedelta(seconds=verified)
+    states, _ = event_times(
+        [dep(10, verified_by="human:dana", verified_at=verified_at, verified_sha256="d1")]
+    )
+    run = content_run(states, SameClaims(), dependent=True)
+    assert run is not None
+    found = changes(EDGE, reference_time(EDGE, run), upstream, SameClaims(), NOW)
+    assert kinds(found) == ([] if settled else [("revised", change)])
 
 
 def test_a_restore_restarts_the_claim() -> None:

@@ -57,6 +57,7 @@ async def write_item(
 
 
 def _doc(row: DocumentInsertRow | DocumentRow) -> DocumentRow:
+    # not served: the row only keys the turn map written at it
     return row if isinstance(row, DocumentRow) else row_of(row)
 
 

@@ -48,6 +48,7 @@ from server.memory.store.sql import (
     _IDENTITY_KEY_TUPLE,
     _MEMORY_FINAL_PROJECTION,
     _SEQUENTIAL,
+    PINNED_KEYS_CAP,
     SERVED_VALUE,
     _is_full_row,
     read_your_writes_enabled,
@@ -1635,6 +1636,16 @@ def _identity_where(identity: Identity, where: list[str], params: dict[str, Any]
         params["sid"] = identity.session_id
 
 
+# The keys of the namespace with a pinned version, found without FINAL (whose exact mode
+# widens the pinned index to every key range a kept granule overlaps). A key whose newest
+# version is pinned has one, so FINAL over these keys keeps the same rows.
+_KEYS_WITH_A_PINNED_VERSION = """(agent, user_id, session_id, memory_key) IN (
+    SELECT agent, user_id, session_id, memory_key
+    FROM loom.memory
+    WHERE org = {org:String} AND namespace = {ns:String} AND pinned = 1
+)"""
+
+
 def _content_where(
     where: list[str],
     params: dict[str, Any],
@@ -1649,12 +1660,15 @@ def _content_where(
     contains: str | None,
 ) -> None:
     """The content filters `list_by_namespace` and `count_by_namespace` share, added to
-    `where` and `params`, so a page and its count match the same rows."""
+    `where` and `params`, so a page and its count match the same rows. `pinned_only` reads
+    the statement's `org` and `ns` parameters, and its statement ends with
+    `PINNED_KEYS_CAP`."""
     if memory_type is not None:
         where.append("memory_type = {mt:String}")
         params["mt"] = memory_type
     if pinned_only:
         where.append("pinned = 1")
+        where.append(_KEYS_WITH_A_PINNED_VERSION)
     if conflicted_only:
         where.append("status = 'conflicted'")
     if undecided_only:
@@ -1806,6 +1820,7 @@ async def list_by_namespace(
         where.append("memory_type NOT IN {xmt:Array(String)}")
         params["xmt"] = list(exclude_memory_types)
 
+    tail = PINNED_KEYS_CAP if pinned_only else ""
     order_clause = _LIST_ORDER.get(order_by)
     if order_clause is None:
         raise ValueError(
@@ -1820,7 +1835,7 @@ async def list_by_namespace(
     if preview:
         # Locate, then read — see _locate_then_preview.
         return await _locate_then_preview(
-            ch, identity, where=where, order_clause=order_clause, params=params
+            ch, identity, where=where, order_clause=order_clause, params=params, tail=tail
         )
     rows = await ch.query_all(
         f"""
@@ -1837,6 +1852,7 @@ async def list_by_namespace(
         WHERE {" AND ".join(where)}
         {order_clause}
         LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}
+        {tail}
         """,
         params=params,
     )
@@ -1850,6 +1866,7 @@ async def _locate_then_preview(
     where: list[str],
     order_clause: str,
     params: dict[str, Any],
+    tail: str,
 ) -> list[MemoryRow]:
     """The preview page in two statements. The page's ORDER BY is not the
     sort key, so under FINAL one statement sees every version of every key
@@ -1877,6 +1894,7 @@ async def _locate_then_preview(
         WHERE {" AND ".join(where)}
         {order_clause}
         LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}
+        {tail}
         """,
         params=params,
     )
@@ -2137,8 +2155,9 @@ async def count_by_namespace(
     if created_since is not None:
         where.append("created_at >= {since:DateTime}")
         params["since"] = created_since
+    tail = PINNED_KEYS_CAP if pinned_only else ""
     row = await ch.query_one(
-        f"SELECT count() AS n FROM loom.memory FINAL WHERE {' AND '.join(where)}",
+        f"SELECT count() AS n FROM loom.memory FINAL WHERE {' AND '.join(where)} {tail}",
         params=params,
     )
     return int(row["n"]) if row else 0

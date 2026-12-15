@@ -43,7 +43,7 @@ from server.knowledge.api.models_anchors import (
     ReplacedByOut,
     ReplacesOut,
 )
-from server.knowledge.api.models_discussion import DiscussionDocument
+from server.knowledge.api.models_discussion import DiscussionDocument, DiscussionHit
 from server.knowledge.api.models_legal_holds import omit_none
 from server.knowledge.api.models_live_search import KnowledgeLiveResults, LiveSourceRef
 from server.knowledge.api.models_query import (
@@ -54,7 +54,7 @@ from server.knowledge.api.models_query import (
 from server.knowledge.domain.anchor_grammar import ScopeVia
 from server.knowledge.domain.answer_plan import CALCULATION_SOURCE
 from server.knowledge.domain.datasets import DatasetType
-from server.knowledge.domain.discussion import TURNS_CURSOR_CHARS
+from server.knowledge.domain.discussion import TURNS_CURSOR_CHARS, CitedSpan, Kind
 from server.knowledge.domain.document_links import DERIVED_FROM_MAX, REPLACES_MAX
 from server.knowledge.domain.documents import MAX_SEARCH_TOP_K
 from server.knowledge.domain.drafts import NOTE_CHARS_MAX
@@ -167,7 +167,7 @@ class KnowledgeAddInput(BaseModel):
     # draft) and shown to reviewers.
     change_note: str = Field(default="", max_length=NOTE_CHARS_MAX)
     # Under Agent drafts: the content_sha256 of your open draft of this document, which
-    # this write then replaces.
+    # this write then replaces. Omitting `derived_from` or `replaces` keeps the draft's.
     expected_draft_sha256: str | None = Field(default=None, min_length=64, max_length=64)
 
 
@@ -355,6 +355,9 @@ class _SearchHit(BaseModel):
     # When the document's source last changed, ISO 8601 in UTC, as its `metadata` holds
     # it under `source_modified_at`; None when it holds none, or no such time.
     source_modified_at: str | None = None
+    # Who said the cited text and when, for a chunk of a meeting or chat; null for any
+    # other document.
+    discussion: DiscussionHit | None = None
     # Where in the document this chunk sits: the heading
     # breadcrumb as a list and as "A > B > C". Empty for unstructured text.
     section_path: list[str] = Field(default_factory=list)
@@ -459,6 +462,11 @@ class _SearchHit(BaseModel):
     _context: str = PrivateAttr(default="")
     # A mirrored chunk's stored document, `(mirror, source_uri)`; not served.
     _stored_at: tuple[str, str] | None = PrivateAttr(default=None)
+    # Where the chunk's text starts in its document's text, -1 when the chunk records no
+    # place; and whether the document is a meeting or a chat (`discussion_kind`, '' for
+    # neither, None before its row is read). Not served: they place `discussion`.
+    _char_start: int = PrivateAttr(default=-1)
+    _discussion_kind: Kind | Literal[""] | None = PrivateAttr(default=None)
     # The document's date a search ordered by date sorted this hit by; not served.
     _dated_at: datetime | None = PrivateAttr(default=None)
     # The document version of the chunk the hit serves: with the date and the address,
@@ -537,6 +545,9 @@ class KnowledgeSearchInput(BaseModel):
     # fact reads a sentence instead of a 1,500-character section. One extra
     # batched embed call over the returned hits' windows; the chunk is kept.
     narrow_spans: bool = False
+    # List every cited turn of a meeting or chat hit, up to 20, instead of the first and
+    # last; default false.
+    include_turns: bool = False
     # Keep one hit per (document, section): the best-ranked chunk represents
     # its section and reports how many siblings it folded. Chunks without a
     # section (headless documents) are never folded. False returns raw chunks.
@@ -835,8 +846,8 @@ class _KnowledgeEntryRefusal(BaseModel):
     # required regression suite holds, `LOCKED` for new text on a repository's document
     # or an agent's write that a protected document refuses, `AUTH_INSUFFICIENT`
     # (`review_required`) for an agent's entry Agent drafts would hold that sends
-    # `derived_from` or `replaces`, `DRAFT_LIMIT` past the drafts limits, `OVERLOADED`
-    # when the review settings changed meanwhile.
+    # `replaces: []` or names one over a document no write numbered, `DRAFT_LIMIT` past
+    # the drafts limits, `OVERLOADED` when the review settings changed meanwhile.
     code: str
     # That error's `reason`; '' when it has none.
     reason: str = ""
@@ -1140,6 +1151,9 @@ class KnowledgeSynthesizeInput(BaseModel):
     # Cap on map calls; a corpus needing more is answered from the first
     # `max_windows` windows and `truncated` is set.
     max_windows: int = Field(default=64, ge=1, le=512)
+    # List every turn each cited chunk of a meeting or chat covers, up to 20, in
+    # `cited_chunks[i].discussion`, instead of the first and last; default false.
+    include_turns: bool = False
     # Hidden text
     # Also read the chunks whose text the original hid, each led by its label. A person's
     # token over HTTP only; refused to agents and over MCP.
@@ -1177,6 +1191,11 @@ class _CitedChunk(BaseModel):
     # The worst state of the code the chunk's section describes, as on knowledge hits; ''
     # when the section tracks no code.
     code_state: SectionCodeState = ""
+    # Who said the chunk's text and when, for a chunk of a meeting or chat, each turn's
+    # char range in the document's text; null for any other document.
+    discussion: DiscussionHit | None = None
+    # The chunk's place in its stored document, which places `discussion`; not served.
+    _cited: CitedSpan | None = PrivateAttr(default=None)
 
 
 class KnowledgeSynthesizeOutput(BaseModel):
@@ -1232,8 +1251,9 @@ class KnowledgeGetOutput(BaseModel):
         # The hold fields ride only on an answer to a namespace admin.
         return omit_none(data, ("on_hold", "hold_ids"))
 
-    # False when no document matched; every other field except `source_uri` and
-    # `replaced_by` is then None (and, on a read with `known_as_of` or `revision`,
+    # False when no document matched; every other field except `source_uri`,
+    # `replaced_by` and the drafts (`your_draft`, `draft`, `drafts`: a new document held
+    # as a draft has them) is then None (and, on a read with `known_as_of` or `revision`,
     # `history_coverage`).
     found: bool
     # The document's identifier (the input `source_uri` when not found).

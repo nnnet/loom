@@ -1,7 +1,7 @@
 """The Python SDK's replaces surface: `add` and `upsert` send `replaces` only when given,
 `list` sends `exclude_replaced` only when set, `get` of a deleted address a live document
-replaces answers with `replaced_by` instead of None, and a search hit carries its
-`replaced_by`.
+replaces answers with `replaced_by` instead of None, and of an address the caller holds an
+open draft at with `your_draft`, and a search hit carries its `replaced_by`.
 
 A defect these fail on: an unlinked write that sends a field a server a release behind
 names in `ignored_args`; a rename's old address read as a missing document, so the
@@ -78,6 +78,28 @@ def test_get_of_a_replaced_address_answers_its_replacer() -> None:
     assert renamed is not None and renamed["found"] is False
     assert renamed["replaced_by"]["source_uri"] == "new.md"
     missing, _ = _call({"found": False, "source_uri": "x.md"}, lambda a: a.knowledge.get("x.md"))
+    assert missing is None
+
+
+def test_get_of_a_new_address_answers_the_callers_draft_there() -> None:
+    """An agent's new document that replaces a live one is held as a draft at its address:
+    the read answers that draft, which the author's next write builds on."""
+    draft = {"draft_id": "d1", "base_revision": 0, "replaces": ["old.md"], "state": "open"}
+    held, _ = _call(
+        {"found": False, "source_uri": "new.md", "your_draft": draft},
+        lambda a: a.knowledge.get("new.md"),
+    )
+    assert held is not None and held["your_draft"]["replaces"] == ["old.md"]
+
+
+def test_get_of_a_missing_address_with_a_decided_draft_is_none() -> None:
+    """`your_draft` also serves the author's last decided draft for 30 days: a rejected
+    new document's address is still missing, so the read answers None."""
+    draft = {"draft_id": "d1", "base_revision": 0, "replaces": ["old.md"], "state": "rejected"}
+    missing, _ = _call(
+        {"found": False, "source_uri": "new.md", "your_draft": draft},
+        lambda a: a.knowledge.get("new.md"),
+    )
     assert missing is None
 
 

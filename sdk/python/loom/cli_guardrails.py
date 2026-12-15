@@ -393,8 +393,9 @@ def _namespace_rules(namespace: str, org: str, answer: Mapping[str, Any]) -> lis
     ]
 
 
-def _org_rules(org: str, answer: Mapping[str, Any]) -> list[str]:
-    """The org's rules, then the namespaces that add rules of their own."""
+def _org_rules(org: str, answer: Mapping[str, Any], session: Sequence[str]) -> list[str]:
+    """The org's rules, then the namespaces that add rules of their own and the command
+    that reads one, with the options of `session`."""
     lines = [
         f"extraction rules of {_where('org', org, '')}{_set_by(answer)}:",
         *_rules_block(answer.get("policy"), "none set"),
@@ -402,11 +403,13 @@ def _org_rules(org: str, answer: Mapping[str, Any]) -> list[str]:
     adds = [row for row in answer.get("namespace_policies") or [] if isinstance(row, Mapping)]
     if not adds:
         return [*lines, "no namespace adds rules"]
+    # `NAME` stands for one of the namespaces listed.
+    read_one = ["loom", "guardrails", "rules", "show", "--namespace", "NAME"]
     return [
         *lines,
         f"namespaces that add rules: {len(adds)}",
         *(f"  {_line(row.get('namespace', ''))}{_set_by(row)}" for row in adds),
-        "read one: loom guardrails rules show --namespace NAME",
+        f"read one: {cli_output.printed_command(read_one, session)}",
     ]
 
 
@@ -416,7 +419,8 @@ def _show(args: argparse.Namespace, base_url: str | None) -> int:
     org = str(answer.get("org") or org)
     if args.namespace:
         return _print(args, answer, _namespace_rules(args.namespace, org, answer), answer)
-    return _print(args, answer, _org_rules(org, answer), answer)
+    session = cli_output.session_words(args)
+    return _print(args, answer, _org_rules(org, answer, session), answer)
 
 
 def _scope_error(args: argparse.Namespace) -> str:

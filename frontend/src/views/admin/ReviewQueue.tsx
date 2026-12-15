@@ -1209,9 +1209,10 @@ function ConflictsPanel({
       }
       toast("Resolved", "ok");
       if (decision === "allow") onAllowed();
-      // The decided row and the peers the resolve wrote (affected_memory_ids: tombstoned or
-      // made active) leave every list, on any visit; ids are org-wide, so no other queue
-      // loses a row. Each is remembered at the version on screen, so a later re-flag shows.
+      // The decided row and the peers the resolve wrote (affected_memory_ids: superseded,
+      // tombstoned or made active) leave every list, on any visit; ids are org-wide, so no
+      // other queue loses a row. Each is remembered at the version on screen, so a later
+      // re-flag shows.
       const gone = new Set([current.memory_id, ...res.affected_memory_ids]);
       decidedAt.current.set(current.memory_id, current.version);
       // An emptied page with more past it reads the queue again (the decided flag).

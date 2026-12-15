@@ -463,7 +463,7 @@ def _history_row(r: HistoryVersion, guard: HistoryGuard) -> _MemoryHistoryRow:
     return _MemoryHistoryRow(
         memory_id=r.memory_id,
         version=r.version,
-        value=None if withheld else memory_repo.parse_memory_value(r.value),
+        value=None if withheld else memory_repo.read_memory_value(r.value),
         confidence=float(r.confidence),
         source_trace=trace_body(r.source_trace),
         pinned=bool(r.pinned),

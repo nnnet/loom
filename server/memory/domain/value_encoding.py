@@ -87,7 +87,7 @@ def encoded_value_advisory(value: Any) -> str | None:
     if stripped.startswith("{") and len(stripped) <= _MAX_JSON_PARSE:
         try:
             obj = json.loads(stripped)
-        except ValueError:
+        except (ValueError, RecursionError):  # no JSON, or nested deeper than the parser reads
             obj = None
         if isinstance(obj, dict):
             return _envelope_advisory(obj)

@@ -1709,6 +1709,18 @@ evidence with `FINAL`: an evidence row is written once and never revised.
 [Conversations and sessions](../features/conversations-and-sessions.md#searching-past-sessions)
 has what a caller sees.
 
+## Entity identity
+
+The graph projections store each name as written; which names are one entity is decided on read.
+A read that names entities (`facts.*`, `memory.timeline`, `memory.related`, search's entity filter
+and seeds) gathers the names' alias-map rows and the person decisions naming them in its own time
+slice, combines them into clusters and matches every name of the asked name's cluster, then reports
+what it did in its `identity` block. Nothing combined is stored, so a decision or a revoke rewrites
+no memory row and no graph row, and an erasure leaves no cluster to repair. An identity that cannot
+be read in time leaves the read matching names as written, with `identity_unavailable` in
+`degraded`, never a failed read. The layers, the gather, the decision write path and the dashboard
+that drives them are in [entity identity](entity-identity.md).
+
 ## Background passes
 
 | Worker                    | Reads                                                        | Writes                                                                                                        | LLM |
@@ -3152,5 +3164,5 @@ writes no outbox rows ([rule 22](rolling-upgrades.md#the-rules)).
   [retention and erasure](../features/memory/retention-and-erasure.md),
   [history and provenance](../features/memory/history-and-provenance.md).
 - [ClickHouse](clickhouse.md), [LLM architecture](llm-architecture.md),
-  [coding-session control](coding-session-control.md).
+  [coding-session control](coding-session-control.md), [entity identity](entity-identity.md).
 - [Operations reference](../reference/operations.md#memory).

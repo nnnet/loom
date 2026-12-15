@@ -523,7 +523,7 @@ USER_TRACE: list[tuple[str, tuple[tuple[str, str], ...]]] = [
     ),
     ("entity_decisions.scrub", ((U, "loom.entity_decisions"),)),
     (
-        "tasks.reminder_delete",
+        "tasks.person_delete",
         (("OTHER", "INSERT"), (D, "loom.tasks"), (D, "loom._migration_lock")),
     ),
     ("groups.remove_member", (("OTHER", "INSERT"),)),

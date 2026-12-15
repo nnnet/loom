@@ -203,3 +203,140 @@ def test_the_entry_a_sliced_round_did_not_reach_is_served_first_next_pass(monkey
     asyncio.run(ingest_stream.ingest_round_robin(plans, result, budget))
     assert not any(sha == "sd" for sha, _ in done), "the budget ended before the small entry"
     assert ingest_budget.cut_points(result.resume)["commits"] == "o/code-d", result.resume
+
+
+def _fenced(state: dict[str, str]) -> bool:
+    """Whether `code.branch_diff`'s fence reads a side with these state rows as partway
+    through publishing a commit."""
+    from server.code.app.branch_diff import _published_heads
+
+    class _Both:
+        async def all_state_many(self, keys: list[tuple[str, str]]) -> dict[Any, Any]:
+            rows = {"code-feat": state, "code-trunk": {"git_head": "t0"}}
+            return {(o, ns): {k: {"value": v} for k, v in rows[ns].items()} for o, ns in keys}
+
+    both: Any = _Both()
+    _, publishing = asyncio.run(_published_heads(both, "o", ["code-feat", "code-trunk"]))
+    return publishing
+
+
+def test_a_one_round_commit_is_fenced_from_its_first_write_until_git_head_moves(
+    monkeypatch,
+) -> None:
+    """A commit that fits in one round never saves a round cursor, yet its rows land
+    before the dependents, the pack and the brief run and before `git_head` moves.
+    Readers must see it in progress through all of that, and settled once it lands."""
+    clock, done = _Clock(), []
+    _wire(monkeypatch, clock, {"s": 3}, done)
+    repo = _StateRepo()
+    repo.state["git_head"] = "w0"
+    seen: list[dict[str, str]] = []
+    files = ingest_commit._ingest_round_files
+
+    async def first_write(*a: Any, **k: Any) -> None:
+        seen.append(dict(repo.state))
+        await files(*a, **k)
+
+    async def dependents(*a: Any, **k: Any) -> None:
+        seen.append(dict(repo.state))
+
+    monkeypatch.setattr(ingest_commit, "_ingest_round_files", first_write)
+    monkeypatch.setattr(ingest_commit, "resolve_dependents", dependents)
+    _pass(clock, [_plan("code-feat", repo, ["s"])])
+    assert len(seen) == 2 and all(s["git_head"] == "w0" for s in seen)
+    assert all(_fenced(s) for s in seen), "the commit's rows sit under the old head"
+    assert repo.state["git_head"] == "s" and not _fenced(repo.state)
+
+
+def test_a_pass_killed_inside_a_one_round_commit_stays_fenced_and_resumes_from_zero(
+    monkeypatch,
+) -> None:
+    clock, done = _Clock(), []
+    _wire(monkeypatch, clock, {"s": 3}, done, kill_at=clock.now + PER_FILE_S * 1.5)
+    repo = _StateRepo()
+    repo.state["git_head"] = "w0"
+    with pytest.raises(asyncio.CancelledError):
+        _pass(clock, [_plan("code-feat", repo, ["s"])])
+    assert repo.state["commit_slice"] == "w0..s:0" and repo.state["git_head"] == "w0"
+    assert _fenced(repo.state), "one file of the commit is written, git_head names the old one"
+    _wire(monkeypatch, clock, {"s": 3}, done)
+    _pass(clock, [_plan("code-feat", repo, ["s"])])
+    assert [p for _, p in done[1:]] == [f"src/s/f{i:03d}.py" for i in range(3)], (
+        "the next pass rewrites the commit from its first file"
+    )
+    assert repo.state["git_head"] == "s" and repo.state["commit_slice"] == ""
+
+
+def test_git_head_moves_before_the_cursor_clears_and_a_cursor_left_behind_is_settled(
+    monkeypatch,
+) -> None:
+    clock, done = _Clock(), []
+    _wire(monkeypatch, clock, {"s": 3}, done)
+    repo = _StateRepo()
+    repo.state["git_head"] = "w0"
+    _pass(clock, [_plan("code-feat", repo, ["s"])])
+    keys = [k for k, _ in repo.writes]
+    assert keys[-2:] == ["git_head", "commit_slice"], "a reader always sees one of the two"
+    # a pass that died between the two writes: the cursor names the commit git_head names
+    left = {"git_head": "s", "commit_slice": "w0..s:3"}
+    assert not _fenced(left)
+    repo.state = dict(left)
+    assert asyncio.run(ingest_stream._slice_done(repo, "o", "n", "s..t")) == 0
+
+
+def test_a_failed_cursor_read_leaves_the_stored_cursor_alone(monkeypatch) -> None:
+    """A transient `get_state` failure is not "no cursor": the step does not start the
+    commit, so the durable `:N` a killed pass left stays the only marker (and is not
+    overwritten), and no row is written under a head that does not name it. The next
+    pass, where the read succeeds, resumes the commit at N."""
+    clock, done = _Clock(), []
+    _wire(monkeypatch, clock, {"s": 3}, done)
+    repo = _StateRepo()
+    repo.state.update({"git_head": "w0", "commit_slice": "w0..s:2"})
+    reads = repo.get_state
+    failed: list[str] = []
+
+    async def flaky(org: str, ns: str, key: str) -> str:
+        if key == "commit_slice" and not failed:
+            failed.append(key)
+            raise ConnectionError("transient")
+        return await reads(org, ns, key)
+
+    monkeypatch.setattr(repo, "get_state", flaky)
+    _pass(clock, [_plan("code-feat", repo, ["s"])])
+    assert failed and done == [], "no row is written while the cursor cannot be read"
+    assert repo.state == {"git_head": "w0", "commit_slice": "w0..s:2"}
+    _pass(clock, [_plan("code-feat", repo, ["s"])])
+    assert [p for _, p in done] == ["src/s/f002.py"], "the next pass resumes at the durable cursor"
+    assert repo.state["git_head"] == "s" and repo.state["commit_slice"] == ""
+
+
+def test_a_resume_reads_the_saved_cursor_with_sequential_consistency() -> None:
+    from server.core.ch import sequential_reads_active
+
+    async def get_state(_org, _ns, _key):
+        return "base..head:12" if sequential_reads_active() else ""
+
+    repo = SimpleNamespace(get_state=get_state)
+    assert asyncio.run(ingest_stream._slice_done(repo, "o", "n", "base..head")) == 12
+
+
+def test_an_unreadable_cursor_does_not_let_the_commit_land_unmarked(monkeypatch) -> None:
+    """The hole: with no stored cursor the read's failure let the step write the
+    commit's rows with no publication marker at all, so a reader saw a `git_head` that
+    does not name the commit with its rows already visible and read the pair as stable.
+    An unreadable cursor now starts nothing: no row, no marker, the head where it was."""
+    clock, done = _Clock(), []
+    _wire(monkeypatch, clock, {"s": 3}, done)
+    repo = _StateRepo()
+    repo.state["git_head"] = "w0"
+
+    async def unreadable(org: str, ns: str, key: str) -> str:
+        raise ConnectionError("transient")
+
+    monkeypatch.setattr(repo, "get_state", unreadable)
+    _, result = _pass(clock, [_plan("code-feat", repo, ["s"])])
+    assert done == [], "no row lands without a marker"
+    assert "commit_slice" not in repo.state, "no marker was written either"
+    assert repo.state["git_head"] == "w0"
+    assert result.errors, "the pass says why the commit did not start"

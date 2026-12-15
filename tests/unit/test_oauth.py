@@ -1075,6 +1075,39 @@ def test_an_older_generations_abandoned_spend_seen_by_a_read_behind_is_a_retry(
         asyncio.run(store.take_refresh(rt, "loom-test"))
 
 
+async def test_take_refresh_spends_nothing_when_admit_refuses() -> None:
+    store = MemoryOAuthStore()
+    now = int(time.time())
+    grant = {
+        "client_id": "loom-test",
+        "subject": "alice",
+        "org": "acme",
+        "namespaces": ["alice"],
+        "roles": ["writer"],
+        "exp": now + 600,
+        "family": "fam",
+        "upstream_refresh": "",
+    }
+    await store.save_refresh("live", grant)  # type: ignore[arg-type]
+    await store.save_refresh("expired", {**grant, "family": "old", "exp": now - 1})  # type: ignore[arg-type]
+    key = store.keeper["family:fam"]
+    seen: list[str] = []
+
+    async def refuse(g: Any) -> None:
+        seen.append(g["org"])
+        raise oauth.OrgSuspendedGrantError(g["org"])
+
+    with pytest.raises(oauth.OrgSuspendedGrantError):
+        await store.take_refresh("live", "loom-test", refuse)
+    assert store.keeper["family:fam"] == key and seen == ["acme"]
+    # An expired grant or another client's token is refused before admit is asked.
+    assert await store.take_refresh("expired", "loom-test", refuse) is None
+    assert await store.take_refresh("live", "another-client", refuse) is None
+    assert seen == ["acme"]
+    spent = await store.take_refresh("live", "loom-test")
+    assert spent is not None and store.keeper["family:fam"] != key
+
+
 def test_a_refresh_cancelled_midway_leaves_the_token_usable(monkeypatch) -> None:
     c = _client()
     rt = _refresh_token_for_alice(c)

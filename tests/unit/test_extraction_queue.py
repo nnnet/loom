@@ -26,7 +26,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
-from server.core.errors import ModelCallDeferred, ModelCallRefused
+from server.core.errors import ModelCallDeferred, ModelCallRefused, ProviderUnavailableError
 from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters, replayed_read_scope
 from server.llm.gateway import GatewayUnavailable
 from server.llm.identity import IdentityUnread
@@ -1154,6 +1154,33 @@ async def test_an_unreachable_provider_spends_no_attempt(
     assert written["last_error"].startswith("unreachable: ")
     # the wait the next attempt would have: the third's, 5 minutes
     assert timedelta(seconds=299) < written["lease_until"] - before <= timedelta(seconds=301)
+
+
+def _given_up(cause: BaseException) -> ProviderUnavailableError:
+    """What a model client raises once its retries end on `cause`."""
+    error = ProviderUnavailableError("the local model 'm' did not answer after its retries")
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.asyncio
+async def test_a_provider_the_client_gave_up_on_is_judged_by_its_last_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.settings import settings
+
+    ch = _replaying(monkeypatch, _given_up(_status_error(503)))
+    res = await worker.run_pass(worker.ExtractionQueueConfig(max_attempts=3))
+    assert (res.unreachable, res.failures) == (1, [])
+    assert ch.inserts[-1][1][0]["last_error"].startswith("unreachable: PROVIDER_UNAVAILABLE")
+
+    # The local model server's own read timeout spends an attempt, wrapped or not.
+    monkeypatch.setattr(settings, "llm_provider", "local")
+    monkeypatch.setattr(settings, "local_llm_base_url", "http://localhost:11434/v1")
+    local = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
+    _replaying(monkeypatch, _given_up(httpx.ReadTimeout("no reply", request=local)))
+    res = await worker.run_pass(worker.ExtractionQueueConfig(max_attempts=3))
+    assert res.unreachable == 0 and res.failures == ["q1: failed"]
 
 
 @pytest.mark.asyncio

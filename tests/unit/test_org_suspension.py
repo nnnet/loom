@@ -17,7 +17,7 @@ from typing import Any, get_args
 
 import pytest
 
-from server.auth import local_orgs, oauth, tenancy
+from server.auth import local_orgs, oauth, oidc, tenancy
 from server.core import instances, org_names, org_registry
 from server.core.errors import BackendUnavailableError, OrgSuspendedError, ValidationError
 from server.core.paths import MIGRATIONS_DIR
@@ -29,6 +29,7 @@ from server.operations.base import Role
 from server.router import directory, orgs
 from server.router.org_routes import _carried
 from server.settings import settings
+from tests.unit.clock_fake import ManualClock
 from tests.unit.principals import acting_as, principal
 from tests.unit.test_org_owner_claims import _Directory, _routes
 from tests.unit.test_scim_people import people as people
@@ -194,31 +195,256 @@ async def test_the_carry_posts_the_state_only_to_a_router_that_answers_it(
 # -- the grants ------------------------------------------------------------------------------
 
 
-async def test_a_refresh_in_a_suspended_org_mints_nothing_and_keeps_the_session(
-    session: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+FORM = {"client_id": "unit-client", "refresh_token": "unit-refresh"}
+
+
+class _Store:
+    """The session store's grant reads and saves, counted from when it is installed: a
+    refresh refused before its spend reads one grant and saves none (no put-back)."""
+
+    def __init__(self, store: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.store = store
+        self.reads = self.saves = 0
+        read, save = store.refresh_grant, store.save_refresh
+
+        async def reading(rid: str) -> Any:
+            self.reads += 1
+            return await read(rid)
+
+        async def saving(token: str, g: Any) -> None:
+            self.saves += 1
+            await save(token, g)
+
+        monkeypatch.setattr(store, "refresh_grant", reading)
+        monkeypatch.setattr(store, "save_refresh", saving)
+
+    def key(self) -> str | None:
+        return self.store.keeper.get("family:unit-family")
+
+
+async def _saved(session: dict[str, Any], monkeypatch: pytest.MonkeyPatch, **g: Any) -> _Store:
+    """`unit-refresh` saved as the session's current token, then the store counted."""
+    await session["store"].save_refresh("unit-refresh", grant(**g))
+    return _Store(session["store"], monkeypatch)
+
+
+@pytest.fixture
+def cell_states(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
+    """A cell whose loaded registry map holds acme suspended; a test edits the map."""
     monkeypatch.setattr(settings, "cell", "eu-1")
     org_registry._reset_for_tests()
+    states = {"acme": "suspended"}
     monkeypatch.setattr(org_registry, "_loaded", True)
-    monkeypatch.setattr(org_registry, "_orgs", {"acme": "suspended"})
-    form = {"client_id": "unit-client", "refresh_token": "unit-refresh"}
-    try:
-        with pytest.raises(oauth.OrgSuspendedGrantError) as refused:
-            await oauth.issue_tokens(grant(), "unit-client", since=int(time.time()))
-        assert refused.value.status_code == 403 and not session["minted"]
-        await session["store"].save_refresh("unit-refresh", grant())
+    monkeypatch.setattr(org_registry, "_orgs", states)
+    yield states
+    org_registry._reset_for_tests()
+
+
+async def test_a_refresh_in_a_suspended_org_mints_nothing_and_keeps_the_session(
+    session: dict[str, Any], cell_states: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(oauth.OrgSuspendedGrantError) as refused:
+        await oauth.issue_tokens(grant(), "unit-client", since=int(time.time()))
+    assert refused.value.status_code == 403 and not session["minted"]
+    counted = await _saved(session, monkeypatch)
+    key = counted.key()
+    with pytest.raises(oauth.OrgSuspendedGrantError):
+        await oauth._refresh_token_grant(FORM)
+    # Refused before the spend: the session key is as it was and nothing is put back, and
+    # the IdP refresh token is neither spent nor revoked.
+    assert counted.key() == key and counted.saves == 0
+    assert not session["minted"] and not session["rotated"] and not session["revoked"]
+    # Active again: the same refresh token refreshes, as it does while both it and the IdP
+    # token are live. A long suspension can outlast either, and then the session ends.
+    cell_states["acme"] = "active"
+    await oauth._refresh_token_grant(FORM)
+    assert session["minted"] and not session["revoked"]
+    assert session["rotated"] == ["unit-upstream-old"]
+
+
+async def test_a_suspended_refresh_asked_again_reads_no_grant(
+    session: dict[str, Any], cell_states: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted = await _saved(session, monkeypatch)
+    for _ in range(3):
         with pytest.raises(oauth.OrgSuspendedGrantError):
-            await oauth._refresh_token_grant(form)
-        # Refused before the IdP call: the IdP refresh token is neither spent nor revoked.
-        assert not session["minted"] and not session["rotated"] and not session["revoked"]
-        # Active again: the same refresh token refreshes.
-        monkeypatch.setattr(org_registry, "_orgs", {"acme": "active"})
+            await oauth._refresh_token_grant(FORM)
+    # The first refusal read the grant; the next ones answer from the registry alone.
+    assert counted.reads == 1 and counted.saves == 0 and not session["rotated"]
+    cell_states["acme"] = "active"
+    await oauth._refresh_token_grant(FORM)
+    assert counted.reads == 2 and session["rotated"] == ["unit-upstream-old"]
+    assert oauth.token_id("unit-refresh") not in oauth._suspended_refresh
+
+
+async def test_a_refresh_in_a_deleting_org_is_refused_and_not_held(
+    session: dict[str, Any], cell_states: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cell_states["acme"] = org_names.DELETING
+    counted = await _saved(session, monkeypatch)
+    for _ in range(2):
+        with pytest.raises(oauth.OrgSuspendedGrantError):
+            await oauth._refresh_token_grant(FORM)
+    # Only a suspended org's refusal is held: the held check answers no other state.
+    assert oauth.token_id("unit-refresh") not in oauth._suspended_refresh
+    assert counted.reads == 2 and counted.saves == 0 and not session["rotated"]
+
+
+@pytest.mark.parametrize("change", ["client", "expired", "deleting"])
+async def test_a_held_refusal_is_dropped_when_it_no_longer_fits(
+    session: dict[str, Any],
+    cell_states: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    from server.core import ttl_cache
+
+    clock = ManualClock(t=time.monotonic())
+    monkeypatch.setattr(ttl_cache, "time", clock)  # not time.monotonic: asyncio reads that
+    # Before the cache's TTL, as a grant's exp (its last mint plus 30 days) usually is.
+    start = time.time()
+    exp = int(start) + 600
+    counted = await _saved(session, monkeypatch, exp=exp)
+    with pytest.raises(oauth.OrgSuspendedGrantError):
+        await oauth._refresh_token_grant(FORM)
+    form = dict(FORM)
+    if change == "client":
+        form["client_id"] = "another-client"
+    elif change == "expired":  # the held entry lives until the grant's exp, not the cache's TTL
+        # The put reads the wall clock after `start`, so this passes its expiry however
+        # long the refusal took.
+        clock.advance(exp - start + 1)
+        monkeypatch.setattr(time, "time", lambda: exp + 1)
+    else:  # the org_delete job erases the org's grant rows while the org is deleting
+        cell_states["acme"] = org_names.DELETING
+        session["store"].refresh.clear()
+    # The full path answers: the grant read finds no token this client may refresh.
+    with pytest.raises(oauth.OAuthError) as refused:
         await oauth._refresh_token_grant(form)
-        assert session["minted"] and not session["revoked"]
-        assert session["rotated"] == ["unit-upstream-old"]
-    finally:
-        org_registry._reset_for_tests()
+    assert refused.value.error == "invalid_grant" and counted.reads == 2
+    assert oauth.token_id("unit-refresh") not in oauth._suspended_refresh
+    assert counted.saves == 0 and not session["rotated"] and not session["revoked"]
+
+
+async def test_the_refused_token_record_drops_its_oldest_past_the_cap(
+    session: dict[str, Any], cell_states: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(oauth._suspended_refresh, "_maxsize", 2)
+    for n in range(3):
+        await session["store"].save_refresh(f"unit-refresh-{n}", grant(family=f"unit-{n}"))
+    counted = _Store(session["store"], monkeypatch)
+
+    async def refused(n: int) -> None:
+        with pytest.raises(oauth.OrgSuspendedGrantError):
+            await oauth._refresh_token_grant({**FORM, "refresh_token": f"unit-refresh-{n}"})
+
+    evicted = oauth._suspended_refresh.evicted
+    for n in range(3):
+        await refused(n)
+    assert oauth._suspended_refresh.evicted == evicted + 1  # the first, for the third
+    await refused(1)
+    await refused(2)
+    assert counted.reads == 3
+    await refused(0)  # its grant is read once more
+    assert counted.reads == 4
+
+
+async def test_a_refresh_in_an_org_the_registry_lacks_is_retired_once(
+    session: dict[str, Any], cell_states: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def required_no_row(org: str) -> org_registry.RegistryAnswer:
+        return org_registry.RegistryAnswer(None, required=True)
+
+    monkeypatch.setattr(org_registry, "_loaded", False)
+    monkeypatch.setattr(org_registry, "_read_row", required_no_row)
+    counted = await _saved(session, monkeypatch)
+    # Spent, then refused before the IdP call: the token is retired and its IdP token revoked.
+    with pytest.raises(oauth.OAuthError) as refused:
+        await oauth._refresh_token_grant(FORM)
+    assert refused.value.error == "invalid_grant"
+    assert "not registered here" in refused.value.description
+    assert not session["rotated"] and session["revoked"] == ["unit-upstream-old"]
+    with pytest.raises(oauth.OAuthError) as again:
+        await oauth._refresh_token_grant(FORM)
+    assert again.value.description == oauth._ended_session_error().description
+    assert session["revoked"] == ["unit-upstream-old"] and counted.saves == 0
+
+
+@pytest.mark.parametrize("meanwhile", ["suspended", "unreadable"])
+async def test_a_registry_answer_that_changes_during_the_refresh_puts_the_rotated_token_back(
+    session: dict[str, Any],
+    cell_states: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    meanwhile: str,
+) -> None:
+    """Active at the spend, then suspended or unreadable at the mint, after the IdP rotated:
+    the token is put back with the IdP token the refresh rotated (a 503 the mint's check
+    raised as an OAuthError would leave the key spending and that token held nowhere)."""
+    cell_states["acme"] = "active"
+
+    async def unreadable(org: str) -> org_registry.RegistryAnswer:
+        raise BackendUnavailableError("the registry is away", operation="org_registry")
+
+    async def rotate_then_change(current: Any, refresh: str, provider: Any) -> oidc.Refreshed:
+        session["rotated"].append(current["upstream_refresh"])
+        if meanwhile == "suspended":
+            cell_states["acme"] = "suspended"
+        else:
+            monkeypatch.setattr(org_registry, "_loaded", False)
+            monkeypatch.setattr(org_registry, "_read_row", unreadable)
+        return oidc.Refreshed("unit-upstream-next", "", "")
+
+    monkeypatch.setattr(oauth, "_ask_identity_provider", rotate_then_change)
+    await session["store"].save_refresh("unit-refresh", grant())
+    with pytest.raises(oauth.OAuthError) as refused:
+        await oauth._refresh_token_grant(FORM)
+    if meanwhile == "suspended":
+        assert isinstance(refused.value, oauth.OrgSuspendedGrantError)
+    else:
+        assert refused.value.status_code == 503
+    assert not session["minted"] and not session["revoked"]
+    back = await session["store"].take_refresh("unit-refresh", "unit-client")
+    assert back is not None and back["upstream_refresh"] == "unit-upstream-next"
+
+
+async def test_a_person_scim_refuses_in_a_suspended_org_is_refused_after_reactivation(
+    session: dict[str, Any], cell_states: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted = await _saved(session, monkeypatch, verified_email="missing@example.test")
+    with pytest.raises(oauth.OrgSuspendedGrantError):
+        await oauth._refresh_token_grant(FORM)
+    assert counted.saves == 0 and not session["revoked"]
+    cell_states["acme"] = "active"
+    with pytest.raises(oauth.OAuthError) as refused:
+        await oauth._refresh_token_grant(FORM)
+    assert refused.value.error == "invalid_grant" and "provisioning" in refused.value.description
+    assert session["revoked"] == ["unit-upstream-old"] and not session["rotated"]
+    with pytest.raises(oauth.OAuthError) as again:  # retired
+        await oauth._refresh_token_grant(FORM)
+    assert again.value.description == oauth._ended_session_error().description
+
+
+async def test_an_ended_session_in_a_suspended_org_answers_suspended_then_ended(
+    session: dict[str, Any], cell_states: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await session["store"].save_refresh("unit-refresh", grant())
+    await oauth.end_session(grant(), "unit test")
+    with pytest.raises(oauth.OrgSuspendedGrantError):
+        await oauth._refresh_token_grant(FORM)
+    cell_states["acme"] = "active"
+    with pytest.raises(oauth.OAuthError) as refused:
+        await oauth._refresh_token_grant(FORM)
+    assert refused.value.description == oauth._ended_session_error().description
+    assert not session["minted"] and not session["rotated"]
+
+
+async def test_logout_in_a_suspended_org_ends_the_session(
+    session: dict[str, Any], cell_states: dict[str, str]
+) -> None:
+    await session["store"].save_refresh("unit-refresh", grant())
+    assert await oauth._log_out_refresh_token("unit-refresh", "unit-client")
+    assert await session["store"].ended_families(["unit-family"]) == {"unit-family"}
+    assert session["revoked"] == ["unit-upstream-old"]
 
 
 # -- with no router ----------------------------------------------------------------------------
@@ -352,12 +578,47 @@ async def test_with_no_router_a_grant_in_a_suspended_org_mints_nothing(
     local.states = {"acme": "suspended"}
     with pytest.raises(oauth.OrgSuspendedGrantError):
         await oauth.issue_tokens(grant(), "unit-client", since=int(time.time()))
-    await session["store"].save_refresh("unit-refresh", grant())
-    with pytest.raises(oauth.OrgSuspendedGrantError):
-        await oauth._refresh_token_grant(
-            {"client_id": "unit-client", "refresh_token": "unit-refresh"}
-        )
+    counted = await _saved(session, monkeypatch)
+    key = counted.key()
+    for _ in range(2):
+        with pytest.raises(oauth.OrgSuspendedGrantError):
+            await oauth._refresh_token_grant(FORM)
+    # Refused before the spend, and the second time with no grant read.
+    assert counted.key() == key and counted.saves == 0 and counted.reads == 1
     assert not session["minted"] and not session["rotated"] and not session["revoked"]
+    assert local.count == 1
+    local.states = {}
+    org_registry.note_local_change()
+    await oauth._refresh_token_grant(FORM)
+    # One directory read, though this refresh looks the org up four times: for the held
+    # refusal, before the spend, before the IdP call and at the mint.
+    assert session["rotated"] == ["unit-upstream-old"] and local.count == 2
+
+
+async def test_with_no_router_an_unread_directory_answers_503_before_the_spend(
+    local: _Reads, session: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "cell", "")
+    local.fail = True
+    counted = await _saved(session, monkeypatch)
+    key = counted.key()
+    with pytest.raises(oauth.OAuthError) as refused:
+        await oauth._refresh_token_grant(FORM)
+    assert refused.value.status_code == 503 and refused.value.error == "temporarily_unavailable"
+    assert counted.key() == key and counted.saves == 0 and not session["rotated"]
+
+
+async def test_with_auth_off_a_refresh_reads_no_directory(
+    local: _Reads, session: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loom Lite's default: with auth off the deployment's directory gates nothing
+    (`gates_locally()` is false), so nothing is read and nothing refused."""
+    monkeypatch.setattr(settings, "cell", "")
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
+    local.states = {"acme": "suspended"}
+    await _saved(session, monkeypatch)
+    await oauth._refresh_token_grant(FORM)
+    assert session["rotated"] == ["unit-upstream-old"] and local.count == 0
 
 
 class _Table:

@@ -385,6 +385,16 @@
       ],
       "expect": "refused"
     },
+    {
+      "name": "body-objects-nested-512",
+      "body": [{ "unit": "{\"a\":", "count": 511 }, "{}", { "unit": "}", "count": 511 }],
+      "expect": "clean"
+    },
+    {
+      "name": "body-objects-nested-513",
+      "body": [{ "unit": "{\"a\":", "count": 512 }, "{}", { "unit": "}", "count": 512 }],
+      "expect": "refused"
+    },
     { "name": "body-unpaired-surrogate", "body": ["{\"note\":\"\\ud800\"}"], "expect": "clean" },
     {
       "name": "body-text-unpaired-surrogates-plain",
@@ -442,6 +452,12 @@
       "name": "body-text-integer-4301-digits",
       "body": ["{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"n\\\":", { "unit": "1", "count": 4301 }, "}\"}]}"],
       "expect": "clean"
+    },
+    { "name": "body-escaped-mark-key", "body": ["{\"\\u006dirrored\":true}"], "expect": "mirrored" },
+    {
+      "name": "body-text-escaped-block-type-marked",
+      "body": ["{\"content\":[{\"type\":\"\\u0074ext\",\"text\":\"{\\\"mirrored\\\":true}\"}]}"],
+      "expect": "mirrored"
     }
   ]
 }

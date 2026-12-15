@@ -1124,10 +1124,10 @@ def dedicated(
 
 
 def migration_session() -> AbstractAsyncContextManager[Any]:
-    """A booting process's session for its migrations and its copy of the regression
-    suites (`server/knowledge/app/suites_boot.py`): a `long` place it waits for however
-    long it takes, since a booting process serves nothing yet and holds no other long
-    place."""
+    """A booting process's session for its migrations, its copy of the regression suites
+    (`server/knowledge/app/suites_boot.py`) and its carry of the instance transfers
+    (`server/identity/app/transfers_boot.py`): a `long` place it waits for however long
+    it takes, since a booting process serves nothing yet and holds no other long place."""
     return _session(statement_timeout_ms=0, marked=True, session_class="long", timeout_s=None)
 
 
@@ -1534,6 +1534,11 @@ async def table_stats(tables: Sequence[str]) -> list[Any]:
 # database) show a backend_xmin that holds nothing back, so they are left out; the
 # pids of both views are shown to every role, as backend_xmin is. A slot's
 # catalog_xmin holds back the system catalogs only, so it is read on its own.
+#
+# In seconds, by the same holders: a session's open transaction from its `xact_start`, which
+# reads NULL for another role's session unless this role has `pg_read_all_stats`; a prepared
+# one from its prepare; and the oldest xmin a slot or a physical walsender holds behind this
+# read's own snapshot, named with its holder for the reader to time.
 _DATABASE_STATS = """
 SELECT age(d.datfrozenxid) AS xid_age, mxid_age(d.datminmxid) AS mxid_age,
   coalesce((SELECT max(greatest(age(a.backend_xmin), age(a.backend_xid)))
@@ -1545,14 +1550,31 @@ SELECT age(d.datfrozenxid) AS xid_age, mxid_age(d.datminmxid) AS mxid_age,
   coalesce((SELECT max(age(xmin)) FROM pg_replication_slots), 0) AS replication_slot,
   coalesce((SELECT max(age(transaction)) FROM pg_prepared_xacts
     WHERE database = current_database()), 0) AS prepared_xact,
-  coalesce((SELECT max(age(catalog_xmin)) FROM pg_replication_slots), 0) AS catalog_xmin_age
+  coalesce((SELECT max(age(catalog_xmin)) FROM pg_replication_slots), 0) AS catalog_xmin_age,
+  coalesce((SELECT max(extract(epoch FROM now() - a.xact_start)) FROM pg_stat_activity a
+    WHERE a.datid = d.oid AND a.pid <> pg_backend_pid()
+      AND (a.backend_xmin IS NOT NULL OR a.backend_xid IS NOT NULL)
+      AND a.pid NOT IN (SELECT v.pid FROM pg_stat_progress_vacuum v)
+      AND a.pid NOT IN (SELECT r.pid FROM pg_stat_replication r)
+  ), 0) AS backend_s,
+  coalesce((SELECT max(extract(epoch FROM now() - prepared)) FROM pg_prepared_xacts
+    WHERE database = current_database()), 0) AS prepared_xact_s,
+  (SELECT ARRAY[h.x::text, h.holder] FROM (
+      SELECT xmin AS x, 'replication_slot' AS holder FROM pg_replication_slots
+      UNION ALL SELECT a.backend_xmin, 'backend' FROM pg_stat_activity a
+        WHERE a.datid IS NULL AND a.pid IN (SELECT r.pid FROM pg_stat_replication r)) h
+    WHERE age(h.x) > (SELECT age(backend_xmin) FROM pg_stat_activity
+      WHERE pid = pg_backend_pid())
+    ORDER BY age(h.x) DESC LIMIT 1) AS replication_xmin
 FROM pg_database d WHERE d.datname = current_database()
 """
 
 
 async def database_stats() -> Any:
     """The current database's transaction id and multixact ages (its oldest table sets
-    both; Postgres stops taking writes near 2^31) and its xmin horizon by holder."""
+    both; Postgres stops taking writes near 2^31), and its xmin horizon by holder, in
+    transaction ids and in seconds (`pg_sweep.read_stats` times a slot's or a standby's
+    xmin)."""
     return await fetchrow(_DATABASE_STATS)
 
 

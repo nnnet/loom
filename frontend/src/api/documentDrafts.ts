@@ -3,6 +3,7 @@
 // re-exported by `api.ts`: only the Library and the Review queue read it.
 import { post } from "../api";
 import type { Identity } from "../api";
+import type { DerivedFromOut, ReplacedByOut, ReplacesOut } from "./knowledge";
 import { parseChTime } from "../lib/chTime";
 import { isCollectionName } from "../lib/namespace";
 
@@ -36,7 +37,18 @@ export interface OpenDraft {
 export interface DraftReview {
   clears_marks: MarkRef[];
   after_draft_marks: MarkRef[];
+  /** The documents publishing marks replaced; absent from an older server. */
+  replaces?: ReplacedByOut[];
+  /** The sources publishing records the text as built from; absent from an older server. */
+  derived_from?: DerivedFromOut[];
+  /** The documents publishing stops marking replaced; absent from an older server. */
+  ends_replaces?: ReplacesOut[];
+  /** The sources publishing stops recording; absent from an older server. */
+  ends_derived_from?: DerivedFromOut[];
   outdates: OpenDraft[];
+  /** False for a draft of the live text whose links alone publishing applies, keeping the
+   *  live revision; absent from an older server. */
+  writes_revision?: boolean;
   synced_from: string;
   live_revision: number;
   published_author: string;
@@ -63,12 +75,20 @@ export interface Draft {
   decided_channel?: string;
   decided_at?: string | null;
   published_revision?: number;
+  /** The documents its write named to replace; with `base_revision` 0, the draft is a new
+   *  document. Absent from an older server. */
+  replaces?: string[];
   bytes?: number;
   created_at: string;
   updated_at: string;
   content?: string | null;
   review?: DraftReview | null;
 }
+
+/** Whether a draft is a new document: base revision 0 with documents it replaces
+ *  (`drafts.creates` on the server). */
+export const createsDocument = (d: Pick<Draft, "base_revision" | "replaces">) =>
+  d.base_revision === 0 && (d.replaces?.length ?? 0) > 0;
 
 /** A draft as the review reads it: the published text beside it. */
 export interface DraftRead {
@@ -134,27 +154,57 @@ export interface DocumentWithDrafts {
   source_uri: string;
   title: string;
   open_drafts: OpenDraft[];
+  /** For a new document held as drafts, which no document row lists yet: what they
+   *  replace. */
+  replaces?: string[];
 }
 
+const docKey = (d: { namespace: string; source_uri: string }) => `${d.namespace}\n${d.source_uri}`;
+
 /** The documents of `id`'s namespace with an open draft (writers of it only), with their
- *  open drafts, at most 200 documents. */
+ *  open drafts, at most 200 documents; then the new documents held as drafts, which only
+ *  the answer's `drafts` names: such a draft is open while no document is at its address. */
 export async function listDocumentDrafts(
   id: Pick<Identity, "org" | "namespace">,
   signal?: AbortSignal,
 ): Promise<DocumentWithDrafts[]> {
   const r = await post<{
     rows?: { namespace?: string; source_uri: string; title?: string; open_drafts?: OpenDraft[] | null }[];
+    drafts?: Draft[] | null;
   }>(
     "/v1/knowledge.list",
     { org: id.org, namespace: id.namespace, has_open_draft: true, limit: 200, fields: ["source_uri", "title"] },
     signal,
   );
-  return (r.rows ?? []).map((row) => ({
+  const docs: DocumentWithDrafts[] = (r.rows ?? []).map((row) => ({
     namespace: row.namespace || id.namespace,
     source_uri: row.source_uri,
     title: row.title ?? "",
     open_drafts: row.open_drafts ?? [],
   }));
+  const created = new Map<string, DocumentWithDrafts>();
+  for (const d of r.drafts ?? []) {
+    if (d.state !== "open" || !createsDocument(d)) continue;
+    const doc = created.get(docKey(d)) ?? {
+      namespace: d.namespace,
+      source_uri: d.source_uri,
+      title: d.title,
+      open_drafts: [],
+      replaces: d.replaces,
+    };
+    doc.open_drafts.push({
+      draft_id: d.draft_id,
+      author: d.author,
+      author_kind: d.author_kind,
+      age_s: ageSeconds(d.created_at),
+      clears_marks: [],
+      change_note: d.change_note,
+      base_revision: 0,
+      bytes_delta: d.bytes,
+    });
+    created.set(docKey(d), doc);
+  }
+  return [...docs, ...created.values()];
 }
 
 /** An author as a person reads it: the account without its kind prefixes (an end user's
@@ -176,10 +226,15 @@ export function ageLabel(seconds: number): string {
   return `${Math.max(0, Math.floor(seconds))} s`;
 }
 
-/** How long ago `at` was (a ClickHouse time, UTC though it names no zone), in its largest
- *  unit. */
+/** How many seconds ago `at` was (a ClickHouse time, UTC though it names no zone); 0 for
+ *  one that does not parse. */
+function ageSeconds(at: string, now = Date.now()): number {
+  return (now - (parseChTime(at)?.getTime() ?? now)) / 1000;
+}
+
+/** How long ago `at` was, in its largest unit. */
 export function ageSince(at: string, now = Date.now()): string {
-  return ageLabel((now - (parseChTime(at)?.getTime() ?? now)) / 1000);
+  return ageLabel(ageSeconds(at, now));
 }
 
 /** A collection or namespace the caller publishes in, with the open document drafts that

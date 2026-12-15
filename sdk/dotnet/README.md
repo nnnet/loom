@@ -55,6 +55,11 @@ store, a 2xx one throws `LoomException` with code `BAD_RESPONSE`, and an error t
 withheld. `Deserialize<T>()` on a returned element uses the serializer's own `MaxDepth`, 64 unless
 the caller passes options.
 
+The client sends `value` and each other input field when its arrays and objects nest up to 256
+inside one another, whether it is a list, a dictionary, a type of your own, a `JsonElement` or a
+`JsonNode`. A deeper one, or one that holds itself, throws `ArgumentException` naming the field
+before anything is sent.
+
 ## Runs
 
 `loom.WithRun(runId)` returns a client that sends the `X-Loom-Run-Id` header on every call it

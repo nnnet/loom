@@ -22,6 +22,7 @@ server/code/app/answers_cache.py::reuse_allowed::1                              
 server/code/app/ask.py::handle_code_ask::2                                             telemetry
 server/code/app/ask.py::handle_code_ask::3                                             telemetry
 server/code/app/bisect.py::_time_window::1                                             logged_only_nonanswer
+server/code/app/branch_diff.py::_definitions_outside_head::timeout::1                  fail_closed  # a source blob read past the divergence budget counts as an unfinished publish: heads_stable is false
 server/code/app/commit_cache.py::CommitCache._read::1                                  cache_fallback
 server/code/app/commit_cache.py::CommitCache._write::1                                 write
 server/code/app/common.py::_trace_as_of::1                                             telemetry
@@ -447,10 +448,14 @@ server/memory/app/period_digest.py::_write_period::5                            
 server/memory/app/period_digest.py::_write_period::6                                   logged_only_nonanswer
 server/memory/app/period_digest.py::_write_period::7                                   logged_only_nonanswer
 server/memory/app/period_digest.py::run_period_digest::1                               logged_only_nonanswer
+server/memory/app/pg_admission.py::wait_confirmed::1                                   answer  # no fallback: a failed or cut confirm keeps its markers; the wait asks again, then answers 503 PROJECTION_BEHIND at its deadline
 server/memory/app/pg_delivery.py::_beside::1                                           logged_only_nonanswer
+server/memory/app/pg_delivery.py::_confirmed::1                                        logged_only_nonanswer  # a lane's send: what no confirm saw is cleared with markers, which a sweep or a search's wait deletes
+server/memory/app/pg_delivery.py::_confirmed::timeout::1                               deadline  # the lane's LOOM_PG_PUBLISH_CONFIRM_BUDGET_MS: what no confirm saw is cleared with markers
 server/memory/app/pg_delivery.py::_last_attempt::1                                     write
 server/memory/app/pg_delivery.py::_publish_audits::1                                   write
 server/memory/app/pg_delivery.py::_retire_old_vectors::1                               write
+server/memory/app/pg_delivery.py::_sweep::1                                            logged_only_nonanswer  # a lane pass: the markers wait for the next pass or a search's wait
 server/memory/app/pg_delivery.py::_try::1                                              write
 server/memory/app/pg_delivery.py::deliver_namespace::1                                 write
 server/memory/app/pg_lanes.py::Lanes.run::1                                            logged_only_nonanswer

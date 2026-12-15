@@ -1791,7 +1791,7 @@ def test_a_busy_grant_is_a_retry_not_a_refusal(_world, monkeypatch) -> None:
     c = _client()
     tokens = _signed_in_tokens(c)
 
-    async def busy(token: str, client_id: str) -> None:
+    async def busy(token: str, client_id: str, admit: object = None) -> None:
         raise claims.Busy("refresh:x")
 
     monkeypatch.setattr(_world["store"], "take_refresh", busy)

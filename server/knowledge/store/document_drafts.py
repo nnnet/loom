@@ -235,7 +235,7 @@ async def full_rows(
     org: str, keys: Sequence[tuple[str, str, str]], *, ch: _CHClient | None = None
 ) -> list[DraftRow]:
     """The drafts named by (namespace, source_uri, draft_id), with their text, to write a
-    new version of."""
+    new version of or to read what the text declares."""
     if not keys:
         return []
     rows = await (ch or _default_client()).query_all(
@@ -344,13 +344,15 @@ async def published_notes(
 ) -> dict[tuple[str, int], tuple[str, str]]:
     """(source_uri, revision) -> the change note of the draft published as that revision
     and the person who published it, for the published drafts of `source_uris` still
-    kept: the newest _ROWS_MAX revisions of each document."""
+    kept: the newest _ROWS_MAX revisions of each document. A publish that applied a draft's
+    links alone wrote no revision (`drafts.wrote_revision`)."""
     if not source_uris:
         return {}
     rows = await (ch or _default_client()).query_all(
         f"SELECT source_uri, published_revision, change_note, decided_by FROM {TABLE} FINAL"
         " WHERE org = {org:String} AND namespace = {ns:String}"
         " AND source_uri IN {uris:Array(String)} AND state = 'published'"
+        " AND published_revision > base_revision"
         " ORDER BY published_revision DESC LIMIT {n:UInt32} BY source_uri",
         {"org": org, "ns": namespace, "uris": list(source_uris), "n": _ROWS_MAX},
     )

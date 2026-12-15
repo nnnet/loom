@@ -45,7 +45,8 @@ class Turn(BaseModel):
         default="", description="The message's link in the store, for chat; '' otherwise."
     )
     char_start: int = Field(
-        description="Where the turn starts in the document's text, in Unicode code points."
+        description="Where the turn starts in the served text, in Unicode code points: the "
+        "hit's content on a search hit, else the document's text; clipped to the served text."
     )
     char_end: int = Field(description="Where the turn ends (exclusive), counted as char_start is.")
 
@@ -114,6 +115,34 @@ class _DiscussionFields(BaseModel):
     )
 
 
+class DiscussionHit(_DiscussionFields):
+    """Who said the text a read cites from a meeting or chat, and when."""
+
+    offset_text: str = Field(
+        default="",
+        description="Where the first cited turn starts, as a person reads it ('12:34 into the "
+        "recording', or '0:05 into recording 2 of 2' for a meeting recorded in several "
+        "files); '' without an offset.",
+    )
+    turns: list[Turn] = Field(
+        default_factory=list,
+        description="The first and last cited turns; every cited turn, up to 20, with "
+        "include_turns or narrow_spans.",
+    )
+    turn_count: int = Field(default=0, description="How many turns the cited text covers.")
+    speakers: list[str] = Field(
+        default_factory=list,
+        description="Who speaks in the cited text: each distinct speaker label of the cited "
+        "turns in the order they first speak, at most 20; empty when the turns name none.",
+    )
+    turns_truncated: bool = Field(
+        default=False,
+        description="With include_turns or narrow_spans, true when over 20 turns are cited "
+        "and `turns` lists 20; without them false, `turns` holding the first and last cited "
+        "turns.",
+    )
+
+
 class DiscussionDocument(_DiscussionFields):
     """A meeting's or chat's fields on a document read."""
 
@@ -132,4 +161,10 @@ class DiscussionDocument(_DiscussionFields):
     )
 
 
-__all__ = ["DiscussionDocument", "DiscussionParticipant", "LowConfidenceSpan", "Turn"]
+__all__ = [
+    "DiscussionDocument",
+    "DiscussionHit",
+    "DiscussionParticipant",
+    "LowConfidenceSpan",
+    "Turn",
+]

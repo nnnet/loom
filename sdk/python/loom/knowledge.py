@@ -68,6 +68,10 @@ class SearchHit:
     # The live document that replaces this one, as you may know of it ({"readable",
     # "namespace", "source_uri", "title"}): read that one instead. None when none does.
     replaced_by: dict[str, Any] | None = None
+    # Who said the cited text and when, for a chunk of a meeting or chat: its kind,
+    # title, item time, time precision, the cited turns (speaker, offset, UTC time, link,
+    # char range in `content`), `speakers` and `offset_text`. None for any other document.
+    discussion: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +129,7 @@ def _hit(payload: dict[str, Any]) -> SearchHit:
         hidden=str(payload.get("hidden") or ""),
         derived_from_changes=list(payload.get("derived_from_changes") or []),
         replaced_by=payload.get("replaced_by") or None,
+        discussion=payload.get("discussion") or None,
     )
 
 
@@ -410,10 +415,13 @@ class KnowledgeClient:
         include_hidden: bool = False,
         include_turns: bool = False,
         turns_cursor: str | None = None,
+        draft: Literal["mine"] | None = None,
+        draft_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Fetch a single document by source_uri. Returns None when missing, unless a
-        live document replaces the address (a rename): then the answer, with
-        `found: False` and `replaced_by` naming that document as you may know of it.
+        live document replaces the address (a rename) or you hold an open draft there (a
+        new document held for review): then the answer, with `found: False` and
+        `replaced_by` naming that document as you may know of it, or `your_draft`.
 
         `lines=(start, end)` returns only those lines of the text (from 1, both
         included, at most 2,000) in `content`, and how many lines the text holds in
@@ -437,7 +445,15 @@ class KnowledgeClient:
         `known_as_of` or `revision` (`PAST_TIME_UNSUPPORTED`: turns are read as the
         document is now) and with `lines` (turn ranges count the whole text), and
         `turns_cursor` without `include_turns`. Raises `NotAppliedError` when the server
-        that answered does not know `include_turns`."""
+        that answered does not know `include_turns`.
+
+        `draft="mine"` also returns your open draft of the document with its text, in the
+        answer's `draft`. `draft_id` (36 characters, from the answer's `your_draft` or
+        `drafts`, or from `list`) returns that draft with its text to a writer of the
+        namespace or its author; an id that names no draft you may read answers
+        `draft: None`. A draft of a deleted or a new document comes in an answer with
+        `found: False`. A read with `known_as_of` or `revision` serves no draft. Raises
+        `NotAppliedError` when the server that answered knows neither field."""
         payload = self._scope()
         payload["source_uri"] = source_uri
         payload["include_superseded"] = include_superseded
@@ -455,9 +471,15 @@ class KnowledgeClient:
             payload["include_turns"] = True
         if turns_cursor is not None:
             payload["turns_cursor"] = turns_cursor
+        if draft is not None:
+            payload["draft"] = draft
+        if draft_id is not None:
+            payload["draft_id"] = draft_id
         result = await self._agent.transport.post("/v1/knowledge.get", payload)
         at_a_time = known_as_of is not None or revision is not None
-        if not result.get("found") and not at_a_time and not result.get("replaced_by"):
+        drafting = (result.get("your_draft") or {}).get("state") == "open"
+        answers = at_a_time or result.get("replaced_by") or result.get("draft") or drafting
+        if not result.get("found") and not answers:
             return None
         return result
 
@@ -471,6 +493,7 @@ class KnowledgeClient:
         max_answer_chars: int = 8000,
         max_windows: int = 64,
         user_id: str | None = None,
+        include_turns: bool = False,
     ) -> dict[str, Any]:
         """Complete `task` over whole documents by map-reduce and, with `datasets`
         (each `{"source_uri", "dataset_id", "alias"}`, as knowledge.query takes them),
@@ -478,7 +501,11 @@ class KnowledgeClient:
         are named. Returns `{"answer", "windows", "chunks_read", "documents",
         "reduce_rounds", "citations", "cited_chunks", "unsupported_citations",
         "truncated", "abstain", "abstain_reason", "clarification", "calculations",
-        "model"}`."""
+        "model"}`. A cited chunk of a meeting or chat names its first and last turns in
+        `cited_chunks[i].discussion`, their char ranges in the document's text;
+        `include_turns=True` lists every cited turn of a meeting or chat chunk in
+        `cited_chunks[i].discussion`, up to 20. Raises `NotAppliedError` when the server
+        that answered does not know `include_turns`."""
         body: dict[str, Any] = {
             "org": self._agent.org,
             "namespace": self._agent.namespace,
@@ -491,6 +518,8 @@ class KnowledgeClient:
         }
         if datasets:  # only when named, so an older server names nothing as ignored
             body["datasets"] = list(datasets)
+        if include_turns:
+            body["include_turns"] = True
         return await self._agent.transport.post("/v1/knowledge.synthesize", body)
 
     async def outline(
@@ -852,6 +881,7 @@ class KnowledgeClient:
         match: Literal["any", "all"] = "any",
         contains: str | None = None,
         include_hidden: bool = False,
+        include_turns: bool = False,
         **extra: Any,
     ) -> builtins.list[SearchHit]:
         """`uri_prefix` scopes the search to documents whose
@@ -872,7 +902,10 @@ class KnowledgeClient:
         string in any case (an error code, an id, a quoted line); with
         `order="recent"` and `contains` the query may be empty. `include_hidden`
         also searches the text the original file hid, each such hit naming why in
-        `hidden` (a person's token over HTTP only; anyone else gets a 403). `**extra`
+        `hidden` (a person's token over HTTP only; anyone else gets a 403). A hit of a
+        meeting or chat carries `discussion`, its first and last cited turns;
+        `include_turns=True` lists every cited turn, up to 20, and raises
+        `NotAppliedError` when the server that answered does not know it. `**extra`
         rides the body as-is: any field the server accepts is reachable without an
         SDK release; `loom.ops.KnowledgeSearchInput` names them.
 
@@ -892,6 +925,7 @@ class KnowledgeClient:
             match=match,
             contains=contains,
             include_hidden=include_hidden,
+            include_turns=include_turns,
             **extra,
         )
         return page.hits
@@ -912,6 +946,7 @@ class KnowledgeClient:
         match: Literal["any", "all"] = "any",
         contains: str | None = None,
         include_hidden: bool = False,
+        include_turns: bool = False,
         **extra: Any,
     ) -> SearchPage:
         """One page of `search` with the cursor of the next: pass `next_cursor` back as
@@ -943,6 +978,8 @@ class KnowledgeClient:
             payload["contains"] = contains
         if include_hidden:
             payload["include_hidden"] = True
+        if include_turns:
+            payload["include_turns"] = True
         payload.update(extra)
         if order == "recent":
             # The one mode an order by date is served in; the server's default is hybrid.

@@ -18,6 +18,7 @@ from server.auth.jwt import AuthInfo
 from server.core.errors import AuthInsufficientError, IdentityIncompleteError
 from server.identity.domain.read_scope import pin_read_filters
 from server.memory.api.models_context import ContextPackInput
+from server.memory.api.models_search import MemorySearchOutput
 from server.memory.api.ops_context import context_pack
 from server.memory.app.context_pack import handle_context_pack
 from server.memory.app.search.sql import _read_scope_where
@@ -75,7 +76,7 @@ def _install(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
             and scoped.user_id in (None, user)
             and scoped.session_id in (None, session)
         ]
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=hits,
             abstain=False,
             abstain_reason="",
@@ -247,7 +248,9 @@ def _procedure_rows(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     seen: list[Any] = []
 
     async def _search(input: Any) -> Any:
-        return NS(results=[NS(namespace="ns", memory_key="p:deploy", similarity=0.9)])
+        return MemorySearchOutput.model_construct(
+            results=[NS(namespace="ns", memory_key="p:deploy", similarity=0.9)]
+        )
 
     async def _rows(ident: Any, keys: list[str], **kw: Any) -> list[Any]:
         seen.append(ident)

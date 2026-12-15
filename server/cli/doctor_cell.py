@@ -180,7 +180,7 @@ async def _clearing_reads(ch: Any) -> tuple[str, str]:
     overrides, since the interval and the horizon are LIVE and the worker clears only
     once it adopted them. Run under the Postgres authority only, past `_deployment_check`."""
     from server.core import pg, settings_overrides
-    from server.memory.workers.pg_payload_clear import (
+    from server.memory.store.payload_horizon import (
         configured_horizon_minutes,
         effective_horizon_minutes,
     )

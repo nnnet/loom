@@ -129,6 +129,7 @@ AUTHORIZED: dict[tuple[str, str], str] = {
     ("task.pull", "inbox"): _READABLE_INBOX,
     ("task.list", "inbox"): _READABLE_INBOX,
     ("task.counts", "inbox"): _READABLE_INBOX,
+    ("task.counts", "question_namespaces"): "server.knowledge.app.readable.readable_subset",
     ("task.updates", "inbox"): _READABLE_INBOX,
     ("inbox.policy_set", "inbox"): "server.tasks.app.common._require_admin_side",
     ("inbox.policy_list", "inbox"): _READABLE_INBOX,

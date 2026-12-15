@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from server.clients._retry import is_retryable
+from server.core.errors import ProviderUnavailableError
 from server.embedding._provider import MalformedEmbedding, vector
 
 if TYPE_CHECKING:
@@ -47,7 +48,7 @@ _TOO_LONG_MARKERS = (
 def looks_too_long(exc: BaseException) -> bool:
     # A rate limit or an overload is retried, never shrunk: OpenAI's tokens-per-minute
     # 429 names `type=tokens`, and a shorter text would succeed on the next call.
-    if is_retryable(exc):
+    if isinstance(exc, ProviderUnavailableError) or is_retryable(exc):
         return False
     msg = str(exc).lower()
     return any(m in msg for m in _TOO_LONG_MARKERS)

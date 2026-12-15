@@ -41,8 +41,8 @@ from server.erasure.store.predicates import (
     NS_EQ,
     ORPHAN_LEARNINGS,
     PAYLOAD_UID,
+    PERSON_TASKS,
     RECEIPT_READER_UP_TO,
-    REMINDER_ACCOUNTS,
     REPORT_PERSON,
     RUN_INTENT_CALLER_UP_TO,
     RUN_ROW_CALLER_UP_TO,
@@ -169,6 +169,7 @@ CODE_INDEX_TABLES: tuple[str, ...] = (
     "loom.code_index_state",
     "loom.code_pr_history",
     "loom.code_pr_reviews",
+    "loom.code_repair_done",
     "loom.code_review_briefs",
     "loom.code_scip_batches",
     "loom.code_scip_parts",
@@ -620,8 +621,9 @@ _CENSUS: tuple[Substrate, ...] = (
     Substrate("loom.knowledge_suite_drafts", None, "knowledge_suites.delete", None),
     # Task inbox plane: the brief and the notes quote source
     # and issue text; keyed on the inbox's owner namespace. Its user axis is the
-    # reminder task, whose brief names the accounts that should act.
-    Substrate("loom.tasks", REMINDER_ACCOUNTS, "tasks.delete", "tasks.reminder_delete"),
+    # reminder task, whose brief names the accounts that should act, and the question,
+    # addressed to a person or posted by their token.
+    Substrate("loom.tasks", PERSON_TASKS, "tasks.delete", "tasks.person_delete"),
     Substrate("loom.task_events", UID, "tasks.delete", "tasks.delete"),
     Substrate("loom.agent_runs", UID, "agent_runs.delete", "agent_runs.delete"),
     # A run's live state: in the user scope the rows of the user's runs, by user id or by
@@ -904,8 +906,10 @@ STEP_ONLY_TABLES: dict[str, tuple[str, ...]] = {
     "idempotency.delete": ("loom.embedding_cache",),
     # A stored bundle's bytes, deleted, and the ledger rows of the transfers naming the
     # org, left `deleted` with no map, plan or result: found through the counted rows that
-    # name its orgs, before those are deleted. Under the Postgres authority the step also
-    # deletes the transfers kept as jobs (`pg:loom.jobs`, kind `instance_transfer`).
+    # name its orgs, before those are deleted. Under the Postgres authority, where every
+    # transfer is a job, the step deletes the jobs (`pg:loom.jobs`, kind
+    # `instance_transfer`) in place of ledger rows, and refuses while the ledger holds one
+    # of the transfers, which no boot has carried into a job yet.
     "instance_transfers.drop": ("loom.instance_transfer_parts", "loom.instance_transfers"),
     # The state of a namespace's document vector index and of its postings: names, a
     # method or state word, counters, version ids and a cursor that is a copy of a

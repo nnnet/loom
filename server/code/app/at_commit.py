@@ -22,12 +22,14 @@ head is refused before any mirror read, and one no entry indexes is refused with
 `mirrors.NO_ENTRY_MIRROR`: it reads no mirror, the scalar entry's (`LOOM_CODE_*`) included. A
 commit the mirror lacks or places outside the head, an abbreviation that matches more than
 one object on it and no single commit, or hex git reads as a ref to a commit whose sha does
-not start with it, is refused with a validation error. An entry's mirror still cloning,
-retrying a failed clone or not yet holding the indexed head answers
-`BackendUnavailableError`, a retry, when this host clones or fetches it: the read starts
-that clone or fetch. Otherwise (this host neither clones nor fetches it) what the mirror
-lacks is refused (422). A git call that fails or times out is a retry. No refusal falls
-back to an answer at the head.
+not start with it, is refused with a validation error. The refusal of a commit the mirror
+lacks or places outside the head carries `reason: outside_indexed_head` (OUTSIDE_HEAD), so
+a client tells a commit the index has not reached, as right after a pull, from the other
+refusals. An entry's mirror still cloning, retrying a failed clone or not yet holding the
+indexed head answers `BackendUnavailableError`, a retry, when this host clones or fetches
+it: the read starts that clone or fetch. Otherwise (this host neither clones nor fetches
+it) what the mirror lacks is refused (422). A git call that fails or times out is a retry.
+No refusal falls back to an answer at the head.
 """
 
 from __future__ import annotations
@@ -54,6 +56,8 @@ CHANGED = "changed_since_at"
 # not a setting: a bound on one read's walks, not a throughput to tune
 _ANCESTRY_WALKS_AT_ONCE = 8
 _SHA40 = re.compile(r"[0-9a-f]{40}")
+# The `reason` of the refusal of a commit the indexed head does not contain.
+OUTSIDE_HEAD = "outside_indexed_head"
 
 
 @dataclass(frozen=True)
@@ -142,7 +146,9 @@ async def resolve(repo: Any, org: str, ns: str, at: str, *, op: str) -> AtCommit
             raise ValidationError(
                 f"{op}: at_commit {at} is ambiguous on the mirror; give more characters"
             )
-        outside = ValidationError(f"{op}: at_commit {at} is not a commit the indexed head contains")
+        outside = ValidationError(
+            f"{op}: at_commit {at} is not a commit the indexed head contains", reason=OUTSIDE_HEAD
+        )
         sha = named.get(at, "")
         if not sha:
             raise outside

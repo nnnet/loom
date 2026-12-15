@@ -360,6 +360,7 @@ NARROW_SAFE_OPS: dict[str, str] = {
     "code.backport_gaps": _CODE_INDEX,
     "code.bisect_candidates": _CODE_INDEX,
     "code.blame_range": _CODE_INDEX,
+    "code.branch.diff": _CODE_INDEX,
     "code.calibrate": _CODE_INDEX,
     "code.callees": _CODE_LESSONS,
     "code.callers": _CODE_LESSONS,
@@ -566,6 +567,10 @@ NARROW_REFUSED_OPS = frozenset(
         "code.agent_use",
         "code.hook_events",
         "code.session_timeline",
+        # The answer carries the runs linked to the lines, with their goals, summaries,
+        # checks and decisions, read with no user filter: a token of one user would read
+        # the runs of every user of the namespaces its principal reads.
+        "code.why",
         # A retirement erases the namespace, every user's rows in it: as `erasure.request`,
         # only a namespace-scoped caller may start it.
         "code.repo.remove",

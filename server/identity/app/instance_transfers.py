@@ -1,9 +1,9 @@
 """Handlers of the `instance.*` operations. They queue exports and imports, which the
 `instance_transfers` worker runs (`server.cli.instance_jobs`), and move a stored bundle's
 parts in and out. Only a token that wields `platform_admin` reaches them, with auth on: a
-bundle holds whole orgs. Under the Postgres authority a new transfer is a job
-(`server.identity.store.pg_transfers`); one a build before it queued stays in the ledger,
-and every path that reads or changes a transfer serves either."""
+bundle holds whole orgs. Under the Postgres authority a transfer is a job
+(`server.identity.store.pg_transfers`) and no handler reads the ledger: the boot carries
+into jobs what a ClickHouse-only build left there (`server.identity.app.transfers_boot`)."""
 
 from __future__ import annotations
 
@@ -53,7 +53,8 @@ TRANSFERS_MIGRATION = 156  # tests/unit/test_instance_transfers.py ties it to th
 
 
 def lease_name(transfer_id: str) -> str:
-    """The claim the worker holds while it runs the transfer, and a delete while it ends it."""
+    """The claim the worker holds while it runs a ledger transfer, and a delete while it
+    ends it."""
     return f"instance-transfer:{transfer_id}"
 
 
@@ -91,14 +92,14 @@ def transfer(row: dict[str, Any]) -> Transfer:
 async def read(transfer_id: str) -> dict[str, Any] | None:
     """The transfer: its job under the Postgres authority, else its ledger row's latest
     version."""
-    if pg.enabled() and (row := await pg_transfers.get(transfer_id)) is not None:
-        return row
+    if pg.enabled():
+        return await pg_transfers.get(transfer_id)
     return await store.get(transfer_id)
 
 
 async def _fail(row: dict[str, Any], error: str) -> None:
     """Fail a transfer no run holds; its caller drops its bundle."""
-    if pg_transfers.is_job(row):
+    if pg.enabled():
         await pg_transfers.fail(row["id"], error)
     else:
         await store.write(store.next_row(row, status="failed", error=error))
@@ -247,11 +248,11 @@ async def handle_get(inp: TransferGetInput) -> Transfer:
 async def handle_list(inp: TransferListInput) -> TransferListOutput:
     """The newest transfers first, without their maps and results (`instance.transfer.get`)."""
     _admin()
-    rows = await store.recent(inp.limit)
     if pg.enabled():
-        rows += await pg_transfers.recent(inp.limit)
-        rows = sorted(rows, key=lambda r: to_naive_utc(r["created_at"]), reverse=True)
-    return TransferListOutput(transfers=[transfer(r) for r in rows[: inp.limit]])
+        rows = await pg_transfers.recent(inp.limit)
+    else:
+        rows = await store.recent(inp.limit)
+    return TransferListOutput(transfers=[transfer(r) for r in rows])
 
 
 async def handle_delete(inp: TransferDeleteInput) -> Transfer:
@@ -268,9 +269,10 @@ async def handle_delete(inp: TransferDeleteInput) -> Transfer:
             gone = await pg_transfers.delete(inp.transfer_id)
         except pg_transfers.TransferRunning:
             raise running from None
-        if gone is not None:
-            await store.drop_parts(gone["id"])
-            return transfer(gone)
+        if gone is None:
+            raise NotFoundError(f"no transfer {inp.transfer_id!r}")
+        await store.drop_parts(gone["id"])
+        return transfer(gone)
     # Under the worker's claim, which a run takes before it writes `running` and renews
     # while it runs: no run starts between the read and the write, so a queued import
     # deleted is never applied, and a `running` row read here is a run cut off (its
@@ -331,7 +333,7 @@ async def handle_put_part(inp: BundlePutPartInput) -> Transfer:
             await store.drop_parts(row["id"])
             raise PreconditionFailedError(f"transfer {row['id']}: {error}; upload it again")
     await store.put_part(row["id"], inp.seq, data, row["expires_at"])
-    if pg_transfers.is_job(row):
+    if pg.enabled():
         added = await pg_transfers.add_part(row["id"], inp.seq, last=inp.last, sha256=inp.sha256)
         if added is not None:
             return transfer(added)

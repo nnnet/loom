@@ -228,6 +228,18 @@ KINDS: tuple[Kind, ...] = (
         listing_role="admin",
     ),
     Kind(
+        kind="question",
+        reason=(
+            "An agent asked a person a question and waits for the answer. A writer of the "
+            "namespace answers it with question.answer, or dismisses it with task.cancel; "
+            "the list holds the questions for the caller and for anyone."
+        ),
+        settle_op="question.answer",
+        settle_role="writer",
+        row=False,
+        listing_role="viewer",
+    ),
+    Kind(
         kind="correction",
         reason=(
             "The correction stopped before it ended, or ended with a change plan that waits "
@@ -244,7 +256,7 @@ KINDS: tuple[Kind, ...] = (
 
 # The kinds that count a caller below admin only its own. A stored count is an admin's
 # read, so `finding_history.shown_worklist` shows it to an admin alone.
-OWN_BELOW_ADMIN: frozenset[str] = frozenset({"correction"})
+OWN_BELOW_ADMIN: frozenset[str] = frozenset({"correction", "question"})
 
 # What the served count holds, said once on every answer.
 SERVED_COVERS = (
@@ -391,8 +403,8 @@ class Entry:
     text of the thing it names."""
 
     kind: str
-    # What waits: `memory`, `document`, `definition`, `skill`, `suite`, `report` or
-    # `correction`.
+    # What waits: `memory`, `document`, `definition`, `skill`, `suite`, `report`,
+    # `correction` or `task`.
     target_kind: str
     target_key: str
     # '-' when the target has no agent.

@@ -42,6 +42,11 @@ vi.mock("../api", async (importOriginal) => {
     isAuthDisabled: () => false,
   };
 });
+// 12 memories rest on each section.
+vi.mock("../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/upstream")>()),
+  countDependents: vi.fn(async () => 12),
+}));
 
 async function openNewSection() {
   render(
@@ -102,6 +107,13 @@ describe("Profile: the section editor", () => {
     await screen.findByText("persona");
     await waitFor(() => expect(useStore.getState().pendingEditProfileLabel).toBeNull());
     expect(screen.queryByRole("textbox", { name: "Section text" })).toBeNull();
+  });
+
+  it("says above the editor how many memories rest on the section", async () => {
+    render(<Profile />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Edit/ }));
+    await screen.findByRole("textbox", { name: "Section text" });
+    expect(await screen.findByText("12 memories rest on this; saving new wording flags them.")).toBeInTheDocument();
   });
 
   it("does not reopen an editor from the namespace left on a section of the same name", async () => {

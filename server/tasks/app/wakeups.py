@@ -27,6 +27,11 @@ def poster_key(org: str, subject: str) -> str:
     return f"poster:{org}:{subject}"
 
 
+def task_key(org: str, task_id: str) -> str:
+    """One task's waiters: an agent waiting for the answer to its question."""
+    return f"task:{org}:{task_id}"
+
+
 def notify(*keys: str) -> None:
     for key in keys:
         for ev in _waiters.get(key, ()):

@@ -713,13 +713,16 @@ export function Documents() {
   // Review queue name it beside `?doc=`). It shows once the preview of its document has
   // read it, a render after the preview opened, so it stacks over it: two dialogs opened
   // in one render each hide the other from assistive technology. Closing it leaves the
-  // preview open.
+  // preview open. A draft of a new document, at an address no document holds yet, opens
+  // alone (`newDraftAt`), and closing it leaves the address.
   const draftId = useUrlParam("draft");
   const docParam = useUrlParam("doc");
-  const reviewed =
-    draftId && previewEntry && !previewLoading && (docParam === null || docParam === previewEntry.source_uri)
-      ? previewEntry
-      : null;
+  const [newDraftAt, setNewDraftAt] = useState<{ namespace: string; uri: string } | null>(null);
+  let reviewed: { namespace: string; uri: string } | null = null;
+  if (draftId && previewEntry) {
+    if (!previewLoading && (docParam === null || docParam === previewEntry.source_uri))
+      reviewed = { namespace: previewEntry.namespace || identity.namespace, uri: previewEntry.source_uri };
+  } else if (draftId && newDraftAt && docParam === newDraftAt.uri) reviewed = newDraftAt;
   const [, setDraftMoves] = useState(0);
   const setDraft = (id: string | null) => {
     setViewParam("draft", id);
@@ -1104,9 +1107,13 @@ export function Documents() {
     linkedMark.current = urlParam("mark");
     clearPendingDoc();
     // A link to a document the namespace does not hold opens nothing, and the URL stops
-    // naming it; a failed read says so and keeps the link.
-    handlers.current.openByUri(uri, () => setViewParam("doc", null));
-  }, [pendingDocSourceUri, rows, rowsScope, collection, shown, clearPendingDoc, readKey]);
+    // naming it, unless it names a draft there: a new document's review opens alone. A
+    // failed read says so and keeps the link.
+    const draft = urlParam("draft");
+    handlers.current.openByUri(uri, () =>
+      draft ? setNewDraftAt({ namespace: collection ?? identity.namespace, uri }) : setViewParam("doc", null),
+    );
+  }, [pendingDocSourceUri, rows, rowsScope, collection, shown, clearPendingDoc, readKey, identity.namespace]);
   // After a row's delete, the read that drops the row hands focus to the search field (a
   // move's dialog hands it there itself as it closes).
   useEffect(() => {
@@ -3251,9 +3258,14 @@ export function Documents() {
       <Modal
         open={!!reviewed}
         onOpenChange={(v) => {
-          if (!v) setDraft(null);
+          if (v) return;
+          setDraft(null);
+          if (!previewEntry && newDraftAt) {
+            setNewDraftAt(null);
+            setViewParam("doc", null);
+          }
         }}
-        title={docsText("ui.review.title", { uri: reviewed?.source_uri ?? "" })}
+        title={docsText("ui.review.title", { uri: reviewed?.uri ?? "" })}
         className="max-w-[1100px] w-full"
         initialFocus="dialog"
       >
@@ -3261,8 +3273,8 @@ export function Documents() {
           <Suspense fallback={<Loading label={docsText("ui.review.draft_loading")} className="h-24" />}>
             <DraftReview
               org={identity.org}
-              namespace={previewNs}
-              sourceUri={reviewed.source_uri}
+              namespace={reviewed.namespace}
+              sourceUri={reviewed.uri}
               draftId={draftId}
               // A decision changes the document's drafts, a publish its text and its row's
               // badge: the list and the preview under the review are read again.

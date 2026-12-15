@@ -1,14 +1,12 @@
 ---
 title: Make the agent use the code index in Cursor, Copilot CLI, Gemini CLI and OpenCode
-description: Install Loom's code hook in GitHub Copilot CLI, Gemini CLI or OpenCode with loom install, see what it answers and records, why Cursor (Grok Build)'s waits, and remove it.
+description: Install Loom's code hook in Cursor (Grok Build), GitHub Copilot CLI, Gemini CLI or OpenCode with loom install, see what it answers and records, and remove it.
 ---
 
 # Make the agent use the code index in Cursor, Copilot CLI, Gemini CLI and OpenCode
 
-`loom install --client <client>` installs Loom's code hook in GitHub Copilot CLI, Gemini
-CLI or OpenCode, with the client's MCP entry; Cursor (Grok Build) gets it once a recorded
-Cursor session confirms the output the hook prints for a call it lets run
-([below](#cursor-grok-build)). It needs macOS or Linux,
+`loom install --client <client>` installs Loom's code hook in Cursor (Grok Build), GitHub
+Copilot CLI, Gemini CLI or OpenCode, with the client's MCP entry. It needs macOS or Linux,
 Node 18 or newer on `PATH` (OpenCode runs the hook in its own process and needs none), and
 a repository the [code index](../features/code-index/overview.md) holds. Before the agent
 reads, searches or runs a shell command, the hook checks the call, and answers a whole-file
@@ -26,8 +24,7 @@ The Claude Code and Codex hooks ship with the Loom plugin
 loom install --client gemini
 ```
 
-Name one or more of `cursor`, `copilot`, `gemini` and `opencode`. For `copilot`, `gemini`
-and `opencode`, the command:
+Name one or more of `cursor`, `copilot`, `gemini` and `opencode`. The command:
 
 1. writes the client's MCP entry with an `X-Loom-Client` header naming the client, so the
    server attributes the client's MCP calls to it;
@@ -36,12 +33,9 @@ and `opencode`, the command:
    reads them;
 4. adds the hook to the client's configuration, as the table below lists.
 
-For `cursor` it writes the MCP entry, and copies the bundle and writes
-`~/.loom/config.json` only when transcript capture is chosen ([below](#cursor-grok-build)).
-
 | Client              | Hook configuration                                                                                    | MCP entry                          |
 | ------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| Cursor (Grok Build) | none yet ([below](#cursor-grok-build)); transcript capture's entry goes in `~/.cursor/hooks.json`     | `~/.cursor/mcp.json`               |
+| Cursor (Grok Build) | entries merged into `~/.cursor/hooks.json`, after a self-test ([below](#cursor-grok-build))           | `~/.cursor/mcp.json`               |
 | GitHub Copilot CLI  | `~/.copilot/hooks/loom-code-hook.json`, a file of its own (`$COPILOT_HOME` replaces `~/.copilot`)     | `~/.copilot/mcp-config.json`       |
 | Gemini CLI          | entries merged under `hooks` in `~/.gemini/settings.json`                                             | `~/.gemini/settings.json`          |
 | OpenCode            | `~/.config/opencode/plugins/loom-code-hook/server.js`, a directory of its own, which loads the bundle | `~/.config/opencode/opencode.json` |
@@ -64,24 +58,33 @@ with `installed: …; failed: …` and exit 1.
 
 ### Cursor (Grok Build)
 
-Cursor blocks a call when a hook's output does not match its schema, and no recorded
-Cursor session has confirmed the output the hook prints for a call it lets run. Until
-one does, `loom install --client cursor` writes the MCP entry, prints that the code hook
-was not installed, and writes no `preToolUse` entry; `--hook --client cursor` exits 2.
-Once that output is confirmed, the command first runs the installed hook on a shell call it
-lets run, and changes `~/.cursor/hooks.json` only when the hook printed exactly that
-output.
+Cursor blocks a call when a hook's output does not match its schema. The hook is checked
+with Grok Build 3.34.14 and 3.34.23. The output it prints for a call it lets run names no
+permission, so the run mode you chose in Cursor still decides whether a command asks. In
+recorded sessions, Cursor ran `Shell`, `Grep` and `Read` calls whose `preToolUse` hook
+printed that output (3.34.14), and in the Allowlist run mode it still asked before a shell
+command that is not on the allowlist (3.34.23). Before it adds the hook's entries to
+`~/.cursor/hooks.json`, `loom install --client cursor` runs the installed hook on a shell
+call it lets run, and refuses to install it unless the hook exits 0 printing exactly that
+output within 5 seconds. Cursor puts your email address in every hook payload
+(`user_email`); the hook neither records nor sends it.
 
 The same command asks whether to keep full session transcripts (`--record-sessions`
 answers it). Yes installs Cursor's
 [transcript capture](../features/integrations/cursor.md#transcript-capture) as a
-`sessionEnd` entry, for a token that names one namespace. A rerun keeps an installed
-capture without asking; `--no-record-sessions` takes it out and says so. With `codex` in
-the same command, one question covers both clients and shows what the answer means for
-each. Without `--client cursor`, or with `--no-hook`, `--record-sessions` and
-`--no-record-sessions` leave `~/.cursor/hooks.json` alone: when capture is not installed,
-the first prints the command that installs it, and when it is, the second says it stays
-on and prints the command that takes it out.
+`sessionEnd` entry, for a token that names one namespace. The capture entry is written
+with the hook's, so it needs Node 18 and a passing self-test too: when the hook fails,
+the command adds no capture, and with `--record-sessions` it says so when no capture is
+installed. A rerun keeps an installed capture without asking; `--no-record-sessions` takes
+it out and says so, even when the hook fails, and leaves the other entries in
+`~/.cursor/hooks.json` as they are.
+With `codex` in the same command, one question covers both clients and shows what the
+answer means for each. When the run installs no Cursor code hook (`--no-hook`, or
+auto-detect without `--hook` and without a yes to the hook question), `--record-sessions`
+and `--no-record-sessions` leave `~/.cursor/hooks.json` alone: when capture is not
+installed, the first prints the command that installs it, and when it is, the second says
+it stays on and prints the command that takes it out. Each printed command installs the
+code hook too.
 
 ## What the hook answers and observes
 
@@ -127,9 +130,8 @@ client's environment.
 For each client it prints a `client:code-hook:<client>` line: the hook configuration, the
 bundle and the Node that runs it, a FAIL when either is gone or the Node is older than 18,
 and a WARN when the bundle is older than this `loom` or the client has Loom's MCP entry and
-no hook. Cursor's line passes with no hook, since `loom install` adds it only once a
-recorded session confirms its output, and so does every client's on Windows, where
-`loom install` adds no hook. Lines named `client:code-hook:checkout`, `base`, `local-files`,
+no hook. Every client's line passes with no hook on Windows, where `loom install` adds
+none. Lines named `client:code-hook:checkout`, `base`, `local-files`,
 `principal` and `reporting` follow: the index the hook matched for the
 checkout, whether it can tell which files are unchanged since the indexed commit, who it
 records as, and the events waiting to be posted. [The agent got a wrong answer from the index](code-hook-wrong-answer.md) says

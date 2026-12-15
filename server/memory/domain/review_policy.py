@@ -278,6 +278,7 @@ ROUTES: tuple[Route, ...] = (
             "profile.append",
             "profile.replace",
             "profile.set",
+            "question.answer",
             "run.complete",
         ),
         "writes through memory.set: a new key is stored as a proposal, and a key that "
@@ -632,6 +633,7 @@ NO_SHARED_CONTENT: dict[str, str] = _named_once(
             "procedure.record_run",
             "profile_schema.clear",
             "profile_schema.set",
+            "question.ask",
             "run.begin",
             "run.intent",
             "run.progress",

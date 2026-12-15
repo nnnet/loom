@@ -397,3 +397,38 @@ def test_parse_address_refuses_the_document_itself() -> None:
         "kb/page.md", namespace=NS, source_uri="kb/page.md", repo="", repo_path=""
     )
     assert got == "names this document"
+
+
+def test_ended_names_each_live_link_a_write_ends_as_the_plans_end_it() -> None:
+    """Fails when a draft's review would hide a link its publish ends, or list one it
+    keeps: a sent `replaces` subset ends the field's other links (`plan_replaces`), the
+    frontmatter's own end when the text drops them, an address the frontmatter still
+    names stays, a `derived_from` subset ends the sources it leaves out (`plan_derived`),
+    a field not sent keeps its links, and a scrubbed edge names nothing to show."""
+    current = [
+        _replaces("kb/a.md", by="field", edge_id="r1"),
+        _replaces("kb/b.md", by="field", edge_id="r2"),
+        _replaces("kb/c.md", by="field", edge_id="r3"),
+        _replaces("kb/d.md", by="frontmatter", edge_id="r4"),
+        _edge(edge_id="s1"),
+        _edge(edge_id="s2", target_uri="kb/other.md"),
+        _edge(edge_id="s3", target_key=0, target_uri=""),
+    ]
+
+    def ended(sources: set[str] | None, field: set[str] | None, frontmatter: set[str]) -> list[str]:
+        def at(uris: set[str]) -> set[tuple[str, str]]:
+            return {(NS, u) for u in uris}
+
+        return [
+            e.edge_id
+            for e in rules.ended(
+                current,
+                sources=None if sources is None else at(sources),
+                field=None if field is None else at(field),
+                frontmatter=at(frontmatter),
+            )
+        ]
+
+    assert ended({SOURCE}, {"kb/a.md"}, {"kb/c.md"}) == ["r2", "r4", "s2"]
+    assert ended(None, None, {"kb/d.md"}) == []
+    assert ended(set(), None, set()) == ["r4", "s1", "s2"]

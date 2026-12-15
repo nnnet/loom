@@ -189,7 +189,11 @@ loom init --agent triage-bot --server-url https://loom.example.com   # self-sign
 
 `loom install` writes the MCP server entry into a client's config (or runs
 `claude mcp add` / `codex mcp add`); with no `--client` it wires every
-supported client it finds. See [MCP clients](../features/integrations/mcp-clients.md).
+supported client it finds. For `cursor`, `copilot`, `gemini` and `opencode` named with
+`--client` it also installs Loom's [code hook](../guides/code-hook-in-other-clients.md)
+unless `--no-hook`. Without `--client` it asks on a terminal, otherwise prints the command
+that adds the hook, and `--hook` installs it without asking. See
+[MCP clients](../features/integrations/mcp-clients.md).
 `loom init` saves the token to `~/.loom/token` and the server, org and namespace
 to `~/.loom/config.json`, the file the client commands and the plugin hooks read.
 
@@ -523,6 +527,7 @@ python scripts/codegen/docs_reference.py
 | `loom git-hook` | Add or remove the opt-in Loom-Run commit trailer hook in a repository, and say whether it is installed (`loom git-hook --help`). |  |
 | `loom runs` | List a namespace's runs, read one with what it was served, grade a closed run and retract a run's memory credit (`loom runs --help`; `loom history run` prints the text a run was served). |  |
 | `loom guardrails` | Show, set and clear the extraction rules of an org or a namespace, and list, add, remove and sweep the patterns a namespace never saves (`loom guardrails --help`). |  |
+| `loom why` | Print why lines of a file exist: the merged pull requests that last changed them, the runs behind each and the decisions linked to the file (`loom why --help`). |  |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: cli -->

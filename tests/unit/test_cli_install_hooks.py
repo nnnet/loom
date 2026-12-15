@@ -22,14 +22,18 @@ from server.code.domain.clients import ALLOW_UNVERIFIED, HOOK_CLIENTS
 
 REAL_NODE = shutil.which("node")
 VERSION = hooks.bundle_version()
+CURSOR_SHELL = (
+    Path(__file__).resolve().parents[2]
+    / "integrations/claude-code-plugin/tests/fixtures/hook-payloads/cursor/shell.json"
+)
 
 # Answers `--version`, the self-test's read of the bundle's Cursor allow literal, and the
-# self-test's hook run, from the environment.
+# self-test's hook run, from the environment; the hook run's stdin goes to $FAKE_HOOK_STDIN.
 FAKE_NODE = """#!/usr/bin/env bash
 case "$1" in
   --version) echo "${FAKE_NODE_VERSION:-v20.0.0}" ;;
   --input-type=module) printf '%s' "${FAKE_ALLOW-{\\}}" ;;
-  *) cat >/dev/null; printf '%s\\n' "${FAKE_HOOK-{\\}}" ;;
+  *) cat >"${FAKE_HOOK_STDIN:-/dev/null}"; printf '%s\\n' "${FAKE_HOOK-{\\}}" ;;
 esac
 """
 
@@ -72,10 +76,10 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def cursor_verified(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cursor as it is once a recorded session confirms its allow output."""
+def cursor_unverified(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cursor standing in for a client whose allow output no recorded session confirms."""
     table = dict(HOOK_CLIENTS)
-    table["cursor"] = dataclasses.replace(table["cursor"], allow_verified=True)
+    table["cursor"] = dataclasses.replace(table["cursor"], allow_verified=False)
     monkeypatch.setattr(hooks, "HOOK_CLIENTS", table)
     monkeypatch.setattr(cli, "HOOK_CLIENTS", table)
 
@@ -114,6 +118,14 @@ def _snapshot(home: Path) -> dict[str, bytes]:
         for p in sorted(home.rglob("*"))
         if p.is_file() and ".loom/code-hook" not in str(p)
     }
+
+
+def _cursor_session_end(home: Path, *, capture: bool) -> list[dict[str, object]]:
+    """The sessionEnd entries `loom install --client cursor` writes: the code hook's, then
+    transcript capture's wrapper when `capture`."""
+    hook = {"command": _command(home, _node(), "SessionEnd", "cursor"), "timeout": 5}
+    wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
+    return [hook, {"command": f"'{wrapper}'", "timeout": 150}] if capture else [hook]
 
 
 # ---- what install writes -------------------------------------------------------------
@@ -215,14 +227,26 @@ def test_opencode_gets_a_plugin_directory_that_loads_the_bundle(home: Path) -> N
     assert mcp["mcp"]["servers"]["loom"]["headers"]["X-Loom-Client"] == "opencode"
 
 
-def test_cursor_entries_merge_into_hooks_json_once_its_allow_output_is_verified(
-    home: Path, cursor_verified: None
+def test_cursor_entries_merge_into_hooks_json_after_the_self_test(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = home / ".cursor" / "hooks.json"
     path.parent.mkdir()
     mine = {"command": "./hooks/audit.sh"}
     path.write_text(json.dumps({"version": 1, "hooks": {"preToolUse": [mine]}}, indent=2) + "\n")
+    stdin = tmp_path / "self-test.json"
+    monkeypatch.setenv("FAKE_HOOK_STDIN", str(stdin))
     assert _install("--client", "cursor", "--no-record-sessions") == 0
+    # The self-test ran the installed hook on the recorded Shell payload, with no email.
+    sent = json.loads(stdin.read_text())
+    recorded = json.loads(CURSOR_SHELL.read_text())
+    assert set(sent) == set(recorded)
+    assert sent["cursor_version"] == recorded["cursor_version"]
+    assert sent["cursor_version"] in HOOK_CLIENTS["cursor"].checked_versions
+    assert (sent["tool_name"], sent["tool_input"]["command"]) == ("Shell", "true")
+    assert sent["user_email"] is None
+    mcp = json.loads((home / ".cursor" / "mcp.json").read_text())
+    assert mcp["mcpServers"]["loom"]["headers"]["X-Loom-Client"] == "cursor"
     node = _node()
     assert json.loads(path.read_text()) == {
         "version": 1,
@@ -241,9 +265,8 @@ def test_cursor_entries_merge_into_hooks_json_once_its_allow_output_is_verified(
 
 
 def test_cursor_without_a_verified_allow_output_gets_mcp_and_no_code_hook(
-    home: Path, capsys: pytest.CaptureFixture[str]
+    home: Path, cursor_unverified: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert not HOOK_CLIENTS["cursor"].allow_verified
     assert _install("--client", "cursor") == 0
     out = capsys.readouterr().out
     assert f"cursor: {ALLOW_UNVERIFIED}" in out
@@ -252,8 +275,20 @@ def test_cursor_without_a_verified_allow_output_gets_mcp_and_no_code_hook(
     assert mcp["mcpServers"]["loom"]["headers"]["X-Loom-Client"] == "cursor"
 
 
+def test_cursor_without_a_verified_allow_output_still_gets_transcript_capture(
+    home: Path, cursor_unverified: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _install("--client", "cursor", "--record-sessions") == 0
+    assert "✓ cursor capture: wrote url + token → " in capsys.readouterr().out
+    wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
+    assert json.loads((home / ".cursor" / "hooks.json").read_text()) == {
+        "version": 1,
+        "hooks": {"sessionEnd": [{"command": f"'{wrapper}'", "timeout": 150}]},
+    }
+
+
 def test_hook_flag_on_cursor_without_a_verified_allow_output_exits_2(
-    home: Path, capsys: pytest.CaptureFixture[str]
+    home: Path, cursor_unverified: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert _install("--client", "cursor", "--hook") == 2
     assert f"ERROR: cursor: {ALLOW_UNVERIFIED}" in capsys.readouterr().err
@@ -266,7 +301,7 @@ def test_hook_flag_on_cursor_without_a_verified_allow_output_exits_2(
     ids=["json", "comments"],
 )
 def test_cursor_without_a_verified_allow_output_leaves_the_users_hooks_json_alone(
-    home: Path, text: str, capsys: pytest.CaptureFixture[str]
+    home: Path, text: str, cursor_unverified: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Loom writes nothing to it, so it is neither parsed nor rewritten: its bytes, inode,
     mode and mtime stay, and comments in it fail nothing."""
@@ -291,7 +326,7 @@ def test_cursor_without_a_verified_allow_output_leaves_the_users_hooks_json_alon
 
 @pytest.mark.parametrize("client", ["copilot", "gemini", "opencode", "cursor"])
 def test_a_second_run_is_byte_identical_and_remove_restores_the_users_files(
-    home: Path, client: str, cursor_verified: None, capsys: pytest.CaptureFixture[str]
+    home: Path, client: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     user = {
         "gemini": (".gemini/settings.json", {"ui": {"theme": "x"}, "hooks": {"AfterTool": []}}),
@@ -328,7 +363,7 @@ def test_a_second_run_is_byte_identical_and_remove_restores_the_users_files(
 
 
 def test_remove_prints_one_line_per_thing_it_removes(
-    home: Path, cursor_verified: None, capsys: pytest.CaptureFixture[str]
+    home: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert _install("--client", "cursor", "--record-sessions") == 0
     (_bundle(home, "1.2.250") / "hooks").mkdir(parents=True)
@@ -397,9 +432,9 @@ def test_capture_moves_to_a_newer_bundle_and_is_not_reported_removed(
         f"✓ cursor: transcript capture → ~/.cursor/hooks.json (sessionEnd runs "
         f"~/.loom/code-hook/{VERSION}/cursor/loom-session-hook.sh)" in out
     )
-    assert json.loads(path.read_text())["hooks"]["sessionEnd"] == [
-        {"command": f"'{wrapper}'", "timeout": 150}
-    ]
+    assert json.loads(path.read_text())["hooks"]["sessionEnd"] == _cursor_session_end(
+        home, capture=True
+    )
     assert wrapper.is_file()
     assert "✓ removed code-hook bundle 1.2.250 (no client names it)" in out
     assert not old.exists()
@@ -642,13 +677,42 @@ def test_hook_with_auto_detect_installs_every_detected_hook_without_asking(
 
 
 def test_the_cursor_question_carries_the_observed_read(
-    home: Path, cursor_verified: None, monkeypatch: pytest.MonkeyPatch
+    home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     asked: list[str] = []
     monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or "n")
     assert hooks.chosen_clients(["cursor"], named=False, hook=None, dry_run=False) == []
-    assert "checked with Cursor (Grok Build) 3.32.10; Read is observed, never refused" in asked[0]
+    assert (
+        "checked with Cursor (Grok Build) 3.34.14, 3.34.23; Read is observed, never refused"
+        in asked[0]
+    )
+
+
+@pytest.mark.parametrize("terminal", [True, False], ids=["terminal", "no-terminal"])
+def test_auto_detect_offers_the_code_hook_to_a_cursor_with_only_transcript_capture(
+    home: Path,
+    terminal: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Capture's wrapper names the bundle but is not the code hook, so auto-detect still
+    asks about the hook, or prints the command that adds it."""
+    path = home / ".cursor" / "hooks.json"
+    path.parent.mkdir()
+    wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
+    capture = {"sessionEnd": [{"command": f"'{wrapper}'", "timeout": 150}]}
+    path.write_text(json.dumps({"version": 1, "hooks": capture}))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: terminal, raising=False)
+    asked: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or "n")
+    assert _install() == 0
+    out = capsys.readouterr().out
+    assert [p.startswith("Add the Loom code hook for Cursor (Grok Build)?") for p in asked] == (
+        [True] if terminal else []
+    )
+    assert ("To add the code hook: loom install --client cursor\n" in out) is not terminal
+    assert json.loads(path.read_text())["hooks"] == capture
 
 
 def test_hook_on_a_plugin_client_says_the_plugin_ships_it(
@@ -674,17 +738,15 @@ def test_cursor_capture_asks_the_record_sessions_question_and_writes_its_wrapper
     assert common.CURSOR_RECORD_SESSIONS_COPY in out
     assert common.RECORD_SESSIONS_COPY not in out
     assert "turns are stored once namespace team-a has Record conversations on" in out
-    assert "✓ cursor capture: wrote url + token → " in out
+    assert "✓ cursor: wrote url + token → " in out
     wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
     assert wrapper.stat().st_mode & 0o777 == 0o700
     text = wrapper.read_text()
     assert "export LOOM_BASE_URL='https://loom.test' LOOM_NAMESPACE='team-a'" in text
     assert f"exec '{_bundle(home)}/cursor/cursor-session-hook.sh' \"$@\"" in text
     assert TOKEN not in text
-    assert json.loads((home / ".cursor" / "hooks.json").read_text()) == {
-        "version": 1,
-        "hooks": {"sessionEnd": [{"command": f"'{wrapper}'", "timeout": 150}]},
-    }
+    written = json.loads((home / ".cursor" / "hooks.json").read_text())
+    assert written["hooks"]["sessionEnd"] == _cursor_session_end(home, capture=True)
 
 
 def test_cursor_capture_is_kept_on_a_rerun_and_goes_with_no_record_sessions(
@@ -702,12 +764,24 @@ def test_cursor_capture_is_kept_on_a_rerun_and_goes_with_no_record_sessions(
     assert "transcript capture" not in capsys.readouterr().out
     capsys.readouterr()
     assert _install("--client", "cursor", "--no-record-sessions") == 0
-    assert not hooks_json.exists()
+    assert json.loads(hooks_json.read_text())["hooks"]["sessionEnd"] == _cursor_session_end(
+        home, capture=False
+    )
     assert not (_bundle(home) / "cursor" / "loom-session-hook.sh").exists()
     assert (
         f"✓ cursor: removed transcript capture ~/.loom/code-hook/{VERSION}/cursor/"
         "loom-session-hook.sh\n" in capsys.readouterr().out
     )
+
+
+def test_hook_and_record_sessions_on_auto_detect_install_cursor_capture_with_its_hook(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (home / ".cursor").mkdir()
+    assert _install("--hook", "--record-sessions") == 0
+    written = json.loads((home / ".cursor" / "hooks.json").read_text())
+    assert written["hooks"]["sessionEnd"] == _cursor_session_end(home, capture=True)
+    assert "cursor: transcript capture installs with" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -717,7 +791,8 @@ def test_record_sessions_for_a_cursor_without_its_hook_says_how_to_install_captu
     home: Path, argv: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     line = (
-        "cursor: transcript capture installs with loom install --client cursor --record-sessions\n"
+        "cursor: transcript capture installs with Cursor's code hook: "
+        "loom install --client cursor --record-sessions\n"
     )
     (home / ".cursor").mkdir()
     assert _install(*argv, "--record-sessions") == 0
@@ -738,8 +813,8 @@ def test_no_record_sessions_for_a_cursor_without_its_hook_says_capture_stays_on(
     home: Path, argv: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     line = (
-        "cursor: transcript capture stays on; loom install --client cursor "
-        "--no-record-sessions takes it out\n"
+        "cursor: transcript capture stays on; a run that installs Cursor's code hook takes "
+        "it out: loom install --client cursor --no-record-sessions\n"
     )
     (home / ".cursor").mkdir()
     assert _install(*argv, "--no-record-sessions") == 0
@@ -758,19 +833,21 @@ def test_a_users_own_session_hook_is_not_taken_for_loom_capture(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Only a path into an installed bundle marks Loom's capture as installed, so the
-    question is still asked, and a no leaves the user's entry and file as they were."""
+    question is still asked, and a no adds no capture entry and leaves the user's entry as
+    it was."""
     path = home / ".cursor" / "hooks.json"
     path.parent.mkdir()
-    text = json.dumps(
-        {"version": 1, "hooks": {"sessionEnd": [{"command": "~/.cursor/loom-session-hook.sh"}]}}
-    )
-    path.write_text(text)
+    mine = {"command": "~/.cursor/loom-session-hook.sh"}
+    path.write_text(json.dumps({"version": 1, "hooks": {"sessionEnd": [mine]}}))
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     asked: list[str] = []
     monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or "n")
     assert _install("--client", "cursor") == 0
     assert asked == ["Keep full session transcripts? [y/N] "]
-    assert path.read_text() == text
+    assert json.loads(path.read_text())["hooks"]["sessionEnd"] == [
+        mine,
+        *_cursor_session_end(home, capture=False),
+    ]
 
 
 def test_a_dry_run_says_capture_would_be_installed(
@@ -815,7 +892,8 @@ def test_a_no_for_codex_and_cursor_takes_out_a_stored_cursor_capture_and_says_so
     out = capsys.readouterr().out
     assert "The answer applies to Codex and Cursor (Grok Build)." in out
     assert "✓ cursor: removed transcript capture ~/.loom/code-hook/" in out
-    assert not (home / ".cursor" / "hooks.json").exists()
+    written = json.loads((home / ".cursor" / "hooks.json").read_text())
+    assert written["hooks"]["sessionEnd"] == _cursor_session_end(home, capture=False)
 
 
 def test_capture_is_reported_when_hooks_json_takes_its_entry(
@@ -863,7 +941,8 @@ def test_cursor_capture_needs_a_token_with_one_namespace(
     )
     assert cli._cmd_install(args) == 0
     assert "does not name exactly one namespace" in capsys.readouterr().out
-    assert not (home / ".cursor" / "hooks.json").exists()
+    written = json.loads((home / ".cursor" / "hooks.json").read_text())
+    assert written["hooks"]["sessionEnd"] == _cursor_session_end(home, capture=False)
 
 
 @pytest.mark.parametrize("argv", [[], ["--record-sessions"]], ids=["stored", "yes"])
@@ -896,7 +975,6 @@ def test_a_rerun_with_a_token_for_several_namespaces_keeps_the_stored_capture(
 
 def test_the_cursor_self_test_refuses_when_the_hook_prints_another_allow(
     home: Path,
-    cursor_verified: None,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -905,11 +983,163 @@ def test_the_cursor_self_test_refuses_when_the_hook_prints_another_allow(
     assert _install("--client", "cursor", "--no-record-sessions") == 1
     err = capsys.readouterr().err
     assert (
-        "ERROR (cursor): the code hook did not print Cursor's allow output; "
-        "~/.cursor/hooks.json was not changed" in err
+        "ERROR (cursor): the code hook did not print Cursor's allow output, so it was not "
+        "installed" in err
     )
     assert "installed: none; failed: cursor" in err
     assert not (home / ".cursor" / "hooks.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["no_node", "self_test"])
+@pytest.mark.parametrize("stored", [False, True], ids=["new", "stored"])
+def test_a_cursor_hook_that_fails_installs_no_transcript_capture(
+    home: Path,
+    stored: bool,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Capture's entry goes into hooks.json in the code hook's own write, so a hook that
+    is not installed leaves the file as it was and writes no wrapper. It says so unless a
+    capture is installed, which stays as it is."""
+    path = home / ".cursor" / "hooks.json"
+    path.parent.mkdir()
+    path.write_text('{"version": 1, "hooks": {"stop": [{"command": "x"}]}}\n')
+    wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
+    if stored:
+        assert _install("--client", "cursor", "--record-sessions") == 0
+        capsys.readouterr()
+    written = path.read_bytes()
+    script = wrapper.read_bytes() if stored else None
+    if failure == "no_node":
+        monkeypatch.setattr(hooks.shutil, "which", lambda name: None)
+    else:
+        monkeypatch.setenv("FAKE_ALLOW", '{"permission":"allow"}')
+        monkeypatch.setenv("FAKE_HOOK", "{}")
+    assert _install("--client", "cursor", "--record-sessions") == 1
+    out, err = capsys.readouterr()
+    said = "cursor: transcript capture was not installed: it installs with the code hook\n"
+    assert (said in out) is not stored
+    assert "ERROR (cursor): " in err
+    assert "installed: none; failed: cursor" in err
+    assert path.read_bytes() == written
+    assert (wrapper.read_bytes() if wrapper.exists() else None) == script
+    assert (home / ".cursor" / "mcp.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("failure", "dry_run"),
+    [("no_node", False), ("self_test", False), ("no_node", True)],
+    ids=["no_node", "self_test", "no_node-dry_run"],
+)
+@pytest.mark.parametrize("hook", [False, True], ids=["capture-only", "with-hook"])
+def test_no_record_sessions_takes_cursor_capture_out_when_the_hook_fails(
+    home: Path,
+    hook: bool,
+    failure: str,
+    dry_run: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Turning capture off needs neither Node nor a passing self-test: its entry and
+    wrapper go, every other entry of hooks.json stays as it was, Loom's code hook included,
+    and the failure exits 1. A dry run says what it would remove and changes nothing."""
+    path = home / ".cursor" / "hooks.json"
+    path.parent.mkdir()
+    wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
+    capture = {"command": f"'{wrapper}'", "timeout": 150}
+    mine = {"command": "./hooks/audit.sh"}
+    if hook:
+        assert _install("--client", "cursor", "--record-sessions") == 0
+        doc = json.loads(path.read_text())
+    else:
+        # Capture alone: a hooks.json whose code hook was never installed.
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text("#!/usr/bin/env bash\n")
+        doc = {"version": 1, "hooks": {"sessionEnd": [capture]}}
+    doc["hooks"]["sessionEnd"].append(mine)
+    doc["hooks"]["stop"] = [mine]
+    path.write_text(json.dumps(doc, indent=2) + "\n")
+    capsys.readouterr()
+    if failure == "no_node":
+        monkeypatch.setattr(hooks.shutil, "which", lambda name: None)
+        error = (
+            "the code hook needs Node 18 or newer on PATH (found: none), so it was not installed"
+        )
+    else:
+        monkeypatch.setenv("FAKE_ALLOW", '{"permission":"allow"}')
+        monkeypatch.setenv("FAKE_HOOK", "{}")
+        error = "the code hook did not print Cursor's allow output, so it was not installed"
+    written = path.read_bytes()
+    argv = ["--client", "cursor", "--no-record-sessions", *(["--dry-run"] if dry_run else [])]
+    assert _install(*argv) == 1
+    out, err = capsys.readouterr()
+    removed = f"~/.loom/code-hook/{VERSION}/cursor/loom-session-hook.sh\n"
+    assert f"ERROR (cursor): {error}\n" in err
+    assert "installed: none; failed: cursor" in err
+    if dry_run:
+        assert "would remove transcript capture's entries from ~/.cursor/hooks.json\n" in out
+        assert f"would remove transcript capture {removed}" in out
+        assert path.read_bytes() == written
+        assert wrapper.is_file()
+        return
+    assert f"✓ cursor: removed transcript capture {removed}" in out
+    doc["hooks"]["sessionEnd"].remove(capture)
+    assert json.loads(path.read_text()) == doc
+    assert not wrapper.exists()
+
+
+def test_a_cursor_capture_named_outside_an_event_list_is_left_when_the_hook_fails(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only entries in an event's list are taken out, as a working hook's run does: a
+    sessionEnd that is one object naming the wrapper leaves the file as it is, so the
+    wrapper stays too."""
+    path = home / ".cursor" / "hooks.json"
+    path.parent.mkdir()
+    wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text("#!/usr/bin/env bash\n")
+    capture = {"command": f"'{wrapper}'", "timeout": 150}
+    path.write_text(json.dumps({"version": 1, "hooks": {"sessionEnd": capture}}, indent=2))
+    written, inode = path.read_bytes(), path.stat().st_ino
+    monkeypatch.setattr(hooks.shutil, "which", lambda name: None)
+    assert _install("--client", "cursor", "--no-record-sessions") == 1
+    out, err = capsys.readouterr()
+    assert "ERROR (cursor): the code hook needs Node 18 or newer on PATH (found: none)" in err
+    assert "removed transcript capture" not in out
+    assert path.read_bytes() == written
+    assert path.stat().st_ino == inode  # not rewritten
+    assert wrapper.is_file()
+
+
+def test_a_cursor_capture_that_cannot_be_taken_out_is_named_and_left(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A hooks.json with comments cannot be rewritten: the no to capture names it, with a
+    hint that names the capture wrapper alone, and leaves it and the wrapper as they are."""
+    path = home / ".cursor" / "hooks.json"
+    path.parent.mkdir()
+    wrapper = _bundle(home) / "cursor" / "loom-session-hook.sh"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text("#!/usr/bin/env bash\n")
+    capture = {"command": f"'{wrapper}'", "timeout": 150}
+    text = "// mine\n" + json.dumps({"version": 1, "hooks": {"sessionEnd": [capture]}}) + "\n"
+    path.write_text(text)
+    written = path.read_bytes()
+    monkeypatch.setattr(hooks.shutil, "which", lambda name: None)
+    assert _install("--client", "cursor", "--no-record-sessions") == 1
+    out, err = capsys.readouterr()
+    assert (
+        "cursor: transcript capture was not taken out: ~/.cursor/hooks.json holds comments, "
+        "which `loom install` cannot keep when it rewrites the file; the file was not changed. "
+        "Delete the entries that name ~/.loom/code-hook/<version>/cursor/loom-session-hook.sh "
+        "yourself.\n" in err
+    )
+    assert "ERROR (cursor): the code hook needs Node 18 or newer on PATH (found: none)" in err
+    assert "removed transcript capture" not in out
+    assert path.read_bytes() == written
+    assert wrapper.is_file()
 
 
 @pytest.mark.skipif(REAL_NODE is None, reason="needs node on PATH")
@@ -979,21 +1209,27 @@ def test_a_config_with_comments_is_refused_with_the_entries_to_add(
 
 
 @pytest.mark.parametrize(
-    ("client", "line"),
+    ("client", "waiting", "line"),
     [
-        ("gemini", "gemini: the code hook supports macOS and Linux in this build"),
-        # Cursor's hook installs on no platform yet, so the line does not name one.
-        ("cursor", f"cursor: {ALLOW_UNVERIFIED}"),
+        ("gemini", False, "gemini: the code hook supports macOS and Linux in this build"),
+        ("cursor", False, "cursor: the code hook supports macOS and Linux in this build"),
+        # A client whose hook installs on no platform yet: the line does not name one.
+        ("cursor", True, f"cursor: {ALLOW_UNVERIFIED}"),
     ],
+    ids=["gemini", "cursor", "waiting"],
 )
 def test_windows_writes_mcp_only(
     home: Path,
     tmp_path: Path,
     client: str,
+    waiting: bool,
     line: str,
+    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    if waiting:
+        request.getfixturevalue("cursor_unverified")
     mcp = tmp_path / f"{client}.json"
     monkeypatch.setattr(cli, "resolve_install_path", lambda _client: mcp)
     monkeypatch.setattr(sys, "platform", "win32")

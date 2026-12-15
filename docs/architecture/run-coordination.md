@@ -6,21 +6,24 @@ what it is doing and when it last did anything. `loom.run_state` holds it, one r
 begun with `run.begin`. A run's checks are the test and lint commands it reported with
 their results, one row a check id in `loom.run_checks`, kept as evidence. Readers of the
 run's namespace read both with `run.get`, which computes a state label from them, and
-with `run.active`, which lists many runs with theirs; nothing outside the namespace reads
-them. A run's intents are what it reports changing, the files and symbols, in
-`loom.run_intents`; `run.intent` writes them and answers the other live runs on the same
-code in the namespaces the caller reads. A run's links tie the commits it made to the
-pull requests they landed in, one row a commit in `loom.code_run_links`, which the PR
-history worker resolves; `run.active` lists the runs of one pull request from them. This
-page describes the tables, the version rule every live-state write follows, how a call
-names its run, how the state is computed, how checks are summed up and cover
-requirements, how one read lists the runs of several namespaces, how commits are linked
-to pull requests and a pull request's runs are found, how a decision records the way its
-answer came and whom it was for, how intents meet, the erasure of the rows and how two
-builds serve the tables side by side. What a caller sends and reads is in
-[live state](../features/runs.md#live-state), [checks](../features/runs.md#checks),
-[active runs](../features/runs.md#active-runs),
-[intents and overlaps](../features/runs.md#intents-and-overlaps) and
+with `run.active`, which lists many runs with theirs. A run's intents are what it reports
+changing, the files and symbols, in `loom.run_intents`; `run.intent` writes them and
+answers the other live runs on the same code. Outside its namespace a run is seen only
+when its person chose presence: its repository's maintainers see its presence fields,
+and other readers of the repository's code index an overlap that names only their own
+side. A run's links tie the commits it made to the pull requests they landed in, one row
+a commit in `loom.code_run_links`, which the PR history worker resolves; `run.active`
+lists the runs of one pull request from them. This page describes the tables, the
+version rule every live-state write follows, how a call names its run, how the state is
+computed, how checks are summed up and cover requirements, how one read lists the runs
+of several namespaces, how commits are linked to pull requests and a pull request's runs
+are found, how `code.why` reads a line back to the runs behind it, how a decision records
+the way its answer came and whom it was for, how intents meet, who sees a run, the
+erasure of the rows and how two builds serve the tables side by side. What a caller
+sends and reads is in [live state](../features/runs.md#live-state),
+[checks](../features/runs.md#checks), [active runs](../features/runs.md#active-runs),
+[intents and overlaps](../features/runs.md#intents-and-overlaps),
+[who sees a run](../features/runs.md#who-sees-a-run) and
 [commits and pull requests](../features/runs.md#commits-and-pull-requests).
 
 ## Tables
@@ -104,6 +107,18 @@ stored value it does not know to its safe default, `''` for `waiting` and `off` 
 `presence` (`known_waiting` and `known_presence` in `server/tasks/domain/run_states.py`).
 `client` is `LowCardinality(String)` too, and free-form: the begin's `environment`, else
 its `consumer`, cut to 64 characters.
+
+Questions are rows of `loom.tasks`, the task inbox's table, which keeps its key
+`(org, inbox, task_id)`. Migration `248_tasks_question_columns.sql` adds three columns
+ClickHouse computes from a question's `brief` on every insert: `q_run_namespace` and
+`q_run_id`, the asking run, and `q_addressed_to`, the person the question is for. Each is
+`''` on a task of another kind. They are `MATERIALIZED`, so no build names them in an
+insert (`TASK_FIELDS` leaves them out and `TASK_READ_FIELDS` adds them for reads), and a
+row an older build inserts carries them too. A bloom index on `q_run_id` serves the reads
+of one run's questions. A question's `kind`, `inbox`, `namespace` and brief are the same
+in every version of its row, since no op edits or moves a question, so the question reads
+filter them in `PREWHERE` under `FINAL` and filter `status` and `is_deleted`, which
+change, after it.
 
 ## Live state
 
@@ -286,7 +301,7 @@ since when, at read time; it is never stored. The first rule that holds wins:
 | ---------------------------------------------------------------------------------- | ----------------------------------- | ---------------------------------------- |
 | the run row is `completed`, `failed` or `cancelled`                                | that status, twice                  | the close                                |
 | the run has an open question                                                       | `waiting_on_person`, `question`     | the oldest open question                 |
-| the run's task is blocked on a person                                              | `waiting_on_person`, `task_blocked` | when it was blocked                      |
+| the run's task is blocked on a person                                              | `waiting_on_person`, `task_blocked` | the task's last change                   |
 | `waiting` is `permission` or `asked_in_session`                                    | `waiting_on_person`, that wait      | when the wait started                    |
 | the run never reported (`live_signal_at` null)                                     | `unknown`, `no_live_signal`         | the run's start                          |
 | one check name's latest `settings.run_stuck_fail_streak` results failed or errored | `stuck`, `repeated_failure`         | that streak's first failure              |
@@ -294,11 +309,31 @@ since when, at read time; it is never stored. The first rule that holds wins:
 | `turn_open` is true and nothing was reported for `settings.run_stuck_idle_seconds` | `stuck`, `idle`                     | when that window passed                  |
 | otherwise                                                                          | `working`, `''`                     | the last turn change or the first report |
 
-`run.get` (`run_story`) and `run.active` pass the run's check summaries and no waits,
-so the question and blocked task rules never match there. A null `turn_open` (a client that cannot
-tell when a turn ends) never reads `turn_ended` or `idle`, and a run that never reported
-reads `unknown` however old it is, never `stuck`. Either setting at 0 turns its rule off.
-The flag is advisory: Loom never stops, reassigns or messages a run.
+`run.get` (`run_story`) and `run.active` pass the run's check summaries and, for a run
+whose row is active, what it waits on (`Waits`, read by `run_waits` in
+`server/tasks/app/run_progress.py`):
+
+- **Open questions.** `open_counts_by_run` in `server/tasks/store/questions.py` reads one
+  row per asking run and question namespace: the count, the oldest `created_at`, and that
+  question's id and inbox (one tuple `argMin`, ties broken by id). A question asked with
+  `to` waits in its inbox owner's namespace, so a run has a row for each namespace its
+  questions wait in. `waits_of` sums the count and takes the oldest time over every row:
+  waiting is a fact of the run, the same for every reader of its namespace, so a routed
+  question counts whether or not the reader reads the namespace it waits in. Rows are
+  matched to runs by `(q_run_namespace, q_run_id)`, never by the run id alone.
+- **The run's task.** `task_waits` in `server/tasks/store/repo.py` reads the task the row
+  names by the `tasks` key `(inbox, task_id)`, with the inbox `task_inbox_of` stored when
+  the run named the task, and keeps it when it is blocked on `human`. A row with no
+  `task_inbox` (a task id that is no Loom task, or a task the writer could not read) has
+  no task wait. As for a question, the wait counts for every reader of the run's
+  namespace, whether or not the reader reads the task's. Never by `task_id` alone: it
+  sits past `inbox` in the key and has no skip index, so that read would scan every task
+  of the org on each poll.
+
+A null `turn_open` (a client that cannot tell when a turn ends) never reads `turn_ended`
+or `idle`, and a run that never reported reads `unknown` however old it is, never
+`stuck`. Either setting at 0 turns its rule off. The flag is advisory: Loom never stops,
+reassigns or messages a run.
 
 ## Checks and coverage
 
@@ -378,7 +413,7 @@ the same name failed or errored. `recent` reads the run's newest 200 checks for
 
 `run.active` (`handle_run_active` in `server/tasks/app/run_active.py`) lists the runs of
 the caller's namespace and of each named namespace that `readable_subset` admits, a name
-it does not admit left out rather than refused. Three statements answer it, none of
+it does not admit left out rather than refused. Five statements answer it, none of
 which reads `loom.agent_events`:
 
 1. `namespace_states` in `server/tasks/store/run_state.py` reads `loom.run_state FINAL`
@@ -405,15 +440,103 @@ which reads `loom.agent_events`:
    pairs whose state or row needs them: those that reported live state and those
    whose live-state row is closed. An active run that never reported reads `unknown`
    whatever its checks.
+4. `open_counts_by_run` and `task_waits` read, alongside, what every candidate row waits
+   on ([states](#states)), each a slice at a time, four slices at once: the run ids
+   through the `q_run_id` bloom index, with `use_skip_indexes_if_final_exact_mode = 0`
+   (every version of a question carries the same `q_` columns, so the bloom skips no
+   granule that holds a version of a matched key), and the task pairs by the sort key. A
+   run shown as presence is read by its whole live-state row's pair, kept apart
+   (`WAIT_KEYS`) before its presence facts drop its task.
+   The live-state status does not narrow this read: the run row decides which runs are
+   active. A closed live-state row, a candidate only for a call with a closed window or a
+   pull request, is active by its run row alone when a build that predates live state
+   began the run again.
 
 Python then computes each state with `state_of`, keeps the runs that are active by
 their run row or closed within the call's window, applies the `states` filter, and
 sorts: the caller's own runs (`own`, the run's `actor` among `own_actor_spellings`)
 first, then `STATE_ORDER` (waiting on a person, stuck, working, unknown, closed), each
 newest activity first. Only the runs that the cut to `limit` keeps are built into
-answers. Only own rows carry `cwd`. `mine` with no spelling, or `repos`
-that resolve to no id, match no run and send no statement. Closed runs are listed for
-at most a day (`CLOSED_WITHIN_ANY`), or 30 days for one task's or one pull request's.
+answers. Only own rows carry `cwd` and `visible_to`. `mine` with no spelling, or
+`repos` that resolve to no id, match no run and send no statement. Closed runs are listed
+for at most a day (`CLOSED_WITHIN_ANY`), or 30 days for one task's or one pull request's.
+
+With `repos`, or `my_repos` (the repositories of the caller's own active rows, the
+`MY_REPOS` most recently active), and `run_presence_scope` not `off`, another
+statement reads the runs of other namespaces in the repositories whose presence the
+caller may see ([who sees a run](#who-sees-a-run)): `repo_states` reads
+`loom.run_state FINAL` with `org` and the namespaces already read excluded in
+`PREWHERE`, and `repo_id IN`, `presence = 'on'` and `status = 'active'` in `WHERE`, after
+`FINAL`, through the `repo_id` bloom index, newest activity first, at most
+`PRESENCE_ROWS` (2,000) and one more that sets `truncated`. It runs beside the
+namespace read, except under `my_repos`, whose repositories come from that read. The
+request is priced as shape `presence` (`OP_SHAPE_BUDGETS_P99_MS`). Each row is tiered as
+soon as it is read, one shown as presence keeps only its `PRESENCE_STATE_COLUMNS`, and
+its run row is read with `PRESENCE_HEAD_COLUMNS`, which hold no goal, summary,
+requirement or directory. A call with `pr_number` reads none, since it lists only the
+runs linked to that pull request, and `repos_read` says `pr_filter`. A call filtered by
+`task_id` reads none either: presence never shows a run's task, and `repos_read` says
+`task_filter`. Neither, nor scope `off`, asks a grant. `repos_read` answers each
+repository asked for, with the caller's audience and why no presence was read. The scope
+is read once per call, so the tiers, the causes and `presence_scope` of one answer agree.
+
+A listed run answers `open_questions`, the count its state was computed from, and
+`oldest_question` from its rows whose namespace the caller reads: the call's namespaces,
+and the other question namespaces checked once, together, with `readable_subset` (a
+namespace whose check cannot run is not read). A listed run's own namespace is checked
+with them when it is outside the call's, as for a pull request's run. A reader of a
+run's namespace therefore sees that the run waits on a question routed into a namespace
+the reader does not read, and since when, and nothing that names that question: its id,
+inbox and namespace stay out of the answer, as `run.get`'s `questions` leaves it out. A
+run shown as presence answers `open_questions` and the state its waits give, read from
+its whole live-state row before its presence facts drop its task, and never
+`oldest_question`: the namespaces of its questions are not checked.
+
+With `with_intents`, the runs the cut keeps carry their intents (`board_intents` in
+`server/tasks/app/run_board.py`). `path_counts` counts each listed run's files in its
+own repository and keeps ten, each run bound with its repository, a slice at a time,
+from the oldest listed run's start on: its live state's start, or its run row's for a
+run with no live state. While a listed run is active, two `contested` statements
+(`server/tasks/store/run_intents.py`), run concurrently, return the files and the
+symbols of the listed runs' repositories that two live runs or more hold
+(`HAVING uniqExact(namespace, run_id) >= 2`), each with every live run's row on it, at
+most `CONTESTED_ROWS` (5,000) keys each; a statement that returns that many sets
+`truncated` and notes `contested_paths_cut` or `contested_symbols_cut`. A live run is
+active, of a namespace the call reads or, while the scope is not `off`, of another
+namespace with presence on and activity within the hour. The live set can outgrow one
+bound field, so each statement holds it as a subquery of `loom.run_state FINAL` rather
+than a bound list, and reads no intent row older than the oldest live run's start, so
+the day partitions before it are skipped. A board that polls therefore reads the keys
+that are shared, never every intent of every run. Each listed run's rows on those keys
+are classified against the other runs' (`shared_pairs` in
+`server/tasks/domain/intents.py`, by `run.intent`'s rules; of two rows that make one
+overlap and tie, the one at the first file by name, so every replica answers the same),
+ranked, and projected to the other run's tier, at most 20 a run, with no other run's
+summary. The request is priced as shape `intents` whenever it reads intents, with or
+without presence.
+
+The board's cost grows with the active runs and with how far back the oldest live run
+began. Over 20,000 runs of 20 namespaces in 10 repositories, each repository holding a
+million intent rows of finished runs over 30 days, and each active run 20 files and 5
+symbols, two of the files and one symbol drawn from 50 shared ones, a call with `repos`
+and `with_intents` that lists 500 runs read (`bench/run_coordination_seed.py --table board --runs 20000 --active 5000 --namespaces 20 --repos 10 --intents-per-repo 1000000 --board-reads 20`):
+
+| Active runs | Oldest live run                                 | Rows read a call | Each contested statement               | Handler p50 / max |
+| ----------- | ----------------------------------------------- | ---------------- | -------------------------------------- | ----------------- |
+| 1,000       | began today                                     | 0.48 million     | 160,000 rows, 47 ms at p99, 30 MB      | 379 / 415 ms      |
+| 1,000       | began 20 days ago                               | 14.7 million     | 7.1 million rows, 174 ms at p99, 66 MB | 465 / 496 ms      |
+| 1,000       | began 25 days ago, closed by the previous build | 17.8 million     | 8.8 million rows, 173 ms at p99, 77 MB | 444 / 466 ms      |
+| 5,000       | began today                                     | 0.76 million     | 223,000 rows, 146 ms at p99, 57 MB     | 827 / 1,018 ms    |
+| 5,000       | began 20 days ago                               | 13.4 million     | 6.5 million rows, 225 ms at p99, 99 MB | 903 / 968 ms      |
+| 5,000       | began 25 days ago, closed by the previous build | 16.4 million     | 8.0 million rows, 168 ms at p99, 96 MB | 815 / 886 ms      |
+
+The presence read scanned 15,600 rows with 1,000 active runs and up to 27,000 with
+5,000, in 22 to 53 ms at p50 (one read took 283 ms), and a call with `repos` alone took
+300 ms at p50 with 5,000. Most of a board call's time is Python's: with 5,000 active
+runs its statements took 510 ms of an 800 ms handler, and the answer for 500 runs is
+3.7 MB. Ten callers polling every 15 s read 9 to 12 million rows (500 to 670 MB) a
+second once the oldest live run is weeks old, and 0.3 to 0.5 million while every one
+began today.
 
 ## Links from commits to runs
 
@@ -595,6 +718,41 @@ From there the run rows, the check summaries, the state, the `states` filter, th
 window and the sort are the fleet read's. A closed window above a day needs `task_id` or
 `pr_number`. Each run carries `pr_numbers: [pr_number]`.
 
+## Why a line exists
+
+`code.why` (`handle_code_why` in `server/code/app/why.py`) reads a line range back to the
+runs that made it. It is gated in the handler (`skip_namespace_authz`, `row_scoped`):
+`readable_repository` in `server/code/app/repo_scope.py` resolves the repository and
+answers None for an unknown one, an unread registry and a code namespace the caller
+cannot read, verified or not, so each answers `repo_not_indexed` and the answer names no
+repository. A token narrowed below the namespace is refused at admission
+(`NARROW_REFUSED_OPS` in `server/identity/domain/read_scope.py`).
+
+1. `_place` maps an `at_commit` range to the indexed head with `names_at_head`
+   (`server/code/app/symbol/lines_at.py`), the placing `code.edit_context` uses.
+2. `ledger_horizon` reads the PR ledger's oldest live merge
+   (`PrHistoryMixin.ledger_horizon_row`), of the namespace and, for a release-branch
+   namespace, of the trunk the caller reads, and takes the merge's first parent from the
+   mirror as the blame window's start. It runs beside step 1. The answer is kept ten
+   minutes per org and set of ledgers read, each a `(namespace, branch)` (`TtlCache`
+   `code.why_horizon`), so a caller who cannot read the trunk never gets a horizon a
+   trunk reader left; a ledger with no merge and a parent the mirror cannot name are not
+   kept.
+3. `handle_code_blame_range` runs in process with `stage: "last_touched"`, no reviews and
+   `lines_only`, which reads no tracker facts and no release points and writes no trace
+   row of its own. A blame that failed or answered `unknown` ends the answer: no pull
+   request is named without its lines. Its `unmapped_commits` are the in-window commits
+   no pull request claims.
+4. `run_links.linked_runs` reads the runs linked to the pull requests and to those
+   commits (`direct_for_shas`) through `views_for_links`, and `decisions_for_paths`
+   (`server/memory/app/code_plane_reads.py`) reads the file's decisions from the trunk
+   code namespace; the two reads run at once and each may fail alone.
+
+A linked run in a namespace the caller cannot read is left out before it is counted, so
+the answer equals the answer for a pull request with no link; `hidden` reaches only the
+metric `loom.code_why.verdict` (`record_code_why_verdict`, label `hidden_linked`). The
+call's one trace row names the pull requests, never a run.
+
 ## Answer provenance
 
 A decision's record says how its answer reached Loom and whom it was for, in three
@@ -658,6 +816,63 @@ per-namespace search for each at once, merges the rows by similarity and cuts th
 slot claim (`scan_slots.counting`), as one search does. Each row carries its `namespace` and the `record_id` of the
 record version it reads.
 
+## Questions
+
+`question.ask` posts a task of kind `question`, blocked on a person, in a `questions-`
+inbox; `question.answer` records the answer as a decision of the inbox's namespace and
+closes the task. The handlers are in `server/tasks/app/questions.py`, the pure rules in
+`server/tasks/domain/questions.py`.
+
+- **The inbox.** A question asked without `to` waits in `default_inbox(run namespace)`,
+  which the first ask registers with the run's namespace as its owner and
+  `process:question_inbox` as its creator. The inbox's owner namespace decides who
+  answers: its writers. `inbox.register` refuses a new name starting with `questions-`
+  other than the caller namespace's own default (`reserved_for_questions`), so no
+  namespace takes another's before its first question. An ask names the inbox in its
+  answer, and a poll sends it back as `to`, so the poll reads the row by the whole key
+  (`fetch_task` with `inbox`); a poll without it reads the body namespace's default
+  inbox, then the org by id, which counts a `poll_inbox_miss`. The inbox is where to
+  look, never a grant: the row found answers only to its poster or a reader of its
+  namespace.
+- **Text order.** The ask masks its texts (`clean`), checks them against the blacklist
+  of the inbox's owner namespace and only then sends the question to the precedent
+  search, so no unmasked or blacklisted text reaches the embedding provider. The default
+  inbox's owner is the run's namespace, so its check and the precedent search run beside
+  the reads of the idempotency key, the inbox and the run's open questions; the regex
+  work of that check is charged once. A `to` inbox's owner is known only once the inbox
+  is read, and its question is searched after the check.
+- **Settling.** `settles` reads the precedents the search answered. The search scores a
+  precedent's whole statement (scenario, outcome, reason, alternatives) against the
+  question alone, so the same question never scores near 1: a precedent under the
+  question's own decision key (`decision_key("question", question)`) whose outcome is
+  one of the question's option labels counts, and is served, as similarity 1; one that
+  chose an option the question does not offer keeps its score. A settled question is
+  posted and closed in one ask: two events, no lease row, and an outcome naming the
+  precedent's record version and the similarity served.
+- **The answer.** `question.answer` holds a claim on the question
+  (`question.answer/<task id>`), reads the row again, records the decision (with
+  `DecisionProvenance`: `answered_via` from `answer_via`, `addressed_to` from the brief,
+  `question_id`) and only then writes the `done` version, so an acknowledged answer is
+  durable. The task's `outcome` keeps `ANSWER_OUTCOME_KEYS` alone: the choice and the
+  decision's key, namespace and record id, never the answer's text, note or answerer,
+  and the `done` version is written as `ANSWER_ACTOR`, so the answerer is named in the
+  decision alone. A replay of an ask's key found under the create claim is waited on
+  after the claim is released, so a concurrent ask of the key replays it too.
+- **Serving an answer.** Every answer to one question text in one namespace writes the
+  same decision key, so a later answer supersedes the key's active record. `answer_view`
+  therefore reads the record version the outcome names (`decision_versions`, active or
+  superseded, never tombstoned): a plain read, then one read with sequential consistency
+  of the ids it missed.
+- **Waiting.** A poll with `wait_seconds` waits on `task_key(org, task_id)`, which every
+  task transition notifies on its process, and reads the row again every
+  `RECHECK_SECONDS`, which is how it sees an answer written on another process.
+- **Reads for other planes.** `open_questions_for` is the worklist's `question` kind,
+  and `questions_for_run` is `run.get`'s `questions`; both read `server/tasks/store/questions.py`.
+  The worklist's read and `question_counts` read the question inboxes the namespaces own
+  (`loom.task_inboxes`, whose owner never changes), so they meet those inboxes' sort-key
+  ranges rather than the org's whole question history, and the worklist counts and lists
+  in one read of up to 1,001 rows. `questions_for_run` checks each other namespace once.
+
 ## Intents and overlaps
 
 `handle_run_intent` (`server/tasks/app/run_intent.py`) takes a call through these steps:
@@ -697,17 +912,18 @@ record version it reads.
    (`overlap_hits` in `server/tasks/store/run_intents.py`). The write comes first, so of
    two runs that report the same file at the same moment at least one sees the other.
 6. It classifies each row against the call's own (`classify`), keeps the overlaps with
-   live runs, drops the caller's own quiet twin, keeps the runs of namespaces the caller
-   reads (`row_reach` at the viewer role, `_readable`), ranks them (`rank`) and answers the
-   first 20. On a `repo_not_indexed` call it first drops the rows that only a read of the
-   code index writes (`from_code_index`): another run's radius rows and its symbols
-   placed at their files. Any of them would show the caller that the repository is
-   indexed.
+   live runs, drops the caller's own quiet twin, tiers each other run
+   (`run_visibility.tiers`, [who sees a run](#who-sees-a-run)) and drops those at tier
+   NONE, ranks the rest with every hidden run as one (`rank_seen`) and answers the first
+   20, each projected to its run's tier (`project_overlaps`). On a `repo_not_indexed`
+   call it first drops the rows that only a read of the code index writes
+   (`from_code_index`): another run's radius rows and its symbols placed at their files.
+   Any of them would show the caller that the repository is indexed.
 
 A token narrowed below the namespace (`read_scope`, `read_user_id`) is refused the op at
 admission (403, `honours_read_scope`): `run.intent` is in neither `SCOPED_OPS` nor
 `NARROW_SAFE_OPS`, since its overlaps name the runs of every user in the namespaces the
-caller reads.
+caller reads and of the runs that show their presence.
 
 The code index's reads are optional, each with its own deadline (`RADIUS_S` 250 ms,
 `TRUNK_S` 150 ms, both within `OPTIONAL_S` 380 ms) and run outside the overlap read's
@@ -772,9 +988,9 @@ most recently seen key, then by run, path and symbol, so equal overlaps come in 
 Another run of the caller's person on the run's branch whose last activity is older than
 this run's start is the same work picked up again, and is dropped (`_quiet_twin`). `own`
 is true when the other run's principal is one of the caller's spellings
-(`own_actor_spellings`). An overlap with a run in a namespace the caller does not read is
-dropped before the ranking, so it is neither answered nor counted; only the row limit
-above counts it.
+(`own_actor_spellings`). An overlap with a run at tier NONE is dropped before the
+ranking, so it is neither answered nor counted; only the row limit above counts it. The
+runs at tier HIDDEN are ranked as one run ([who sees a run](#who-sees-a-run)).
 
 A `same_symbol` overlap can be one-way. The symbol statement reads only rows with no file,
 and a call's own symbol without a file binds no file to the path statement. So when one run
@@ -810,6 +1026,114 @@ it reported have expired.
 before a file's first edit only while it is on. No plugin calls `run.intent`, and the op
 answers either way.
 
+## Who sees a run
+
+Presence shows the person, agent, client, namespace, repository, branch, files and
+symbols, state and check results of an active run to its repository's maintainers; never
+its goal, `doing`, last action, replies, summaries, task or commands. `run.active` and
+`run.intent` are the reads that cross namespaces by repository, and each answers a run
+outside the namespaces the caller reads at its tier for the caller (`Tier` in
+`server/tasks/domain/run_visibility.py`):
+
+| Tier       | When                                                                                                                                                              | The caller sees                                      |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `FULL`     | the caller reads the run's namespace                                                                                                                              | the whole run                                        |
+| `PRESENCE` | the run chose presence, the scope is not `off`, its namespace is not restricted, and the caller maintains the repository, or reads its code index under `readers` | the presence fields                                  |
+| `HIDDEN`   | the run chose presence, the scope is `maintainers`, its namespace is not restricted, and the caller reads the repository's code index only                        | overlaps naming only the caller's own path or symbol |
+| `NONE`     | otherwise                                                                                                                                                         | nothing, not counted                                 |
+
+```mermaid
+flowchart TD
+    A{Reads the run's namespace?} -->|yes| F[FULL]
+    A -->|no| B{Namespace restricted, scope off, or the run's presence not on?}
+    B -->|yes| N[NONE]
+    B -->|no| C{Audience on the repository}
+    C -->|maintainer| P[PRESENCE]
+    C -->|reader| D{Scope readers?}
+    D -->|yes| P
+    D -->|no| H[HIDDEN]
+    C -->|none| N
+```
+
+The audience is decided per repository (`audiences` in
+`server/tasks/app/run_visibility.py`): the repository's trunk code namespace from one
+snapshot of the code registry (`repositories_by_id`), then `row_reach` at the admin role
+(`maintainer`), else at the viewer role (`reader`), else `none`, which a repository the
+code index does not hold also answers. It is never `code_reach`, which checks every code
+namespace the caller reads. `tiers` asks `row_reach` once per distinct namespace, and,
+only for a run it does not read that chose presence while the scope is not `off`,
+whether the run's namespace may be restricted (`may_be_restricted`, once per namespace)
+and, when it is not, the audience. Each fan-out runs at most 32 checks at once, as
+`code_reach` does. Both keep their verdicts in the request's work bag
+(`request_work.current()`) and never across requests, so a grant change applies to the
+next call. The scope (`settings.run_presence_scope`) is read at each call and applies to
+every run begun with presence on; a run's `presence` is its own choice, stored at
+`run.begin`.
+
+The projections are pure functions of the tier, built only from allow-lists, so no free
+text reaches a caller outside the namespace:
+
+| Field                                                                 | FULL          | PRESENCE (`ACTIVE_PRESENCE_KEYS`) | HIDDEN overlap (`HIDDEN_OVERLAP_KEYS`) |
+| --------------------------------------------------------------------- | ------------- | --------------------------------- | -------------------------------------- |
+| run id, namespace, agent, client, person                              | yes           | yes                               | no                                     |
+| repository, branch, state, reason, times                              | yes           | yes                               | no                                     |
+| intent files and symbols                                              | yes           | yes                               | the caller's own path or symbol only   |
+| check names, latest result, streak                                    | yes           | yes                               | no                                     |
+| check commands and summaries                                          | yes           | no                                | no                                     |
+| goal, `doing`, last action, task, user and session, an intent summary | yes           | no                                | no                                     |
+| `cwd`, `visible_to`                                                   | own runs only | no                                | no                                     |
+
+`ACTIVE_PRESENCE_KEYS` also names `open_questions`, the count a presence row's state was
+computed from, and `pr_numbers`: the projection keeps a key only when the row has it, and
+the disclosure names both. A presence row never carries `oldest_question`, which names a
+question. A run read by repository is tiered as soon as it is read, and one shown as
+presence keeps only its `PRESENCE_STATE_COLUMNS` (`server/tasks/store/run_state.py`)
+from then on, so no handler holds its free text. An overlap with a PRESENCE run keeps
+`PRESENCE_OVERLAP_KEYS`: the run's naming fields without its summary. A board's overlaps
+(`run.active` with `with_intents`) read no summary at any tier. A hidden overlap
+(`hidden_overlap`) names on `same_path` the caller's file, on `same_symbol` the symbol,
+on `radius`/`calls` the caller's file and the symbol it calls, and on
+`radius`/`called_by` the caller's own symbol, never the other run's file; never a run
+id, namespace, person, client, branch, summary or any other path. Every hidden run is
+ranked and cut as one run whose overlaps were all seen at one time, each key answered
+once (`rank_seen`), so neither the number of hidden overlaps, their order nor which of
+them the cut to 20 keeps tells how many runs make them or when each was seen.
+`tests/fixtures/presence_disclosure.json` maps each presence key to the word the
+disclosure uses, and a test holds its keys equal to the allow-lists, so a new presence
+field fails until the disclosure names it.
+
+It fails closed. A `row_reach` verdict that could not be verified counts as no, for the
+namespace and for the audience, and is noted as `identity: run_visibility_unverified`. A run of a restricted namespace is NONE to whoever does
+not read it, as a restricted namespace answers such a caller as a name that does not
+exist, and one whose classification cannot be read counts as restricted. A registry that
+cannot be read answers `none` for every repository, so no presence and no hidden
+overlap, and notes `run_presence: registry_unread`. A stored `presence` other than `on`
+reads as `off`, and an unknown scope is refused when the settings load. A run of a
+repository whose code index the caller cannot read never adds a row only a read of that
+index writes (`from_code_index`) to a board's overlaps.
+
+The owner of a run reads `visible_to` on it (`visible_for`): `you`, the readers of its
+namespace and, while it chose presence, the scope is not `off` and its namespace is not
+restricted, the repository's maintainers or readers. The classification is the one the
+request's gate read (`is_restricted_cached`), which the owner, a reader of the
+namespace, may know. The repository is named from the run's own live state, by the
+name it reported or else its id, and the code registry is not asked: an answer that
+named it only for a registered repository would tell its owner whether the code index
+holds it. For a repository the code index does not hold, `visible_to` names an audience
+that sees nothing, which overstates who sees the run and never understates it.
+
+Three answers are an accepted residual risk. A read that finds no run and one whose runs
+are all at tier NONE do the same statements up to the tier step, so only their timing
+can differ. The row limits are applied before the tiers: runs at tier NONE take their
+share of the presence read's 2,000 rows and of each contested read's 5,000 keys, so
+they can set `truncated`, which says that more matched than one call reads, never which
+run or namespace. And a reader of a code index who has an active run of their own in
+the repository can send arbitrary paths with `run.intent` to learn whether some run
+touches them: each probed path is written as that run's intent, seen by its namespace
+and its repository's maintainers, each call leaves a request ledger row, and the answer
+says only that some run touches the path, never whose, which branch or since when.
+`run_presence_scope=off` removes hidden overlaps entirely.
+
 ## Erasure
 
 The rows carry the run's identity tuple, copied from its `agent_runs` row. A live-state
@@ -840,6 +1164,17 @@ the four tables in each scope:
 The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
 `server/erasure/store/mutations.py`): a person's rows sit among every other run's.
 
+A question is a task, which a namespace erasure deletes with its inbox. A user erasure's
+step `tasks.person_delete` (`delete_person_tasks_by_user`) deletes the tasks
+`PERSON_TASKS` matches: the reminders that name the user, and the questions addressed to
+one of the user's label spellings (`q_addressed_to`) or posted by one of the user's
+subjects (`from_subject`). A question's events carry no question text, and its outcome
+no answer text and no answerer, so the answerer needs no task predicate. The answer
+lives in the decision it recorded, a row of the namespace with `user_id` `-`: a
+namespace erasure removes it, and the answerer's user erasure does not, so the decision
+keeps the answer's text, its note and `decision_maker` naming the answerer. Erasing it
+by answerer would need a user predicate over decision records that no step has yet.
+
 ## Rolling upgrades
 
 - [A run's live state is written by N only](rolling-upgrades.md#the-rules)
@@ -851,13 +1186,33 @@ The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
   the previous build records rewrites the record without the provenance fields.
 - [Intents are recorded by N only, and the plugins call `run.intent` only when health advertises it](rolling-upgrades.md#the-rules)
 - [Runs by PR are served by N only; clients check `ignored_args`](rolling-upgrades.md#the-rules)
+- [`code.why` is served by N only](rolling-upgrades.md#the-rules)
+- [Questions are served by N only](rolling-upgrades.md#the-rules)
+- [Presence is served by N only](rolling-upgrades.md#the-rules)
 
 ## Invariants
 
-- A run's free text (`doing`, `last_action`, an intent's `summary`) is read only by
-  readers of the run's namespace, through `run.get`, `run.active` and `run.intent`.
+- A run's free text (`doing`, `last_action`, its goal, an intent's `summary`, a check's
+  command and summary) is read only by readers of the run's namespace, through
+  `run.get`, `run.active` and `run.intent`.
+- A run outside the namespaces a caller reads is answered only at its tier, through the
+  allow-list projections of `server/tasks/domain/run_visibility.py`, and only when its
+  person chose presence, the scope is not `off` and its namespace is not restricted; at
+  tier NONE it is neither answered nor counted, beyond its share of the row limits of
+  the presence read and the contested reads.
+- A presence audience is decided per repository from the grant on its trunk code
+  namespace, once per request, and any check that cannot be verified shows nothing.
 - A run in a namespace the caller cannot read, outside a narrowed token's scope, or
   opened by the server itself answers as missing (404), never 403.
+- A run's open-question count, its waiting state and that state's `state_since` include
+  every open question the run asked, one routed with `to` into a namespace the reader
+  cannot read included, and nothing in `run.active` or `run.get` names such a question:
+  `oldest_question` comes only from a namespace the reader reads.
+- A run whose task is blocked on a person reads `task_blocked`, with `state_since` the
+  task's last change, for every reader of the run's namespace, one who cannot read the
+  task's namespace included, and only for a task the run's writer could read when it
+  named it (`task_inbox_of`). Waiting is a fact of the run, as for a question, and no
+  answer names the task's inbox.
 - Every `run_state` write reads the row it builds on under `own_write_reads()` and takes
   its version by the version rule; no write takes the column's default.
 - No run coordination statement reads `loom.agent_events`.
@@ -874,10 +1229,12 @@ The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
   before anything of the call is written.
 - A repository reference resolves through the code registry only for a repository the
   writer may read.
-- An intent's answer names only runs in namespaces the caller reads: an overlap with any
-  other run is neither answered nor counted, beyond its share of the overlap read's row
-  limit. A token narrowed below the namespace is refused `run.intent` (403), whatever run
-  it names.
+- An intent's answer names a run outside the namespaces the caller reads only as
+  presence, to a maintainer of its repository, or to every reader of its code index
+  under `run_presence_scope=readers`; a hidden overlap names only the caller's own path
+  or symbol, and an overlap at tier NONE is neither answered nor counted, beyond its
+  share of the overlap read's row limit. A token narrowed below the namespace is refused
+  `run.intent` (403), whatever run it names.
 - Every read of `loom.run_intents` binds `org` and `repo_id`, groups by the key without
   `actor` and carries a `LIMIT`; the overlap read keeps only the rows of live runs.
 - The code index adds to an intent only for a caller who reads the repository's code
@@ -894,6 +1251,16 @@ The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
 - A code answer lists a linked run only to a reader of the run's namespace, and none to
   a token narrowed below the namespace; a run's decisions never change a review brief's
   verdict.
+- A question is posted by `question.ask` alone; its brief, poster and inbox are never
+  edited and it is never moved, so every version of its row holds the brief the
+  computed columns and the erasure predicate read.
+- No question text reaches the precedent search before it is masked and has passed the
+  inbox owner's blacklist.
+- A question's row and events hold no answer text and no answerer: its outcome keeps
+  `ANSWER_OUTCOME_KEYS`, and the answer's `done` event and the row's `last_actor` name
+  `ANSWER_ACTOR`. A served answer reads the decision record version its answer wrote,
+  never the key's active record.
+- A question the caller cannot read answers as missing (404), whatever the reason.
 
 ## Source entry points
 
@@ -903,15 +1270,20 @@ The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
 - `server/tasks/store/run_checks.py` — `counts`, `insert_checks`, `recent`,
   `summaries`.
 - `server/tasks/store/run_state.py` — `fetch_state`, `states_of`, `namespace_states`,
-  `insert_state`.
+  `repo_states`, `insert_state`.
 - `server/tasks/domain/run_states.py` — `state_of`, `STATE_ORDER`, `merge_progress`,
   `signal_gap`, `state_writer_ok`, `touched`, `check_ran_at`, `derived_check_id`,
-  `check_summaries`, `coverage`.
+  `check_summaries`, `coverage`, `waits_of`, `oldest_question`.
 - `server/tasks/app/run_progress.py` — `handle_run_progress`, `write_begin_state`,
-  `write_close_state`, `state_facts`, `task_inbox_of`, `check_drafts`,
+  `write_close_state`, `state_facts`, `task_inbox_of`, `run_waits`, `check_drafts`,
   `admit_checks`, `check_rows`, `close_checks`, `run_story`.
-- `server/tasks/app/run_active.py` — `handle_run_active`, the fleet read, and
-  `_linked_rows`, the runs of a pull request.
+- `server/tasks/app/run_active.py` — `handle_run_active`, the fleet read and its
+  presence rows, and `_linked_rows`, the runs of a pull request;
+  `server/tasks/app/run_board.py` — `board_intents`.
+- `server/tasks/domain/run_visibility.py` — `Tier`, `tier_of`, the allow-lists,
+  `project_active`, `project_linked`, `project_overlap`, `hidden_overlap`, `rank_seen`,
+  `project_overlaps`, `visible_to`; `server/tasks/app/run_visibility.py` — `audiences`,
+  `tiers`, `seen_overlaps`, `visible_for`.
 - `server/tasks/app/run_resolve.py` — `resolve_run`, the run a call acts on, and
   `requested_run_id`; `run_person`, the person of a run;
   `server/observability/run_context.py` — `claimed_run`, `set_claimed_run`.
@@ -925,6 +1297,9 @@ The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
 - `server/tasks/app/linked_runs.py` — `views_for_links`, the one builder of a
   `LinkedRun`.
 - `server/code/app/review_brief.py` — `_run_rows`, the rationale's `run_rows`.
+- `server/code/app/why.py` — `handle_code_why`, `ledger_horizon`, `_place`;
+  `server/code/app/repo_scope.py` — `readable_repository`;
+  `server/code/store/index/pr_history.py` — `ledger_horizon_row`.
 - `server/tasks/app/run_progress.py` — `record_links`, `record_close_links`.
 - `server/memory/domain/decision_provenance.py` — `ANSWERED_VIA`, `PERSON_ANSWERED`,
   `DecisionProvenance`.
@@ -932,8 +1307,10 @@ The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
 - `server/memory/app/decision.py` — `ensure_schema`, `handle_decision_record`,
   `handle_decision_precedents`; `server/memory/app/records.py` — `add_schema_fields`.
 - `server/tasks/app/run_intent.py` — `handle_run_intent`.
-- `server/tasks/domain/intents.py` — `excluded`, `classify`, `rank`.
-- `server/tasks/store/run_intents.py` — `insert`, `overlap_hits`, `for_run`.
+- `server/tasks/domain/intents.py` — `excluded`, `classify`, `rank`, `shared_pairs`,
+  `their_paths`.
+- `server/tasks/store/run_intents.py` — `insert`, `overlap_hits`, `for_run`,
+  `contested`, `path_counts`.
 - `server/code/app/symbol/radius.py` — `intent_radius`, `trunk_changes`;
   `server/code/app/symbol/edges.py` — `callers_depth1`.
 - `server/tasks/domain/repo_ref.py`, `server/tasks/app/repo_ref.py` — the repository
@@ -941,7 +1318,18 @@ The deletes are lightweight (`LIGHTWEIGHT_PURGE_TABLES` in
 - `server/tasks/domain/run_text.py`, `server/tasks/app/run_text.py` — `clean`, `masked`,
   `masked_texts`.
 - `server/erasure/store/steps_ledgers.py` — `delete_run_ledger_by_namespace`,
-  `delete_run_ledger_by_user`, `delete_run_ledger_by_session`.
+  `delete_run_ledger_by_user`, `delete_run_ledger_by_session`,
+  `delete_person_tasks_by_user`; `server/erasure/store/predicates.py` — `PERSON_TASKS`.
+- `schemas/migrations/248_tasks_question_columns.sql` — the question columns.
+- `server/tasks/domain/questions.py` — `default_inbox`, `reserved_for_questions`,
+  `derived_key`, `build_brief`, `parse_brief`, `question_status`, `resolve_choice`,
+  `settles`.
+- `server/tasks/app/questions.py` — `handle_question_ask`, `handle_question_answer`,
+  `answer_view`, `open_questions_for`, `questions_for_run`.
+- `server/tasks/store/questions.py` — `open_for_run`, `for_run`, `open_counts_by_run`,
+  `open_for_namespace`, `question_counts`; `server/tasks/store/repo.py` — `task_waits`.
+- `server/memory/app/decision.py` — `decision_versions`;
+  `server/memory/store/records.py` — `decision_record_versions`.
 
 ## Related
 

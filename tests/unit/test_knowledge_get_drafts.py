@@ -14,6 +14,7 @@ import pytest
 
 from server.knowledge.api.models_knowledge import KnowledgeGetInput
 from server.knowledge.app import document_reads, drafts, source_access
+from server.knowledge.app.links_read import PageLinks
 from server.knowledge.domain import sections
 from server.knowledge.domain.drafts import OpenRow
 from server.knowledge.store import documents
@@ -72,8 +73,9 @@ def _head(**over: object) -> documents.DocumentRow:
 
 
 class _Review:
-    """The document's open marks, its sections and its effective-open drafts, as the
-    review reads them; `reads` counts the reads."""
+    """The document's open marks, its sections, its effective-open drafts and its edges
+    (none), as the review reads them; `reads` counts the reads, `opened` the drafts
+    reads."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from tests.unit.test_marks_read import _mark
@@ -84,10 +86,15 @@ class _Review:
         self.cleared = _mark(wait, ("Deploy", "Wait"), mark_id="m1")
         self.later = _mark(rollback, ("Deploy", "Rollback"), mark_id="m2")
         self.kept = _mark(owners, ("Deploy", "Owners"), mark_id="m3")
-        self.reads = 0
+        self.reads = self.opened = 0
         monkeypatch.setattr(drafts.document_marks, "open_of_documents", self._marks)
         monkeypatch.setattr(drafts.store, "open_rows", self._open)
         monkeypatch.setattr(drafts.document_parses, "sections_of_many", self._sections)
+        monkeypatch.setattr(drafts.links_read, "page_links", self._links)
+
+    async def _links(self, org: str, docs: object, **_: object) -> PageLinks:
+        self.reads += 1
+        return PageLinks({})
 
     async def _marks(self, org: str, docs: object) -> dict[tuple[str, str], list[object]]:
         self.reads += 1
@@ -99,6 +106,7 @@ class _Review:
 
     async def _open(self, org: str, namespaces: object, **_: object) -> list[OpenRow]:
         self.reads += 1
+        self.opened += 1
         clears = tuple((self.cleared.mark_id, p["key"]) for p in self.cleared.parts)
         return [_open_row(1), replace(_open_row(2), clears=clears)]
 
@@ -154,6 +162,24 @@ async def test_a_writer_reviewing_a_draft_reads_what_publishing_it_does(
     stale = await drafts.reviewed("acme", row, _head(revision=4), synced_from="")
     assert (stale.clears_marks, stale.after_draft_marks, stale.outdates) == ([], [], [])
     assert (stale.live_revision, review.reads) == (4, reads)
+
+
+async def test_a_links_only_drafts_review_reads_no_other_drafts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the review of a draft of the live text that carries links, whose publish
+    writes no revision and so outdates no other draft, reads the document's open drafts."""
+    review = _Review(monkeypatch)
+    monkeypatch.setattr(drafts.links_read, "named_sources", AsyncMock(return_value=[]))
+    row = _row(
+        namespace="team",
+        source_uri=URI,
+        title="Deploy",
+        content="# Deploy\n",
+        derived_from='[{"namespace": null, "revision": 1, "source_uri": "s.md"}]',
+    )
+    out = await drafts.reviewed("acme", row, _head(source_class="direct"), synced_from="")
+    assert (out.writes_revision, out.outdates, review.opened) == (False, [], 0)
 
 
 @pytest.mark.parametrize(("writer", "reviewed"), [(True, True), (False, False)])

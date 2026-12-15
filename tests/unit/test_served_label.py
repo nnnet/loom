@@ -54,7 +54,7 @@ def test_legend_has_no_bare_separator() -> None:
     for p in served_label.LEGEND_PARTS:
         assert "; " not in p.sentence and not p.sentence.endswith(".")
         assert "; " not in p.writer_clause and not p.writer_clause.endswith(".")
-        word = p.marker.strip("(").split("=")[0]
+        word = p.marker.strip("( ").split("=")[0]
         assert word in p.sentence, p.marker
 
 
@@ -125,6 +125,39 @@ def test_legend_golden() -> None:
     )
     assert (len(writer), len(full), len(plain)) == (226, 175, 111)
     assert served_label.legend(["", ""]) == ""
+
+
+MEETING = " speaker=Ben,Ana at=14:12Z offset=12:34 link=https://zoom.us/rec/share/xyz"
+
+
+def test_turn_parts_print_only_with_their_labels() -> None:
+    """Fails when a discussion line's legend explains a label the line does not carry: a
+    line can print `at=` and `offset=` without `speaker=` (a turn with no speaker label)."""
+    assert served_label.legend([" speaker=Ben"]) == f"{served_label.SPEAKER_PART}."
+    assert served_label.legend([" at=14:12Z offset=12:34"]) == (
+        f"{served_label.AT_PART}; {served_label.OFFSET_PART}."
+    )
+    # a memory line's own labels carry none of the three
+    assert served_label.legend([" source=knowledge date=2026-11-03 format=json"]) == ""
+
+
+def test_turn_legend_golden() -> None:
+    assert served_label.legend([MEETING]) == (
+        "speaker=: who speaks in the cited text, first speaker first, three at most; at=: the "
+        "UTC time on date= when the first cited turn starts; offset=: how far into the "
+        "recording the first cited turn starts, as m:ss, or as N/m:ss when it is in recording "
+        "file N of a meeting stopped and started, while link= opens the recording at its start."
+    )
+    for part in (served_label.SPEAKER_PART, served_label.AT_PART, served_label.OFFSET_PART):
+        assert not re.search(r"[\"'()]", part), part
+    # the parts come after an undecided line's, in LEGEND_PARTS order
+    assert served_label.legend([MEETING, SAID]).startswith(served_label.UNDECIDED_PART)
+
+
+def test_turn_legend_once_per_reply() -> None:
+    first = f"{served_label.legend([MEETING])}\n- [a{MEETING}] Ben: ship it"
+    second = f"{served_label.legend([' speaker=Ana'])}\n- [b speaker=Ana] Ana: agreed"
+    assert served_label.legend_once([first, second]) == [first, "- [b speaker=Ana] Ana: agreed"]
 
 
 def test_text_drops_hedge_when_decided() -> None:

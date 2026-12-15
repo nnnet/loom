@@ -509,31 +509,6 @@ async def test_the_refusal_of_a_body_that_failed_to_decode_carries_no_parser_err
 
 
 @pytest.mark.asyncio
-async def test_objects_nested_512_deep_are_read_and_513_withheld(tmp_path: Path) -> None:
-    """The depth bound counts objects as it counts arrays: 512 objects inside one another
-    are read with a clean capsule, and 513 are withheld with the capsule protected."""
-
-    def objects(levels: int) -> bytes:
-        return b'{"a":' * (levels - 1) + b"{}" + b"}" * (levels - 1)
-
-    read = SessionProtection.create(base=tmp_path / "read")
-    transport = _bound(read, objects(512))
-    try:
-        assert "a" in await transport.post("/v1/knowledge.get", {})
-        assert not read.protected
-    finally:
-        await transport.close()
-    deeper = SessionProtection.create(base=tmp_path / "deeper")
-    transport = _bound(deeper, objects(513))
-    try:
-        with pytest.raises(SessionProtectionUnavailable):
-            await transport.post("/v1/knowledge.get", {})
-        assert deeper.protected
-    finally:
-        await transport.close()
-
-
-@pytest.mark.asyncio
 async def test_a_key_written_twice_is_read_by_its_last_value(family: SessionProtection) -> None:
     """The depth is counted in the decoded answer, where a key written twice holds its
     last value: a first value nested past the bound does not withhold the answer."""

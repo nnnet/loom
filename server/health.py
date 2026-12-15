@@ -458,6 +458,9 @@ async def health(
         # Whether the coding plugins call run.intent before a file's first edit; a
         # plugin reads a missing key (an older server) as off.
         "run_intent_hook": bool(settings.run_intent_hook_enabled),
+        # Who sees a run's presence outside its namespace (`maintainers`, `readers`,
+        # `off`), for a coding plugin's notice; a plugin reads a missing key as `off`.
+        "run_presence_scope": settings.run_presence_scope,
         **prov,
     }
     if pg.enabled():

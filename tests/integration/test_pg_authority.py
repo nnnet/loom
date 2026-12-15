@@ -56,7 +56,7 @@ async def test_erasure_refuses_old_values_after_native_revision_payload_cleanup(
     from server.core import pg
     from server.core.ch import get_client
     from server.memory.store import history, pg_memory
-    from server.memory.workers.pg_payload_clear import effective_horizon_minutes
+    from server.memory.store.payload_horizon import effective_horizon_minutes
 
     namespace, user = f"cleared-{uuid.uuid4().hex[:8]}", "alice"
     values = [f"retired secret {uuid.uuid4().hex}", f"replacement secret {uuid.uuid4().hex}"]
@@ -3100,7 +3100,7 @@ async def test_activation_keeps_reviewed_links_safe_under_postgres(
         return await conflicts.settle(
             org,
             namespace=ns,
-            tombstone=[],
+            retire=[],
             activate=ids,
             audit_note="allow",
             when=naive_utc_now_seconds(),
@@ -8971,7 +8971,7 @@ async def test_an_unstamped_revision_waits_out_the_late_delivery_allowance(
     offered only once its commit is past the horizon plus that allowance."""
     from server.core import pg
     from server.memory.store import pg_memory
-    from server.memory.workers.pg_payload_clear import effective_horizon_minutes
+    from server.memory.store.payload_horizon import effective_horizon_minutes
 
     ns = f"pg-{uuid.uuid4().hex[:8]}"
     assert (await call("memory.set", _set(ns, "k", "a fact to clear"))).status_code == 200
@@ -9014,7 +9014,7 @@ async def test_a_revision_past_the_horizon_that_clickhouse_holds_loses_its_paylo
     from server.core import pg
     from server.core.ch import get_client
     from server.memory.store import history, pg_memory
-    from server.memory.workers.pg_payload_clear import effective_horizon_minutes
+    from server.memory.store.payload_horizon import effective_horizon_minutes
 
     ns = f"pg-{uuid.uuid4().hex[:8]}"
     first = (await call("memory.set", _set(ns, "k", "the token is hunter2"))).json()

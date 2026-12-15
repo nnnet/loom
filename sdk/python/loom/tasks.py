@@ -9,9 +9,10 @@ outcomes by pulling ``updates`` (a cursor over the events of tasks they
 posted). Agents push their writes and pull their work; nothing here is
 pushed to an agent.
 
-Every call is made under the agent's own ``(org, namespace, agent)``; the
-namespace is the one the token authorizes (a poster's own, an owner's
-inbox namespace), and ``inbox`` names the queue.
+Every call is made under the agent's own ``(org, namespace, agent)``, except
+a ``cancel`` that names another namespace; the namespace is the one the token
+authorizes (a poster's own, an owner's inbox namespace), and ``inbox`` names
+the queue.
 """
 
 from __future__ import annotations
@@ -37,10 +38,10 @@ class TasksClient:
     def __init__(self, agent: Agent) -> None:
         self._agent = agent
 
-    def _base(self, *, agent_id: str | None = None) -> dict[str, Any]:
+    def _base(self, *, agent_id: str | None = None, namespace: str | None = None) -> dict[str, Any]:
         return {
             "org": self._agent.org,
-            "namespace": self._agent.namespace,
+            "namespace": namespace or self._agent.namespace,
             "agent": agent_id or self._agent.agent,
         }
 
@@ -323,9 +324,11 @@ class TasksClient:
         return await self._post("task.wont_do", payload)
 
     async def cancel(
-        self, task_id: str, *, reason: str, fence: int | None = None
+        self, task_id: str, *, reason: str, fence: int | None = None, namespace: str | None = None
     ) -> dict[str, Any]:
-        payload = self._base()
+        """Cancel a task. ``namespace``: call under the task's own namespace when it is
+        not the agent's, as for a question waiting in another namespace's inbox."""
+        payload = self._base(namespace=namespace)
         payload.update({"task_id": task_id, "reason": reason, "fence": fence})
         return await self._post("task.cancel", payload)
 
@@ -389,7 +392,12 @@ class TasksClient:
         owner: str | None = None,
         limit: int = 100,
         fields: builtins.list[str] | None = None,
+        newest_first: bool = False,
+        for_me: bool = False,
     ) -> dict[str, Any]:
+        """The tasks of `inbox`, or with `posted_by_me` the ones this agent posted.
+        `for_me` leaves out the questions addressed to another person; a server that
+        cannot raises `NotAppliedError`."""
         payload = self._base()
         payload.update(
             {
@@ -400,13 +408,24 @@ class TasksClient:
                 "owner": owner,
                 "limit": limit,
                 "fields": fields or [],
+                "newest_first": newest_first or None,
+                "for_me": for_me or None,
             }
         )
         return await self._post("task.list", payload)
 
-    async def counts(self, *, inbox: str | None = None) -> dict[str, Any]:
+    async def counts(
+        self,
+        *,
+        inbox: str | None = None,
+        question_namespaces: builtins.list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Tasks per inbox, status and whether they are for you; with
+        `question_namespaces` (at most 20), also the open questions of those namespaces
+        you can read (`questions`, `question_namespaces_read`)."""
         payload = self._base()
         payload["inbox"] = inbox
+        payload["question_namespaces"] = question_namespaces or None
         return await self._post("task.counts", payload)
 
     async def history(self, task_id: str, *, limit: int = 200) -> dict[str, Any]:

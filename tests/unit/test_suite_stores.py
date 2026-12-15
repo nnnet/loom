@@ -701,10 +701,10 @@ class _EraseConn:
         return _Tx()
 
     async def execute(self, sql: str, *args: Any, **_: Any) -> str:
-        if "idle_in_transaction" in sql:
-            self.log.append("idle")
-        elif "pg_advisory_xact_lock(" in sql:
+        if "pg_advisory_xact_lock(" in sql:
             self.log.append(f"lock {args[0]}")
+        elif "loom.erasure_ledger" in sql:
+            self.log.append(f"mark {args[2]}")
         else:
             self.log.append("pg delete " + sql.split()[2])
         return "DELETE 2"
@@ -724,7 +724,7 @@ def _erasure(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         yield conn
 
     async def ch_delete(table: str, **k: Any) -> int:
-        log.append("ch delete " + table)
+        log.append(f"ch delete {table} {k['params']['ns']}")
         return 1
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
@@ -733,64 +733,55 @@ def _erasure(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return log
 
 
-def test_the_suites_erasure_deletes_both_stores_under_the_locks(
+def test_the_postgres_suites_step_deletes_under_the_locks_and_marks_itself(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """One transaction: the locks, the three tables' rows and the step's mark in the
+    erasure's ledger row, so a Postgres restore's replay runs it again exactly when the
+    restore undid it."""
+    from server.erasure.store import mutations
+
     log = _erasure(monkeypatch)
-    removed = asyncio.run(steps_ledgers.delete_knowledge_suites_by_namespace("o", ["b", "a"]))
-    assert removed == 3 + 3 * 2
+    erasure_id = "00000000-0000-0000-0000-000000000001"
+    with mutations.saga_scope(erasure_id), mutations.step_scope("pg_suites.delete"):
+        removed = asyncio.run(steps_pg.delete_pg_suites_by_namespace("o", ["b", "a", "c\x00"]))
+    assert removed == 3 * 2
     assert log == [
         "begin",
-        "idle",
         "lock -5",
         "lock 9",
-        # every mutation to its end before Postgres's first delete
-        "ch delete loom.knowledge_suites",
-        "ch delete loom.knowledge_suite_results",
-        "ch delete loom.knowledge_suite_drafts",
         "pg delete loom.suite_revisions",
         "pg delete loom.suite_result_sets",
         "pg delete loom.suite_drafts",
+        "mark pg_suites.delete",
         "commit",
     ]
 
 
-def test_the_suites_erasure_stays_idle_across_every_mutation_wait(
+def test_the_postgres_suites_step_needs_no_connection_for_what_postgres_cannot_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from server.erasure.store import mutations
-    from server.settings import settings
-
-    monkeypatch.setattr(settings, "erasure_mutation_wait_s", 3600)
     log = _erasure(monkeypatch)
-    conn_sql: list[str] = []
-    real = _EraseConn.execute
-
-    async def execute(self: Any, sql: str, *args: Any, **kw: Any) -> str:
-        conn_sql.append(sql)
-        return await real(self, sql, *args, **kw)
-
-    monkeypatch.setattr(_EraseConn, "execute", execute)
-    asyncio.run(steps_ledgers.delete_knowledge_suites_by_namespace("o", "a"))
-    [idle] = [q for q in conn_sql if "idle_in_transaction" in q]
-    # three mutations that each take their whole wait do not end the session under them
-    waits_ms = len(steps_ledgers._SUITE_TABLES) * mutations.scoped_delete_bound_s() * 1000
-    assert int(idle.rsplit("=", 1)[1]) >= waits_ms > 3 * 3600 * 1000
-    assert log[-1] == "commit"
+    assert asyncio.run(steps_pg.delete_pg_suites_by_namespace("o", "a\x00")) == 0
+    assert asyncio.run(steps_pg.delete_pg_suites_by_namespace("o\x00", "a")) == 0
+    assert log == []
 
 
-def test_the_clickhouse_authority_erases_clickhouse_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("postgres", [True, False])
+def test_the_clickhouse_suites_step_deletes_clickhouse_alone(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
     log = _erasure(monkeypatch)
-    monkeypatch.setattr(pg, "enabled", lambda: False)
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
     asyncio.run(steps_ledgers.delete_knowledge_suites_by_namespace("o", "a"))
     assert log == [
-        "ch delete loom.knowledge_suites",
-        "ch delete loom.knowledge_suite_results",
-        "ch delete loom.knowledge_suite_drafts",
+        "ch delete loom.knowledge_suites a",
+        "ch delete loom.knowledge_suite_results a",
+        "ch delete loom.knowledge_suite_drafts a",
     ]
 
 
 def test_a_namespace_census_counts_the_postgres_suite_tables() -> None:
     tables = ("pg:loom.suite_revisions", "pg:loom.suite_result_sets", "pg:loom.suite_drafts")
-    assert all(steps_pg.pg_census("namespace")[t] == "knowledge_suites.delete" for t in tables)
+    assert all(steps_pg.pg_census("namespace")[t] == "pg_suites.delete" for t in tables)
     assert not set(tables) & set(steps_pg.pg_census("user_id"))

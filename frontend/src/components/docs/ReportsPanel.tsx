@@ -7,7 +7,7 @@ import { isModifiedClick } from "../../lib/graphLink";
 import { useAbortableEffect } from "../../lib/hooks";
 import { OPEN_STATES, stateLabel } from "../../lib/reportWords";
 import { navigationHref, useStore } from "../../lib/state";
-import { actorName } from "../../lib/tasks";
+import { actorName } from "../../lib/grantSubject";
 import { SectionHeading } from "../ui/SectionHeading";
 
 /** How many open reports the panel reads. */

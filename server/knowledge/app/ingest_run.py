@@ -64,6 +64,7 @@ from server.core.errors import (
     EmbedTimeoutError,
     HoldsUnreadableError,
     LegalHoldError,
+    ProviderUnavailableError,
     QuotaExceededError,
     ValidationError,
 )
@@ -131,13 +132,15 @@ _RETRY_BASE_S = 5  # not a setting: knowledge_ingest_max_attempts bounds the ret
 _RETRY_MAX_S = 3600  # not a setting: a longer outage is the attempts' to ride out
 
 # A store that cannot answer now (down, past its deadline, out of slots), an
-# embedder past its deadline, an extractor that cannot take the source now.
+# embedder past its deadline or down after its client's retries, an extractor that
+# cannot take the source now.
 # A Postgres error at the document's commit that may have committed it
 # (`outcome_unknown`) stops the run as an uncertain insert does, and the next one
 # settles it; one that committed nothing (a lock timeout under an erasure) retries.
 _TRANSIENT = (
     *BACKEND_NOT_NOW,
     EmbedTimeoutError,
+    ProviderUnavailableError,
     ExtractorUnavailable,
     PostgresUnavailableError,
     HoldsUnreadableError,

@@ -36,6 +36,7 @@ from typing import Any
 
 import httpx
 
+from server.clients._retry import last_failure
 from server.core import org_quota, org_registry
 from server.core.errors import QuotaExceededError, caller_text
 from server.llm.anthropic import CacheTtl, cache_ttl
@@ -158,7 +159,9 @@ def unreachable(e: BaseException) -> bool:
     (`_UNREACHABLE`, or a 502, 503 or 504): the row is not at fault, so it spends
     no attempt. A request it cannot make at all (a bad scheme) is not this, and
     neither is a model server on the operator's machine that ran out its read
-    timeout: it answered too slowly for this row, which a retry does not change."""
+    timeout: it answered too slowly for this row, which a retry does not change. A
+    ProviderUnavailableError is judged by the failure the client's retries ended on."""
+    e = last_failure(e)
     if _local_server_timeout(e):
         return False
     if isinstance(e, _UNREACHABLE):

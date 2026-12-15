@@ -18,7 +18,7 @@ from server.identity.domain.read_scope import READ_SCOPE_KEY, stored_read_scope
 from server.memory.api.models_identity import IdentityEntry
 from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput, _MemorySearchHit
 from server.memory.app.search import pg_validation, taken_up, term_leg
-from server.memory.app.search.context import SearchContext
+from server.memory.app.search.context import SearchContext, entities_for
 from server.memory.app.search.evidence import _decorate_hits
 from server.memory.app.search.guidance import attach_search_guidance, hit_in_read_scope
 from server.memory.app.search.knobs import _ground_relative_excerpts_enabled
@@ -520,8 +520,9 @@ async def _fill_entity_via(ctx: SearchContext, hits: list[_MemorySearchHit]) -> 
 
 
 def _identity_block(ctx: SearchContext, hits: Sequence[_MemorySearchHit]) -> list[IdentityEntry]:
-    """The `identity` entries of every searched namespace; under a narrowed read scope
-    each names only the stored names the served hits matched through (`entity_via`)."""
+    """The `identity` entries of every searched namespace, each listing the names the
+    namespace's legs bound; under a narrowed read scope each names only the stored names
+    the served hits matched through (`entity_via`)."""
     several = len(ctx.identity_by_ns) > 1
     scope = request_scope()
     return [
@@ -534,6 +535,7 @@ def _identity_block(ctx: SearchContext, hits: Sequence[_MemorySearchHit]) -> lis
                 for h in hits
                 if h.entity_via and (h.namespace or ctx.input.namespace) == ns
             },
+            bound=entities_for(ctx, ns),
             namespace=ns if several else None,
         )
     ]

@@ -738,18 +738,98 @@ def test_a_table_row_maps_to_its_gauges() -> None:
     )
 
 
+# A database read where nothing holds a snapshot.
+QUIET = {"backend_s": 0.0, "prepared_xact_s": 0.0, "replication_xmin": None}
+# One where nothing holds the horizon.
+CLEAR = {
+    "xid_age": 1,
+    "mxid_age": 1,
+    "backend": 0,
+    "replication_slot": 0,
+    "prepared_xact": 0,
+    "catalog_xmin_age": 0,
+    **QUIET,
+}
+
+
 def test_a_lagging_logical_slot_holds_no_data_horizon() -> None:
     row = {
+        **CLEAR,
         "xid_age": 300,
         "mxid_age": 20,
-        "backend": 0,
-        "replication_slot": 0,
         "prepared_xact": 7,
         "catalog_xmin_age": 50_000_000,
     }
-    stats = pg_pipeline.database_stats_from(row)
+    stats = pg_pipeline.database_stats_from(row, 0.0)
     assert stats.oldest_xmin_age == {"backend": 0, "replication_slot": 0, "prepared_xact": 7}
     assert stats.catalog_xmin_age == 50_000_000 and stats.xid_age == 300
+    assert stats.snapshot_age_s == {"backend": 0.0, "replication_slot": 0.0, "prepared_xact": 0.0}
+
+
+def test_a_held_xmin_counts_under_the_holder_the_read_names() -> None:
+    """The holders of the seconds are those of the transaction ids: a slot's xmin under
+    `replication_slot`, a standby's, which its walsender holds, under `backend`, with the
+    longer of it and the oldest open transaction."""
+    slot = {**CLEAR, "backend_s": 5.0, "replication_xmin": ["900", "replication_slot"]}
+    assert pg_pipeline.database_stats_from(slot, 40.0).snapshot_age_s == {
+        "backend": 5.0,
+        "replication_slot": 40.0,
+        "prepared_xact": 0.0,
+    }
+    standby = {**slot, "replication_xmin": ["900", "backend"]}
+    assert pg_pipeline.database_stats_from(standby, 40.0).snapshot_age_s["backend"] == 40.0
+    assert pg_pipeline.database_stats_from(standby, 2.0).snapshot_age_s["backend"] == 5.0
+
+
+async def test_a_slot_or_standby_xmin_is_timed_from_the_first_read_that_found_it_behind(
+    wall: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = ManualClock(t=1000.0)
+    monkeypatch.setattr(pg_sweep, "_clock", clock)
+    monkeypatch.setattr(pg_sweep, "_xmin_seen", None)
+    held: list[str] | None = None
+
+    async def tables(names: Any) -> list[Any]:
+        return []
+
+    async def database() -> Any:
+        return {**CLEAR, "backend_s": 75.0, "replication_xmin": held}
+
+    monkeypatch.setattr(pg, "table_stats", tables)
+    monkeypatch.setattr(pg, "database_stats", database)
+
+    async def seconds(xmin: str | None) -> dict[str, float]:
+        nonlocal held
+        held = None if xmin is None else [xmin, "replication_slot"]
+        await pg_sweep.read_stats(WORKER, [], database=True)
+        return pg_pipeline._database[""][0].snapshot_age_s
+
+    assert await seconds("900") == {
+        "backend": 75.0,
+        "replication_slot": 0.0,
+        "prepared_xact": 0.0,
+    }
+    clock.advance(40)
+    assert (await seconds("900"))["replication_slot"] == 40.0
+    clock.advance(30)
+    assert (await seconds("950"))["replication_slot"] == 0.0  # the slot's xmin moved on
+    clock.advance(5)
+    assert (await seconds(None))["replication_slot"] == 0.0  # caught up
+    clock.advance(5)
+    assert (await seconds("950"))["replication_slot"] == 0.0
+
+
+def test_the_snapshot_read_names_each_holder_s_source() -> None:
+    """The statement's shape only: the integration suite times an open transaction against a
+    real Postgres, and no test there holds a slot's or a standby's xmin."""
+    sql = pg._DATABASE_STATS
+    assert "max(extract(epoch FROM now() - a.xact_start))" in sql
+    assert "max(extract(epoch FROM now() - prepared)) FROM pg_prepared_xacts" in sql
+    assert "SELECT xmin AS x, 'replication_slot' AS holder FROM pg_replication_slots" in sql
+    # A standby's xmin is its physical walsender's: no database, unlike a logical one's.
+    assert "SELECT a.backend_xmin, 'backend' FROM pg_stat_activity a" in sql
+    assert "WHERE a.datid IS NULL AND a.pid IN (SELECT r.pid FROM pg_stat_replication r)" in sql
+    assert "WHERE pid = pg_backend_pid()" in sql
 
 
 def test_the_horizon_read_leaves_out_vacuums_and_logical_walsenders() -> None:
@@ -780,6 +860,8 @@ async def test_the_statistics_read_feeds_the_gauges_and_a_failure_records_nothin
             "replication_slot": 2,
             "prepared_xact": 3,
             "catalog_xmin_age": 4,
+            **QUIET,
+            "backend_s": 61.5,
         }
 
     monkeypatch.setattr(pg, "table_stats", tables)
@@ -787,6 +869,7 @@ async def test_the_statistics_read_feeds_the_gauges_and_a_failure_records_nothin
     await pg_sweep.read_stats(WORKER, ["idempotency"], database=True)
     assert pg_pipeline._tables["idempotency"][0].dead_tuple_ratio == 0.1
     assert pg_pipeline._database[""][0].oldest_xmin_age["replication_slot"] == 2
+    assert pg_pipeline._database[""][0].snapshot_age_s["backend"] == 61.5
     assert WORKER in pg_pipeline._stats_reads
 
     async def down(*_: Any) -> Any:
@@ -848,7 +931,11 @@ def test_the_horizon_gauge_has_a_point_per_holder(
     gauges = _gauges(monkeypatch)
     pg_pipeline.set_database_stats(
         pg_pipeline.DatabaseStats(
-            9, 8, {"backend": 1, "replication_slot": 0, "prepared_xact": 0}, 4
+            9,
+            8,
+            {"backend": 1, "replication_slot": 0, "prepared_xact": 0},
+            4,
+            {"backend": 61.0, "replication_slot": 2.0, "prepared_xact": 0.0},
         )
     )
     points = gauges["loom.pg.database.oldest_xmin_age"](None)
@@ -856,5 +943,11 @@ def test_the_horizon_gauge_has_a_point_per_holder(
         "backend": 1,
         "replication_slot": 0,
         "prepared_xact": 0,
+    }
+    snapshots = gauges["loom.pg.database.oldest_snapshot_age_s"](None)
+    assert {p.attributes["holder"]: p.value for p in snapshots} == {
+        "backend": 61.0,
+        "replication_slot": 2.0,
+        "prepared_xact": 0.0,
     }
     assert [p.value for p in gauges["loom.pg.database.catalog_xmin_age"](None)] == [4]

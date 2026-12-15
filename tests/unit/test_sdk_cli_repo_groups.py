@@ -21,7 +21,7 @@ import pytest
 from loom import cli, cli_repo_groups
 
 from server.cli.login import SDK_COMMANDS
-from tests.unit.cli_commands import parsed
+from tests.unit.cli_commands import parsed, session_of
 from tests.unit.cli_notes import NOTED, NOTES
 from tests.unit.test_cli_curator import _wired
 
@@ -369,6 +369,24 @@ def test_no_stored_session_and_no_org_exits_2(wired, capsys, monkeypatch) -> Non
     assert (code, out) == (2, "")
     assert err == "loom repo-group: not signed in; run `loom login`, or pass --org\n"
     assert server.sent == []
+
+
+def test_the_sign_in_named_without_a_session_carries_the_server_of_the_run(
+    wired, capsys, monkeypatch
+) -> None:
+    """Fails when the `loom login` named to a run given `--server` leaves the server out:
+    copied, it signs in to the default server, not the one the run asked."""
+    server = wired(list={"groups": []})
+    monkeypatch.delenv("LOOM_API_KEY")
+    code, out, err = _run(capsys, "list", "--server", "https://loom.example")
+    assert (code, out, server.sent) == (2, "", [])
+    assert err == (
+        "loom repo-group: not signed in; run `loom login --server https://loom.example`, "
+        "or pass --org\n"
+    )
+    login = err.split("`")[1]
+    assert session_of(login) == (None, "https://loom.example", None)
+    assert parsed(login).cmd == "login"
 
 
 def test_the_renderers_handle_a_bare_answer() -> None:

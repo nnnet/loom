@@ -12,7 +12,7 @@ import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from server.code.app.index.ingest_headers import forget_headers, include_candidates
 from server.code.app.index.ingest_parse import (
@@ -24,6 +24,7 @@ from server.code.app.index.untrusted_files import PACKAGE_JSON_MAX_BYTES
 from server.code.domain.extract.lane_units import LANE_UNIT_LANGS, lane_module
 from server.code.domain.extract.treesitter import ParsedFile
 from server.code.store.index import CodeRepo
+from server.core.single_flight import SingleFlight
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
 
@@ -36,6 +37,7 @@ logger = logging.getLogger("loom.code_index.ingest")
 _PY_LAYOUT_CACHE: TtlCache[tuple[str, ...], Layout] = TtlCache(
     lambda: settings.code_ingest_sibling_text_ttl_s, name="code.py_layout"
 )
+_PY_LAYOUT_READS: SingleFlight[tuple[str, ...], Layout] = SingleFlight()
 
 
 def layout_manifests(paths: Iterable[str]) -> list[str]:
@@ -76,7 +78,7 @@ async def _py_layout(repo: CodeRepo, org: str, ns: str, present: set[str]) -> La
         return layout
 
     # One read for every file that misses the cache at once, not a thread each.
-    return cast("Layout", await single_flight(("py_layout", *key), _read))
+    return await _PY_LAYOUT_READS.run(key, _read)
 
 
 async def _py_roots_for(
@@ -104,6 +106,7 @@ _MAX_GO_LISTINGS = 256
 _LIVE_PATHS_CACHE: TtlCache[tuple[str, str], set[str]] = TtlCache(
     lambda: settings.code_ingest_live_paths_ttl_s, name="code.live_paths", maxsize=256
 )
+_LIVE_PATHS_READS: SingleFlight[tuple[str, str], set[str]] = SingleFlight()
 
 
 async def _live_paths(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> set[str] | None:
@@ -128,7 +131,7 @@ async def _live_paths(repo: CodeRepo, org: str, ns: str, pf: ParsedFile) -> set[
             _LIVE_PATHS_CACHE.put(key, fresh, started=started)
             return fresh
 
-        live = cast(set[str], await single_flight(("live_paths", *key), _reload))
+        live = await _LIVE_PATHS_READS.run(key, _reload)
     live.add(pf.path)
     return live
 
@@ -415,6 +418,7 @@ _PACKAGE_JSON_CACHE: TtlCache[tuple[tuple[str, ...], str, int], str] = TtlCache(
     weigh=sys.getsizeof,
     maxweight=PACKAGE_JSON_CACHE_BYTES,
 )
+_PACKAGE_JSON_READS: SingleFlight[tuple[tuple[str, ...], str, int], str] = SingleFlight()
 
 # Parsed package.json views, by text: every importer of a package asks again. A view
 # holds up to about 7 times its text's size, so the cache is bounded by the bytes its
@@ -707,33 +711,6 @@ async def _workspace_candidates(
     return out
 
 
-_IN_FLIGHT: dict[tuple[str, ...], asyncio.Future[Any]] = {}
-
-
-async def single_flight(key: tuple[str, ...], read: Any) -> Any:
-    """One read per key at a time: concurrent dependents of one commit ask for the
-    same package.json / barrel text at once, each missing the cache the first has not
-    filled yet. The callers share the first one's
-    answer; nothing is kept past it (the TTL caches above decide what is kept).
-
-    Every caller, the first included, waits through `shield`: a cancelled caller (a
-    `code.refresh` whose wait timed out) must not cancel the read the others share, or
-    they raise CancelledError and a worker pass among them ends its supervised loop."""
-    running = _IN_FLIGHT.get(key)
-    if running is None or running.done() or running.get_loop() is not asyncio.get_running_loop():
-        running = asyncio.ensure_future(read())
-        _IN_FLIGHT[key] = running
-        running.add_done_callback(lambda t: _read_finished(key, t))
-    return await asyncio.shield(running)
-
-
-def _read_finished(key: tuple[str, ...], task: asyncio.Future[Any]) -> None:
-    if _IN_FLIGHT.get(key) is task:
-        del _IN_FLIGHT[key]
-    if not task.cancelled():
-        task.exception()  # retrieved: a read every caller left must not log "never retrieved"
-
-
 async def _package_json_text(
     repo: CodeRepo, org: str, ns: str, path: str, max_bytes: int = PACKAGE_JSON_MAX_BYTES
 ) -> str:
@@ -745,13 +722,8 @@ async def _package_json_text(
     hit = _PACKAGE_JSON_CACHE.get(key)
     if hit is not None:
         return hit
-    text = cast(
-        str,
-        await single_flight(
-            ("package", *source, path, str(max_bytes)),
-            lambda: _live_text(repo, org, ns, path, max_bytes),
-        ),
-    )
+    # The dependents of one commit miss the cache at once: one read serves them all.
+    text = await _PACKAGE_JSON_READS.run(key, lambda: _live_text(repo, org, ns, path, max_bytes))
     if text:
         # An empty read (the file not yet indexed in a first backfill) is not a fact to
         # keep — it would poison every dependent of a manifest or component file for
@@ -814,6 +786,7 @@ async def _resolve_package_exports(
 _BARREL_CACHE: TtlCache[tuple[str, ...], tuple[str, ...]] = TtlCache(
     lambda: settings.code_ingest_sibling_text_ttl_s, name="code.barrels", maxsize=50_000
 )
+_BARREL_READS: SingleFlight[tuple[str, ...], str] = SingleFlight()
 
 
 async def _barrel_targets_of(repo: CodeRepo, org: str, ns: str, path: str) -> tuple[str, ...]:
@@ -829,12 +802,8 @@ async def _barrel_targets_of(repo: CodeRepo, org: str, ns: str, path: str) -> tu
     hit = _BARREL_CACHE.get(key)
     if hit is not None:
         return hit
-    text = cast(
-        str,
-        await single_flight(
-            ("barrel", *key),
-            lambda: _live_text(repo, org, ns, path, settings.code_ingest_max_file_bytes),
-        ),
+    text = await _BARREL_READS.run(
+        key, lambda: _live_text(repo, org, ns, path, settings.code_ingest_max_file_bytes)
     )
     specs = [s for s in reexport_specs(text) if s.startswith(".")]
     targets: tuple[str, ...] = ()

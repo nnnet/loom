@@ -1,5 +1,6 @@
 """`agent.knowledge.get` sends `include_turns` and `turns_cursor` only when set, and
-raises `NotAppliedError` when the server that answered does not know them.
+raises `NotAppliedError` when the server that answered does not know them; so do
+`search`, `search_page` and `synthesize` for `include_turns`.
 
 A defect these fail on: a body that carries the fields when the caller did not (a server a
 release behind would name them in `ignored_args`), a cursor that is not sent, or a
@@ -63,3 +64,22 @@ async def test_a_server_that_does_not_know_include_turns_raises(server: dict[str
         assert e.value.fields == ("include_turns",)
         # Not asked, not checked.
         assert (await a.knowledge.get("zoom://m/1")) is not None
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [("search", ("cache",)), ("search_page", ("cache",)), ("synthesize", (None, "who said it"))],
+)
+async def test_a_hit_read_by_a_server_that_does_not_know_include_turns_raises(
+    server: dict[str, Any], method: str, args: tuple[Any, ...]
+) -> None:
+    """A server a release behind answers without the cited turns and names the field in
+    `ignored_args`: fails when the client hands back hits that list only the first and
+    last turns as though every cited turn were listed."""
+    server["answer"] = {"results": [], "ignored_args": ["include_turns"]}
+    async with _agent() as a:
+        call = getattr(a.knowledge, method)
+        with pytest.raises(NotAppliedError) as e:
+            await call(*args, include_turns=True)
+        assert e.value.fields == ("include_turns",)
+        await call(*args)  # not asked, not checked

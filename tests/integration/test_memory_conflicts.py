@@ -12,8 +12,8 @@ conflicts.list / conflicts.resolve wire ops:
      user's search finds their own.
   4. Pinned short-circuit: a non-pinned write conflicting with a
      pinned peer is rejected with 409 PINNED_CONFLICT.
-  5. Resolve via revise: the chosen memory wins, peers tombstoned,
-     conflicts.list returns empty.
+  5. Resolve via revise: the chosen memory wins, peers superseded behind
+     it, conflicts.list returns empty.
   6. Resolve via allow: both rows return to active and the key pair is
      allowlisted once; a resolve that decides nothing allowlists no pair.
 
@@ -247,13 +247,14 @@ async def test_pinned_short_circuits_conflicting_write(
 
 
 @pytest.mark.asyncio
-async def test_resolve_revise_tombstones_peers(
+async def test_resolve_revise_supersedes_peers(
     control_plane_url,
     mint_test_token,
 ) -> None:
-    """resolve(memory_id, decision='revise') tombstones every peer
-    in the chosen memory's conflict_with set; chosen stays active;
-    subsequent conflicts.list returns empty for the namespace."""
+    """resolve(memory_id, decision='revise') supersedes every peer
+    in the chosen memory's conflict_with set behind it, as the conflict
+    resolver retires a row; chosen stays active; subsequent conflicts.list
+    returns empty for the namespace."""
     from loom import Agent
 
     ns = f"resolve-{uuid.uuid4().hex[:6]}"
@@ -286,6 +287,11 @@ async def test_resolve_revise_tombstones_peers(
         # No remaining conflicts
         post = await a.conflicts.list()
         assert len(post["rows"]) == 0
+        lost = await a.memory.get("style")
+        kept = await a.memory.get("style_v2")
+    assert (lost["status"], lost["superseded_by"]) == ("superseded", winner["memory_id"])
+    assert lost["value"] == "Always use 2-space indentation"
+    assert kept["status"] == "active"
 
 
 @pytest.mark.asyncio

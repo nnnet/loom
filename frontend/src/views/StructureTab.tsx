@@ -44,11 +44,13 @@ import { NO_STATED_DATE, NOT_ANSWERED, RECORDED, SINCE } from "../lib/pastTimeWo
 import { ListState } from "../components/ui/ListState";
 import { Modal, ModalFooter } from "../components/ui/Modal";
 import { Alert, ListTime, Loading, Panel, SectionHeading, Unavailable } from "../components/ui";
+import { EntityIdentityPanel } from "./EntityIdentityPanel";
 
 /**
  * Settings → Structure: what a namespace declares about the shape of its memory. The
  * typed-record schemas (and the records written against them), the schema profiles are
- * built to, the graph's entity types and relations, and the category registry. Anyone
+ * built to, the graph's entity types and relations, which stored entity names are one
+ * entity (the Entity identity panel), and the category registry. Anyone
  * who reads the namespace sees them; each change is offered to the role its op asks, and
  * shown unavailable, with the role it needs, to anyone else.
  * Setup keys it by namespace, so a switch starts it afresh.
@@ -63,6 +65,7 @@ export function StructureTab() {
       <RecordSchemas registerReason={why("memory_schema.register")} decideReason={why("memory_schema.approve")} />
       <ProfileSchemaPanel setReason={why("profile_schema.set")} clearReason={why("profile_schema.clear")} />
       <Ontology registerReason={why("namespace.register_ontology")} />
+      <EntityIdentityPanel readReason={why("entity.history")} decideReason={why("entity.decide")} />
       <Categories addReason={why("namespace.register_category")} />
     </div>
   );

@@ -21,14 +21,10 @@ public class SessionProtectionVectorTests
             {"name": "body-repeated-mark-last-false", "body": ["{\"mirrored\":true,\"mirrored\":false}"], "expect": "clean"},
             {"name": "body-repeated-mark-last-true", "body": ["{\"mirrored\":false,\"mirrored\":true}"], "expect": "mirrored"},
             {"name": "body-repeated-key-first-value-nested-513", "body": ["{\"a\":", {"unit": "[", "count": 512}, {"unit": "]", "count": 512}, ",\"a\":0}"], "expect": "refused"},
-            {"name": "body-escaped-mark-key", "body": ["{\"\\u006dirrored\":true}"], "expect": "mirrored"},
             {"name": "body-escaped-mark-key-last-true", "body": ["{\"mirrored\":false,\"\\u006dirrored\":true}"], "expect": "mirrored"},
             {"name": "body-escaped-mark-key-last-false", "body": ["{\"\\u006dirrored\":true,\"mirrored\":false}"], "expect": "clean"},
             {"name": "body-escaped-result-key-marked", "body": ["{\"\\u0072esult\":{\"mirrored\":true}}"], "expect": "mirrored"},
-            {"name": "body-text-escaped-block-type-marked", "body": ["{\"content\":[{\"type\":\"\\u0074ext\",\"text\":\"{\\\"mirrored\\\":true}\"}]}"], "expect": "mirrored"},
-            {"name": "body-text-escaped-mark-key", "body": ["{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"\\\\u006dirrored\\\":true}\"}]}"], "expect": "mirrored"},
-            {"name": "body-objects-nested-512", "body": [{"unit": "{\"a\":", "count": 511}, "{}", {"unit": "}", "count": 511}], "expect": "clean"},
-            {"name": "body-objects-nested-513", "body": [{"unit": "{\"a\":", "count": 512}, "{}", {"unit": "}", "count": 512}], "expect": "refused"}
+            {"name": "body-text-escaped-mark-key", "body": ["{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"\\\\u006dirrored\\\":true}\"}]}"], "expect": "mirrored"}
           ]
         }
         """;

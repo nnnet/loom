@@ -13,6 +13,7 @@ in the shape of the wire models. No network and no clock.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -22,7 +23,7 @@ from typing import Any
 
 import httpx
 import pytest
-from loom import cli, skills
+from loom import cli, cli_output, cli_skill_pull, skills
 from loom.skills import LOCK_FILE, NAMESPACE_TOKEN, FolderError, Lock, PullError
 
 from server.identity.api.models_skills import (
@@ -551,6 +552,34 @@ def test_the_pull_commands_carry_the_session_options(
     assert report["pull"] == pull
 
 
+def test_the_pull_command_of_a_status_row_holds_no_credential_of_the_server_address(
+    server: _Server, to: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when `pull` of a `--json` row, or anything else the status prints, holds
+    the `user:password@` of the `--server` the run was given."""
+    held = ["--server", "https://ci:s3cret@loom.example"]
+    server.serve(_answer(name="behind"))
+    assert _pull(to, *held, skill="team/behind") == 0
+    server.listed["team"] = [_row(_answer(FILES[:2], name="behind", revision=2))]
+    capsys.readouterr()
+    pull = f"loom skill pull team/behind --to {to} --server https://loom.example"
+    assert cli.main(["skill", "status", str(to), "--json", *held]) == 1
+    printed = capsys.readouterr()
+    (report,) = json.loads(printed.out)
+    assert report["pull"] == pull and "ci:" not in pull and "@" not in pull
+    assert "s3cret" not in printed.out + printed.err
+    assert cli.main(["skill", "status", str(to), *held]) == 1
+    printed = capsys.readouterr()
+    assert f"\n  {pull}\n" in printed.out and "s3cret" not in printed.out + printed.err
+    # An address the printer cannot show: the field holds the placeholder as one word.
+    hidden = argparse.Namespace(server="https://ci:8443/s3cret@loom.example")
+    (folder, lock), *_ = cli_skill_pull._locks([str(to)])[0]
+    rows = {"team/behind": {"published_revision": 2, "content_sha256": "0" * 64}}
+    session = cli_output.session_words(hidden)
+    report = cli_skill_pull.copy_report(folder, lock, "https://loom.example", rows, session)
+    assert report["pull"] == f"loom skill pull team/behind --to {to} --server '<server-url>'"
+
+
 BAD_PATHS = [
     "../up.md",
     "references/../../up.md",
@@ -857,6 +886,20 @@ def test_status(
     assert _pull(only, "--unreviewed", skill="team/wip") == 0
     assert cli.main(["skill", "status", str(only)]) == 0
     assert "not reviewed" not in capsys.readouterr().out
+
+
+def test_status_without_a_session_names_the_sign_in_for_its_profile(
+    server: _Server, to: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom login` named to a run whose `--profile` holds no session
+    leaves the profile out (copied, it stores the session under the default profile), or
+    carries the run's `--org`, which `loom login` reads as the cell to sign in at."""
+    assert cli.main(["skill", "status", str(to), "--org", "acme", "--profile", "work"]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and server.requests == 0
+    assert err == "loom skill status: not signed in; run `loom login --profile work`\n"
+    login = err.split("`")[1]
+    assert session_of(login) == (None, None, "work") and parsed(login).cmd == "login"
 
 
 def test_status_exits_2_on_an_error(

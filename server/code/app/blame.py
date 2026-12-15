@@ -608,6 +608,10 @@ async def _no_symbol() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return {}, []
 
 
+async def _no_points() -> list[tuple[str, int, str]]:
+    return []
+
+
 def _order_view(candidates: list[br.Candidate]) -> list[dict[str, Any]]:
     """The first stage's ranking, as the response's `last_touched`."""
     return [
@@ -759,7 +763,10 @@ async def _introduced_stage(
     return ranked, out
 
 
-async def handle_code_blame_range(input: Any) -> Any:
+async def handle_code_blame_range(input: Any, *, lines_only: bool = False) -> Any:
+    """`code.blame_range`. `lines_only`, for an in-process caller that keeps only the pull
+    requests and their lines (code.why): no tracker facts and no release points are read,
+    and no trace row is written, since the caller traces its own call."""
     require_code_intel()
     started = time.monotonic()
     org, ns = resolve_code_identity(input.org, input.namespace)
@@ -801,6 +808,7 @@ async def handle_code_blame_range(input: Any) -> Any:
             qa=("", False),
             started=started,
             trace_run_id=trace_run_id,
+            traced=not lines_only,
             output_cls=CodeBlameRangeOutput,
             branch_points=[],
             stage_leg=stage_leg,
@@ -816,7 +824,7 @@ async def handle_code_blame_range(input: Any) -> Any:
             _ledger_leg(repo, org, ns, siblings, path, w),
             _blame_leg(git_dir, path, w, start, end),
             _indexed(repo, org, ns, path),
-            _branch_points(git_dir, "release_points_unread"),
+            _no_points() if lines_only else _branch_points(git_dir, "release_points_unread"),
             _symbol_and_comments(repo, org, ns, path, start, end) if introduced else _no_symbol(),
         )
     stage_leg.comments = comments
@@ -845,7 +853,7 @@ async def handle_code_blame_range(input: Any) -> Any:
     await fill_merge_shas(git_dir, w.to_sha, candidates)
     tracker_ns, qa_ok = "", False
     facts: dict[int, dict[str, Any]] = {}
-    if candidates:
+    if candidates and not lines_only:
         with code_span("blame_range.qa", seeds=len(candidates)):
             facts, edges, tracker_ns, qa_ok = await _tracker_side(
                 org,
@@ -893,6 +901,7 @@ async def handle_code_blame_range(input: Any) -> Any:
         qa=(tracker_ns, qa_ok),
         started=started,
         trace_run_id=trace_run_id,
+        traced=not lines_only,
         output_cls=CodeBlameRangeOutput,
         branch_points=points,
         stage_leg=stage_leg,
@@ -963,6 +972,7 @@ def _finish(
     qa: tuple[str, bool],
     started: float,
     trace_run_id: str,
+    traced: bool,
     output_cls: Any,
     branch_points: list[tuple[str, int, str]],
     stage_leg: IntroducedLeg,
@@ -989,27 +999,28 @@ def _finish(
     latest = 0
     if blamed:
         latest = max(blamed, key=lambda c: (br.unix_of(c.merged_at), c.pr_number)).pr_number
-    schedule_code_trace(
-        org=org,
-        ns=ns,
-        op="code.blame_range",
-        query=f"{path}:{start}-{end}",
-        route="blame",
-        returned_ids=[f"pr:{c.pr_number}" for c in candidates],
-        returned_paths=[path],
-        returned_scores=[float(c.lines_blamed) for c in candidates],
-        top_k=inp.limit,
-        tokens_returned=0,
-        abstain=verdict == br.UNKNOWN,
-        retrieval_risk="low",
-        embedding_model="",
-        started_monotonic=started,
-        trace_run_id=trace_run_id,
-        consumer=inp.consumer,
-        agent=inp.agent,
-        user_id=inp.user_id,
-        verdict=verdict,
-    )
+    if traced:
+        schedule_code_trace(
+            org=org,
+            ns=ns,
+            op="code.blame_range",
+            query=f"{path}:{start}-{end}",
+            route="blame",
+            returned_ids=[f"pr:{c.pr_number}" for c in candidates],
+            returned_paths=[path],
+            returned_scores=[float(c.lines_blamed) for c in candidates],
+            top_k=inp.limit,
+            tokens_returned=0,
+            abstain=verdict == br.UNKNOWN,
+            retrieval_risk="low",
+            embedding_model="",
+            started_monotonic=started,
+            trace_run_id=trace_run_id,
+            consumer=inp.consumer,
+            agent=inp.agent,
+            user_id=inp.user_id,
+            verdict=verdict,
+        )
     set_code_span_attributes(route="blame", results=len(candidates), consumer=inp.consumer)
     return output_cls(
         verdict=verdict,
@@ -1031,6 +1042,7 @@ def _finish(
         last_touched=list(stage_leg.last_touched),
         symbol=dict(stage_leg.symbol),
         lines=att.as_counts(),
+        unmapped_commits=list(att.unmapped_commits),
         legs={
             "blame": {
                 "status": "ok" if leg.ok else (leg.error or "skipped"),

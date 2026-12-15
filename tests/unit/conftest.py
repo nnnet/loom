@@ -866,6 +866,17 @@ def _code_registry_read() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _one_clickhouse_server() -> Iterator[None]:
+    """Each test starts as a process on one ClickHouse server, whose listing is read: no
+    confirm and no unconfirmed marker. A test of a replicated one sets the listing."""
+    from server.core import unconfirmed
+
+    unconfirmed._listing = None
+    yield
+    unconfirmed._listing = None
+
+
+@pytest.fixture(autouse=True)
 def _tier_health_unheld() -> Iterator[None]:
     """A process remembers the tier records it holds and the fleet counts it read; each
     test starts as a fresh process, so a record one test wrote is not skipped in the

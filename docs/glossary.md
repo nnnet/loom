@@ -175,6 +175,12 @@ is rejected with `409 PINNED_CONFLICT`.
 **Plane** — a product area with its own ops and tables: memory, knowledge, conversation,
 graph, code, tracker, runs and tasks, audit.
 
+**Presence** — what people outside a run's namespace see of it when its person chose
+`presence: on`: its person, agent, client, namespace, repository, branch, files and
+symbols, state and check results, never its goal or replies. Shown to the repository's
+maintainers by default (`LOOM_RUN_PRESENCE_SCOPE`), and never for a run of a restricted
+namespace. See [who sees a run](features/runs.md#who-sees-a-run).
+
 **Procedure** — a reusable how-to (`procedure.add` / `match`), stored as a memory of type
 `procedural`. See [procedures and learnings](features/memory/procedures-and-learnings.md).
 
@@ -183,6 +189,11 @@ graph, code, tracker, runs and tasks, audit.
 
 **Projection** — a row derived from a write (an embedding, a graph edge, a summary).
 A projection that fails is recorded and retried (`ops.projection_failures.*`).
+
+**Question** — what an agent asks a person during a run (`question.ask`): a task of kind
+`question` with two to six options and a recommended one. A person's answer
+(`question.answer`) is recorded as a decision, and the agent reads it by waiting on the
+question. See [questions](features/tasks-and-decisions.md#questions).
 
 **Read scope** — `read_scope`, which bounds a read inside one namespace: `namespace`
 (every row, the default), `own_user` or `own_session`. A token's claim is a ceiling a

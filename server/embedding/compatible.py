@@ -11,6 +11,7 @@ from typing import ClassVar
 from urllib.parse import urlsplit, urlunsplit
 
 from server.clients._http import get_model_client
+from server.clients._retry import unavailable_after_retries
 from server.core import request_work
 from server.embedding._cache import cached_embed
 from server.embedding._provider import MalformedEmbedding, retrying, vector
@@ -80,11 +81,13 @@ class CompatibleEmbedder:
         }
         if self._send_dimensions:
             payload["dimensions"] = self.dim
-        # Its own key, else the workload token that stands in for a provider key.
-        key = self._key or (await gateway.bearer("", self._endpoint) if gateway.keyless() else "")
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
-        headers |= customer.headers(who)
-        with request_work.provider_wait():
+        with unavailable_after_retries("compatible", self.model_name), request_work.provider_wait():
+            # Its own key, else the workload token that stands in for a provider key.
+            key = self._key or (
+                await gateway.bearer("", self._endpoint) if gateway.keyless() else ""
+            )
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+            headers |= customer.headers(who)
             async for attempt in retrying():
                 with attempt:
                     response = await get_model_client().post(

@@ -271,6 +271,39 @@ async def test_a_hidden_name_is_left_out_on_the_far_side(agent: Any, ch: Any) ->
     assert (await agent.memory.get("job")) is not None
 
 
+async def test_a_hidden_name_the_query_names_is_one_line_of_each_text_surface(
+    agent: Any, ch: Any
+) -> None:
+    """A person marks `todo` not an entity: a search whose query names it lists it hidden,
+    and the `loom_search` text and the `context.pack` memories section print one line for
+    it; `tom`, joined to `thomas`, prints nothing. Fails when a text surface leaves the
+    hidden name unexplained or prints a line for another entry."""
+    from server.transport.mcp_tools import search_answer
+
+    await _write(
+        agent,
+        ("chores", ["todo", "release"], [("todo", "blocks", "release")]),
+        ("home", ["tom", "nyc"], [("tom", "lives_in", "nyc")]),
+    )
+    org, ns = "test-org", agent.namespace
+    await _join(ch, org, ns, ("tom", "thomas"))
+    await _decide(ch, org, ns, "not_entity", "todo")
+    # the query parser reads a "latest" question, and its quoted names are its entities
+    query = 'what is the latest on "todo" and "tom"'
+    line = "('todo' is marked not an entity in this namespace)"
+
+    found = await agent.call("search.query", query=query, namespace_scope="this")
+    [entry] = found["memory"]["identity"]
+    assert entry["asked"] == "todo" and entry["hidden"] is True
+    text = search_answer(found, {"query": query}, ns, "")["content"][0]["text"]
+    assert line in text.splitlines()
+    assert text.count("marked not an entity") == 1
+
+    pack = await agent.call("context.pack", query=query)
+    assert pack["sections"]["memories"].splitlines()[0] == line
+    assert pack["rendered"].count("marked not an entity") == 1
+
+
 async def test_a_join_the_identifier_gate_refuses_reads_separate(agent: Any, ch: Any) -> None:
     """A map row between two identifiers that name different things joins nothing."""
     await _write(

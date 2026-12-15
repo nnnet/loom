@@ -460,11 +460,11 @@ async def test_a_long_poll_moves_to_the_held_pool_once_its_input_validates() -> 
 
 def test_every_op_that_waits_is_a_long_poll() -> None:
     """`tenant_slots.hold_long_poll` moves an op whose input has `wait_seconds`:
-    task.pull and task.updates, on their validated input."""
+    task.pull, task.updates and question.ask, on their validated input."""
     from server.operations.registry import ALL_OPERATIONS
 
     waits = {op.name for op in ALL_OPERATIONS if "wait_seconds" in op.input_model.model_fields}
-    assert waits == {"task.pull", "task.updates"}
+    assert waits == {"task.pull", "task.updates", "question.ask"}
     pull = next(op for op in TASK_OPERATIONS if op.name == "task.pull")
     for value, moves in ((30, True), ("30", True), (30.0, True), (0, False)):
         held = admission.Admission()

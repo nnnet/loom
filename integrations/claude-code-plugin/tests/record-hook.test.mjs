@@ -2390,6 +2390,65 @@ test("a test run in code mode is reported at once with its check, and the close 
   }
 });
 
+test("a session that went off the record sends no commit made while it was off, after a commit or at its close", async () => {
+  for (const wentOff of [false, true]) {
+    const box = sandbox();
+    const now = Date.now();
+    const git = (args, at) =>
+      execFileSync("git", args, {
+        cwd: box.cwd,
+        encoding: "utf8",
+        env: { ...process.env, ...(at ? { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at } : {}) },
+      }).trim();
+    git(["config", "user.name", "t"]);
+    git(["config", "user.email", "t@example.com"]);
+    const commit = (msg, ms) => {
+      git(["commit", "-q", "--allow-empty", "-m", msg], new Date(ms).toISOString());
+      return git(["rev-parse", "HEAD"]);
+    };
+    const start = commit("base", now - 120_000);
+    writeRunBegun(SESSION, `cc-${SESSION}`, { tmp: box.tmp, now: now - 60_000, startHead: start });
+    // Inside the span the session was off for, from 40 to 20 seconds ago.
+    const made = commit("made while off", now - 30_000);
+    if (wentOff) {
+      writeDurable(durablePath("sessions", SESSION, { env: { HOME: box.home } }), {
+        ...newRecord({ session_id: SESSION }, 1, "claude-code"),
+        ever_off: true,
+        spans: [[now - 40_000, now - 20_000]],
+      });
+    }
+    seedMarker(box, { at: now - 10_000, turn_open: true, waiting: "", seq: now - 10_000 });
+    const loom = await heldLoom();
+    loom.release();
+    try {
+      const hookEnv = env(box, loom.url, { LOOM_NAMESPACE_HEALTH: "off" });
+      // Back on the record, a `git commit` that made nothing: HEAD is still the commit made while off.
+      const call = payload("PostToolUse", box, {
+        tool_name: "Bash",
+        tool_use_id: "toolu_commit",
+        tool_input: { command: "git commit -am 'Fix the parser' || true" },
+        tool_response: { stdout: "nothing to commit, working tree clean\n", stderr: "", interrupted: false },
+      });
+      assert.deepEqual(await runLauncher(["PostToolUse"], hookEnv, call), { code: 0, stdout: "", stderr: "" });
+      await until(() => reports(loom).length > 0);
+      await quiet(box);
+      const end = await runLauncher(["SessionEnd"], hookEnv, payload("SessionEnd", box));
+      assert.equal(end.code, 0, end.stderr);
+      await arrived(loom, ["run.complete"]);
+      await quiet(box);
+      const [report] = reports(loom);
+      const done = JSON.parse(loom.bodies.find((b) => b.op === "run.complete").raw);
+      const shas = (body) => (body.commits ?? []).map((c) => c.sha);
+      // A session that never went off sends the commit, and its close the range since the run's start.
+      assert.deepEqual(shas(report), wentOff ? [] : [made], `report, went off: ${wentOff}`);
+      assert.deepEqual(shas(done), wentOff ? [] : [made], `close, went off: ${wentOff}`);
+    } finally {
+      await loom.close();
+      await removeSandbox(box);
+    }
+  }
+});
+
 test("the copy holds for a report the run's limit of checks refuses, so the report without them lands", async () => {
   const box = sandbox();
   begin(box);

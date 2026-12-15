@@ -339,11 +339,15 @@ def _print_write(args: argparse.Namespace, answer: Mapping[str, Any]) -> int:
         )
     sys.stdout.flush()
     if not answer.get("updated"):
+        # The call carries the run's session options and no `--namespace`: the row it
+        # revises is in another namespace than the run's.
+        revise = ["loom", "call", "memory.update"]
+        call = cli_output.printed_command(revise, cli_output.session_words(args))
         print(
             "loom history restore: nothing was restored: the memory id reaches no one live "
             "row this token can write. The row was deleted since it was read, the token is "
             f"not a writer of {args.namespace!r}, or another namespace it writes holds the "
-            "same id (revise that row by its key with loom call memory.update)",
+            f"same id (revise that row by its key with {call})",
             file=sys.stderr,
         )
     for note in [] if args.json else notes(answer):

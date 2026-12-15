@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
-from typing import Any, cast, overload
+from typing import Any, Final, cast, overload
 
 from fastapi import HTTPException
 
@@ -41,6 +41,7 @@ from server.tasks.api.models_task import (
     TaskPayload,
 )
 from server.tasks.app import wakeups as task_wakeups
+from server.tasks.domain.questions import QUESTION_KIND
 from server.tasks.domain.reminders import REMINDER_KIND, REMINDER_SUBJECT, is_reminder
 from server.tasks.store import repo as repo
 from server.tasks.store.rows import InboxRow, PolicyRow, TaskEventRow, TaskRow
@@ -473,6 +474,7 @@ async def _log_transition(
     task_wakeups.notify(
         task_wakeups.inbox_key(row["org"], row["inbox"]),
         task_wakeups.poster_key(row["org"], row.get("from_subject") or ""),
+        task_wakeups.task_key(row["org"], str(row["task_id"])),
     )
 
 
@@ -513,23 +515,28 @@ def owner_subject(inbox: InboxRow) -> str:
     return ""
 
 
-def _hidden_reminder(task: TaskRow) -> bool:
-    """A reminder's brief names the accounts that should act: a request whose read scope
-    is one user or one session reads none, from a read or from the answer of a write."""
-    return is_reminder(task) and request_narrowed()
+# Kinds whose brief names a person: a reminder names the accounts that should act, a
+# question the person it is for, beside the asking agent's text.
+_PERSON_KINDS: Final = (REMINDER_KIND, QUESTION_KIND)
+
+
+def _hidden_by_scope(task: TaskRow) -> bool:
+    """A reminder or a question: a request whose read scope is one user or one session
+    reads none, from a read or from the answer of a write."""
+    return task.get("kind") in _PERSON_KINDS and request_narrowed()
 
 
 def _hidden_kinds() -> list[str] | None:
-    """The kinds an inbox list or pull leaves out: the reminder, for a request
-    `_hidden_reminder` hides it from, so it is neither listed nor leased."""
-    return [REMINDER_KIND] if request_narrowed() else None
+    """The kinds an inbox list or pull leaves out: those `_hidden_by_scope` hides from the
+    request, so they are neither listed nor leased."""
+    return list(_PERSON_KINDS) if request_narrowed() else None
 
 
 async def _load_task(org: str, task_id: str) -> TaskRow:
     """The row a write starts from, or the missing-task answer: for an unknown id, and for
-    a reminder the request may not read (`_hidden_reminder`)."""
+    a reminder or question the request may not read (`_hidden_by_scope`)."""
     task = await repo.fetch_task(org, task_id)
-    if task is None or _hidden_reminder(task):
+    if task is None or _hidden_by_scope(task):
         raise _not_found()
     return task
 
@@ -575,7 +582,7 @@ async def _drop_lease(task: TaskRow) -> None:
 
 
 async def _readable(task: TaskRow) -> bool:
-    if _hidden_reminder(task):
+    if _hidden_by_scope(task):
         return False
     # The poster's way in needs no read, so the owner check, last, decides alone.
     if _is_poster(task, _caller_subject()):

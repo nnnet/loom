@@ -176,7 +176,7 @@ async def test_each_item_settles_on_its_own_at_the_reviewed_revisions(
         write_fence_protected: set[str] | None = None,
     ) -> ConflictsResolveOutput:
         called.append((inp, expected_sha256))
-        rows[inp.peer_id or ""].tombstoned_at = "now"
+        rows[inp.peer_id or ""].status = "superseded"
         rows[inp.memory_id].status, rows[inp.memory_id].conflict_with = "active", []
         return ConflictsResolveOutput(
             resolved=True, decision="revise", affected_memory_ids=[inp.peer_id or ""]
@@ -321,8 +321,8 @@ async def test_an_item_whose_review_rule_read_failed_says_so_and_the_other_items
 
     settled: list[list[str]] = []
 
-    async def settle(org: str, *, tombstone: list[str], **_kwargs) -> list[object]:
-        settled.append(tombstone)
+    async def settle(org: str, *, retire: list[str], **_kwargs) -> list[object]:
+        settled.append(retire)
         return []
 
     audited: list[str] = []

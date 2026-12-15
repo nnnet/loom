@@ -82,6 +82,10 @@ class EvidenceItem:
     # The one parenthetical the line carries (`served_label.label`, such as
     # "(undecided)"), printed before the text, so a cut never takes it; "" for none.
     served_label: str = ""
+    # For a passage of a meeting or chat: who speaks in it, when and where its first
+    # turn starts and the link that opens it (` speaker=… at=… offset=… link=…`), printed
+    # in the bracket after the date; "" for any other passage.
+    discussion_labels: str = ""
 
 
 @dataclass(frozen=True)
@@ -121,7 +125,8 @@ def _state(item: EvidenceItem) -> str:
 def _line(item: EvidenceItem) -> str:
     """The item's line, `- [<citation><labels>] <served label> <text>`. A label is printed
     only where it tells the reader something to act on: the source unless it is a plain
-    fact, and the code state with its commit and day unless the link is fresh (`_state`)."""
+    fact, a meeting's or chat's speakers, time, offset and link where it has them, and the
+    code state with its commit and day unless the link is fresh (`_state`)."""
     marker = " conflict=true" if item.conflict else ""
     date = f" date={item.temporal_anchor[:10]}" if item.temporal_anchor else ""
     code = ""
@@ -131,7 +136,7 @@ def _line(item: EvidenceItem) -> str:
         code += code_change.written_on(item.code_written, item.code_first_written)
     code += session_change.label(item.changed_in)
     source = "" if item.source == "fact" else f" source={item.source}"
-    labels = f"{source}{item.author}{_derived(item)}{date}{marker}{code}"
+    labels = f"{source}{item.author}{_derived(item)}{date}{item.discussion_labels}{marker}{code}"
     rest = cut_mark(item.rest_call) if item.rest_call else ""
     lead = served_label.lead(item.served_label)
     return one_item(f"- [{label_part(item.citation)}{labels}] {lead}{item.text}{rest}")
@@ -142,7 +147,7 @@ def _opening(states: list[str], changed: bool, kept: Sequence[EvidenceItem] = ()
     serves, what `changed_in` means when a line carries it, and the legend of the labels
     the `kept` lines carry (with the writer clause when a labelled line names its writer)."""
     legend = served_label.legend(
-        [i.served_label for i in kept],
+        [i.served_label for i in kept] + [i.discussion_labels for i in kept],
         writer_shown=any(i.author and i.served_label for i in kept),
     )
     said = [code_change.compared(states), f"{session_change.NOTE}." if changed else "", legend]

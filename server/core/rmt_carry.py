@@ -190,6 +190,11 @@ def carries(table: str) -> bool:
     return table in _TABLES
 
 
+def key(table: str) -> tuple[str, ...]:
+    """The ORDER BY `table` was registered with."""
+    return _TABLES[table].key
+
+
 async def _stored(ch: Any, tables: Iterable[str]) -> dict[str, set[str]]:
     tables = list(tables)
     rows = await ch.query_all(_STORED_SQL, {"keys": [split_table(t) for t in tables]})

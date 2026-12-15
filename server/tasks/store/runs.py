@@ -216,6 +216,17 @@ ACTIVE_HEAD_COLUMNS: tuple[str, ...] = (
 # the run's identity, which a run whose live state has expired takes from its run row.
 LINKED_HEAD_COLUMNS: tuple[str, ...] = (*ACTIVE_HEAD_COLUMNS, "agent", "user_id", "session_id")
 
+# What a run shown only as presence is read for: its head, with no free text (no goal,
+# no working directory, no summary or requirements).
+PRESENCE_HEAD_COLUMNS: tuple[str, ...] = (
+    "namespace",
+    "run_id",
+    "toString(status) AS status",
+    "started_at",
+    "completed_at",
+    "environment",
+)
+
 
 async def run_heads(
     ch: Any,

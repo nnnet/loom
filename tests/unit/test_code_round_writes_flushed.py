@@ -47,6 +47,12 @@ class _Repo:
     async def set_state(self, *a: Any, **k: Any) -> None:
         return None
 
+    async def repair_clock(self) -> int:
+        return 1
+
+    async def set_repair_done(self, *a: Any, **k: Any) -> None:
+        return None
+
 
 class _TimesOutOnce(_Repo):
     """The first `code_edges` INSERT runs past the write limit."""

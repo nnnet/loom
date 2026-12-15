@@ -25,7 +25,8 @@ def test_the_history_description_says_identity_is_per_namespace_and_who_decides(
     text = TOOL_DESCRIPTIONS["entity.history"]
     assert "per namespace" in text and "`identity` block" in text
     assert 'decided_by: "person"' in text and "`members_total`" in text
-    assert "a namespace admin decides it" in text
+    assert "a namespace admin decides it in the dashboard" in text
+    assert "Settings → Structure → Entity identity" in text
     assert len(mcp_op._purpose(OPERATIONS_BY_NAME["entity.history"])) < 140
 
 
@@ -48,6 +49,7 @@ def test_entity_decide_is_refused_and_sends_the_agent_to_the_user() -> None:
     body = resp["result"]["structuredContent"]
     assert body["code"] == "OP_NOT_ON_MCP"
     assert body["instead"].startswith("this needs the user: a namespace admin decides")
+    assert "Graph view, select the name, then Identity" in body["instead"]
     assert mcp_op._NO_WORKAROUND in body["instead"]
     listed = mcp_op.catalog("entity decide", limit=500)["ops"]
     assert "entity.decide" not in {row["op"] for row in listed}
@@ -55,5 +57,5 @@ def test_entity_decide_is_refused_and_sends_the_agent_to_the_user() -> None:
 
 def test_blacklist_says_how_a_name_leaves_the_entity_graph() -> None:
     when_not = TOOL_DESCRIPTIONS["blacklist.add"].split("WHEN NOT:")[1].split("\n")[0]
-    assert "a namespace admin marks it not an entity" in when_not
+    assert "a namespace admin marks it not an entity in the dashboard (Graph view)" in when_not
     assert "refuses every memory write that contains the pattern" in when_not

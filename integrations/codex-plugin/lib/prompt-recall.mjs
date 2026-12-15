@@ -303,14 +303,17 @@ export function recalledDataBlock(text, { shared = true } = {}) {
 
 /** The sections of a pack the prompt gets, each with text. The memory planes follow
  *  memory's own verdict: none when it abstains or its retrieval_confidence is under
- *  `minConfidence`. Past-session turns are matched by words and carry no confidence:
- *  they come when the pack counts a turn that matched (`lexical_hits`), which an older
- *  server does not send. */
+ *  `minConfidence`. The verdict is on the memories printed, so a memories section
+ *  that cites none (the line for a name a person marked not an entity) gates nothing.
+ *  Past-session turns are matched by words and carry no confidence: they come when
+ *  the pack counts a turn that matched (`lexical_hits`), which an older server does
+ *  not send. */
 export function acceptedSections(res, minConfidence = 0.5) {
   const accepted = new Set();
   if (!res || !Array.isArray(res.blocks)) return accepted;
   const memory = res.section_meta?.memories;
-  const memoryTrusted = !memory || (!memory.abstain && Number(memory.retrieval_confidence ?? 0) >= minConfidence);
+  const memoryTrusted =
+    !memory?.citations?.length || (!memory.abstain && Number(memory.retrieval_confidence ?? 0) >= minConfidence);
   const turnsMatched = Number(res.section_meta?.conversations?.lexical_hits) > 0;
   for (const b of res.blocks) {
     if (!String(b.rendered || "").trim()) continue;
@@ -457,11 +460,15 @@ const EXPLAINED = {
   contradicted: /\(contradicted by the user\b/,
   // `(upstream changed: <key> <change> <day>)`, the same kind of label.
   "upstream changed": /\(upstream changed:/,
+  // Who said a line cited from a meeting or chat, and when: bracket labels.
+  "speaker=": / speaker=/,
+  "at=": / at=/,
+  "offset=": / offset=/,
 };
 // The words above whose label is looked for in the whole line, not in its brackets.
 const WHOLE_LINE_WORDS = new Set(["undecided", "said=assistant", "out of date", "contradicted", "upstream changed"]);
 const EXPLAINED_WORDS =
-  /\b(?:unlinked|changed_in|code_state|undecided|said=assistant|out of date|contradicted|upstream changed)\b/g;
+  /\b(?:unlinked|changed_in|code_state|undecided|said=assistant|out of date|contradicted|upstream changed)\b|\b(?:speaker|at|offset)=/g;
 // A line's labels: its brackets and, on a decision, the day and the code state
 // after them (`- [ns/key by=x] 2026-01-02 (code_state=changed rev=…)`). The
 // server escapes `=` and brackets in a key or a name, so the record's own text
@@ -637,8 +644,10 @@ function turnsPart(block, seen, fits) {
  * that line are never left.
  * `cap` counts the memory planes only. `accepted` names the sections to render
  * (acceptedSections). The past-session turns follow the memory planes in the
- * room they leave (turnsPart).
- * Returns {text, seen, whole}; "" when no record is new, or the room is too
+ * room they leave (turnsPart). A memories block with no record, the line for
+ * each name of the prompt a person marked not an entity, opens the text as the
+ * server wrote it when it fits the room the records leave.
+ * Returns {text, seen, whole}; "" when nothing is new, or the room is too
  * small for the first one's labels. `whole` are the citations of the records
  * added with all of their text (givenToEnd): not one that is cut, left to the
  * file hook or restated as a fix. The file hook does not print those again
@@ -671,11 +680,19 @@ export function renderRecall(
   const holdsOnce = (commit) => held.get(commit) ?? held.set(commit, Boolean(holds(commit))).get(commit);
   const parts = [];
   let first = null; // the first record a prompt would get, for when none fits
+  let notes = null; // the lines of a memories block with no record
   for (const b of res.blocks || []) {
     if (!MEMORY_SECTIONS.includes(b.section) || !accepted.has(b.section)) continue;
     const { lead, cites, items } = blockItems(b);
-    const seenBlock = cites.length && cites.every((c) => seenSet.has(c));
     const memories = b.section === "memories";
+    // A memories block of lines alone (one for each name of the prompt a person marked
+    // not an entity) holds no record: its lines lead the recall, in the room the
+    // records leave, as the server wrote them.
+    if (memories && !items.length) {
+      notes = { tag: b.label || b.section, memories, lead: [], lines: lead, own: false };
+      continue;
+    }
+    const seenBlock = cites.length && cites.every((c) => seenSet.has(c));
     const records = items
       .filter((item) => (item.cite ? !seenSet.has(item.cite) : !seenBlock))
       .map((item) => {
@@ -716,6 +733,7 @@ export function renderRecall(
       shown(cites);
     }
   }
+  if (notes && partText([notes, ...parts]).length <= room) parts.unshift(notes);
   const turnsBlock = accepted.has("conversations") && (res.blocks || []).find((b) => b.section === "conversations");
   const turns = turnsBlock && turnsPart(turnsBlock, seenSet, (part) => partText([...parts, part]).length <= room);
   if (turns) {

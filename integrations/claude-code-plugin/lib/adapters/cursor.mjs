@@ -1,16 +1,22 @@
 // Cursor's (Grok Build's) side of the code hook: its preToolUse payload as the
 // policy's call, and the verdict as the hook output Cursor reads. Cursor names
-// the session `conversation_id` (`session_id` at sessionEnd, the same id) and
-// the prompt `generation_id`, runs a shell command in `tool_input.cwd`, a
-// relative one under the workspace root (`workspace_roots[0]`), and passes an
-// MCP tool as `MCP:<tool>`.
+// the session `conversation_id` (and `session_id`, the same id) and the prompt
+// `generation_id`, runs a shell command in `tool_input.cwd`, a relative one
+// under the workspace root (`workspace_roots[0]`), and passes an MCP tool as
+// `MCP:<tool>`.
 //
 // A Read payload carries no offset or limit, so a ranged Read would be judged
 // as a whole-file one: a Read is only observed (`enforce: false`). So is a
 // Shell command with no `cwd`: Cursor runs it where the conversation's shell
-// stands, which an earlier `cd` moves and the payload does not name. The Grep
-// payload's field names are not documented: one with no pattern is not
-// judged, and one with no path searches the tree, which is never refused.
+// stands, which an earlier `cd` moves and the payload does not name. Grok
+// Build 3.34.23 sends an empty `cwd` for a Shell call a background subagent
+// runs (Multitask Mode), as a recorded session shows. A Grep payload names its
+// `pattern`, the file or directory it searches as `file_path` and its
+// `output_mode`, as a recorded Grok Build 3.34.14 session shows: one with no
+// pattern is not judged, and one of a directory, or with no path, searches a
+// tree, which is never refused. Every payload carries the person's
+// `user_email`, which `parse` never reads, so the hook neither records nor
+// sends it.
 
 import path from "node:path";
 import { ALLOW_BY_CLIENT } from "../allow-output.mjs";
@@ -64,7 +70,7 @@ export function parse(payload) {
     if (!pattern) return null;
     const grep = {
       pattern,
-      path: field(input.path),
+      path: field(input.file_path),
       glob: field(input.glob),
       output_mode: field(input.output_mode),
       wants_lines: false,

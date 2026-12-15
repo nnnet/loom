@@ -262,6 +262,29 @@ def test_a_text_nested_past_what_the_parser_reads_serves_the_column() -> None:
     assert served_row_value({"value": deep, "value_json": '{"a":1}'}) == {"a": 1}
 
 
+def test_a_column_nested_to_the_depth_the_parser_reads_is_served_without_raising() -> None:
+    """Fails when a column that is not the object of its text raises where it nests to
+    the depth the parser reads: the column is parsed a second time a call further down
+    the stack. Every depth around the parser's serves the text's object or, from the
+    depth the second parse stops at, the column's text."""
+
+    def rendered(depth: int) -> str:
+        return '{"a":' * depth + "1" + "}" * depth
+
+    reads, stops = 1_000, 200_000
+    while stops - reads > 1:
+        middle = (reads + stops) // 2
+        try:
+            json.loads(rendered(middle))
+            reads = middle
+        except RecursionError:
+            stops = middle
+    for depth in range(reads - 8, reads + 3):
+        column = rendered(depth)
+        served = served_row_value({"value": '{"x": 1}', "value_json": column})
+        assert served in ({"x": 1}, column), depth
+
+
 @pytest.mark.parametrize("native", [False, True], ids=["clickhouse", "postgres"])
 @pytest.mark.parametrize("recorded", [RENDERED, WRITTEN], ids=["the column", "as written"])
 async def test_a_record_of_either_reading_refuses_the_row(native: bool, recorded: Any) -> None:

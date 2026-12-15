@@ -48,7 +48,9 @@ def world(monkeypatch):
             "chunk_idx": 3,
             "content": "Checked chunk",
             "doc_version": 10,
-            "chunk_metadata": '{"revision":0,"section_path":["Notes"],"locator":{"page":2}}',
+            "chunk_metadata": (
+                '{"revision":0,"section_path":["Notes"],"char_start":40,"locator":{"page":2}}'
+            ),
             "hidden_reason": "",
             "hidden": 0,
         },
@@ -75,8 +77,11 @@ async def load(world, uris=None):
 async def test_admitted_chunks_keep_public_uri_structure_and_recorded_serving_pair(world):
     result = await load(world)
     assert result.documents == 1 and result.proofs.mirrored
+    # its place in the stored document too, which places a meeting chunk's turns
     assert result.chunks == [
-        CorpusChunk(URI, 3, "Checked chunk", ("Notes",), 0, {"page": 2}, (NS, URI + "#source"))
+        CorpusChunk(
+            URI, 3, "Checked chunk", ("Notes",), 0, {"page": 2}, (NS, URI + "#source"), 40, 53
+        )
     ]
     source_documents.chunks.assert_awaited_once_with(world[0], world[2], model="fixture")
 

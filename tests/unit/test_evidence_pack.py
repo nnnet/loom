@@ -272,3 +272,40 @@ def test_label_survives_cut() -> None:
     fitted = cut_to_fit([long], [""], char_budget=400)
     out = pack_evidence(fitted, char_budget=400).rendered
     assert f"] {_SAID} word" in out and len(out) <= 400
+
+
+_TURNS = " speaker=Ben,Ana at=14:12Z offset=12:34 link=https://zoom.us/rec/share/xyz"
+
+
+def _meeting(text: str) -> EvidenceItem:
+    return EvidenceItem(
+        citation="knowledge:team/https://api.zoom.us/v2/meetings/abc/recordings#00:00",
+        text=text,
+        source="knowledge",
+        temporal_anchor="2026-11-03T14:12:05+00:00",
+        discussion_labels=_TURNS,
+    )
+
+
+def test_a_meeting_line_names_its_turns_after_its_day() -> None:
+    """Fails when a line cited from a meeting leaves out who said it and where, or prints
+    those labels outside the bracket or without the legend that explains them."""
+    from server.memory.domain import served_label
+
+    lines = pack_evidence([_meeting("Ben: Drop the Redis session cache")], char_budget=4000)
+    first, line = lines.rendered.splitlines()
+    assert first == served_label.legend([_TURNS])
+    assert line == (
+        "- [knowledge:team/https://api.zoom.us/v2/meetings/abc/recordings#00:00 source=knowledge"
+        f" date=2026-11-03{_TURNS}] Ben: Drop the Redis session cache"
+    )
+    # a line with the time and offset of a turn no one is named for explains those two
+    unnamed = replace(_meeting("x"), discussion_labels=" at=14:12Z offset=12:34")
+    opening = pack_evidence([unnamed], char_budget=4000).rendered.splitlines()[0]
+    assert opening == f"{served_label.AT_PART}; {served_label.OFFSET_PART}."
+
+
+def test_a_cut_meeting_line_keeps_its_turn_labels() -> None:
+    fitted = cut_to_fit([_meeting("Ben: " + "word " * 300)], [""], char_budget=600)
+    out = pack_evidence(fitted, char_budget=600).rendered
+    assert f"{_TURNS}] Ben: word" in out and len(out) <= 600

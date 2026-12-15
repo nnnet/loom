@@ -21,6 +21,8 @@ from server.knowledge.app import copy_freshness, synced_from
 from server.knowledge.app.synced_from import Hit
 from server.knowledge.domain import source_fields
 from server.knowledge.domain.assigned_source import is_copy_address
+from server.knowledge.domain.discussion import discussion_kind
+from server.knowledge.domain.sources import json_object
 from server.knowledge.store import documents
 from server.knowledge.store.documents import PageDocument
 from server.observability import degradations
@@ -50,7 +52,8 @@ async def page_rows(org: str, keys: Sequence[tuple[str, str]]) -> list[PageDocum
 
 async def fill(org: str, hits: list[_SearchHit]) -> dict[tuple[str, str], PageDocument]:
     """Set `title`, `source_link` and `source_modified_at` on each of `hits` from its
-    live document, then `synced_from` from the same rows. The stored link and date are
+    live document, then `synced_from` from the same rows, and whether it is a meeting or
+    a chat (`_discussion_kind`, '' for a hit with no row). The stored link and date are
     served through `source_fields.served`: a link that is not https, or a text that is
     no time, is None. A hit of a copy whose source passed the withhold bound is removed
     from `hits` and its document is not read. Answers the rows read, by stored address
@@ -66,7 +69,9 @@ async def fill(org: str, hits: list[_SearchHit]) -> dict[tuple[str, str], PageDo
     for hit in hits:
         row = found.get(stored_at(hit))
         if row is None:
+            hit._discussion_kind = ""
             continue
+        hit._discussion_kind = discussion_kind(json_object(row["metadata"]))
         hit.title = row["title"]
         hit.source_link, hit.source_modified_at = source_fields.served(
             row["source_link"], row["source_modified_at"]

@@ -51,13 +51,35 @@ vi.mock("../../api", async (importOriginal) => {
     consolidateApply: vi.fn(),
   };
 });
+// Every key has 6 memories resting on it.
+vi.mock("../../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../api/upstream")>()),
+  countDependents: vi.fn(async () => 6),
+}));
 
 const scope = { org: "acme", namespace: "team" };
+/** Signed in as a writer on team, who reads what rests on a memory. */
+const signInAsWriter = () =>
+  useStore.setState({
+    whoami: { authenticated: true, subject: "w@example.com", org: "acme", roles: ["USER"], namespaces: ["team"] },
+    myNamespaces: [
+      {
+        namespace: "team",
+        role: "writer",
+        status: "active",
+        visibility: "private",
+        description: "",
+        joined_at: null,
+        is_new: false,
+      },
+    ],
+  });
 
 beforeEach(() => useStore.setState({ identity: { ...scope, agent: "loom-ui" } }));
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  useStore.setState({ whoami: null, myNamespaces: null });
 });
 
 describe("DuplicatesPanel", () => {
@@ -86,6 +108,20 @@ describe("DuplicatesPanel", () => {
     expect(confirmAction).toHaveBeenLastCalledWith(expect.objectContaining({ title: "Delete user_city?" }));
     await waitFor(() =>
       expect(api.resolveMemoryDuplicate).toHaveBeenCalledWith(scope, expect.anything(), "d1", "keep_canonical"),
+    );
+  });
+
+  it("the delete confirm says how many memories rest on the memory it deletes", async () => {
+    signInAsWriter();
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    render(<DuplicatesPanel />);
+    await userEvent.click(await screen.findByRole("button", { name: "Actions for user_city" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Keep this one, delete home_city" }));
+    expect(confirmAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Delete home_city?",
+        message: expect.stringContaining("6 memories rest on this and will be flagged."),
+      }),
     );
   });
 
@@ -323,6 +359,18 @@ describe("Near-duplicates to merge", () => {
     // A preview writes nothing.
     expect(api.consolidateApply).not.toHaveBeenCalled();
     expect(confirmAction).not.toHaveBeenCalled();
+  });
+
+  it("the merge confirm says how many memories rest on the memories it deletes", async () => {
+    signInAsWriter();
+    await previewed(previewOf(2));
+    // city/2/a and city/2/b, 6 each.
+    await userEvent.click(await box("city/2"));
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    await userEvent.click(await mergeButton(1));
+    expect(confirmAction).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining("12 memories rest on the memories this deletes.") }),
+    );
   });
 
   it("nothing is ticked at first and Merge selected is disabled", async () => {

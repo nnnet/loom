@@ -20,6 +20,7 @@ from server.core import pg, pg_lease, usage_counters
 from server.core.datetimes import fits_datetime_column
 from server.core.errors import ChecksRequiredError, PreconditionFailedError, ValidationError
 from server.core.hashing import hash_text
+from server.core.nesting import MAX_NESTING, nests_past
 from server.identity.app.request_scope import request_narrowed
 from server.memory.app import suite_holds
 from server.memory.domain.delete_marks import copied_trace
@@ -168,6 +169,8 @@ def restore_rows(
                 source_trace=copied_trace(source.source_trace),
                 version=version_base + i,
                 tombstoned_at=None,
+                # As the payload holds it: `checked_rows` judges the column a restore stores.
+                value_json=source.value_json,
                 content_sha256=m.content_sha256 or "0",
                 # Not nullable: a payload without one lands the memory's created_at.
                 updated_at=m.updated_at or source.created_at,
@@ -245,10 +248,11 @@ async def insert_version_rows(
 
 def checked_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """A restore's rows with every memory id in the server's UUID spelling, refused with
-    422 where a loom.memory column cannot hold a value or a read cannot parse the `value`
-    text for its depth (`refuse_unreadable_value`): checked before the restore writes
-    anything. Under Postgres, text and floats the authority cannot store are refused too
-    (`pg_memory.encode_row`); a duplicate_of that is not an id stays as ClickHouse keeps it.
+    422 where a loom.memory column cannot hold a value, or the `value` text nests deeper
+    than a write accepts or a read parses (`refuse_unreadable_value`): checked before the
+    restore writes anything. Under Postgres, text and floats the authority cannot store are
+    refused too (`pg_memory.encode_row`); a duplicate_of that is not an id stays as
+    ClickHouse keeps it.
     """
     out = []
     for row in rows:
@@ -267,8 +271,8 @@ def checked_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         sha = r.get("content_sha256") or ""
         if sha not in ("", "0") and not is_content_hash(sha):
             raise ValidationError("content_sha256 is not 64 lowercase hex characters")
-        _json_object(r.get("value_json"))
         refuse_unreadable_value(r["value"], memory_id=r["memory_id"], memory_key=r["memory_key"])
+        _json_object(r.get("value_json"), memory_id=r["memory_id"], memory_key=r["memory_key"])
         for col, v in r.items():
             if isinstance(v, datetime) and not fits_datetime_column(v):
                 raise ValidationError(f"{col} is outside 1970-2106, which loom.memory cannot hold")
@@ -290,32 +294,48 @@ _READ_HEADROOM = 64
 
 
 def refuse_unreadable_value(value: str, *, memory_id: str, memory_key: str) -> None:
-    """Refuse with 422 a `value` text nested deeper than a read parses, naming its memory.
-    The depth the reads' parser accepts is what the interpreter's recursion budget leaves
-    at the call, and the sorted dump a comparison or a hash makes of the parsed object
-    goes deeper than the parse. So the text is parsed inside `_READ_HEADROOM` more arrays:
-    one accepted here still parses and dumps that many calls further down the stack. A
-    text that is not JSON is served as it is, and passes, with one exception. Where the
-    text starts with a complete value, `]` that close some of the arrays, or both, a read
-    stops there, but inside the arrays a comma after them starts another member and the
-    parser reads on: such a text is refused when what follows the comma is nested that
-    deep."""
+    """Refuse with 422 a `value` text a read cannot serve whole, naming its memory. A text
+    that is JSON is parsed as a read parses it, and refused when it nests more than
+    `MAX_NESTING` arrays and objects, the bound of a `memory.set` argument, or deeper than
+    the parser reads. A text that is not JSON is served as it is, and passes, with one
+    exception. The depth the reads' parser accepts is what the interpreter's recursion
+    budget leaves at the call, so a read made further down the stack can run out of depth
+    before it finds that the text is not JSON. Such a text is parsed once more inside
+    `_READ_HEADROOM` more arrays: one accepted here still parses that many calls further
+    down the stack. Where the text starts with a complete value, `]` that close some of
+    the arrays, or both, a read stops there, but inside the arrays a comma after them
+    starts another member and the parser reads on: such a text is refused when what
+    follows the comma is nested that deep."""
     try:
-        store.parse_memory_value("[" * _READ_HEADROOM + value + "]" * _READ_HEADROOM)
+        parsed = store.parse_memory_value(value)
+        if parsed is value:  # not JSON: a read serves the text itself
+            store.parse_memory_value("[" * _READ_HEADROOM + value + "]" * _READ_HEADROOM)
     except RecursionError:
-        raise ValidationError(
-            f"memory {memory_id} ({memory_key!r}): its value is nested deeper than Loom reads"
-        ) from None
+        raise _nested_too_deep(memory_id, memory_key, "value") from None
+    if nests_past(parsed, MAX_NESTING):
+        raise _nested_too_deep(memory_id, memory_key, "value")
 
 
-def _json_object(value: Any) -> None:
-    """The JSON column holds an object; NaN and Infinity are not JSON to it."""
+def _nested_too_deep(memory_id: str, memory_key: str, column: str) -> ValidationError:
+    return ValidationError(
+        f"memory {memory_id} ({memory_key!r}): its {column} is nested deeper than Loom reads"
+    )
+
+
+def _json_object(value: Any, *, memory_id: str, memory_key: str) -> None:
+    """The JSON column holds an object, the value's own text for an object value, so it
+    nests no deeper than a value, and one that does is refused naming its memory; NaN and
+    Infinity are not JSON to it."""
     try:
         parsed = json.loads(value, parse_constant=_not_json)
-    except (ValueError, RecursionError):
+    except RecursionError:
+        raise _nested_too_deep(memory_id, memory_key, "value_json") from None
+    except ValueError:
         parsed = None
     if not isinstance(parsed, dict):
         raise ValidationError("value_json is not a JSON object")
+    if nests_past(parsed, MAX_NESTING):
+        raise _nested_too_deep(memory_id, memory_key, "value_json")
 
 
 def _not_json(token: str) -> Any:

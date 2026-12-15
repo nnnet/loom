@@ -67,6 +67,7 @@ from server.memory.api.models_proposals import (
     ProposalCitationCheck,
     ReplacedMemory,
 )
+from tests.unit.cli_commands import parsed
 from tests.unit.cli_notes import NOTED, NOTES
 from tests.unit.clock_fake import ManualClock
 from tests.unit.test_cli_curator import _wired
@@ -938,11 +939,42 @@ def test_show_prints_each_reason_the_contradicted_ids_and_the_checks(
         "    A conflict is recorded",
         "    Checks not satisfied",
         "  contradicts     2 rows: mem-7f3a, mem-91c4",
-        "    read one with: loom call memory.get_by_id memory_id=mem-7f3a",
+        "    read one with: loom call memory.get_by_id memory_id=mem-7f3a --org acme",
         "  checks          refunds revision 3: failed; 4 passed, 2 failed, 1 unavailable; required",
         # The hash stays the last line above the text.
         f"  content_sha256  {READ}",
     ]
+
+
+def test_the_call_that_reads_a_contradicted_row_carries_the_org_of_the_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom call memory.get_by_id` named for a contradicted row leaves
+    out the `--org` and `--server` the run was given, or the org a field token named for
+    the listing: copied, it reads the id in the default org on the default server. Fails
+    too when a run that names no org prints one."""
+    pending = [_proposal("deploy_window", conflict_with=["mem-7f3a"], flagged_total=1)]
+    rows = {"id-of-deploy_window": _read("deploy_window")}
+    _wired(monkeypatch, tmp_path, _Server(pending=pending, rows=rows))
+
+    def read_one(out: str) -> Any:
+        (line,) = (row for row in _head(out) if "read one with: " in row)
+        return parsed(line.partition("read one with: ")[2])
+
+    _, out, _ = _run(capsys, "show", "deploy_window", "--server", "https://loom.example")
+    read = read_one(out)
+    assert (read.target, read.body) == ("memory.get_by_id", {"memory_id": "mem-7f3a"})
+    assert (read.org, read.server, read.profile) == ("acme", "https://loom.example", None)
+    # Without --org a token names the org, for the listing, each read and the command.
+    show = ["proposals", "show", "deploy_window", "--namespace", "team"]
+    assert cli.main([*show, "org=other"]) == 0
+    read = read_one(capsys.readouterr().out)
+    assert (read.org, read.server, read.profile) == ("other", None, None)
+    # A run that names no org.
+    assert cli.main(show) == 0
+    assert "    read one with: loom call memory.get_by_id memory_id=mem-7f3a\n" in (
+        capsys.readouterr().out
+    )
 
 
 def test_show_cuts_the_contradicted_ids_at_five_and_prints_the_count(
@@ -959,13 +991,13 @@ def test_show_cuts_the_contradicted_ids_at_five_and_prints_the_count(
     _, out, _ = _run(capsys, "show", "deploy_window")
     assert _head(out)[5:7] == [
         "  contradicts     7 rows: mem-0, mem-1, mem-2, mem-3, mem-4 and 2 more",
-        "    read one with: loom call memory.get_by_id memory_id=mem-0",
+        "    read one with: loom call memory.get_by_id memory_id=mem-0 --org acme",
     ]
     assert "mem-5" not in out and "mem-6" not in out
     _, out, _ = _run(capsys, "show", "standup_time")
     assert _head(out)[5:7] == [
         "  contradicts     1 row: mem-only",
-        "    read one with: loom call memory.get_by_id memory_id=mem-only",
+        "    read one with: loom call memory.get_by_id memory_id=mem-only --org acme",
     ]
     # Five ids are all printed, with nothing after them.
     _, out, _ = _run(capsys, "show", "pager_rota")
@@ -1026,7 +1058,7 @@ def test_show_names_what_a_keep_replaces_apart_from_what_it_contradicts(
         "    and 2 more",
         # The rows a keep supersedes are not contradicted: the flagged ones are.
         f"  contradicts     2 rows: {_PINNED}, {_THEIRS}",
-        f"    read one with: loom call memory.get_by_id memory_id={_PINNED}",
+        f"    read one with: loom call memory.get_by_id memory_id={_PINNED} --org acme",
         "  checks          -",
         f"  content_sha256  {READ}",
     ]
@@ -1229,7 +1261,9 @@ def test_a_title_with_a_control_character_is_printed_escaped(
         # A reason with no title is printed by its code.
         "    code_1",
         "  contradicts     2 rows: mem-1\\n  checks  forged, mem-2\\x07",
-        "    read one with: loom call memory.get_by_id memory_id=mem-1\\n  checks  forged",
+        # The id is one quoted word, so the line splits back into the command.
+        "    read one with: loom call memory.get_by_id 'memory_id=mem-1\\n  checks  forged' "
+        "--org acme",
         "  checks          refunds\\r revision 3: missing; 0 passed, 0 failed, 0 unavailable",
         f"  content_sha256  {READ}",
     ]
@@ -1318,7 +1352,7 @@ def test_show_prints_each_cited_document_and_the_note(
         "    handbook/refunds.md @2  unchecked (superseded)",
         "  note            `found` means the words are in the cited text.",
         "  contradicts     1 row: mem-7f3a",
-        "    read one with: loom call memory.get_by_id memory_id=mem-7f3a",
+        "    read one with: loom call memory.get_by_id memory_id=mem-7f3a --org acme",
         "  checks          -",
         f"  content_sha256  {READ}",
     ]

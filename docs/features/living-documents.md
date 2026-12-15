@@ -1244,9 +1244,11 @@ choice of the hidden passages agents read (`hidden_visible`), or a confirm of a 
 document or one under Agent drafts, and `loom namespace set` a prefix change, only after
 asking at a terminal: from a shell with no terminal they send nothing and exit 2.
 
-A document's frontmatter `replaces` and `supersedes` are resolved when the document is
-parsed, after its write, and are not judged: an agent's document can name a protected
-one there, or a live one under Agent drafts.
+A document's frontmatter `replaces` and `supersedes` are judged as its `replaces` field
+is: an agent's write whose frontmatter names a protected document answers 423 with
+`refused_action: "replaces"`, and one whose frontmatter names a live document under
+Agent drafts is held as a draft. They are linked when the document is parsed, after its
+write.
 
 ## Agent drafts
 
@@ -1271,25 +1273,33 @@ a note for the user:
 Held as a draft for review; readers still get revision 4. Your next write to this document must build on this draft (expected_draft_sha256: 9f2c…). A person with writer role on docs publishes it in the Library: tell the user a draft waits: https://loom.example.com/library?namespace=docs&doc=doc%3A%2F%2Fbilling.md&draft=…
 ```
 
-An agent's new document publishes as before, unless its `replaces` names a live
-document: replacing a document hides it from readers as surely as editing it, and a
-draft does not carry links, so that write answers 403 `review_required` (see below). A
-write the live revision already holds answers `outcome: "unchanged"` with no draft. A
-write without `expected_draft_sha256` opens one draft of a document per author and
-session. The author's next write of the document sends `expected_draft_sha256`, the
-`content_sha256` of one of its open drafts, and replaces that draft, from any session:
-`your_draft` serves the author's newest open draft whatever session wrote it. A write
-without the field while its session holds an open draft, or with a hash none of the
-author's open drafts has while it holds one, answers `outcome: "conflict"`, `conflict:
-true`, with the `draft_id` and `content_sha256` of the draft `draft: "mine"` serves and
-a `note` that says to redo the edit on it (`Not written: your draft of doc://billing.md
-waits for review. …`). A write naming a draft a person has since decided, or that a
-newer revision outdated, while the author holds no open draft, answers `outcome:
-"conflict"` with a `note` that says what became of it (`Not written: the draft you built
-on was rejected: …`), and one naming a hash none of the author's drafts has says so;
-both notes say to redo the edit on the live revision and send it without
-`expected_draft_sha256`. None of these stores anything. A resend of the same draft
-answers it again. A write answer also carries `last_decision`: what became of the
+An agent's new document publishes as before, unless its `replaces`, or its frontmatter
+`replaces` or `supersedes`, names a live document: replacing a document hides it from
+readers as surely as editing it, so the write is held as a draft at the new address,
+with `base_revision` 0. Its note starts `Held as a draft for review; readers find no
+document at <uri> yet.` and ends `Publishing creates <uri> and marks <old> replaced.`
+Readers find no document at the address until a person publishes the draft.
+
+A draft keeps the `derived_from` and `replaces` its write sent, and a write that builds
+on it and leaves either field out keeps the draft's; `replaces: []` drops the draft's
+while the document's own `replaces` field links nothing. A write the live revision
+already holds answers `outcome: "unchanged"` with no draft, unless it sends
+`derived_from` or a non-empty `replaces`: then it is held as a draft of the live text
+that carries them. A write without `expected_draft_sha256` opens one draft of a document
+per author and session. The author's next write of the document sends
+`expected_draft_sha256`, the `content_sha256` of one of its open drafts, and replaces
+that draft, from any session: `your_draft` serves the author's newest open draft whatever
+session wrote it. A write without the field while its session holds an open draft, or
+with a hash none of the author's open drafts has while it holds one, answers `outcome:
+"conflict"`, `conflict: true`, with the `draft_id` and `content_sha256` of the draft
+`draft: "mine"` serves and a `note` that says to redo the edit on it (`Not written: your
+draft of doc://billing.md waits for review. …`). A write naming a draft a person has
+since decided, or that a newer revision outdated, while the author holds no open draft,
+answers `outcome: "conflict"` with a `note` that says what became of it (`Not written:
+the draft you built on was rejected: …`), and one naming a hash none of the author's
+drafts has says so; both notes say to redo the edit on the live revision and send it
+without `expected_draft_sha256`. None of these stores anything. A resend of the same
+draft answers it again. A write answer also carries `last_decision`: what became of the
 author's last draft of the document in the last 30 days.
 
 An author holds at most 20 open drafts in a namespace, and a namespace at most 100: a
@@ -1308,10 +1318,11 @@ An agent's `ingest` over a live document fails with that refusal rather than sto
 draft, though the product requirements list an ingest's publish among the writes held as
 drafts: a draft holds text, not the original file, its extraction artifact and its
 datasets. An upsert that sends an original file (`original_bytes_b64`) is refused the
-same way, and so is a write held for review that sends `derived_from` or `replaces` (a
-new document replacing a live one included), or that sends the same text with them: a
-draft holds the text and its title, description, tags, metadata and change note, not the
-document's links. A setting that would close the marks of such documents (as for
+same way, and so is a write held for review that sends `replaces: []` while the
+document's `replaces` field links others, which a stored draft cannot tell from a write
+that leaves the field out, or that sends `replaces` for a live
+document no write numbered (revision 0), whose draft would read as a new document's. A
+setting that would close the marks of such documents (as for
 [protected documents](#settings-that-would-close-marks-on-protected-documents)) answers
 403 `review_required` with no document named.
 
@@ -1339,15 +1350,27 @@ settled when the draft was made; a section the draft left as it was keeps its ma
 document's other open drafts become `outdated`. A draft decided again answers its
 decision again.
 
-| Case                                                        | Answer                                                 |
-| ----------------------------------------------------------- | ------------------------------------------------------ |
-| A revision was published after the draft was made           | 409 `DRAFT_OUTDATED`: reject it or ask for a new draft |
-| The live revision already holds what the draft proposes     | 409 `PRECONDITION_FAILED`, `reason: "draft_live"`      |
-| The draft's title or text changed since the person read it  | 409 `PRECONDITION_FAILED`, `reason: "approved_sha256"` |
-| Publishing a rejected draft, or rejecting a published one   | 409 `PRECONDITION_FAILED`, `reason: "draft_decided"`   |
-| A reject without a note                                     | 422, `reason: "note_required"`                         |
-| A draft id not of this document (of another namespace, too) | 404                                                    |
-| A namespace you cannot write                                | 403 `AUTH_INSUFFICIENT`, as for any write              |
+A draft's links apply in the publish's claim, as its write would have applied them: the
+publish resolves its `replaces` again and checks its `derived_from`. A document it
+replaces that was deleted since, in another namespace or held by one user, answers 422
+`replaces_unknown` and leaves the draft open, for the person to reject it or publish it
+once the document is back; one of the draft's namespace that no user holds is linked, as
+a rename that deleted it first. Protection does not refuse a publish, which is a
+person's act: a protected document the draft names is marked replaced. Publishing a new
+document's draft creates the document; publishing a draft of the live text writes no
+revision and applies its links, and its `published_revision` is the live revision it
+linked.
+
+| Case                                                              | Answer                                                 |
+| ----------------------------------------------------------------- | ------------------------------------------------------ |
+| A revision was published after the draft was made                 | 409 `DRAFT_OUTDATED`: reject it or ask for a new draft |
+| The live revision already holds what the draft proposes           | 409 `PRECONDITION_FAILED`, `reason: "draft_live"`      |
+| The draft's title or text changed since the person read it        | 409 `PRECONDITION_FAILED`, `reason: "approved_sha256"` |
+| A replaced document (another namespace's or a user's) was deleted | 422 `replaces_unknown`; the draft stays open           |
+| Publishing a rejected draft, or rejecting a published one         | 409 `PRECONDITION_FAILED`, `reason: "draft_decided"`   |
+| A reject without a note                                           | 422, `reason: "note_required"`                         |
+| A draft id not of this document (of another namespace, too)       | 404                                                    |
+| A namespace you cannot write                                      | 403 `AUTH_INSUFFICIENT`, as for any write              |
 
 A draft is kept 30 days after its decision, or after a newer revision outdated it, and
 then deleted with every version.
@@ -1359,6 +1382,9 @@ session, else your last decided one), `draft` with its text (`draft_id` names on
 a writer of the namespace or its author reads; `draft: "mine"` reads that open one) and,
 to a writer of the namespace, `drafts`: every draft of the document from the last 30
 days, open first. A viewer gets `draft: null` and `drafts: null`, as for an unknown id.
+A draft serves `replaces`, the addresses its write named to replace; with
+`base_revision` 0 it is a new document's draft, which `knowledge.get` of its address
+serves with `found: false`.
 When the drafts cannot be read, the document is still served, the three fields are null
 and the answer's `degraded` names `drafts_unread`. A copy of an assigned source that
 `knowledge.get` answers as missing, because nobody verified its connection in time, serves
@@ -1375,11 +1401,13 @@ A draft waits where a person who can publish it looks:
 - **The Library.** A row with an open draft shows **Draft waiting**, and **Has draft**
   lists only those rows. A document's preview lists its drafts of the last 30 days,
   outdated and decided ones included, and **Review** opens one. The link in an agent's
-  answer (`/library?...&doc=<uri>&draft=<id>`) opens the same review.
+  answer (`/library?...&doc=<uri>&draft=<id>`) opens the same review, and a new
+  document's review on its own.
 - **The Review queue.** The **Document drafts** tab lists the namespace's open drafts by
   document, each with its author, change note, age and size change, and links to its
-  review. Its count joins the queue's badge for writers. **Document drafts in collections
-  (n)** lists the collections, and the other namespaces you publish in, where drafts wait,
+  review; a new document's drafts follow, with the documents publishing marks replaced.
+  Its count joins the queue's badge for writers. **Document drafts in collections (n)**
+  lists the collections, and the other namespaces you publish in, where drafts wait,
   whatever namespace is open.
 - **The worklist and the reminder.** `namespace.worklist` lists the kind `document_draft`
   (writers only, settled by `knowledge.draft_decide`; an entry holds no text), and the
@@ -1398,13 +1426,18 @@ their diff; each side's author with its kind, the revision the draft builds on a
 age; and what publishing does, from `knowledge.get` with `draft_id`, whose `draft.review`
 a writer of the namespace reads:
 
-| `draft.review` field                                                         | Shown as                                                                                  |
-| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `clears_marks`                                                               | **Publishing clears**: the open marks the draft settled when it was made                  |
-| `after_draft_marks`                                                          | **Opened after this draft; publishing does not address it**: they stay open after publish |
-| `outdates`                                                                   | `Publishing outdates N other open drafts (<authors>)`                                     |
-| `synced_from`                                                                | the source whose next sync overwrites a published edit: fix it upstream                   |
-| `live_revision`, `published_author`, `published_author_kind`, `published_at` | the published side's revision and who published it                                        |
+| `draft.review` field                                                         | Shown as                                                                                                                                                      |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `replaces`                                                                   | **Publishing marks replaced**: each document by its title, or `<address>: you can't replace it, so publishing is refused`                                     |
+| `derived_from`                                                               | **Publishing records it built from**: each source at the revision named and what changed since, or `A source you can't read or record: publishing is refused` |
+| `ends_replaces`                                                              | **Publishing no longer marks replaced**: each document the draft's `replaces` and text leave out, which readers find again, or `A document you can't read`    |
+| `ends_derived_from`                                                          | **Publishing no longer records it built from**: each source the draft's `derived_from` leaves out, at the revision recorded                                   |
+| `clears_marks`                                                               | **Publishing clears**: the open marks the draft settled when it was made                                                                                      |
+| `after_draft_marks`                                                          | **Opened after this draft; publishing does not address it**: they stay open after publish                                                                     |
+| `outdates`                                                                   | `Publishing outdates N other open drafts (<authors>)`; none when publishing writes no revision                                                                |
+| `writes_revision`                                                            | `Publishing applies its links; revision N stays live` when false: the draft holds the live text, and publishing applies its links alone                       |
+| `synced_from`                                                                | the source whose next sync overwrites a published edit: fix it upstream                                                                                       |
+| `live_revision`, `published_author`, `published_author_kind`, `published_at` | the published side's revision and who published it                                                                                                            |
 
 Every character that displays as nothing (zero-width, bidirectional and tag characters,
 variation selectors and fillers) in the draft, its diff and its change note is shown as
@@ -1430,10 +1463,11 @@ loom docs review-policy agent_drafts --apply
 
 `drafts` lists the open drafts of `--namespace`'s documents (`--mine`: your own, open
 and decided), then those outdated or decided in the last 30 days, and saves the listing
-for `--row`. `diff` prints the same lines as the Library's review and a unified diff of
-the published revision and the draft, with the same escapes and count. A draft id, whole
-or its first characters, finds its document through `--uri`, which matches it against the
-document's drafts of the last 30 days, else through the saved drafts or `loom docs stale`
+for `--row`; a new document's draft reads `a new document replacing <addresses>`. `diff`
+prints the same lines as the Library's review and a unified diff of the published
+revision and the draft, with the same escapes and count. A draft id, whole or its first
+characters, finds its document through `--uri`, which matches it against the document's
+drafts of the last 30 days, else through the saved drafts or `loom docs stale`
 listing: `stale` prints `draft waiting (<author>, <age>): loom docs diff <id> --uri
 knowledge:<namespace>/<uri>`, then the `--org`, `--server` and `--profile` the run was
 given, under a marked section whose document holds an open draft.

@@ -69,9 +69,20 @@ def _row_lookup(node: ast.AST) -> ast.Constant | None:
 
 
 def _reads(tree: ast.Module, fields: frozenset[str]) -> list[tuple[str, int, str]]:
-    """(field, line, where) for every `x.<field>` and every string naming a field;
+    """(field, line, where) for every `x.<field>` and every string naming a field but the
+    key of a dict whose value there is `settings.<the same field>`: an answer that names
+    a setting by its own name (`/v1/health`), whose read the attribute is checked as.
     `where` is "call" for a read in a plain function body."""
     out: list[tuple[str, int, str]] = []
+    keys = {
+        id(key)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant)
+        and isinstance(key.value, str)
+        and ast.unparse(value) == f"settings.{key.value}"
+    }
 
     def visit(node: ast.AST, where: str) -> None:
         for child in ast.iter_child_nodes(node):
@@ -105,7 +116,7 @@ def _reads(tree: ast.Module, fields: frozenset[str]) -> list[tuple[str, int, str
     def note(node: ast.AST, where: str) -> None:
         if isinstance(node, ast.Attribute) and node.attr in fields:
             out.append((node.attr, node.lineno, where))
-        elif isinstance(node, ast.Constant) and node.value in fields:
+        elif isinstance(node, ast.Constant) and node.value in fields and id(node) not in keys:
             out.append((str(node.value), node.lineno, "a string"))
 
     visit(tree, "module level")
@@ -178,8 +189,11 @@ ROW = settings_overrides.row("l")
 @functools.cache
 def m():
     return settings_overrides.row("m")
+def n():
+    return {"n": settings.n}
+SPECS = {"o": spec(), "p": settings.q}
 """
-    seen = {(f, w) for f, _, w in _reads(ast.parse(src), frozenset("abcdefghijklm"))}
+    seen = {(f, w) for f, _, w in _reads(ast.parse(src), frozenset("abcdefghijklmnopq"))}
     assert seen == {
         ("a", "module level"),
         ("b", "class level"),
@@ -194,4 +208,9 @@ def m():
         ("k", "a string"),
         ("l", "module level"),
         ("m", "a cached function"),
+        ("n", "call"),
+        # A registry keyed by field names is read where the test cannot follow.
+        ("o", "a string"),
+        ("p", "a string"),
+        ("q", "module level"),
     }

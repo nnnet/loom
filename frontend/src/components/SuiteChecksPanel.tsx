@@ -32,7 +32,7 @@ import {
   NO_SUITE_COVERS_DOCUMENT,
   RESULTS_UNREAD,
 } from "../lib/suiteCaseWords";
-import { actorName } from "../lib/tasks";
+import { actorName } from "../lib/grantSubject";
 import { useOpReason } from "../lib/useOpReason";
 import { type ShowMoreRows, useShowMore } from "../lib/useShowMore";
 import { checksWords } from "../views/admin/ProposalChecksCell";

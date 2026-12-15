@@ -1,14 +1,21 @@
 {
   "conversation_id": "668320d2-cu01",
+  "session_id": "668320d2-cu01",
   "generation_id": "490b90b7-gen1",
   "model": "auto",
   "hook_event_name": "preToolUse",
-  "cursor_version": "3.32.10",
+  "cursor_version": "3.34.14",
   "workspace_roots": ["{cwd}"],
-  "user_email": null,
+  "user_email": "dev@example.com",
   "transcript_path": null,
   "tool_name": "Shell",
-  "tool_input": { "command": "cat a.cpp", "cwd": "{cwd}/src", "timeout": 30000 },
+  "tool_input": {
+    "command": "cat a.cpp",
+    "cwd": "{cwd}/src",
+    "timeout": 30000
+  },
   "tool_use_id": "tool_03shell",
+  "parent_tool_call_id": null,
+  "parent_agent_id": null,
   "cwd": ""
 }

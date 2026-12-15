@@ -150,6 +150,38 @@
         }
       ]
     },
+    "run.progress.commit": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700400000,
+      "turn_open": true,
+      "last_action": "ran git commit",
+      "commits": [
+        {
+          "sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a",
+          "branch": "fix/parser",
+          "subject": "Fix the flaky parser test",
+          "committed_at": "2025-12-14T08:20:00.000Z"
+        }
+      ],
+      "branch": "fix/parser",
+      "head_sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a"
+    },
+    "run.progress.pr": {
+      "org": "acme",
+      "namespace": "dev",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "waiting": "",
+      "signal_seq": 1765700460000,
+      "turn_open": true,
+      "last_action": "ran gh pr",
+      "pr_number": 812,
+      "branch": "fix/parser"
+    },
     "run.complete": {
       "org": "acme",
       "namespace": "dev",
@@ -182,7 +214,40 @@
           "ran_at": "2025-12-14T08:14:29.500Z",
           "duration_ms": 5210
         }
+      ],
+      "commits": [
+        {
+          "sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a",
+          "branch": "fix/parser",
+          "subject": "Fix the flaky parser test",
+          "committed_at": "2025-12-14T08:20:00.000Z"
+        }
       ]
+    },
+    "session.brief_save": {
+      "org": "acme",
+      "namespace": "dev",
+      "agent": "claude-code",
+      "session_id": "0b9d3c1e-wire",
+      "run_id": "cc-0b9d3c1e-wire",
+      "project": "api",
+      "repo": "acme/api",
+      "branch": "fix/parser",
+      "head_sha": "61d4d0489ea9b16692ea20c0f2a65433ebd2139a",
+      "trigger": "session_end",
+      "events": [
+        {
+          "kind": "user",
+          "text": "Fix the flaky parser test",
+          "ts": "2025-12-14T08:10:00.000Z"
+        },
+        {
+          "kind": "assistant",
+          "text": "Fixed the parser test.",
+          "ts": "2025-12-14T08:21:00.000Z"
+        }
+      ],
+      "event_cursor": "2"
     }
   }
 }

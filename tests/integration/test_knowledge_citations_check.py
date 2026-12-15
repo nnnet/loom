@@ -32,11 +32,23 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
 OP = "knowledge.citations.check"
-NOT_THERE = {"verdict": "not_in_cited_revision", "reason": "", "recheck": "", "text_sha256": ""}
+NOT_THERE = {
+    "verdict": "not_in_cited_revision",
+    "reason": "",
+    "recheck": "",
+    "text_sha256": "",
+    "discussion": None,
+}
 
 
-def _unchecked(reason: str) -> dict[str, str]:
-    return {"verdict": "unchecked", "reason": reason, "recheck": "", "text_sha256": ""}
+def _unchecked(reason: str) -> dict[str, Any]:
+    return {
+        "verdict": "unchecked",
+        "reason": reason,
+        "recheck": "",
+        "text_sha256": "",
+        "discussion": None,
+    }
 
 
 def _nonce() -> str:

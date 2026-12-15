@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from server.identity.domain.read_scope import ReadFilters
+from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters
 from server.memory.api.models_search import MemorySearchInput, _MemorySearchHit
 from server.memory.app import identity as identity_app
 from server.memory.app.search import computed, context, output, scope, side_legs
@@ -251,8 +251,8 @@ async def test_entity_via_reads_the_hits_own_row_within_the_read_scope(
     """Two users wrote key `k`. Under a token narrowed to u1, the point read binds u1 and
     `entity_via` names what u1's row holds; the identity entry lists only that. Fails
     when another user's row at the key supplies the entities."""
-    identity = await identity_app.resolve(
-        "o", "n", ["tom"], op="t", ch=_ch({"tom": "thomas", "tommy": "thomas"})
+    found, bound = await identity_app.search_names(
+        "o", ["n"], ["tom"], op="t", ch=_ch({"tom": "thomas", "tommy": "thomas"})
     )
     rows = {
         "u1": {"namespace": "n", "agent": "a", "user_id": "u1", "session_id": "-"},
@@ -271,7 +271,8 @@ async def test_entity_via_reads_the_hits_own_row_within_the_read_scope(
     ctx = SimpleNamespace(
         input=SimpleNamespace(org="o", namespace="n"),
         effective_entity_filter=["tom"],
-        identity_by_ns={"n": identity},
+        entity_filter_by_ns=bound,
+        identity_by_ns=found,
     )
 
     def hit(*, writer: tuple[str, str, str] | None) -> _MemorySearchHit:
@@ -289,3 +290,30 @@ async def test_entity_via_reads_the_hits_own_row_within_the_read_scope(
     assert unnamed.entity_via == "tommy", "the key's one row in scope"
     [entry] = output._identity_block(ctx, [named, unnamed])  # type: ignore[arg-type]
     assert entry.members_used == ["tom", "tommy"] and entry.display_name == "tom"
+
+
+async def test_a_search_entry_lists_the_names_its_legs_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Asked `Tomas`, the spelling `toma` has no map row, no co-occurrence, and a
+    searchable row that names it, as a row the entity extractor filled: the legs bind it
+    and the entry lists it. Asked `thomas`, no row names `thoma`: neither binds nor
+    lists it. Fails when a search entry leaves out a name its legs bound, or lists one
+    they did not."""
+    ch = _ch({"tommy": "tomas", "tom": "thomas"}, held=["toma"])
+    request = MemorySearchInput(
+        org="o", namespace="n", query="q", entity_filter=["Tomas", "thomas"]
+    )
+    run = await _scope(monkeypatch, ch, request, [])
+    monkeypatch.setattr(output, "request_scope", lambda: WHOLE_NAMESPACE)
+    ctx = SimpleNamespace(
+        input=SimpleNamespace(org="o", namespace="n"),
+        effective_entity_filter=run.effective_entity_filter,
+        entity_filter_by_ns=run.entity_filter_by_ns,
+        identity_by_ns=run.identity_by_ns,
+    )
+    tomas, thomas = output._identity_block(ctx, [])  # type: ignore[arg-type]
+    assert sorted(tomas.members_used) == ["toma", "tomas", "tommy"]
+    assert tomas.members_total == 3
+    assert sorted(thomas.members_used) == ["thomas", "tom"]
+    assert thomas.members_total == 2

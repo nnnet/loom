@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from server.core.errors import ProviderUnavailableError
 from server.llm import client as llm_client
 from server.llm import openai as oa
 from server.llm import traits
@@ -323,10 +324,15 @@ def test_a_failed_response_raises_the_http_error_its_code_stands_for(
     monkeypatch.setattr(settings, "llm_retry_max_wait_s", 0.0)
     _setup.body = _failed(code)
     provider_health.reset()
-    with pytest.raises(httpx.HTTPStatusError, match=f"from openai:responses: code={code}") as err:
+    with pytest.raises((httpx.HTTPStatusError, ProviderUnavailableError)) as err:
         _send(_setup)
-    assert err.value.response.status_code == status
-    assert len(_setup.calls) == posts  # a server error or a rate limit is retried
+    # A server error or a rate limit is retried, then raised as the provider being down.
+    failure = err.value.__cause__ if posts > 1 else err.value
+    assert isinstance(err.value, ProviderUnavailableError) == (posts > 1)
+    assert isinstance(failure, httpx.HTTPStatusError)
+    assert f"from openai:responses: code={code}" in str(failure)
+    assert failure.response.status_code == status
+    assert len(_setup.calls) == posts
     assert provider_health.status()["providers"]["openai:responses"]["failing"] is True
 
 

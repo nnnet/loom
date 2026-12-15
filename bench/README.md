@@ -494,6 +494,16 @@ Latency, throughput and storage at scale.
   providers, and `--build` refuses a ClickHouse that holds another organization's
   memory
   ([results](../docs/benchmarks/results.md#graph-read-cost)).
+- **`entity_identity_cost.py`** — what identity on read and the resolver's blocking
+  index cost at 10^6 stored names and 10^4 person decisions in one namespace: writes
+  the alias map, its blocking index and the decision table straight into ClickHouse
+  with the server's row builders, then times `identity.resolve` with and without
+  decisions and inside the read-your-writes window, a `namespace.taxonomy` miss,
+  `entity.history` prefixes and a write's resolution of 1, 10 and 100 new names, with
+  the statements, rows and granules each call reads (`system.query_log`).
+  `PYTHONPATH=$PWD .venv/bin/python bench/entity_identity_cost.py --org <org>` with
+  `--build`, `--run` or `--erase`. Free: it runs in process with no server and no
+  provider, and `--build` refuses an organization that already holds map rows.
 - **`source_worker_copies.py`** — how many owner-only source worker copies one Loom
   process keeps served: sources set up through the worker setup operations, then fixed
   sync passes, recording per-copy and per-check latency, copies confirmed per pass,

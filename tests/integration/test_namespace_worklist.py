@@ -77,6 +77,7 @@ UPSTREAM = UPSTREAM_CHANGED
 SECTION = STALE_SECTION
 ANSWER = "curator_draft"
 CORRECTION = "correction"
+QUESTION = "question"
 # The plan states the correction list's Awaiting review filter names.
 WAITING_PLANS = ["awaiting_review", "partly_applied"]
 # What a drafted answer written directly holds that no worklist answer may carry.
@@ -878,6 +879,7 @@ def test_limit_is_per_kind_and_total_is_exact(tenant: _Tenant) -> None:
         DRAFT,
         DOC_DRAFT,
         SUITE,
+        QUESTION,
         CORRECTION,
     ]
     assert (kinds["conflict"]["total"], kinds["conflict"]["truncated"]) == (3, True)
@@ -917,6 +919,7 @@ def test_a_resolved_or_deleted_row_leaves_the_list(tenant: _Tenant) -> None:
         UPSTREAM: 0,
         SECTION: 0,
         ANSWER: 0,
+        QUESTION: 0,
         CORRECTION: 0,
     }
 
@@ -956,6 +959,7 @@ def test_a_resolved_or_deleted_row_leaves_the_list(tenant: _Tenant) -> None:
         UPSTREAM: 0,
         SECTION: 0,
         ANSWER: 0,
+        QUESTION: 0,
         CORRECTION: 0,
     }
     assert [(i["kind"], i["memory_id"]) for i in out["items"]] == [
@@ -981,6 +985,7 @@ def test_an_empty_namespace_answers_every_kind_with_zero(tenant: _Tenant) -> Non
         (DRAFT, 0, False),
         (DOC_DRAFT, 0, False),
         (SUITE, 0, False),
+        (QUESTION, 0, False),
         (CORRECTION, 0, False),
     ]
     assert out["items"] == [] and out["served_recorded"] is False
@@ -1153,6 +1158,7 @@ def test_a_conflicted_stale_row_is_listed_under_both_kinds(tenant: _Tenant) -> N
         (DRAFT, 0),
         (DOC_DRAFT, 0),
         (SUITE, 0),
+        (QUESTION, 0),
         (CORRECTION, 0),
     ]
 
@@ -1219,6 +1225,7 @@ def test_the_call_writes_nothing(tenant: _Tenant) -> None:
         UPSTREAM: 0,
         SECTION: 0,
         ANSWER: 0,
+        QUESTION: 0,
         CORRECTION: 0,
     }
     # Background rows land after the answer: a counted read of the sentinel is awaited, so
@@ -1248,7 +1255,7 @@ def test_kinds_empty_answers_totals_and_no_item(tenant: _Tenant) -> None:
     proposals = [tenant.row(f"proposal/{i}", "proposed") for i in range(2)]
     whole = {"conflict": 3, "proposal": 2, STALE: 0, REVIEW: 0, DISPUTE: 0, DRAFT: 0, REPORT: 0}
     whole |= {CHANGED: 0, UPSTREAM: 0, SECTION: 0, ANSWER: 0, CORRECTION: 0, CONTRADICTED: 0}
-    whole |= {SUITE: 0, DOC_DRAFT: 0}
+    whole |= {SUITE: 0, DOC_DRAFT: 0, QUESTION: 0}
     # An empty list counts every kind and lists none.
     out = tenant.worklist(kinds=[], limit=2)
     assert _totals(out) == whole
@@ -1346,6 +1353,7 @@ def test_forty_parallel_reads_during_writes_stay_inside_the_budget(tenant: _Tena
         UPSTREAM: 0,
         SECTION: 0,
         ANSWER: DRAFT_COUNT_CAP,
+        QUESTION: 0,
         CORRECTION: stopped,
         CONTRADICTED: 0,
     }

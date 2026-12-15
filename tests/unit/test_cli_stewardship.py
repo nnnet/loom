@@ -41,6 +41,7 @@ from server.memory.api.models_stewardship import (
     StewardshipReviewOutput,
 )
 from server.memory.domain import stewardship as domain
+from tests.unit.cli_commands import parsed
 from tests.unit.clock_fake import ManualClock
 from tests.unit.test_cli_curator import _wired
 
@@ -624,7 +625,7 @@ def test_show_of_a_target_never_assigned_exits_1(
     never = "loom stewardship show: no steward was ever assigned to"
     listed = (
         "a memory is named by its key and the agent that wrote it; `python -m loom stewardship "
-        "list --namespace team` prints both for every item under stewardship"
+        "list --namespace team --org acme` prints both for every item under stewardship"
     )
     for json_flag in ((), ("--json",)):
         code, out, err = _run(capsys, "show", *MEMORY, *json_flag)
@@ -636,6 +637,23 @@ def test_show_of_a_target_never_assigned_exits_1(
         assert (code, out, err) == (1, "", "loom stewardship show: team has no fallback steward\n")
     # The op answers the same whether or not the item exists: nothing else is read.
     assert set(server.ops()) == {GET}
+
+
+def test_the_listing_a_memory_never_assigned_names_carries_the_session_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom stewardship list` named for a memory no steward was assigned
+    to leaves out the `--org` and `--server` the run was given: copied, it lists the
+    default org on the default server. Fails too when a run given neither prints one."""
+    _wired(monkeypatch, tmp_path, _Server())
+    code, _, err = _run(capsys, "show", *MEMORY, "--server", "https://loom.example")
+    listing = parsed(err.split("`")[1])
+    assert code == 1
+    assert (listing.cmd, listing.action, listing.namespace) == ("stewardship", "list", "team")
+    assert (listing.org, listing.server, listing.profile) == ("acme", "https://loom.example", None)
+    # A run given no session option.
+    assert cli.main(["stewardship", "show", *MEMORY, "--namespace", "team"]) == 1
+    assert "; `python -m loom stewardship list --namespace team` prints" in capsys.readouterr().err
 
 
 def test_show_json_is_the_stewardship_answer_and_reads_no_content(

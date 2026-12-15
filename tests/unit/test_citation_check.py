@@ -634,13 +634,14 @@ async def test_the_document_hash_is_not_a_wire_field(
     found, altered = out.citations
     assert (found.verdict, found._doc_sha256) == ("found", "d" * 64)
     assert (altered.verdict, altered._doc_sha256) == ("not_in_cited_revision", "")
-    assert found.model_dump() == FOUND | {"reason": ""}
+    assert found.model_dump() == FOUND | {"reason": "", "discussion": None}
     assert "d" * 64 not in out.model_dump_json()
     assert set(CitationAnswer.model_json_schema()["properties"]) == {
         "verdict",
         "reason",
         "recheck",
         "text_sha256",
+        "discussion",
     }
     # A body cannot set it: the answer model reads no private attribute from input.
     assert CitationAnswer.model_validate({"verdict": "found", "_doc_sha256": "x"})._doc_sha256 == ""
@@ -789,7 +790,13 @@ async def test_unreadable_citation_returns_no_token_and_no_hash(
         _input(_cite(namespace="secret"), _cite("absent", namespace="secret"), _cite())
     )
     assert [c.model_dump() for c in out.citations[:2]] == [
-        {"verdict": "unchecked", "reason": "unreadable", "recheck": "", "text_sha256": ""}
+        {
+            "verdict": "unchecked",
+            "reason": "unreadable",
+            "recheck": "",
+            "text_sha256": "",
+            "discussion": None,
+        }
     ] * 2
     assert out.citations[2].verdict == "found"
     assert all(s.params["ns"] != "secret" for s in ch.calls)
@@ -1184,7 +1191,9 @@ async def test_duplicates_read_once_and_keep_order(
     ch = docs.install(monkeypatch)
     forms: list[str] = []
     verdicts = app._verdicts
-    monkeypatch.setattr(app, "_verdicts", lambda *args: forms.append(args[1]) or verdicts(*args))
+    monkeypatch.setattr(
+        app, "_verdicts", lambda *args, **kw: forms.append(args[1]) or verdicts(*args, **kw)
+    )
     altered = _cite(quote="keeps every locked row. It drops")
     answers = await _check(*[_cite(), altered] * (MAX_CITATIONS // 2))
     assert answers == [FOUND, NOT_FOUND] * (MAX_CITATIONS // 2)
@@ -1455,7 +1464,7 @@ def test_help_row_requires_citations_and_purpose_fits() -> None:
 
     op = OPERATIONS_BY_NAME[OP]
     row = mcp_op._row(op, mcp_op._purpose(op))
-    assert row["required"] == ["citations"] and "optional" not in row
+    assert row["required"] == ["citations"] and row["optional"] == ["include_turns"]
     purpose = row["purpose"]
     assert purpose.endswith("citations=[{ref:{key,version},quote}].")
     assert TOOL_DESCRIPTIONS[OP].startswith(purpose + " ")
@@ -1537,3 +1546,137 @@ async def test_a_withheld_copy_answers_as_a_missing_document(
     assert await _check(_cite(uri)) == [_unchecked("missing")]
     assert [call.params["uris"] for call in ch.statements(HEADS_SQL)] == [[uri]]
     assert all(uri not in call.params["uris"] for call in ch.statements(TEXT_SQL))
+
+
+# --- where a found quote of a meeting or chat stands in the document's text ---
+
+_MEETING = (
+    "[00:00:01] Ben: We keep the Redis session cache for now.\n"
+    "[00:00:09] Ana: The ﬁnal  build drops it.\n"
+    "[00:00:15] Ben: Then we ship on Tuesday.\n"
+)
+
+
+def _pending(index: int, quote: str, *, revision: int = 3) -> Any:
+    ref = CitationRef(key="https://api.zoom.us/v2/meetings/abc/recordings", version=revision)
+    return app._Pending(index, ref, compared_text(quote), "")
+
+
+def test_raw_span_places_a_quote_in_the_raw_text() -> None:
+    """Fails when a quote's place in the compared text is not mapped back to the raw
+    text's chars: the turns named would be the wrong ones after a ligature or a run of
+    spaces, which the compared text folds."""
+    from server.knowledge.domain.discussion import raw_span
+
+    canonical = compared_text(_MEETING)
+    for quote, raw in (
+        ("Redis session cache", "Redis session cache"),
+        ("final build", "ﬁnal  build"),
+    ):
+        token = locate_each(canonical, [compared_text(quote)])[0][0]
+        start, end = raw_span(_MEETING, matcher.token_start(token), matcher.token_length(token))
+        assert _MEETING[start:end] == raw
+    # a text whose words do not fold to the compared text maps nowhere: no turn rather
+    # than a wrong one
+    from server.knowledge.domain.discussion import raw_index
+
+    assert raw_index(_MEETING, compared_text(_MEETING) + " more") is None
+
+
+def test_a_check_indexes_a_meeting_once_for_all_its_quotes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when each found quote of a meeting builds its own index of the text: a check
+    of 50 citations of one 512 KB document would fold the text 50 times. Each answer
+    keeps its index and the span `raw_span` gives for its quote."""
+    from server.knowledge.domain import discussion
+
+    built: list[int] = []
+    raw_index = discussion.raw_index
+
+    def counted(text: str, canonical: str) -> Any:
+        built.append(len(text))
+        return raw_index(text, canonical)
+
+    monkeypatch.setattr(discussion, "raw_index", counted)
+    quotes = ["Redis session cache", "final build drops it", "ship on Tuesday", "not said here"]
+    citing = [_pending(i, quotes[i % 4]) for i in range(50)]
+    answers = app._verdicts(citing, _MEETING, 3, place=True)
+    assert built == [len(_MEETING)]
+    assert sorted(answers) == list(range(50))
+    canonical = compared_text(_MEETING)
+    for i, answer in answers.items():
+        if i % 4 == 3:
+            assert answer.verdict == "not_in_cited_revision" and answer._quote_doc_span is None
+            continue
+        token = locate_each(canonical, [compared_text(quotes[i % 4])])[0][0]
+        span = discussion.raw_span(
+            _MEETING, matcher.token_start(token), matcher.token_length(token)
+        )
+        assert answer.verdict == "found" and answer._quote_doc_span == span
+    # a document that is no meeting or chat builds none
+    built.clear()
+    plain = app._verdicts(citing[:4], _MEETING, 3)
+    assert built == [] and all(a._quote_doc_span is None for a in plain.values())
+
+
+def test_only_a_found_quote_of_a_meeting_is_placed() -> None:
+    """`_cited_span` records the stored address, revision and served link and date of a
+    found meeting quote, and nothing for a document that is no meeting or chat."""
+    from types import SimpleNamespace
+
+    row = SimpleNamespace(
+        namespace="team",
+        source_uri="https://api.zoom.us/v2/meetings/abc/recordings",
+        revision=3,
+        title="Weekly sync",
+        metadata='{"discussion_kind": "meeting", "source_link": "http://insecure", '
+        '"source_modified_at": "2026-11-03T14:00:00+00:00"}',
+    )
+    answer = app._verdicts([_pending(0, "ship on Tuesday")], _MEETING, 3, place=True)[0]
+    cited = app._cited_span(answer, row, "meeting")
+    assert cited is not None
+    assert (cited.namespace, cited.source_uri, cited.revision) == (
+        "team",
+        "https://api.zoom.us/v2/meetings/abc/recordings",
+        3,
+    )
+    # whole words of the raw text: the quote's last word ends at its period
+    assert _MEETING[cited.doc_start : cited.doc_end] == "ship on Tuesday."
+    assert (cited.base, cited.limit, cited.kind) == (0, None, "meeting")
+    # a link that is not https is served as none; the date is the row's
+    assert cited.source_link is None and cited.item_time == datetime.fromisoformat(
+        "2026-11-03T14:00:00+00:00"
+    )
+    plain = app._verdicts([_pending(0, "ship on Tuesday")], _MEETING, 3)[0]
+    assert app._cited_span(plain, row, "") is None
+
+
+async def test_a_quote_checked_without_a_hidden_passage_names_its_meeting_and_no_turn(
+    docs: Documents, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a found quote of a transcript whose hidden passage the check left out
+    answers as if it came from an ordinary document. Its place in the compared text is
+    not its place in the document's, so it names no turn, but it names the meeting."""
+    from types import SimpleNamespace
+
+    from server.knowledge.app import discussion_hits
+
+    uri = "https://api.zoom.us/v2/meetings/abc/recordings"
+    docs.put(uri, _MEETING, revision=3)
+    docs.texts[(NS, uri)]["metadata"] = '{"ingested_format": "transcript"}'
+    docs.install(monkeypatch)
+    hidden = "[00:00:09] Ana: The ﬁnal  build drops it.\n"
+    monkeypatch.setattr(
+        app.hidden_reads,
+        "served",
+        lambda content, *_a, **_k: SimpleNamespace(text=content.replace(hidden, "")),
+    )
+    cited = _input(_cite(uri, "ship on Tuesday", version=3)).citations
+    [answer] = (await app.check_citations(ORG, NS, cited, turns=True)).citations
+    assert answer.verdict == "found" and answer._cited is not None
+    assert (answer._cited.kind, answer._cited.doc_start, answer._cited.doc_end) == (
+        "meeting",
+        -1,
+        -1,
+    )
+    said = discussion_hits.hit_discussion(None, answer._cited, all_turns=False)
+    assert (said.kind, said.turns) == ("meeting", [])

@@ -212,6 +212,17 @@ def test_the_three_workers_carry_their_idle_interval_in_the_registry(
         communities.behind_interval_seconds == settings.entity_communities_behind_interval_seconds
     )
     assert communities.behind_interval_seconds < communities.interval_seconds
+    # each compiler tier resumes at its cursor soon while entries are left
+    for name in (
+        "code_scip_delta",
+        "code_scip_ts_delta",
+        "code_scip_py_delta",
+        "code_scip_go_delta",
+        "code_scip_full",
+    ):
+        tier = worker_spec(name)
+        assert tier.behind_interval_seconds == settings.code_tier_behind_interval_seconds, name
+        assert tier.behind_interval_seconds < tier.interval_seconds, name
 
 
 # ------------------------------------------------------- code_embed_recovery

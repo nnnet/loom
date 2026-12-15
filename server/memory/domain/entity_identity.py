@@ -422,6 +422,16 @@ def strategy_label(strategy: str) -> str:
     return _STRATEGY_LABELS.get(strategy, strategy.replace("_", " "))
 
 
+def hidden_name_line(name: str, namespace: str | None, home: str) -> str:
+    """The one line a text surface (the `loom_search` text, a `context.pack`) prints for an
+    `identity` entry whose name a person marked not an entity: the read matched nothing
+    for it, and the line says why, so a reader does not retry its spellings. The other
+    entries print nothing. `namespace` is the entry's, set when the read covered several;
+    one other than `home`, the namespace the read addressed, is named."""
+    where = "this namespace" if namespace in (None, home) else f"namespace {namespace}"
+    return f"('{name}' is marked not an entity in {where})"
+
+
 # not a setting: the names whose spellings one process keeps worked out
 NAMES_KEPT: Final = 16_384
 # Separators a text and a name are compared across: `payments-ledger`, `payments_ledger`,

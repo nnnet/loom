@@ -47,6 +47,12 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
     expect(navigationHref("memories")).toBe("/memories");
   });
 
+  it("Graph keeps the Identity section a link opens, other views drop it", () => {
+    setLocation("/graph?seed=k8s&panel=identity");
+    expect(navigationHref("graph")).toBe("/graph?seed=k8s&panel=identity");
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
   it("re-encodes the value it keeps", () => {
     setLocation("/graph?seed=a%20b");
     expect(navigationHref("graph")).toBe("/graph?seed=a+b");

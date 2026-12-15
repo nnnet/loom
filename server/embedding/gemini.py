@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 
 from server.clients._http import get_model_client as _http_client
 from server.clients._http_errors import raise_for_status_with_detail as _raise_for_status
+from server.clients._retry import unavailable_after_retries
 from server.core.provider_keys import provider_key
 from server.embedding._cache import cached_embed, last_tier
 from server.embedding._provider import (
@@ -96,7 +97,7 @@ class GeminiEmbedder:
         # is the caller's to fix, not a provider failure for /v1/health to report.
         who = await customer.require()
         check_size(text, _MAX_INPUT_TOKENS, "gemini-embedding-001")
-        with recording(_HEALTH):
+        with unavailable_after_retries("gemini", self.model_name), recording(_HEALTH):
             return await self._embed_one_raw_inner(text, who)
 
     async def _embed_one_raw_inner(self, text: str, who: customer.Customer) -> list[float]:
@@ -150,7 +151,7 @@ class GeminiEmbedder:
             for _, text in batch:
                 check_size(text, _MAX_INPUT_TOKENS, "gemini-embedding-001")
             payload: dict[str, object] = {"requests": [self._content_request(t) for _, t in batch]}
-            with recording(_HEALTH):
+            with unavailable_after_retries("gemini", self.model_name), recording(_HEALTH):
                 async for attempt in retrying():
                     with attempt:
                         data = await self._post(self._batch_endpoint, payload, who)

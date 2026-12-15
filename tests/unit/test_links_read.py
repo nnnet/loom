@@ -293,3 +293,97 @@ async def test_derived_into_reads_past_the_dependants_it_does_not_list(
     deleted = set(pages[:140])
     listed, more = (await links_read.derived_into(ORG, [OPEN_SRC]))[OPEN_SRC]
     assert [(d.namespace, d.source_uri) for d in listed] == pages[140:] and more is False
+
+
+async def test_a_drafts_review_refuses_a_source_its_publish_could_not_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A draft's review serves each source it names as its publish judges it: a deleted
+    source, or one named past its head, is recorded only where a live edge of the page
+    already holds it at that revision, and is otherwise served unreadable, as one the
+    publish refuses, so no review lists a source whose publish answers 422. A replaces
+    edge naming a source at that revision does not hold it."""
+    from server.knowledge.api.models_anchors import DerivedFromIn
+
+    kept, deleted, ahead, live = ((NS, f"kb/{n}.md") for n in ("kept", "deleted", "ahead", "live"))
+    held = {
+        kept: TargetHead(4, "h4", "-", True),
+        deleted: TargetHead(5, "h5", "-", True),
+        ahead: TargetHead(2, "h2", "-", False),
+        live: TargetHead(3, "h3", "-", False),
+    }
+
+    async def readable(_org: str, targets: Any) -> set[tuple[str, str]]:
+        return set(targets)
+
+    async def heads(_org: str, targets: Any) -> dict[tuple[str, str], TargetHead]:
+        return {t: held[t] for t in targets}
+
+    async def titles(_org: str, targets: Any) -> dict[tuple[str, str], str]:
+        return {}
+
+    monkeypatch.setattr(link_targets, "readable", readable)
+    monkeypatch.setattr(link_targets, "heads", heads)
+    monkeypatch.setattr(links_read, "titles", titles)
+    sent = [
+        DerivedFromIn(source_uri=uri, revision=r)
+        for (_, uri), r in ((kept, 2), (deleted, 5), (ahead, 3), (live, 3))
+    ]
+    edges = [
+        _edge("e1", kept, target_revision=2),
+        _edge("r1", deleted, kind="replaces", declared_by="field", target_revision=5),
+    ]
+    served = await links_read.named_sources(ORG, PAGE, sent, edges)
+    assert [(s.readable, s.state, s.source_uri) for s in served] == [
+        (True, "deleted", kept[1]),
+        (True, "live", live[1]),
+        (False, "deleted", ""),
+        (False, "revised", ""),
+    ]
+
+
+async def test_a_drafts_review_names_the_links_its_publish_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a draft's review hides the links its publish ends: a `replaces` subset
+    stops replacing the field's other documents, which readers find again, and a
+    `derived_from` subset stops recording the sources it leaves out; each is served as
+    the reviewer may know of it, a document they cannot read without its address. Fails
+    too when a review whose publish ends nothing reads anything: the caller read the
+    page's edges."""
+    from server.knowledge.api.models_anchors import DerivedFromIn
+
+    kept, dropped = (NS, "kb/kept.md"), (NS, "kb/dropped.md")
+    edges = [
+        _edge("r1", kept, kind="replaces", declared_by="field"),
+        _edge("r2", dropped, kind="replaces", declared_by="field"),
+        _edge("r3", HIDDEN_SRC, kind="replaces", declared_by="field"),
+        _edge("s1", OPEN_SRC),
+        _edge("s2", dropped),
+    ]
+    reads: list[str] = []
+
+    async def readable(_org: str, targets: Any) -> set[tuple[str, str]]:
+        reads.append("readable")
+        return {t for t in targets if t != HIDDEN_SRC}
+
+    async def page_documents(_org: str, addresses: Any) -> list[PageDocument]:
+        reads.append("documents")
+        return [_title_row(a, "Dropped") for a in addresses if a == dropped]
+
+    monkeypatch.setattr(link_targets, "readable", readable)
+    monkeypatch.setattr(documents, "page_documents", page_documents)
+    sources = [DerivedFromIn(source_uri=OPEN_SRC[1], revision=3)]
+    unreplaced, unrecorded = await links_read.ended(
+        ORG, PAGE, edges, sources=sources, field={kept}, frontmatter=set()
+    )
+    assert [(r.readable, r.source_uri, r.title, r.live) for r in unreplaced] == [
+        (True, dropped[1], "Dropped", True),
+        (False, "", "", False),
+    ]
+    assert [(s.readable, s.source_uri, s.title) for s in unrecorded] == [
+        (True, dropped[1], "Dropped")
+    ]
+    reads.clear()
+    nothing = await links_read.ended(ORG, PAGE, edges, sources=None, field=None, frontmatter=set())
+    assert (nothing, reads) == (([], []), [])

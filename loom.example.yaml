@@ -1343,6 +1343,25 @@ settings:
   # many `src/<dir>` directories (rule wide_callers_untested). [restart]
   # code_conventions_wide_caller_dirs: 5
 
+  # --- code.branch.diff ---
+
+  # Files one side's manifest may hold under the path prefix before the call asks for a
+  # narrower `path_prefix` (the largest indexed repository holds about 40 thousand).
+  # [restart]
+  # code_branch_diff_max_manifest_files: 200000
+
+  # Differing paths whose definitions are read; the rest are counted and the answer says
+  # `definitions_complete: false`. [restart]
+  # code_branch_diff_max_definition_paths: 2000
+
+  # Readable sibling namespaces `overlaps` compares; the rest are named `over_cap`.
+  # [restart]
+  # code_branch_diff_max_overlap_namespaces: 16
+
+  # Seconds each git read of `divergence` (the merge-base and the ahead/behind count)
+  # may take before the answer is `unknown`. [restart]
+  # code_branch_diff_divergence_timeout_s: 2.0
+
   # --- multi-repo and self-service ---
 
   # Repositories added from the Repositories page (loom.code_repos) merge with the
@@ -5146,17 +5165,17 @@ settings:
   # Key-embedding axis on the fact leg: "on" scores least(value_dist, key_dist) and
   # reads both vector columns (measured 399 vs 203 MB/query on a 30k-row namespace);
   # "off" reads the value vector only; "auto" turns it on per namespace when its
-  # key-reuse share is at or above memory_search_key_axis_auto_reuse_share (cached for
-  # memory_search_key_axis_auto_ttl_seconds; a failed probe reads as off). A per-request
-  # `key_axis` wins. [live]
+  # key-reuse share is at or above memory_search_key_axis_auto_reuse_share (re-read in
+  # the background once memory_search_key_axis_auto_ttl_seconds old; a failed first
+  # probe reads as off). A per-request `key_axis` wins. [live]
   # memory_search_key_axis: "auto"
 
   # "auto" key-axis threshold: share of a namespace's keys written more than once. 0.05
   # sits between product namespaces and chat namespaces. [live]
   # memory_search_key_axis_auto_reuse_share: 0.05
 
-  # Seconds a namespace's "auto" key-axis probe result is cached before it is re-read.
-  # [live]
+  # Seconds after which a namespace's "auto" key-axis probe is re-read in the
+  # background; the cached result decides searches until the new one lands. [live]
   # memory_search_key_axis_auto_ttl_seconds: 600
 
   # No-probe fallback for the query-rewrite gate the calibration reports
@@ -6536,6 +6555,12 @@ settings:
   # process holds at most this many divided by the live processes, rounded up. [restart]
   # pg_publish_lanes: 2
 
+  # On a replicated ClickHouse, ms a publication lane waits for every replica to show
+  # its send before it clears the deliveries with unconfirmed markers, which a read in
+  # their namespace waits on (self-managed replicas) or reads sequentially past
+  # (shared). [live]
+  # pg_publish_confirm_budget_ms: 1000
+
   # Seconds the delivery workers hold a memory revision's or a knowledge document's
   # delivery before another may take it; also how long the conflict resolver sets aside
   # a row whose flagged peer is not yet in ClickHouse. [restart]
@@ -6681,6 +6706,28 @@ settings:
   # run.intent before the first edit of a file only while it is on. No plugin calls
   # run.intent, and the op answers either way. [live]
   # run_intent_hook_enabled: true
+
+  # Who sees the presence of runs in namespaces they cannot read, which shows at most
+  # the person, agent, client, namespace, branch, files and symbols, state, check
+  # results, open questions and PR numbers of an active run, and the start, outcome and
+  # requirement ids of a run linked to a PR; never goals, summaries, replies or
+  # commands. "maintainers" (admins of the repository's code namespace; its other
+  # readers get anonymous overlaps), "readers" (every reader of its code index, who then
+  # sees unpushed branch names and paths) or "off". No one outside a restricted
+  # namespace sees its runs. Advertised in GET /v1/health as run_presence_scope. [live]
+  # run_presence_scope: "maintainers"
+
+  # --- questions ---
+
+  # Similarity at or above which a person's decided precedent settles a new question
+  # without asking anyone. The search scores a precedent's whole decision statement
+  # against the question; a precedent recorded for the same question text counts as 1.
+  # [live]
+  # question_precedent_min_similarity: 0.85
+
+  # Whether a precedent an agent answered (over MCP or an agent's shell) also settles
+  # questions: for a factory whose orchestrator answers its workers. [live]
+  # question_precedent_from_agents: false
 
   # ===== The tracker plane: records, duplicate checks, bisect =====
 

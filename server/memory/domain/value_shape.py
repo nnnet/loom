@@ -49,7 +49,7 @@ def _parsed_document(value: Any) -> dict[str, Any] | list[Any] | None:
         return None
     try:
         obj = json.loads(stripped)
-    except ValueError:
+    except (ValueError, RecursionError):  # no JSON, or nested deeper than the parser reads
         return None
     return obj if isinstance(obj, (dict, list)) else None
 

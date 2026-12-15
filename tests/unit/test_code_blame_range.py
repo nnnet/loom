@@ -165,6 +165,31 @@ def test_attribution_applies_the_deleted_line_rules() -> None:
     assert att3.unmapped == 1 and 200 not in att3.lines
 
 
+def test_in_window_commits_no_pr_claims_are_named_once_each_up_to_the_cap() -> None:
+    g = br.parse_graph(
+        REV_LIST.replace("Merge pull request #200 from ClickHouse/fix-parts", "merge"), TO
+    )
+    blame = br.parse_porcelain(
+        _porcelain([(C2, 12, "c();"), (C2, 13, "d();"), (C2, 14, "}"), (C1, 15, "e();")])
+    )
+    att = br.attribute(blame, g, PATH, {})
+    assert att.unmapped == 2 and att.unmapped_commits == [C2] and att.lines == {100: 1}
+    # pushes straight to the branch, none naming a PR: the first MAX_UNMAPPED_COMMITS
+    shas = [f"{i:02d}" * 20 for i in range(1, 26)]
+    parents = [*shas[1:], BASE]
+    pushes = "\n".join(
+        f"commit {sha} {parent}\n{1770000000 + i}\tdirect push {i}"
+        for i, (sha, parent) in enumerate(zip(shas, parents, strict=True))
+    )
+    att = br.attribute(
+        br.parse_porcelain(_porcelain([(sha, n + 1, f"x{n}();") for n, sha in enumerate(shas)])),
+        br.parse_graph(pushes, shas[0]),
+        PATH,
+        {},
+    )
+    assert att.unmapped == 25 and att.unmapped_commits == shas[: br.MAX_UNMAPPED_COMMITS]
+
+
 def test_merge_legs_ranks_blame_lines_then_recency_then_ledger_only() -> None:
     g = br.parse_graph(REV_LIST, TO)
     blame = br.parse_porcelain(_porcelain([(C1, 10, "a();"), (C1, 11, "b();"), (C2, 12, "c();")]))
@@ -543,6 +568,48 @@ async def test_release_namespace_reads_the_master_ledger_too_and_tracker_folds(w
     assert top["pr_number"] == 100 and top["has_test"] is True and top["caused_by"] == [555]
     assert second["pr_number"] == 200 and second["fixes"] == [444] and "has_test" not in second
     assert second["first_release"] == "26.3" and second["evidence"] == "both"
+
+
+@pytest.mark.asyncio
+async def test_lines_only_reads_no_tracker_facts_and_no_release_points(wired, monkeypatch) -> None:
+    """code.why's in-process blame keeps the pull requests and their lines alone, and
+    writes no trace row: code.why traces its own call."""
+    repo, git, state = wired
+    traced: list[dict[str, Any]] = []
+    monkeypatch.setattr(h, "schedule_code_trace", lambda **kw: traced.append(kw))
+    repo.rows[NS] = [
+        {
+            "pr_number": 100,
+            "title": "Refactor loading",
+            "author": "a",
+            "merged_at": datetime(2026, 2, 1),
+            "merge_commit_sha": M1.encode(),
+        }
+    ]
+
+    class _Unasked:
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"the tracker is not read: {name}")
+
+    state["qa"], state["src"] = QA, _Unasked()
+    ask = CodeBlameRangeInput(
+        stage="last_touched",
+        org=ORG,
+        namespace=NS,
+        path=PATH,
+        start_line=10,
+        end_line=12,
+        from_sha=BASE,
+        reviews_per_pr=0,
+    )
+    out = await h.handle_code_blame_range(ask, lines_only=True)
+    assert [(c["pr_number"], c["lines_blamed"]) for c in out.candidates] == [(100, 2), (200, 1)]
+    assert out.causes == [] and not out.tracker_unavailable
+    assert not [c for c in git.calls if "refs/tags/v*.1.1-new" in c]
+    assert traced == []
+    state["qa"] = ""  # the op itself traces its call
+    await h.handle_code_blame_range(ask)
+    assert [t["op"] for t in traced] == ["code.blame_range"]
 
 
 @pytest.mark.asyncio

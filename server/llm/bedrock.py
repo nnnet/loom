@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 import httpx
 
 from server.clients import bedrock
+from server.clients._retry import unavailable_after_retries
 from server.llm import customer, traits
 from server.llm.client import LLMResult
 from server.llm.json_text import strip_code_fence
@@ -98,7 +99,10 @@ class BedrockLLMClient:
         if system:
             payload["system"] = [{"text": system}]
         with generation_span(provider=self.provider, model=self.model) as span:
-            with recording("bedrock:messages"):
+            with (
+                unavailable_after_retries(self.provider, self.model),
+                recording("bedrock:messages"),
+            ):
                 send = partial(
                     bedrock.call,
                     "converse",

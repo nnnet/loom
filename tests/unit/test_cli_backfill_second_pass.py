@@ -14,6 +14,7 @@ import pytest
 
 from server.cli import code_backfill
 from server.cli.code_backfill import edge_pass_owed
+from server.code.store.index.repair_evidence import RetiredRow, capture_written_rows
 from tests.unit.code_fixtures import repo_config
 
 
@@ -64,6 +65,7 @@ class _Store:
     def __init__(self) -> None:
         self.state: dict[str, str] = {}
         self.live: list[str] = []  # the paths of the namespace's live files
+        self.repair_evidence: set[RetiredRow] = set()
 
     def __call__(self) -> _Store:
         return self  # `CodeRepo()` in `_backfill`
@@ -74,8 +76,43 @@ class _Store:
     async def set_state(self, org: str, ns: str, key: str, value: str, **_k: Any) -> None:
         self.state[key] = value
 
+    async def set_repair_done(
+        self, org: str, ns: str, head: str, evidence: set[RetiredRow]
+    ) -> None:
+        self.repair_evidence.update(evidence)
+
     async def file_identities(self, org: str, ns: str) -> list[tuple[str, str, str]]:
         return [(path, "", "") for path in self.live]
+
+
+@pytest.mark.parametrize("held", ["", "model calls are held"])
+@pytest.mark.asyncio
+async def test_a_targeted_batch_attests_only_to_completed_tombstones(monkeypatch, held):
+    repo = _Store()
+
+    async def batch(_repo, org, ns, _paths, **_kw):
+        capture_written_rows(
+            "code_files",
+            [{"org": org, "namespace": ns, "path": "a.py", "version": 7, "tombstoned_at": True}],
+        )
+        return held
+
+    monkeypatch.setattr(code_backfill, "_held_batch", batch)
+    run = code_backfill._Run(
+        repo,
+        repo_config(),
+        argparse.Namespace(paths_file="paths"),
+        "o",
+        "n",
+        "f" * 40,
+        "model",
+        None,
+        None,
+        asyncio.Semaphore(1),
+    )
+    assert await run.batch(["a.py", "unread.py"]) == held
+    expected = set() if held else {RetiredRow("a.py", "code_files", "", "", "", 7)}
+    assert repo.repair_evidence == expected
 
 
 def _harness(

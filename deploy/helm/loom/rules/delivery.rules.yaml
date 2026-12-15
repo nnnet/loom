@@ -1,6 +1,7 @@
 # The Postgres authority's delivery pipeline (docs/operations/monitoring.md, Pipeline
 # SLOs). Every process that runs the delivery workers exports the whole deployment's
-# backlog, so the backlog gauges are read with max.
+# backlog, and every process that runs publication lanes its own reading of the cell's
+# lane slots and unconfirmed markers, so these gauges are read with max.
 groups:
   - name: loom-delivery
     rules:
@@ -16,13 +17,13 @@ groups:
           runbook_url: __RUNBOOK_URL__#loomsearchwaitdeadline
       - alert: LoomDeliveryBehind
         expr: max(loom_pg_oldest_pending_age_s_seconds{job="__JOB__",source="memory"}) > __DELIVERY_OLDEST_PENDING_SECONDS__
-        for: 10m
+        for: 1m
         labels:
           severity: high
           job: __JOB__
         annotations:
           summary: "The oldest pending memory delivery is older than its target"
-          description: "The delivery worker is not keeping up with the writes, or ClickHouse refuses them."
+          description: "Writes are not reaching ClickHouse: it refuses or does not answer the inserts, or no publication lane runs."
           runbook_url: __RUNBOOK_URL__#loomdeliverybehind
       - alert: LoomDeliveryParked
         expr: max(loom_pg_backlog_ratio{job="__JOB__",state="parked"}) > 0
@@ -34,6 +35,34 @@ groups:
           summary: "A delivery to ClickHouse is parked"
           description: "ClickHouse kept refusing a delivery, or a restore reconcile holds one; its last_error says which."
           runbook_url: __RUNBOOK_URL__#loomdeliveryparked
+      - alert: LoomDeliveriesIsolated
+        expr: max(loom_pg_isolated_deliveries_ratio{job="__JOB__"}) > 100
+        for: 5m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "More than 100 memory deliveries are sent alone"
+          description: "ClickHouse fails some rows while others land: a row-specific or partial failure."
+          runbook_url: __RUNBOOK_URL__#loomdeliveriesisolated
+      - alert: LoomPublishLaneUnheld
+        expr: max(loom_pg_publish_lane_unheld_s_seconds{job="__JOB__"}) > 20
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "A publication lane slot has had no holder for more than 20 seconds"
+          description: "Fewer lanes than LOOM_PG_PUBLISH_LANES publish what the writers left: no process takes the slot."
+          runbook_url: __RUNBOOK_URL__#loompublishlaneunheld
+      - alert: LoomUnconfirmedMarkersOld
+        expr: max(loom_pg_unconfirmed_oldest_age_s_seconds{job="__JOB__"}) > 60
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "An unconfirmed marker is older than 60 seconds"
+          description: "A replica has not shown a published row for a minute; searches in its namespace wait for it, then answer 503 PROJECTION_BEHIND, or read sequentially on SharedMergeTree."
+          runbook_url: __RUNBOOK_URL__#loomunconfirmedmarkersold
       # Fires only while the release exports its own telemetry and also exported it a
       # startup probe's budget ago: a booting release has read nothing yet, and a release
       # that exports nothing is LoomTelemetryAbsent's.

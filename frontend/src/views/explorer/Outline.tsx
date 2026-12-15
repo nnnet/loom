@@ -201,6 +201,7 @@ export function Outline({
                 else refs.current.delete(n.entity);
               }}
               role="treeitem"
+              data-entity={n.entity}
               aria-level={n.hop + 1}
               aria-selected={isSelected}
               data-edge-selected={edgeSelected || undefined}

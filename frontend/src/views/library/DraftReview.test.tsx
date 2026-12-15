@@ -10,6 +10,7 @@ import { useStore } from "../../lib/state";
 import * as draftsApi from "../../api/documentDrafts";
 import type { Draft, DraftRead, DraftReview as Review } from "../../api/documentDrafts";
 import { docsText } from "../../lib/docsText";
+import { toast } from "../../components/Toast";
 import { DraftReview } from "./DraftReview";
 
 vi.mock("../../api/documentDrafts", async (original) => ({
@@ -116,6 +117,119 @@ describe("DraftReview", () => {
     expect(screen.getByText(/Synced from wiki; the next sync overwrites a published edit/)).toBeInTheDocument();
   });
 
+  // Fails if a draft of a new document does not say so, or what publishing it creates and
+  // marks replaced is not listed, with a document the reader cannot replace, which refuses
+  // the publish, named as the draft names it.
+  it("says what a new document's draft creates and replaces", async () => {
+    vi.mocked(draftsApi.getDraft).mockResolvedValue({
+      ...read(
+        draft({
+          source_uri: "docs/runbook-v2.md",
+          base_revision: 0,
+          replaces: ["docs/runbook.md", "knowledge:ops/old.md"],
+          review: review({
+            live_revision: 0,
+            published_author: "",
+            published_author_kind: "",
+            published_at: null,
+            replaces: [
+              { readable: true, namespace: "team", source_uri: URI, title: "Old runbook" },
+              { readable: false, namespace: "hr", source_uri: "pay.md" },
+            ],
+          }),
+        }),
+        "",
+      ),
+      found: false,
+      revision: 0,
+    });
+    const { container } = view();
+    expect(await screen.findByText(/Draft by ci-bot \(agent\), 2 h ago, of a new document/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Not published" })).toBeInTheDocument();
+    expect(screen.getByText("Publishing creates docs/runbook-v2.md")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Publishing marks replaced" })).toBeInTheDocument();
+    expect(screen.getByText("Old runbook")).toBeInTheDocument();
+    expect(screen.getByText("hr/pay.md: you can't replace it, so publishing is refused")).toBeInTheDocument();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  // Fails if a draft of the live text held for its sources shows nothing it publishes: each
+  // source at the revision it names with what changed since, and one the reader cannot
+  // read, which refuses the publish.
+  it("names the sources publishing records", async () => {
+    vi.mocked(draftsApi.getDraft).mockResolvedValue(
+      read(
+        draft({
+          content: "# Runbook\nRun old.sh",
+          review: review({
+            derived_from: [
+              {
+                readable: true,
+                state: "live",
+                namespace: "team",
+                source_uri: "docs/spec.md",
+                title: "Spec",
+                revision: 2,
+              },
+              {
+                readable: true,
+                state: "revised",
+                namespace: "ops",
+                source_uri: "plan.md",
+                revision: 1,
+                revision_now: 3,
+              },
+              { readable: false, state: "live" },
+            ],
+          }),
+        }),
+      ),
+    );
+    const { container } = view();
+    expect(await screen.findByRole("heading", { name: "Publishing records it built from" })).toBeInTheDocument();
+    expect(screen.getByText("Spec · revision 2 · Current")).toBeInTheDocument();
+    expect(screen.getByText("ops/plan.md · revision 1 · Revised to 3")).toBeInTheDocument();
+    expect(screen.getByText("A source you can't read or record: publishing is refused")).toBeInTheDocument();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  // Fails if a draft whose replaces or derived_from leaves out links the document holds
+  // reads as one that ends none: each document publishing stops marking replaced and each
+  // source it stops recording, one the reader can't read without its address.
+  it("names the links publishing ends", async () => {
+    vi.mocked(draftsApi.getDraft).mockResolvedValue(
+      read(
+        draft({
+          review: review({
+            ends_replaces: [
+              { readable: true, declared_by: "field", namespace: "team", source_uri: "docs/b.md", title: "Old B" },
+              { readable: false, declared_by: "field" },
+            ],
+            ends_derived_from: [
+              { readable: true, state: "live", namespace: "ops", source_uri: "plan.md", revision: 2 },
+              { readable: false, state: "live" },
+            ],
+          }),
+        }),
+      ),
+    );
+    const { container } = view();
+    expect(await screen.findByRole("heading", { name: "Publishing no longer marks replaced" })).toBeInTheDocument();
+    expect(screen.getByText("Old B")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Publishing no longer records it built from" })).toBeInTheDocument();
+    expect(screen.getByText("ops/plan.md · revision 2 · Current")).toBeInTheDocument();
+    expect(screen.getAllByText("A document you can't read")).toHaveLength(2);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  // Fails if an edit's draft that also sends replaces is read as a new document.
+  it("reads an edit that sends replaces as building on its revision", async () => {
+    vi.mocked(draftsApi.getDraft).mockResolvedValue(read(draft({ replaces: ["docs/old.md"] })));
+    view();
+    expect(await screen.findByText(/builds on revision 4/)).toBeInTheDocument();
+    expect(screen.queryByText(/Publishing creates/)).not.toBeInTheDocument();
+  });
+
   // Fails if a character that renders as nothing is drawn raw or as plain text in the draft
   // or its change note, its chip has no accessible name, or the banner is missing.
   it("writes characters that do not display as escapes and counts those the draft adds", async () => {
@@ -197,6 +311,15 @@ describe("DraftReview", () => {
     expect(screen.queryByText("Publishing clears")).toBeNull();
   });
 
+  // Fails if a published links-only draft reads as published as the revision it linked.
+  it("says a published links-only draft linked its base revision", async () => {
+    vi.mocked(draftsApi.getDraft).mockResolvedValue(
+      read(draft({ state: "published", published_revision: 4, decided_by: "human:dana" })),
+    );
+    view();
+    expect(await screen.findByText("Links published on revision 4 by dana")).toBeInTheDocument();
+  });
+
   // Fails if a time the server sends without a zone is read as local time: east of UTC
   // the draft would read hours older than it is.
   it("reads a draft's zoneless time as UTC", async () => {
@@ -219,7 +342,7 @@ describe("DraftReview", () => {
     vi.mocked(draftsApi.decideDraft).mockResolvedValue({
       outcome: "published",
       revision: 5,
-      draft: draft({ state: "published" }),
+      draft: draft({ state: "published", published_revision: 5 }),
     });
     view();
     await userEvent.click(await screen.findByRole("button", { name: "Publish" }));
@@ -229,7 +352,31 @@ describe("DraftReview", () => {
       "publish",
       "",
     );
+    expect(toast).toHaveBeenCalledWith("Published as revision 5", "ok");
     await waitFor(() => expect(draftsApi.getDraft).toHaveBeenCalledTimes(2));
+  });
+
+  // Fails if a draft of the live text held for its links says, before or after its publish,
+  // that it writes a revision: its publish applies the links and keeps the live one.
+  it("says a links-only publish keeps the live revision", async () => {
+    vi.mocked(draftsApi.getDraft).mockResolvedValue(
+      read(
+        draft({
+          content: "# Runbook\nRun old.sh",
+          replaces: ["docs/old.md"],
+          review: review({ writes_revision: false }),
+        }),
+      ),
+    );
+    vi.mocked(draftsApi.decideDraft).mockResolvedValue({
+      outcome: "published",
+      revision: 4,
+      draft: draft({ state: "published", published_revision: 4 }),
+    });
+    view();
+    expect(await screen.findByText("Publishing applies its links; revision 4 stays live")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(toast).toHaveBeenCalledWith("Links published; revision 4 stays live", "ok");
   });
 
   // Fails if a suite's hold is not shown beside the form, or the draft is not left open.

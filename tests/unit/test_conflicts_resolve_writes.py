@@ -1,20 +1,22 @@
-"""What conflicts.resolve writes: only rows that await a decision, no tombstone of a
+"""What conflicts.resolve writes: only rows that await a decision, no retirement of a
 locked memory, and all of it in one insert.
 
 A resolve decides a memory the Review queue lists: flagged `conflicted`, and not held
 for a proposal's review. On any other target it resolves nothing. `contract` does not
 tombstone an ordinary fact, a settled pair is not decided again, and a `revise` on a
-proposal does not tombstone the facts it contradicts.
+proposal does not retire the facts it contradicts. A `revise` supersedes the peers
+behind the row it keeps, as the conflict resolver retires a row; a `contract`
+tombstones its target.
 
 The same holds for the peers. A row keeps its `conflict_with` once its conflict is
 settled, so a flagged target names peers settled earlier beside the ones flagged now. A
-peer that is not flagged is neither tombstoned nor reactivated: one settled with `allow`
+peer that is not flagged is neither retired nor reactivated: one settled with `allow`
 survives a later `revise`, and a proposal stays on trial. A peer named in `peer_id` must
 await a decision too, or the pair is not one to decide.
 
 The rows a resolve changes go in one insert. The write reads their heads current and
 judges them again: a row that no longer awaits a decision leaves the write unmade, and
-a lock on a row it would tombstone refuses it (423 LOCKED, as on `memory.delete`). The
+a lock on a row it would retire refuses it (423 LOCKED, as on `memory.delete`). The
 insert is committed only over those heads, so a lock or another write landing after the
 read refuses it too. A resolve that is refused, or whose insert fails, leaves every row
 as it was, and a retry completes it. Each side is known by the id the store holds: a
@@ -59,7 +61,7 @@ DRAFT = "cccccccc-3333-3333-3333-333333333333"
 DECISIONS = ["revise", "contract", "allow"]
 # What each decision writes on the pair, where NEW is the target.
 SETTLED = {
-    "revise": {OLD: "tombstoned", NEW: "active"},
+    "revise": {OLD: "superseded", NEW: "active"},
     "contract": {NEW: "tombstoned", OLD: "active"},
     "allow": {NEW: "active", OLD: "active"},
 }
@@ -252,7 +254,7 @@ async def test_a_memory_that_is_not_flagged_resolves_nothing(
 @pytest.mark.parametrize(
     ("decision", "wrote"),
     [
-        ("revise", {DRAFT: "tombstoned", NEW: "active"}),
+        ("revise", {DRAFT: "superseded", NEW: "active"}),
         ("contract", {NEW: "tombstoned", DRAFT: "active"}),
         ("allow", {NEW: "active", DRAFT: "active"}),
     ],
@@ -268,7 +270,7 @@ async def test_a_peer_settled_earlier_is_left_as_it_is(
     store.rows[DRAFT] = _row(DRAFT, "deploy_day_draft", NEW)
     out = await _resolve(NEW, decision)
     assert out.resolved and sorted(out.affected_memory_ids) == sorted(wrote)
-    assert store.statuses() == wrote  # OLD is not tombstoned by `revise`, nor rewritten
+    assert store.statuses() == wrote  # OLD is not retired by `revise`, nor rewritten
 
 
 @pytest.mark.parametrize(
@@ -321,7 +323,7 @@ async def test_a_named_peer_narrows_the_resolve_to_that_peer(store: _Store) -> N
     store.change(NEW, conflict_with=[OLD, DRAFT])
     store.rows[DRAFT] = _row(DRAFT, "deploy_day_draft", NEW)
     out = await _resolve(NEW, "revise", peer_id=DRAFT)
-    assert out.resolved and store.statuses() == {DRAFT: "tombstoned", NEW: "active"}
+    assert out.resolved and store.statuses() == {DRAFT: "superseded", NEW: "active"}
 
 
 @pytest.mark.parametrize("decision", DECISIONS)
@@ -372,6 +374,22 @@ async def test_a_resolve_is_one_insert_over_heads_read_current(
     assert out.resolved and store.statuses() == SETTLED[decision]
     assert store.inserts == 1  # the side that loses and the side that stays, together
     assert store.strong_reads and all(store.strong_reads)
+
+
+async def test_a_revise_supersedes_the_peer_behind_the_target(store: _Store) -> None:
+    """The row that loses is retired as the conflict resolver retires one: superseded,
+    naming the row kept, at the resolve's time, and never tombstoned."""
+    out = await _resolve(NEW, "revise")
+    written = {str(r["memory_id"]): r for r in store.written}
+    lost, kept = written[OLD], written[NEW]
+    assert (lost["status"], lost["superseded_by"], lost["tombstoned_at"]) == (
+        "superseded",
+        NEW,
+        None,
+    )
+    assert lost["invalid_at"] == out.resolved_at
+    assert lost["source_trace"].startswith("resolve:revise:")
+    assert (kept["status"], kept["superseded_by"], kept["invalid_at"]) == ("active", "", None)
 
 
 @pytest.mark.parametrize("decision", DECISIONS)
@@ -446,14 +464,14 @@ async def test_an_allow_whose_allowlist_write_fails_settles_the_rows_and_allowli
     assert store.allowlisted == []
 
 
-# ---- A lock refuses the tombstone ----
+# ---- A lock refuses the retirement ----
 
 
 @pytest.mark.parametrize("mode", ["read_only", "no_delete"])
 @pytest.mark.parametrize(
     ("memory_id", "decision"), [(NEW, "revise"), (OLD, "contract")], ids=["revise", "contract"]
 )
-async def test_a_resolve_that_would_tombstone_a_locked_row_is_refused(
+async def test_a_resolve_that_would_retire_a_locked_row_is_refused(
     store: _Store, mode: str, memory_id: str, decision: str
 ) -> None:
     store.lock(OLD, mode)
@@ -463,7 +481,7 @@ async def test_a_resolve_that_would_tombstone_a_locked_row_is_refused(
     assert refused.value.status_code == 423
     assert refused.value.detail["code"] == "LOCKED"
     assert refused.value.detail["memory_key"] == "deploy_day"
-    assert store.written == []  # neither the tombstone nor the kept side's status
+    assert store.written == []  # neither the retirement nor the kept side's status
 
 
 async def test_one_locked_peer_refuses_the_whole_resolve(store: _Store) -> None:

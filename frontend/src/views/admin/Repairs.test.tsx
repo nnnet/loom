@@ -28,6 +28,11 @@ vi.mock("../../api/maintenance", async (importOriginal) => {
     restoreNamespace: vi.fn(async () => ({ restored: true, counts: { memories: 7, erased_skipped: 0 } })),
   };
 });
+// Each key a rollback preview samples has 6 memories resting on it.
+vi.mock("../../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../api/upstream")>()),
+  countDependents: vi.fn(async () => 6),
+}));
 
 const scope = { org: "acme", namespace: "team" };
 beforeEach(() => useStore.setState({ identity: { ...scope, agent: "loom-ui" } }));
@@ -209,6 +214,27 @@ describe("RepairsPanel", () => {
     expect(first[2]).toBe(true);
     expect(second[2]).toBe(false);
     expect(first[1]).toBe(new Date("2000-01-02T03:04").toISOString());
+  });
+
+  it("a rollback's confirm says how many memories rest on the rows it changes", async () => {
+    // The preview samples 2 of the 4 rows it changes, so the count is a lower bound.
+    vi.mocked(api.rollbackNamespace).mockResolvedValueOnce({
+      reinstate: 3,
+      remove: 1,
+      truncated: false,
+      sample: [{ memory_key: "a" }, { memory_key: "b" }],
+    });
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    render(<RepairsPanel />);
+    await userEvent.type(screen.getByLabelText("As of"), "2000-01-02T03:04");
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    await waitFor(() =>
+      expect(confirmAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringContaining("At least 12 memories rest on rows this rollback changes."),
+        }),
+      ),
+    );
   });
 
   it("a rollback whose plan holds keys lists them and asks for no confirmation", async () => {

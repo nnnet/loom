@@ -123,7 +123,7 @@ Append distinct episodic occurrences atomically on the Postgres authority.
 
 One scope grammar for every write that can touch more than one row.
 
-`POST /v1/memory.apply` · MCP `loom_memory_apply` · role `writer` · idempotent · audited
+`POST /v1/memory.apply` · MCP `loom_memory_apply` · role `writer` · idempotent · audited · not listed under the MCP `all` toolset
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Knowledge-base health for (org, namespace): how much of what is stored is ever r
 
 Enumerate the version history of one memory_key.
 
-`POST /v1/memory.history` · MCP `loom_memory_history` · role `viewer` · read
+`POST /v1/memory.history` · MCP `loom_memory_history` · role `viewer` · read · not listed under the MCP `all` toolset
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |

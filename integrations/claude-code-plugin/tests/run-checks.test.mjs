@@ -417,7 +417,7 @@ test("a check is due a report at once, inside the minute, and never off the reco
   // read: Claude Code's launcher, or a result that carries it.
   const lint = shell("make lint")[1];
   assert.equal(due(["PostToolUse", lint], { statusByEvent: true }), true);
-  assert.deepEqual(signalOf("PostToolUse", lint, { env, statusByEvent: true }), { check: true });
+  assert.deepEqual(signalOf("PostToolUse", lint, { env, statusByEvent: true }), { check: true, code: null });
   assert.equal(due(["PostToolUse", lint]), false);
   assert.equal(due(["PostToolUse", { ...lint, tool_response: { exit_code: 0 } }]), true);
   assert.equal(due(["PostToolUse", { ...lint, tool_response: "make: Nothing to be done" }]), false);
@@ -433,7 +433,7 @@ test("a check is due a report at once, inside the minute, and never off the reco
   // A call that reports no check is not due at once, even where its command
   // names a runner: one that only names it, a pipe that takes the status or
   // cuts the summary, a run sent to the background.
-  for (const command of ["grep -n pytest pyproject.toml", 'git commit -m "pin pytest"', "go test ./... | tee log"]) {
+  for (const command of ["grep -n pytest pyproject.toml", "git log --grep pytest", "go test ./... | tee log"]) {
     assert.equal(due(shell(command, "ok\n"), { statusByEvent: true }), false, command);
   }
   assert.equal(due(shell("pytest -q | head -5", "..F..\n"), { statusByEvent: true }), false);
@@ -524,7 +524,12 @@ test("the bodies the wire fixture records for checks are the ones the plugin bui
   assert.equal(offAllows("run.progress", progress), false);
   const complete = WIRE.requests["run.complete"];
   const payload = { session_id: sid, reason: "exit" };
-  assert.deepEqual(completeBody(scope, payload, complete.final_response, {}, [], null, null, { checks }), complete);
+  // The close also carries the session's commits (tests/run-code.test.mjs).
+  const { commits } = complete;
+  assert.deepEqual(
+    completeBody(scope, payload, complete.final_response, {}, [], null, null, { checks, commits }),
+    complete,
+  );
   // The same checks at the close, and none off the record.
   assert.deepEqual(complete.checks, progress.checks);
   const off = { off: true, everOff: true, spans: [[1, null]] };

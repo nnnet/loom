@@ -22,13 +22,15 @@ from server.core.ch_params import FIELD_BYTES, chunks, format_bind_value
 from server.core.repo_base import query_all_sliced
 from server.memory.store import records
 from server.tasks.api.models_run import RunActiveInput
+from server.tasks.app import run_active
 from server.tasks.domain.run_states import (
     BRANCH_CHARS,
     CHECK_ID_CHARS,
     CHECKS_PER_CALL,
     TASK_ID_CHARS,
 )
-from server.tasks.store import run_checks, run_intents, run_state
+from server.tasks.store import questions, run_checks, run_intents, run_state
+from server.tasks.store import repo as task_repo
 from server.tasks.store import runs as runs_store
 from tests.unit.ch_fake import RecordingCH
 
@@ -362,7 +364,9 @@ async def test_a_runs_links_bind_one_calls_shas_and_a_pending_scan_no_list() -> 
 
 @pytest.mark.asyncio
 async def test_a_prs_runs_bind_a_blamed_files_prs_and_shas_in_one_field() -> None:
-    """A caller passes the PRs and unmapped commits of one blame: a few hundred."""
+    """A history page passes at most `MAX_PRS` PRs (`code.why` at most 5), `code.why` at
+    most `MAX_UNMAPPED_COMMITS` unmapped commits, and a PR sync a page of PR numbers: 500 of
+    each bind in one field."""
     ch = RecordingCH().on("FROM loom.code_run_links", [])
     prs = list(range(1, 501))
     await run_links_store.for_prs(ch, "o", "r" * 10, prs)
@@ -372,3 +376,106 @@ async def test_a_prs_runs_bind_a_blamed_files_prs_and_shas_in_one_field() -> Non
     assert _widest_field(ch) <= FIELD_BYTES
     (for_prs, _, _) = ch.statements()
     assert _limit(for_prs.sql) >= 10 * len(for_prs.params["prs"])
+
+
+@pytest.mark.asyncio
+async def test_the_presence_read_binds_each_list_in_one_field() -> None:
+    """run.active's widest presence read: 10 named repositories and the `MY_REPOS` of the
+    caller's own runs, the call's 21 namespaces, 20 actors and 10 clients, each at its
+    longest. No list is sliced, so each binds whole."""
+    ch = RecordingCH().on("FROM loom.run_state", [])
+    await run_state.repo_states(
+        ch,
+        "o",
+        [f"{i:010x}" for i in range(10 + run_active.MY_REPOS)],
+        exclude_nss=[f"{i:02d}".ljust(256, "n") for i in range(21)],
+        clients=[f"{i:02d}".ljust(64, "c") for i in range(10)],
+        actors=[f"human:{i:02d}".ljust(256, "a") for i in range(20)],
+    )
+    (statement,) = ch.statements()
+    assert {"nss", "actors", "clients", "repo_ids"} <= set(statement.params)
+    assert _widest_field(ch) <= FIELD_BYTES
+
+
+@pytest.mark.asyncio
+async def test_the_contested_read_binds_no_run_list() -> None:
+    """The board's live set can outgrow one field, so it is a subquery, never bound: the
+    statements bind the listed runs' repositories (one a run, at most 500) and the call's
+    namespaces."""
+    ch = RecordingCH().on("FROM loom.run_intents", [])
+    repo_ids = [f"{i:010x}" for i in range(500)]
+    nss = [f"{i:02d}".ljust(256, "n") for i in range(21)]
+    await run_intents.contested(ch, "o", repo_ids, nss, presence_arm=True)
+    assert len(ch.statements()) == 2
+    for statement in ch.statements():
+        assert set(statement.params) == {"org", "repo_ids", "nss", "live_s"}
+        assert "pairs" not in statement.sql
+    assert _widest_field(ch) <= FIELD_BYTES
+
+
+@pytest.mark.asyncio
+async def test_the_path_counts_bind_their_runs_a_slice_at_a_time() -> None:
+    """The board's widest count: 500 runs, each with its own repository, at their longest
+    ids, and the shortest runs of one slice, one row each, under `PATH_COUNT_ROWS`."""
+    ch = RecordingCH().on(
+        "FROM loom.run_intents",
+        lambda sql, params: [{"run_id": rid} for _, rid, _ in params["runs"]],
+    )
+    runs = [(ns, rid, f"{i:010x}") for i, (ns, rid) in enumerate(STATE_PAIRS[:500])]
+    rows = await run_intents.path_counts(ch, "o", runs, since=datetime(2030, 1, 1))
+    assert len(rows) == len(runs), "every slice is read whole"
+    assert len(ch.statements()) > 1
+    assert _widest_field(ch) <= FIELD_BYTES
+    shortest = [("n", f"{i}", "0" * 10) for i in range(run_intents.PATH_COUNT_ROWS)]
+    assert len(next(chunks(shortest))) < run_intents.PATH_COUNT_ROWS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "run_ids", [RUN_IDS, [f"{i}" for i in range(20_000)]], ids=["long", "short"]
+)
+async def test_the_open_counts_bind_their_run_ids_a_slice_at_a_time(run_ids: list[str]) -> None:
+    """One row a run and question namespace, and a run holds at most six open questions:
+    the LIMIT holds six for each run of a slice, whether its ids are long or short."""
+    ch = RecordingCH().on("FROM loom.tasks FINAL", [])
+    await questions.open_counts_by_run("o", run_ids, concurrency=4, ch=ch)
+    statements = ch.statements()
+    assert len(statements) > 1
+    assert sorted(i for s in statements for i in s.params["run_ids"]) == sorted(run_ids)
+    assert _widest_field(ch) <= FIELD_BYTES
+    assert all(_limit(s.sql) >= 6 * len(s.params["run_ids"]) for s in statements)
+
+
+# 5,000 tasks of 128-character inboxes: as many as the runs one fleet read lists.
+TASK_PAIRS = [
+    (f"inbox-{i:05d}".ljust(128, "i"), f"{i:08d}-0d4b-4f4e-9c55-6a0a3b0d1e2f") for i in range(5_000)
+]
+
+
+@pytest.mark.asyncio
+async def test_the_task_waits_bind_whole_keys_a_slice_at_a_time() -> None:
+    """Each pair is the tasks key `(inbox, task_id)`: never the id alone, which sits past
+    the inbox in the key and would scan the org's tasks."""
+    ch = RecordingCH().on("FROM loom.tasks FINAL", [])
+    await task_repo.task_waits("o", TASK_PAIRS, concurrency=4, ch=ch)
+    statements = ch.statements()
+    assert len(statements) > 1
+    assert sorted(tuple(p) for s in statements for p in s.params["pairs"]) == TASK_PAIRS
+    assert _widest_field(ch) <= FIELD_BYTES
+    assert all(len(s.params["pairs"]) <= _limit(s.sql) for s in statements)
+    for statement in statements:
+        assert "(inbox, task_id) IN {pairs:Array(Tuple(String, UUID))}" in statement.sql
+        assert re.search(r"\btask_id\s*(=|IN\b)", statement.sql) is None
+
+
+@pytest.mark.asyncio
+async def test_a_task_wait_sends_only_uuid_ids_with_their_inbox() -> None:
+    ch = RecordingCH().on("FROM loom.tasks FINAL", [])
+    tid = "6f1c2a7e-0d4b-4f4e-9c55-6a0a3b0d1e2f"
+    await task_repo.task_waits(
+        "o", [("work", tid.upper()), ("work", "JIRA-7"), ("", tid), ("work", tid)], ch=ch
+    )
+    (statement,) = ch.statements()
+    assert statement.params["pairs"] == [("work", tid)]
+    await task_repo.task_waits("o", [("work", "JIRA-7")], ch=ch)
+    assert len(ch.statements()) == 1, "no pair, no statement"

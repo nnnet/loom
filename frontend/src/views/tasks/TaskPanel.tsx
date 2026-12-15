@@ -22,7 +22,6 @@ import {
   actionsFor,
   actorKind,
   groupOf as groupOfStatus,
-  actorName,
   briefSections,
   collapseHeartbeats,
   evidenceStatus,
@@ -44,7 +43,7 @@ import {
 } from "../../lib/tasks";
 import { humanizeError } from "../../lib/errorWords";
 import { fmtInt } from "../../lib/format";
-import { displaySubject } from "../../lib/grantSubject";
+import { actorName, displaySubject } from "../../lib/grantSubject";
 import { navigationHref, useStore } from "../../lib/state";
 import { IconButton } from "../../components/IconButton";
 import { Alert, ExternalLink, Loading, Stat, Unavailable } from "../../components/ui";

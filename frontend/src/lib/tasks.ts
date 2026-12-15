@@ -543,11 +543,6 @@ export function actorKind(actor: string, agent = ""): ActorKind {
   return "bot";
 }
 
-export function actorName(actor: string, agent = ""): string {
-  const a = actor || agent;
-  return displaySubject(a.replace(/^(human|process):/, ""));
-}
-
 export const EVENT_LABEL: Record<string, string> = {
   created: "posted",
   accepted: "accepted",

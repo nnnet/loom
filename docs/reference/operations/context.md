@@ -117,6 +117,7 @@ Retrieve task context by passing the task as `query`.
 | `sections` | `dict[str, str]` | Each section's body by name, in block order; sections that rendered nothing are absent. |
 | `blocks` | `list[ContextBlock]` | One entry per non-empty section: label, body, token estimate, citations, source count, and `priority` (its position in block order). |
 | `use_guidance` | `list[ContextUseGuidance]` | Guidance for the cited items retained in the rendered pack. |
+| `discussion` | `list[ContextDiscussion]` | Who said each retained item cited from a meeting or chat, and when. |
 | `section_meta` | `dict[str, dict[str, Any]]` | Per-section details by name: source count, citations, whether it was cut, its size, its token budget and fill ratio (above 1.0 means it was cut). |
 | `section_count` | `int` | How many sections rendered something. |
 | `truncated` | `bool` | True when any section, or the whole pack, was cut to its budget. |

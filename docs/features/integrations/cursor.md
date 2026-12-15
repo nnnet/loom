@@ -10,22 +10,25 @@ Connect Cursor to Loom to save decisions and reuse lessons from earlier sessions
 Other clients connected to the same Loom server with access to that namespace
 can recall those lessons.
 
-Cursor gets Loom in three pieces:
+Cursor gets Loom in four pieces:
 
-| Piece              | What it gives                                      | How                                                                                                                                                      |
-| ------------------ | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| MCP tools          | the `loom_*` tools in Cursor's agent               | the [plugin](#plugin), the [install link](#mcp-tools) for a local single-user server, or `loom install --client cursor` ([MCP clients](mcp-clients.md))  |
-| Skills             | the root [skills](standalone-skills.md)            | the [plugin](#plugin), or `npx skills add ClickHouse/loom --skill loom loom-memory loom-code loom-status`                                                |
-| Transcript capture | each conversation's turns in `conversation.append` | the `sessionEnd` hook `integrations/cursor/cursor-session-hook.sh`, which `loom install --client cursor --record-sessions` registers ([below](#install)) |
+| Piece              | What it gives                                                              | How                                                                                                                                                      |
+| ------------------ | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MCP tools          | the `loom_*` tools in Cursor's agent                                       | the [plugin](#plugin), the [install link](#mcp-tools) for a local single-user server, or `loom install --client cursor` ([MCP clients](mcp-clients.md))  |
+| Skills             | the root [skills](standalone-skills.md)                                    | the [plugin](#plugin), or `npx skills add ClickHouse/loom --skill loom loom-memory loom-code loom-status`                                                |
+| Code hook          | whole-file reads and one-file symbol searches answered from the code index | `loom install --client cursor` ([code hook in other clients](../../guides/code-hook-in-other-clients.md#cursor-grok-build))                              |
+| Transcript capture | each conversation's turns in `conversation.append`                         | the `sessionEnd` hook `integrations/cursor/cursor-session-hook.sh`, which `loom install --client cursor --record-sessions` registers ([below](#install)) |
 
 The Cursor plugin carries the MCP entry and the `loom`, `loom-memory`, `loom-code` and
-`loom-status` skills, and has no hooks. The code hook, which answers whole-file reads and
-one-file symbol searches from the code index, is not installed yet: Cursor blocks a call
-whose hook output does not match its schema, and no recorded Cursor session has confirmed
-the output the hook prints for a call it lets run, so `loom install --client cursor`
-writes the MCP entry and transcript capture only
-([code hook in other clients](../../guides/code-hook-in-other-clients.md#cursor-grok-build)).
-Its checked version and the tools it would refuse or only observe are in the
+`loom-status` skills, and has no hooks. `loom install --client cursor` writes the MCP
+entry, the code hook's entries in `~/.cursor/hooks.json` and, if you choose it,
+transcript capture. The code hook is experimental, needs macOS or Linux and Node 18 or
+newer, and is checked with Grok Build 3.34.14 and 3.34.23. Its output for a call it lets
+run names no permission, so your run mode still decides whether a command asks. In
+recorded sessions, Cursor ran `Shell`, `Grep` and `Read` calls with that output (3.34.14),
+and in the Allowlist run mode still asked before a shell command that is not on the
+allowlist (3.34.23). Cursor puts your email address in every hook payload (`user_email`);
+the hook neither records nor sends it. The tools it refuses or only observes are in the
 [client table](../code-index/agent-use.md#clients-with-a-code-hook). Capture of tool
 calls, runs and working memory is in the [Claude Code](claude-code.md) and
 [Codex](codex.md) plugins.
@@ -75,7 +78,9 @@ loom install --client cursor --server-url https://loom.example.com --token "$LOO
 ```
 
 This merges a `mcpServers.loom` entry (`url` plus an `Authorization` header) into
-`~/.cursor/mcp.json`. Restart Cursor afterwards. Toolsets, the agent label and the
+`~/.cursor/mcp.json`. It also installs the
+[code hook](../../guides/code-hook-in-other-clients.md#cursor-grok-build); `--no-hook`
+writes the MCP entry only. Restart Cursor afterwards. Toolsets, the agent label and the
 per-client file table are in [MCP clients](mcp-clients.md#wire-a-client-with-loom-install).
 
 Then add `.cursor/rules/loom.mdc` from [agent instructions](agent-instructions.md), so
@@ -171,11 +176,17 @@ the token in `~/.loom/config.json`, writes a wrapper,
 `~/.loom/code-hook/<version>/cursor/loom-session-hook.sh`, that sets `LOOM_BASE_URL`,
 `LOOM_NAMESPACE` (the token's one namespace) and the `loom` CLI's directory on `PATH`
 before it runs the hook, and adds the wrapper to `~/.cursor/hooks.json` as a `sessionEnd`
-entry. A first install with a token that names several namespaces adds no capture; a rerun
-with such a token keeps the installed capture as it is. Step 5 below is still yours.
-`loom install --client cursor --no-record-sessions` takes the entry and the wrapper out.
-`loom install --remove --client cursor` takes them out too, and also removes the MCP entry
-`loom install` wrote.
+entry. Capture is installed with the
+[code hook](../../guides/code-hook-in-other-clients.md#cursor-grok-build), in one write of
+`~/.cursor/hooks.json`, so it needs what the hook needs: macOS or Linux, Node 18 or newer
+on `PATH` and a passing self-test. When the code hook fails, the command adds no capture,
+says so when you asked for capture and none is installed, and exits 1; the steps by hand
+below need no Node and no self-test. A first install with a token that names several
+namespaces adds no capture; a rerun with such a token keeps the installed capture as it
+is. Step 5 below is still yours. `loom install --client cursor --no-record-sessions` takes
+the entry and the wrapper out, and leaves the rest of `~/.cursor/hooks.json` as it is,
+even when the code hook fails. `loom install --remove --client cursor` takes them out too,
+and also removes the MCP entry `loom install` wrote.
 
 For a custom setup, register the hook by hand:
 

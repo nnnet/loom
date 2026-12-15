@@ -32,7 +32,8 @@ class IdentityEntry(BaseModel):
     display_name: str
     # The stored names the read matched for it, at most 10: the asked name first, then
     # the display name, then by graph degree (the co-occurrence count Loom keeps per
-    # name), then the clusters of the asked name's other spellings.
+    # name), then the clusters of the asked name's other spellings. A name a person
+    # joined to the cluster counts before any row holds it.
     members_used: list[str] = Field(default_factory=list)
     # How many stored names the read matched for it.
     members_total: int = 0

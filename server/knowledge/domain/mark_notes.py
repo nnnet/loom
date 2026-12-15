@@ -640,6 +640,14 @@ REFUSALS: dict[str, str] = {
         "with writer role on {ns} publishes it in the Library: tell the user a draft waits: "
         "{link}."
     ),
+    # `draft_stored` of a new document's draft, with nothing live at its address.
+    "draft_stored_new": (
+        "Held as a draft for review; readers find no document at {uri} yet. Your next write "
+        "to this document must build on this draft (expected_draft_sha256: {hash}). A person "
+        "with writer role on {ns} publishes it in the Library: tell the user a draft waits: "
+        "{link}."
+    ),
+    "draft_stored_replaces": " Publishing creates {uri} and marks {old_uri} replaced.",
     "draft_stored_source": " The next sync overwrites a published edit; fix it in {source_name}.",
     # An agent's write to a document it holds an open draft of, without naming the draft
     # (200 conflict own_draft).

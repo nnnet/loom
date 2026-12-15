@@ -3,6 +3,7 @@ is attributed to, the six clients with a code hook, and the docs table built fro
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from pathlib import Path
 
@@ -52,7 +53,7 @@ def test_the_checked_versions():
     assert {c.id: c.checked_versions for c in clients.HOOK_CLIENTS.values()} == {
         "claude-code": (),
         "codex": ("0.177.3",),
-        "cursor": ("3.32.10",),
+        "cursor": ("3.34.14", "3.34.23"),
         "copilot": ("1.0.125",),
         "gemini": ("0.73.0",),
         "opencode": ("2.5.1",),
@@ -67,8 +68,10 @@ def test_the_plugin_clients_get_their_hook_from_the_plugin():
     assert clients.PLUGIN_HOOK_CLIENTS == {"claude-code", "codex"}
     assert "Loom plugin" in clients.HOOK_CLIENTS["codex"].install_hint
     assert clients.HOOK_CLIENTS["gemini"].install_hint == "loom install --client gemini"
-    # `loom install --client cursor` writes no code hook while its allow output waits.
-    assert clients.HOOK_CLIENTS["cursor"].install_hint == clients.ALLOW_UNVERIFIED
+    assert clients.HOOK_CLIENTS["cursor"].install_hint == "loom install --client cursor"
+    # `loom install` writes no code hook for a client whose allow output waits.
+    waiting = dataclasses.replace(clients.HOOK_CLIENTS["cursor"], allow_verified=False)
+    assert waiting.install_hint == clients.ALLOW_UNVERIFIED
 
 
 def _unverified_allow_clients(source: str) -> set[str]:

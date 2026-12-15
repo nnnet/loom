@@ -20,6 +20,7 @@ from server.erasure.domain.scopes import ERASED
 from server.memory.domain.curator import REPORT_SOURCE_PREFIX
 from server.memory.domain.definitions import CURATOR_DRAFT_KIND
 from server.memory.domain.trust import HUMAN_PREFIX, PROCESS_PREFIX, fold_principal
+from server.tasks.domain.questions import QUESTION_KIND
 from server.tasks.domain.reminders import REMINDER_KIND
 
 NS_EQ = "namespace = {ns:String}"
@@ -388,6 +389,17 @@ REMINDER_ACCOUNTS = (
     f"(kind = '{REMINDER_KIND}' AND hasAny(JSONExtract(brief, 'accounts', 'Array(String)'), "
     "{spellings:Array(String)}))"
 )
+# A question task that names the user: addressed to one of their principals
+# (`q_addressed_to`, computed from the brief, stamped case-folded as `label_actor` stamps
+# it) or posted by their token (`from_subject`, under any case). The kind is reserved and
+# its brief and poster are never edited (server.tasks.domain.questions), so every row
+# version of a question matches alike.
+QUESTION_PEOPLE = (
+    f"(kind = '{QUESTION_KIND}' AND (has({{label_actors:Array(String)}}, q_addressed_to)"
+    " OR has({spellings:Array(String)}, lowerUTF8(from_subject))))"
+)
+# The tasks a user erasure deletes: the reminders and the questions that name the user.
+PERSON_TASKS = f"({REMINDER_ACCOUNTS} OR {QUESTION_PEOPLE})"
 
 
 def label_actors(spellings: Iterable[str]) -> list[str]:

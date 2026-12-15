@@ -152,11 +152,15 @@ describe("RunReliance", () => {
     expect(headers).toEqual(["Item", "Namespace", "Revision", "Recall and report", "Last read", "Actions"]);
     expect(within(await rowOf("shared_runbook")).getByText("platform")).toBeInTheDocument();
     expect(within(await rowOf("own_note")).getByText("team")).toBeInTheDocument();
-    // An item of another namespace opens nothing: the inspector opens the namespace the page reads.
-    expect(within(await rowOf("shared_runbook")).queryByRole("button", { name: "shared_runbook" })).toBeNull();
+    // A memory opens in the namespace that holds it; a document of another namespace opens
+    // nothing, since the Library opens the namespace the page reads.
+    fireEvent.click(within(await rowOf("shared_runbook")).getByRole("button", { name: "shared_runbook" }));
+    expect(useStore.getState().inspectedMemoryKey).toBe("shared_runbook");
+    expect(useStore.getState().inspectedScope).toEqual({ namespace: "platform", exact: false });
     expect(within(await rowOf("file:///guide.md")).queryByRole("button")).toBeNull();
     fireEvent.click(within(await rowOf("own_note")).getByRole("button", { name: "own_note" }));
     expect(useStore.getState().inspectedMemoryKey).toBe("own_note");
+    expect(useStore.getState().inspectedScope).toEqual({ namespace: "team", exact: false });
     expect(
       screen.getByText(
         `Lists the reads Loom recorded under this run for items of this namespace and of personal-ada, platform. ${NOT_LISTED}`,
@@ -734,6 +738,14 @@ describe("RunReliance", () => {
   it("a run with no time offers no search as of it", async () => {
     getRunReliance.mockResolvedValue(answer([item()]));
     render(<RunReliance identity={identity} runId="r1" />);
+    await table();
+    expect(screen.queryByRole("button", { name: "Search as of this run" })).toBeNull();
+  });
+
+  // Fails when a run of another namespace offers a search of the page's namespace as of it.
+  it("a run of another namespace than the page's offers no search as of it", async () => {
+    getRunReliance.mockResolvedValue(answer([item()]));
+    render(<RunReliance identity={{ org: "dev", namespace: "ops" }} runId="r1" ranAt="2026-12-03 15:04:05.123" />);
     await table();
     expect(screen.queryByRole("button", { name: "Search as of this run" })).toBeNull();
   });

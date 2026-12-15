@@ -123,3 +123,21 @@ def test_pack_raises_when_the_server_ignored_reviewed_only() -> None:
         asyncio.run(client.pack("can I deploy on Friday", reviewed_only=True))
     # A caller that did not ask for the filter reads the pack as before.
     assert asyncio.run(client.pack("can I deploy on Friday")).rendered == "x"
+
+
+def test_pack_carries_who_said_each_meeting_line() -> None:
+    """Fails when the helper drops the pack's `discussion` list: a caller would read the
+    labels in `rendered` but not the speakers and turns behind them."""
+    ag = _Agent()
+    said = {
+        "section": "knowledge",
+        "citation": "knowledge:ns/zoom://m/1",
+        "item_index": 1,
+        "discussion": {"kind": "meeting", "speakers": ["Ben"], "turn_count": 1},
+    }
+    ag.transport.pack = {"rendered": "x", "discussion": [said]}
+    client = ContextClient(ag)
+    assert asyncio.run(client.pack("what did Ben say")).discussion == [said]
+    # A pack with no line of a meeting or chat lists none.
+    ag.transport.pack = {"rendered": "x"}
+    assert asyncio.run(client.pack("what did Ben say")).discussion == []

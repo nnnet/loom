@@ -22,8 +22,14 @@ from tests.integration._resources import unique_org
 
 OP = "knowledge.citations.check"
 # Every field of one citation's answer.
-FIELDS = {"verdict", "reason", "recheck", "text_sha256"}
-MISSING = {"verdict": "unchecked", "reason": "missing", "recheck": "", "text_sha256": ""}
+FIELDS = {"verdict", "reason", "recheck", "text_sha256", "discussion"}
+MISSING = {
+    "verdict": "unchecked",
+    "reason": "missing",
+    "recheck": "",
+    "text_sha256": "",
+    "discussion": None,
+}
 
 
 def test_an_erased_source_answers_as_a_key_that_never_existed(

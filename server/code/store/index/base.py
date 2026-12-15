@@ -10,7 +10,12 @@ from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from typing import Any
 
-from server.code.domain.index.state import SCIP_STALE_PREFIX, IndexState, StateEntry
+from server.code.domain.index.state import (
+    SCIP_STALE_PREFIX,
+    IndexState,
+    StateEntry,
+)
+from server.code.store.index.repair_evidence import capture_written_rows
 from server.code.store.index.rows import (
     _TABLE_COLS,
     VERSION_INVARIANT_COLS,
@@ -80,8 +85,10 @@ class CodeRepoBase:
 
             for target, part in twin_rows(rows).items():
                 await self._fenced_insert(target, part)
+            capture_written_rows(table, rows)
             return
         await self._fenced_insert(f"loom.{table}", rows)
+        capture_written_rows(table, rows)
 
     async def get_state(self, org: str, ns: str, key: str) -> str:
         return await self.get_state_or_none(org, ns, key) or ""

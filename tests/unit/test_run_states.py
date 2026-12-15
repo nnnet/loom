@@ -22,10 +22,12 @@ from server.tasks.domain.run_states import (
     derived_check_id,
     lifecycle_version,
     merge_progress,
+    oldest_question,
     signal_gap,
     state_of,
     state_writer_ok,
     touched,
+    waits_of,
 )
 
 NOW = datetime(2030, 1, 1, 12, 0, 0)
@@ -203,6 +205,41 @@ def test_a_since_that_is_not_known_reads_as_the_start() -> None:
     f = _facts(status="completed", closed_at=None)
     assert _state(f)[2] == START
     assert _state(_facts(turn_open=False, turn_changed_at=None))[2] == START
+
+
+def _asked(namespace: str, n: int, ago_min: int, question_id: str) -> dict[str, Any]:
+    oldest = (NOW - timedelta(minutes=ago_min)).replace(tzinfo=UTC)
+    return {
+        "namespace": namespace,
+        "n": n,
+        "oldest": oldest,
+        "oldest_q": (question_id, f"questions-{namespace}"),
+    }
+
+
+def test_waits_count_every_open_question_wherever_it_waits() -> None:
+    asked = [_asked("team", 2, 5, "q-team"), _asked("secret", 1, 40, "q-secret")]
+    assert waits_of(asked, None) == Waits(
+        open_questions=3, oldest_question_at=NOW - timedelta(minutes=40)
+    )
+    assert waits_of([], NOW) == Waits(blocked_since=NOW)
+
+
+def test_the_oldest_question_is_named_only_in_a_readable_namespace() -> None:
+    asked = [
+        _asked("team", 2, 5, "q-team"),
+        _asked("secret", 1, 40, "q-secret"),
+        _asked("ops", 1, 5, "q-ops"),
+    ]
+    # Asked in the same second: the id breaks the tie.
+    assert oldest_question(asked, {"team", "ops"}) == {
+        "question_id": "q-ops",
+        "inbox": "questions-ops",
+        "namespace": "ops",
+    }
+    named = oldest_question(asked, {"secret", "team"})
+    assert named is not None and named["question_id"] == "q-secret"
+    assert oldest_question(asked, {"other"}) is None
 
 
 # ------------------------------------------------------------------- merge

@@ -188,6 +188,7 @@ _SERVER_CODE_CLASSES: dict[str, type[LoomError]] = {
     "POLICY_FORBIDDEN": AuthInsufficient,
     "ASSISTANT_SELF_CALL": AuthInsufficient,
     "EMBED_TIMEOUT": BackendUnavailable,  # a 503 with no SDK class: mapped by status
+    "PROVIDER_UNAVAILABLE": BackendUnavailable,  # a 503 with no SDK class: mapped by status
     "REQUEST_DEADLINE": BackendUnavailable,  # a 504 with no SDK class: mapped by status
     "GRANT_BUSY": BackendUnavailable,
     "NO_SIGNING_KEY": BackendUnavailable,  # a 503 with no SDK class: mapped by status
@@ -210,6 +211,13 @@ _SERVER_CODE_CLASSES: dict[str, type[LoomError]] = {
     "RUN_NOT_YOURS": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     "RUN_REQUIRED": ValidationError,  # a 422 with no SDK class: mapped by status
     "ONE_REPO_REQUIRED": ValidationError,  # a 422 with no SDK class: mapped by status
+    # question.ask's and question.answer's refusals, with no SDK class: mapped by status.
+    "RUN_NOT_ACTIVE": PreconditionFailed,
+    "QUESTION_LIMIT": PreconditionFailed,
+    "QUESTION_INBOX_TAKEN": PreconditionFailed,
+    "NOT_A_QUESTION_INBOX": ValidationError,
+    "QUESTION_ANSWERED": PreconditionFailed,
+    "QUESTION_DISMISSED": PreconditionFailed,
     "DEFINITION_CEILING": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     "DEFINITION_NAME_TAKEN": PreconditionFailed,  # a 409 with no SDK class: mapped by status
     "DEFINITION_PROMOTION_REFUSED": ValidationError,  # a 422 with no SDK class

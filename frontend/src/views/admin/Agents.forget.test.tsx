@@ -31,8 +31,15 @@ vi.mock("../../api", async (importOriginal) => {
       ],
     })),
     clearAgentMemories: (id: unknown, agent: string, signal?: AbortSignal) => clearAgentMemories(id, agent, signal),
+    // The agent's keys, which the dialog counts what rests on.
+    listMemories: vi.fn(async () => ({ entries: [{ memory_key: "a" }, { memory_key: "b" }], total: 2 })),
   };
 });
+// Each of those keys has 6 memories resting on it.
+vi.mock("../../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../api/upstream")>()),
+  countDependents: vi.fn(async () => 6),
+}));
 
 function signIn(role: "admin" | "writer") {
   useStore.setState({
@@ -90,6 +97,15 @@ describe("Agents: forget an agent's memories", () => {
     );
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Forget memories" })).toBeNull());
     expect(toast).toHaveBeenCalledWith("Forgot 7 memories of claude-code; 1 locked kept", "ok");
+  });
+
+  it("says how many memories rest on the rows it retires", async () => {
+    signIn("admin");
+    render(<Agents />);
+    await userEvent.click(await screen.findByRole("button", { name: "Actions for claude-code" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: /Forget its memories in team/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Forget memories" });
+    expect(await within(dialog).findByText("12 memories rest on rows this retires.")).toBeInTheDocument();
   });
 
   it("holds the dialog open while the clear runs", async () => {

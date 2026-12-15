@@ -11,9 +11,11 @@ its slot frees at its TTL. A lane passes every `LOOM_PG_PUBLISH_INTERVAL_MS`, bu
 often than every `MIN_PAUSE_S`; a pass that lands nothing and gets no outcome puts the lane
 in outage mode, a tenth of the rows once a second, until a pass lands. Before the first
 pass the process reads each sent table's partition key once (`pg_publish.read_partitions`).
-Each check also reads `synchronous_standby_names`, and logs an error when the standbys a
-commit waits for are dropped; publishing goes on. On a stop, each lane ends its pass and
-the process deletes its slot and presence rows. storage-authority.md, "Delivery".
+Each check also counts the slots with a live row and reads `synchronous_standby_names`,
+for the gauges (`loom.pg.publish_lane_unheld_s`, `loom.pg.sync_standbys_dropped`), and logs
+an error when the standbys a commit waits for are dropped; publishing goes on. On a stop,
+each lane ends its pass and the process deletes its slot and presence rows.
+storage-authority.md, "Delivery".
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from server.core.ch import set_query_tag
 from server.core.error_summary import error_summary
 from server.memory.app import pg_delivery
 from server.memory.store import pg_publish
+from server.observability import pg_pipeline
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -62,6 +65,9 @@ class Lanes:
         self.stopping = False
         # Whether the last check found the standbys named; None before the first.
         self.standbys: bool | None = None
+        # When a check first found a slot with no live row, since every slot last had one
+        # (monotonic); None while each has one.
+        self.unheld_since: float | None = None
 
     async def run(self) -> None:
         """Read the sent tables' partition keys, then check the slots each second until
@@ -105,7 +111,7 @@ class Lanes:
             taken = await leases.take(f"{SLOT}{i}", ttl_s=TTL_S, renew=True, holder=self.holder)
             if taken is not None:
                 self._start(i, taken)
-        await self._check_standbys()
+        await self._check(lanes)
 
     def _start(self, i: int, slot: leases.Lease) -> None:
         self.slots[i] = slot
@@ -132,7 +138,16 @@ class Lanes:
             pause = OUTAGE_PAUSE_S if outage else interval
             await asyncio.sleep(max(0.0, pause - (time.monotonic() - began)))
 
-    async def _check_standbys(self) -> None:
+    async def _check(self, lanes: int) -> None:
+        """The cell's slots and standbys, for the gauges: how long a slot has had no live
+        row, and whether the standbys a commit waits for are dropped, which only
+        LOOM_PG_DURABILITY=synchronous asks for (its boot refuses none named)."""
+        held = await leases.live_named([f"{SLOT}{i}" for i in range(lanes)])
+        now = time.monotonic()
+        if held >= lanes:
+            self.unheld_since = None
+        elif self.unheld_since is None:
+            self.unheld_since = now
         names, _ = await pg_profile.standby_state()
         named = bool(names.strip())
         if self.standbys and not named:
@@ -143,6 +158,9 @@ class Lanes:
         elif self.standbys is False and named:
             log.info("pg_lanes: synchronous_standby_names names standbys again")
         self.standbys = named
+        unheld_s = 0.0 if self.unheld_since is None else now - self.unheld_since
+        dropped = not named and settings.pg_durability == "synchronous"
+        pg_pipeline.set_lane_check(pg_pipeline.LaneCheck(unheld_s, dropped))
 
     async def stop(self, timeout_s: float = STOP_WAIT_S) -> None:
         """End each lane's pass, the sends alone with them, within `timeout_s`, then
@@ -167,7 +185,7 @@ async def _pass(i: int, outage: bool) -> bool:
     """One pass of lane `i`; returns whether the lane is in outage mode after it: a pass
     that landed nothing and got no outcome starts it, one that landed ends it."""
     try:
-        done = await pg_delivery.lane_pass(outage=outage)
+        done = await pg_delivery.lane_pass(outage=outage, lane=i)
     except Exception as e:  # noqa: BLE001 — the lane goes on; the next pass tries again
         log.warning("pg_lanes: lane %d pass failed: %s", i, error_summary(e))
         return outage

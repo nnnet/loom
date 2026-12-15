@@ -101,7 +101,7 @@ async def test_an_administrator_confirms_two_differing_definitions(
     assert (out.resolved, out.decision) == (True, "confirm")
     assert out.affected_memory_ids == [] and out.total is None and out.resolved_at is not None
     assert out.ignored_args == ["resolved_by"]
-    assert fleet.tombstoned == fleet.activated == []
+    assert fleet.retired == fleet.activated == []
     [row] = fleet.allowlisted
     assert (row["org"], row["namespace"], row["tombstoned_at"]) == ("acme", "a", None)
     assert (row["memory_key_a"], row["memory_key_b"]) == (KEY_A, KEY_B)
@@ -157,7 +157,7 @@ async def test_a_confirm_without_a_peer_is_refused(fleet: _Table, admin_of_a: No
         await _confirm(peer_id=None)
     with pytest.raises(ValidationError, match="peer_id"):
         await _resolve(T_OWN, "confirm")
-    assert len(fleet.allowlisted) == 1 and fleet.tombstoned == fleet.activated == []
+    assert len(fleet.allowlisted) == 1 and fleet.retired == fleet.activated == []
     assert len(fleet.head_reads) == reads
 
 
@@ -173,7 +173,7 @@ async def test_a_confirm_on_a_marked_conflict_is_refused(
         await _confirm()
     with pytest.raises(ValidationError, match="revise, contract or allow"):
         await _resolve(T_OWN, "confirm", P_OWN)
-    assert len(fleet.allowlisted) == 1 and fleet.tombstoned == fleet.activated == []
+    assert len(fleet.allowlisted) == 1 and fleet.retired == fleet.activated == []
 
 
 async def test_a_confirm_of_two_alternatives_is_refused(fleet: _Table, admin_of_a: None) -> None:

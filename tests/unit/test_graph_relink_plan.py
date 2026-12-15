@@ -971,3 +971,36 @@ async def test_a_gate_that_shuts_mid_pass_holds_the_cursor_at_the_namespace(
 
     assert done.swept and done.cursor == Cursor(2, since=_BEGAN, keyed=2, orgs_since=9)
     assert reads == ["acme"] * 2 + ["beta"] * 2 + ["zeta"] * 2
+
+
+async def test_the_pair_leg_reads_a_row_s_value_of_any_depth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the pair leg does not read a stored value of any depth the parser
+    reads: the leg links the pair the value names and returns its page."""
+    from server.memory.app import graph_relink
+    from server.memory.store import graph_relink as store
+
+    value: Any = "alice wrote to bob"
+    for level in range(5_000):
+        value = [value] if level % 2 else {"note": value}
+    read = store.Page(False, (), [_row(ROW_ID, ("alice", "bob"))])
+    inserted: list[PairLink] = []
+
+    async def page(*_a: Any, **_k: Any) -> Any:
+        return read
+
+    async def values_of(*_a: Any, **_k: Any) -> dict[str, tuple[Any, list[str]]]:
+        return {ROW_ID: (json.dumps(value), ["alice", "bob"])}
+
+    async def insert(ch: Any, at: Cursor, links: list[PairLink]) -> None:
+        inserted.extend(links)
+
+    monkeypatch.setattr(store, "rows_linking_another_value", page)
+    monkeypatch.setattr(store, "values_of", values_of)
+    monkeypatch.setattr(graph_relink, "_insert_pair_links", insert)
+    at = Cursor(org="acme", namespace="team")
+    progress = graph_relink.Progress(at)
+    assert await graph_relink._link_declared_pairs(None, at, progress, 10) is read
+    assert inserted == [PairLink(ROW_ID, SHA, KEY, ("alice", "bob"))]
+    assert progress.found == 1

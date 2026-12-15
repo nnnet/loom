@@ -537,3 +537,22 @@ def test_an_entity_filter_of_only_long_names_falls_back_to_the_parsed_entities()
         assert _entity_filter(own, ["Bob"]) == ["Ann"]
         only_long = MemorySearchInput(org="o", namespace="n", query="q", entity_filter=[long])
         assert _entity_filter(only_long, ["Bob", long]) == ["Bob"]
+
+
+def test_the_candidates_of_a_value_of_any_depth_are_those_of_its_strings_in_order() -> None:
+    """Fails when the walk does not read a value of any depth, or reads its strings in
+    another order than the value holds them: a structured value gives the candidates of
+    its string leaves joined in order, keys left out."""
+    from server.memory.app.set_entities import revision_entities
+
+    value: object = "Alice Lane met Bob Stone"
+    for level in range(5_000):
+        value = [value] if level % 2 else {"note": value}
+    assert _candidate_entities_from_value(value) == _candidate_entities_from_value(
+        "Alice Lane met Bob Stone"
+    )
+    assert revision_entities(None, ["alice"], value) == ["alice"]
+    shallow = {"who": ["Alice Lane", {"met": "Bob Stone", "n": 3}, ("Carol Reed", None)], "x": " "}
+    assert _candidate_entities_from_value(shallow) == _candidate_entities_from_value(
+        "Alice Lane Bob Stone Carol Reed"
+    )

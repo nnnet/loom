@@ -7,6 +7,7 @@ the command line, 0 when none is. Each test says in its docstring which defect f
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 
 import httpx
 import pytest
-from loom import cli, cli_skill_fork
+from loom import cli, cli_output, cli_skill_fork
 
 from server.core.errors import LoomServerError
 from server.identity.api.models_skills import (
@@ -270,6 +271,35 @@ def test_the_fork_command_carries_the_session_options(
     original = {"namespace": ORIGINAL, "name": NAME, "revision": 1, "content_sha256": "a" * 64}
     bare = cli_skill_fork.fork_plan(NAMESPACE, None, original, {}, {}, {})
     assert bare["command"] == f"loom skill fork {SKILL} --namespace {NAMESPACE} --apply"
+
+
+def test_the_fork_command_holds_no_credential_of_the_server_address(
+    server: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when `command` of the `--json` plan, or anything else the plan prints,
+    holds the `user:password@` of the `--server` the plan was read with."""
+    server.store.original(folder())
+    for flags in (["--json"], []):
+        assert _fork("--server", "https://ci:s3cret@loom.example", *flags) == 0
+        printed = capsys.readouterr()
+        assert "s3cret" not in printed.out + printed.err
+        if flags:
+            command = json.loads(printed.out)["command"]
+        else:
+            command = printed.out.splitlines()[-1].strip()
+        assert command == (
+            f"loom skill fork {SKILL} --namespace {NAMESPACE} --apply "
+            f"--org {ORG} --server https://loom.example"
+        )
+        assert "ci:" not in command and "@" not in command
+    # An address the printer cannot show: the field holds the placeholder as one word.
+    original = {"namespace": ORIGINAL, "name": NAME, "revision": 1, "content_sha256": "a" * 64}
+    hidden = argparse.Namespace(server="https://ci:8443/s3cret@loom.example")
+    session = cli_output.session_words(hidden)
+    plan = cli_skill_fork.fork_plan(NAMESPACE, None, original, {}, {}, {}, session)
+    assert plan["command"] == (
+        f"loom skill fork {SKILL} --namespace {NAMESPACE} --apply --server '<server-url>'"
+    )
 
 
 def test_fork_plan_lists_the_originals_namespace_named_in_the_text(

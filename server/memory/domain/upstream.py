@@ -352,10 +352,18 @@ def content_run(
     return None if cut else run
 
 
+def _end_of_second(t: datetime) -> datetime:
+    """The last tick of the second holding `t`. The edge's write and `verified_at` are
+    stored to the second and event times to the microsecond, so a stored second reads as
+    its end: a change in that second counts as seen."""
+    return t.replace(microsecond=0) + _SECOND - _TICK
+
+
 def reference_time(edge: Edge, run: Sequence[Version]) -> datetime:
-    """`T`: the latest of the edge's write (a change in the same second counts as seen),
-    the first write of the dependent's current claim, and its current attestation (a
-    confirmed one, over any version of that claim; across a move, the source row's)."""
+    """`T`: the latest of the edge's write, the first write of the dependent's current
+    claim, and its current attestation (a confirmed one, over any version of that claim;
+    across a move, the source row's). The write and the attestation are each taken at the
+    end of their second."""
     head = run[0]
     source = next((v for v in run if v.memory_id != head.memory_id), None)
     hashes = {v.content_sha256 for v in run}
@@ -367,8 +375,8 @@ def reference_time(edge: Edge, run: Sequence[Version]) -> datetime:
             verification_state(v.verified_by, v.verified_sha256, h) in CONFIRMED_STATES
             for h in hashes
         ):
-            attested = max(attested, v.verified_at)
-    return max(edge.written_at + _SECOND - _TICK, run[-1].at, attested)
+            attested = max(attested, _end_of_second(v.verified_at))
+    return max(_end_of_second(edge.written_at), run[-1].at, attested)
 
 
 def _state_at(states: Sequence[Version], at: datetime) -> Version | None:

@@ -61,3 +61,14 @@ def test_carrier_text_flattens_structured_values() -> None:
     )
     carrier = tp.normalize(tp.carrier_text({"note": "User works at ClickHouse"}))
     assert tp.classify("user", "clickhouse", carrier) == "extracted"
+
+
+def test_carrier_text_reads_a_value_of_any_depth_in_the_value_s_order() -> None:
+    """Fails when the flattening does not read a value of any depth, or gives the parts
+    of a value in another order than the value holds them."""
+    value: object = "leaf"
+    for level in range(5_000):
+        value = [value] if level % 2 else {"k": value}
+    assert tp.carrier_text(value).split() == ["k"] * 2_500 + ["leaf"]
+    shallow = {"a": ["x", {"b": 1, "c": [None, "y", 2.5]}, ("t", True)], "d": "z"}
+    assert tp.carrier_text(shallow) == "a x b 1 c y 2.5 t True d z"

@@ -26,18 +26,25 @@ from server.workers.status import set_worker_identity
 logger = logging.getLogger("loom.workers.code_ingest")
 
 
-# `<base>..<sha>:<files durable>` — how far a commit too big
-# for one pass has been ingested. One per entry: commits land in order.
+# `<base>..<sha>:<files durable>` — the commit being ingested on top of
+# `git_head` (`<base>`) and how far it got. Set before its first row is written and
+# cleared after `git_head` moves, so readers can tell its rows from a published head.
+# One per entry: commits land in order.
 SLICE_KEY = "commit_slice"
 
 
-async def _slice_done(repo: Any, org: str, ns: str, slice_key: str) -> int:
+async def _slice_done(repo: Any, org: str, ns: str, slice_key: str) -> int | None:
     """Files of `slice_key`'s commit an earlier pass already made durable; 0
-    when the cursor names another commit (a force-push moved the base)."""
+    when the cursor names another commit (a force-push moved the base); None
+    when the cursor could not be read, which is not the same as no cursor: the
+    caller starts no work on None, so no row lands behind no marker."""
+    from server.core.ch import own_write_reads
+
     try:
-        raw = await repo.get_state(org, ns, SLICE_KEY)
-    except Exception:  # noqa: BLE001 — no cursor reads as a fresh commit
-        return 0
+        with own_write_reads():
+            raw = await repo.get_state(org, ns, SLICE_KEY)
+    except Exception:  # noqa: BLE001 — an unreadable cursor is unknown, not zero
+        return None
     key, _, n = str(raw or "").rpartition(":")
     return int(n) if key == slice_key and n.isdigit() else 0
 
@@ -158,16 +165,32 @@ class CommitStream:
         cfg, sha = self.cfg, self.next_sha
         org, ns = cfg.org, cfg.namespace
         slice_key = f"{self.base}..{sha}"
-        skip = await _slice_done(self.repo, org, ns, slice_key)
+        done_files = await _slice_done(self.repo, org, ns, slice_key)
+        if done_files is None:
+            # An unreadable cursor cannot fence the commit: which commit it names is
+            # unknown, so a `:0` marker could overwrite a durable `:N`, and no marker
+            # at all leaves the commit's rows under a `git_head` that does not name
+            # them, which a reader takes for settled. Start nothing; the stored cursor
+            # (if any) still fences, and the next pass reads it again.
+            self.result.errors.append(
+                f"{ns}: commit {sha[:12]} not started: commit_slice unreadable"
+            )
+            logger.warning(
+                "code_ingest: %s commit %s not started: commit_slice unreadable",
+                cfg.label,
+                sha[:12],
+            )
+            self.index = len(self.commits)
+            return False
+        skip = done_files
+        if done_files == 0:  # in progress before its first row, one round or many
+            await self.repo.set_state(org, ns, SLICE_KEY, f"{slice_key}:0")
         commit_started = time.monotonic()
         cost_accumulator.begin_op()
         try:
 
             async def _saved(n: int) -> None:
-                wrote.append(n)
                 await self.repo.set_state(org, ns, SLICE_KEY, f"{slice_key}:{n}")
-
-            wrote: list[int] = []
 
             with git_text_source(cfg.git_dir, sha):
                 done = await _ingest_commit(
@@ -210,9 +233,9 @@ class CommitStream:
                 done,
             )
             return None
-        if skip or wrote:
-            await self.repo.set_state(org, ns, SLICE_KEY, "")
+        # `git_head` first: a reader sees the cursor or the new head, never neither.
         await self.repo.set_state(org, ns, "git_head", sha, detail=f"base {self.base[:12]}")
+        await self.repo.set_state(org, ns, SLICE_KEY, "")
         self.result.commits += 1
         self.result.commits_done += 1
         self.landed += 1

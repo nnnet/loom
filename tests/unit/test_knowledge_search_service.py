@@ -471,3 +471,98 @@ async def test_a_short_page_adds_a_note_and_stays_out_of_provider_health(
     full = await _answer(["n"], top_k=2)
     assert [hit.source_uri for hit in full.results] == ["kb://a.md"]
     assert degradations.current() == []
+
+
+async def test_a_documented_page_names_the_turns_its_hits_cite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk of a meeting over three turns, with a sentence window inside the second.
+    The hit's kind is known only once its document is read, and no row is found for a
+    hit read before that. Fails when `_documented` serves the hit without `discussion`,
+    or when `include_turns` does not list every cited turn or `narrow_spans` the
+    window's."""
+    from datetime import UTC, timedelta
+
+    from server.knowledge.api.models_knowledge import _SearchHit
+    from server.knowledge.app import discussion_hits, hit_documents
+    from server.knowledge.domain.discussion import Turn, TurnMap
+
+    start = datetime(2026, 11, 3, 14, 0, tzinfo=UTC)
+    turns = tuple(
+        Turn(
+            turn_id=n,
+            speaker=name,
+            speaker_ref=-1,
+            offset_start_ms=n * 60_000,
+            offset_end_ms=n * 60_000 + 30_000,
+            said_at=start + timedelta(minutes=n),
+            char_start=(n - 1) * 100,
+            char_end=n * 100,
+            permalink="",
+            asr_confidence=None,
+            recording_file=1,
+        )
+        for n, name in enumerate(("Ben", "Ana", "Cy"), 1)
+    )
+    meeting = TurnMap(
+        kind="meeting",
+        item_type="meeting_transcript",
+        item_time=start,
+        time_precision="turn",
+        recording_start=start,
+        recording_link="",
+        topic="Weekly",
+        participants=(),
+        turns=turns,
+        low_confidence=(),
+        confidence_available=False,
+        recording_files=1,
+    )
+
+    async def fill(org: str, hits: list[_SearchHit]) -> dict[Any, Any]:
+        for hit in hits:
+            hit._discussion_kind = "meeting"  # what the hit's document row says
+        return {}
+
+    async def page_rows(org: str, keys: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def turn_maps_many(org: str, keys: Any, **_: Any) -> dict[Any, TurnMap]:
+        return dict.fromkeys(keys, meeting)
+
+    monkeypatch.setattr(hit_documents, "fill", fill)
+    monkeypatch.setattr(hit_documents, "page_rows", page_rows)
+    monkeypatch.setattr(discussion_hits.discussion_turns, "turn_maps_many", turn_maps_many)
+
+    async def cited(asked: KnowledgeSearchInput) -> list[int]:
+        # chars 50-250 of the transcript, its window 120-170
+        hit = _SearchHit(
+            source_uri="zoom://m/1",
+            chunk_idx=0,
+            content="x" * 200,
+            tags=[],
+            distance=0.1,
+            similarity=0.9,
+            namespace="n",
+            revision=2,
+            span="ok",
+            span_start=70,
+            span_end=120,
+        )
+        hit._char_start = 50
+        await knowledge_search._documented(asked, [hit])
+        assert hit.discussion is not None
+        return [turn.turn_id for turn in hit.discussion.turns]
+
+    asked = KnowledgeSearchInput(org="o", namespace="n", query="q")
+    assert await cited(asked) == [1, 3]
+    assert await cited(asked.model_copy(update={"include_turns": True})) == [1, 2, 3]
+    assert await cited(asked.model_copy(update={"narrow_spans": True})) == [2]
+
+
+def test_include_turns_leaves_a_cursor_valid() -> None:
+    """`include_turns` changes what each hit lists, not which hits a page holds: a cursor
+    of a request without it pages one with it."""
+    asked = KnowledgeSearchInput(org="o", namespace="n", query="q")
+    turns = asked.model_copy(update={"include_turns": True})
+    assert knowledge_search._cursor_digest(asked) == knowledge_search._cursor_digest(turns)

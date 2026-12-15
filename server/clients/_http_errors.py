@@ -69,6 +69,14 @@ def provider_error_code(exc: BaseException) -> str:
     return code[:64]
 
 
+def status_text(exc: httpx.HTTPStatusError) -> str:
+    """`HTTP <status>` and the body's error code, left out when it only repeats the
+    status, as Gemini's and Vertex's `error.code` does."""
+    status = exc.response.status_code
+    code = provider_error_code(exc)
+    return f"HTTP {status}" + (f" {code}" if code and code != str(status) else "")
+
+
 # Gemini's ErrorInfo reason for a refused key; `refused_credentials` labels a refusal
 # from either endpoint with it.
 REFUSED_KEY_CODE = "API_KEY_INVALID"
@@ -105,8 +113,7 @@ def refused_credentials(exc: BaseException) -> str:
     if status == 400 and _google_refused_key(exc.response):
         return f"HTTP 400 {REFUSED_KEY_CODE}"
     if status == 403 or (status == 401 and not gateway.bearing()):
-        code = provider_error_code(exc)
-        return f"HTTP {status}" + (f" {code}" if code and code != str(status) else "")
+        return status_text(exc)
     return ""
 
 

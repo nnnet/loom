@@ -173,6 +173,17 @@ def test_a_runs_symbol_with_and_without_a_file_is_one_overlap_at_its_file() -> N
     assert _kinds(classify(mine, moved)) == [("same_symbol", "", "src/b.py", "pkg.f", "src/b.py")]
 
 
+def test_a_runs_symbol_at_two_files_seen_at_once_is_one_overlap_at_the_first_file() -> None:
+    """A board ranks each of the other run's rows at its last activity, so its rows of one
+    symbol tie: the overlap is at the first file by name, in whatever order they come."""
+    mine = Mine(symbols=frozenset({(REPO, "pkg.f")}))
+    hits = [_hit("src/b.py", "pkg.f", "symbol"), _hit("src/a.py", "pkg.f", "symbol")]
+    for ordered in (hits, hits[::-1]):
+        assert _kinds(classify(mine, ordered)) == [
+            ("same_symbol", "", "src/a.py", "pkg.f", "src/a.py")
+        ]
+
+
 def test_another_symbol_in_a_file_the_caller_changes_is_a_same_path_overlap() -> None:
     mine = Mine(def_paths=frozenset({(REPO, "src/a.py")}), symbols=frozenset({(REPO, "pkg.f")}))
     assert _kinds(classify(mine, [_hit("src/a.py", "pkg.g", "symbol")])) == [

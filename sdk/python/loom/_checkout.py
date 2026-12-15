@@ -1,6 +1,6 @@
-"""Facts of the git checkout a `loom docs` or `loom rename-plan` command runs in, read
-with `git` itself, and the comparison of a marked repository section with the checkout's
-copy.
+"""Facts of the git checkout a `loom docs`, `loom rename-plan` or `loom why` command runs
+in, read with `git` itself, and the comparison of a marked repository section with the
+checkout's copy.
 
 Each read answers None or '' where git is missing, slow, or the directory is not a
 checkout: a command then acts as it would outside one."""
@@ -11,12 +11,16 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from loom._section_split import hashed_sections, text_sha256
 
 GIT_TIMEOUT_S = 1.0  # one read of local refs or config; a hung git never holds a command
 LIST_TIMEOUT_S = 30.0  # a listing of a large checkout's files or changes, or a walk of its history
+# One walk of the history near HEAD (the remote branches holding it, a merge base) or a
+# diff of one file: a command that reads where its lines are waits no longer.
+NEAR_TIMEOUT_S = 5.0
 # A larger file is not read, so its sections are not compared.
 LOCAL_FILE_MAX_BYTES = 1024 * 1024
 # A commit as a person or the server names one; any other text is never passed to git,
@@ -84,12 +88,12 @@ def trunk_ref(root: str | None = None) -> str:
     return "main"
 
 
-def branch_base(root: str, base: str) -> str | None:
+def branch_base(root: str, base: str, timeout: float = LIST_TIMEOUT_S) -> str | None:
     """The commit HEAD and `base` share; None when the checkout does not hold `base` or the
-    history down to it (a shallow clone)."""
+    history down to it (a shallow clone), or git does not answer within `timeout` seconds."""
     if base.startswith("-"):  # a ref git would read as an option
         return None
-    return git(["merge-base", "HEAD", base], root, LIST_TIMEOUT_S) or None
+    return git(["merge-base", "HEAD", base], root, timeout) or None
 
 
 def _paths(listing: str | None) -> list[str] | None:
@@ -133,6 +137,75 @@ def commits_ahead(root: str | None, commit: str, ref: str) -> int | None:
         return None
     count = git(["rev-list", "--count", f"{commit}..{ref}"], root)
     return int(count) if count and count.isdigit() else None
+
+
+def canonical_remote(url: str) -> str:
+    """`host/owner/name` of a remote URL or a host/owner/name reference, lowercased, with
+    the scheme, user info (credentials included), port and `.git` dropped, as the server
+    derives a repository's id from its remote; '' for a reference that states no host."""
+    u = re.sub(r"^[a-z+]+://", "", url.strip(), flags=re.I)
+    u = re.sub(r"^[^@/]+@", "", u)
+    u = re.sub(r":(\d+)?/", "/", u, count=1).replace(":", "/", 1)
+    u = re.sub(r"\.git$", "", u.rstrip("/"), flags=re.I).rstrip("/").lower()
+    parts = [p for p in u.split("/") if p]
+    return "/".join(parts[:3]) if len(parts) >= 3 else ""
+
+
+@dataclass(frozen=True, slots=True)
+class Checkout:
+    """The checkout a command runs in."""
+
+    root: str
+    # Its origin as `canonical_remote` gives it, never the URL itself, which can hold a
+    # credential; '' without an origin that names a host, owner and name.
+    remote: str
+    head_sha: str
+    # HEAD's branch; 'HEAD' when detached.
+    branch: str
+
+
+def find(cwd: str | None = None) -> Checkout | None:
+    """The checkout holding `cwd` (the current directory for None); None outside one, or
+    in one with no commit yet."""
+    root = toplevel(cwd)
+    head = git(["rev-parse", "HEAD"], root) if root else None
+    if root is None or not head:
+        return None
+    branch = git(["rev-parse", "--abbrev-ref", "HEAD"], root) or ""
+    return Checkout(root, canonical_remote(origin_repo(root)), head, branch)
+
+
+def relative_path(checkout: Checkout, path: str, *, cwd: str | None = None) -> str:
+    """`path`, given from `cwd` (the current directory for None) or absolute, as a path
+    from the checkout's root with `/` between its parts; ValueError for one outside the
+    checkout. The file need not exist: one deleted here still names its lines."""
+    top = os.path.realpath(checkout.root)
+    full = os.path.realpath(os.path.join(cwd or os.getcwd(), path))
+    rel = os.path.relpath(full, top)
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or rel == os.curdir:
+        raise ValueError(f"{path} is not a file of the checkout at {checkout.root}")
+    return rel.replace(os.sep, "/")
+
+
+def pushed_commit(checkout: Checkout) -> str:
+    """The newest commit of HEAD's history that the remote's default branch holds: HEAD
+    itself once it is pushed there, else where HEAD's branch left it; with no default
+    branch known, where HEAD's history meets its upstream. '' when git names none."""
+    return (
+        branch_base(checkout.root, "refs/remotes/origin/HEAD", NEAR_TIMEOUT_S)
+        or branch_base(checkout.root, "@{upstream}", NEAR_TIMEOUT_S)
+        or ""
+    )
+
+
+def differs(checkout: Checkout, rel: str, commit: str) -> bool:
+    """Whether the checkout's file `rel` differs from its copy in `commit`: uncommitted
+    edits and commits since both count. False when git cannot tell, or `commit` is not 7 to
+    40 hex characters."""
+    if not COMMIT.fullmatch(commit):
+        return False
+    done = run_git(["diff", "--quiet", commit, "--", rel], checkout.root, NEAR_TIMEOUT_S)
+    return done is not None and done[0] == 1
 
 
 def owner_name(url: str) -> str:

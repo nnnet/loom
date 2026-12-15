@@ -25,6 +25,7 @@ Pass the run_id on writes (memory.set, memory.update, observe.record). On a read
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 import uuid
 from collections.abc import Coroutine, Mapping, Sequence
@@ -315,6 +316,7 @@ if TYPE_CHECKING:
     from concurrent.futures import Future
 
     from loom.agent import Agent
+    from loom.questions import Question
 
 
 class RunClient:
@@ -360,9 +362,11 @@ class RunClient:
         `repo` (`host/owner/name`, a remote URL or `owner/name`), `branch`,
         `head_sha`, `base_commit` and `task_id` go to the run's live state;
         `presence` is the run's choice of whether people outside its namespace
-        may see that it runs (no answer shows a run outside its namespace);
-        None sends no choice, so a re-begin keeps the stored one and a run no
-        begin chose for stays `off`. Each is sent only when set."""
+        may see that it runs: `on` shows its presence (never its goal or
+        replies) to its repository's maintainers, as the deployment's
+        `run_presence_scope` allows; None sends no choice, so a re-begin keeps
+        the stored one and a run no begin chose for stays `off`. Each is sent
+        only when set."""
         payload: dict[str, Any] = {
             "org": self._agent.org,
             "namespace": self._agent.namespace,
@@ -630,6 +634,8 @@ class RunClient:
         closed_within_seconds: int = 0,
         stuck_idle_seconds: int | None = None,
         limit: int = 100,
+        my_repos: bool = False,
+        with_intents: bool = False,
     ) -> dict[str, Any]:
         """The active runs of the agent's namespace and of `namespaces` (at most
         20; one the caller cannot read is left out and missing from
@@ -640,15 +646,24 @@ class RunClient:
         `states`, `mine`, `actors`, `clients` and `task_id` keep the runs that
         match; `closed_within_seconds` adds the runs closed that recently (above
         a day only with `task_id` or `pr_number`); `stuck_idle_seconds` replaces
-        the deployment's idle window for this call. Returns {runs, truncated,
-        namespaces_read, generated_at}. Each filter is sent only when set; a server
-        that predates the op answers 404 (`NotFound`).
+        the deployment's idle window for this call. In the repositories `repos`
+        names, and with `my_repos` those of the caller's own active runs, the
+        active runs of other namespaces are listed as presence
+        (`presence_only`: no goal, `doing` or replies) when the caller maintains
+        the repository, or, under the deployment's `readers` scope, reads its
+        code index; `repos_read` says, for each, why none were.
+        `with_intents` adds each run's `intents`: the files it changes and its
+        overlaps with other live runs. Returns {runs, truncated,
+        namespaces_read, repos_read, presence_scope, generated_at}. Each filter
+        is sent only when set; a server that predates the op answers 404
+        (`NotFound`), and `NotAppliedError` is raised when one that predates
+        `my_repos` ignored it.
 
         `pr_number`, with exactly one entry in `repos`, lists the runs linked to
         that pull request, open or merged, in every namespace the caller reads,
-        each with `pr_numbers`. A server that cannot filter by pull request would
-        answer every run of the namespaces as though it were the pull request's;
-        the SDK raises `NotAppliedError` instead."""
+        each with `pr_numbers`, and no presence. A server that cannot filter by
+        pull request would answer every run of the namespaces as though it were
+        the pull request's; the SDK raises `NotAppliedError` instead."""
         payload: dict[str, Any] = {
             "org": self._agent.org,
             "namespace": self._agent.namespace,
@@ -672,6 +687,10 @@ class RunClient:
             payload["closed_within_seconds"] = closed_within_seconds
         if stuck_idle_seconds is not None:
             payload["stuck_idle_seconds"] = stuck_idle_seconds
+        if my_repos:
+            payload["my_repos"] = True
+        if with_intents:
+            payload["with_intents"] = True
         return await self._agent.transport.post("/v1/run.active", payload)
 
     async def reliance(
@@ -1150,6 +1169,42 @@ class RunScope:
             branch=branch,
             subagent=subagent,
         )
+
+    async def ask(
+        self,
+        question: str,
+        options: Sequence[Mapping[str, str]],
+        recommended: str,
+        *,
+        recommended_reason: str = "",
+        context: str = "",
+        links: Mapping[str, Any] | None = None,
+        to: str = "",
+        deadline: datetime | str | None = None,
+        force: bool = False,
+        idempotency_key: str = "",
+    ) -> Question:
+        """Ask a person on this run (`QuestionsClient.ask`) and report it as the run's
+        last action. The `Question` is bound to the scope: once its `wait()` sees it
+        closed, that is reported too."""
+        asked = await self._client._agent.questions.ask(
+            question,
+            options,
+            recommended,
+            run_id=self.run_id,
+            recommended_reason=recommended_reason,
+            context=context,
+            links=links,
+            to=to,
+            deadline=deadline,
+            force=force,
+            idempotency_key=idempotency_key,
+        )
+        asked = dataclasses.replace(asked, _scope=self)
+        # RunScope's own report: a blocking scope's `progress` would block the loop this
+        # runs on.
+        await RunScope.progress(self, last_action="asked a question")
+        return asked
 
     def _next_signal(self) -> int:
         """A signal_seq above the last one this scope took: the clock, in milliseconds."""

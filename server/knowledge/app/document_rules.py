@@ -775,6 +775,7 @@ async def judge(
     rules: ReviewRules | None = None,
     links: LinkPlan | None = None,
     replaces_existing: bool = False,
+    text: str | None = None,
 ) -> Verdict:
     """The review verdict on `actor`'s act through `route_name` on the document at `uri`
     of `namespace`, whose newest row is `prior` (None for a create, which `write_tags`
@@ -787,15 +788,19 @@ async def judge(
     `rules_unread` when the rules could not be read. Reads the rules only for an agent's
     act that they decide, those of the namespace and of the newly replaced documents' in
     one read, unless the caller read them already (`rules`: a batch's rules of its
-    namespace). `replaces_existing` says whether the write's `replaces` names a live
-    document, for a batch, which judges its entries' `replaces` apart
-    (`replaced_refusals`) and sends no `links`. Every text route judges twice: before it
-    embeds, from the row it read then, and inside the source's claim, from the head read
-    there."""
+    namespace). Where it reads them, the documents the frontmatter of `text` (the text
+    the write stores) replaces are judged with `links`' (`link_targets.judged`).
+    `replaces_existing` says whether the write's `replaces` names a live document, for a
+    batch, which judges its entries' `replaces` apart (`replaced_refusals`) and sends no
+    `links`. Every text route judges twice: before it embeds, from the row it read then,
+    and inside the source's claim, from the head read there."""
     owner = text_owner_of(prior, uri=uri, write_tags=write_tags)
     read: dict[str, ReviewRules] | None = None
     if rules is None:
         needed = document_review.needs_rules(route_name, actor=actor, owner_kind=owner.kind)
+        if needed and text is not None:
+            declared = await link_targets.declared_of((namespace, uri), write_tags, text)
+            (links,) = await link_targets.judged(org, [declared], [links])
         if needed:
             read = await rules_of_writes(
                 route_name, org=org, namespace=namespace, plans=[links], actor=actor

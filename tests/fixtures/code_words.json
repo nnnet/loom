@@ -1,0 +1,14 @@
+{
+  "why_cause": {
+    "no_ledger": "PR history has recorded no merged pull request yet.",
+    "path_not_at_head": "This file is not at the indexed commit.",
+    "line_changed_since_at": "These lines changed after the commit they were read at.",
+    "range_past_end": "These lines are past the end of the file at the indexed commit.",
+    "blame_timed_out": "Reading the history of these lines took too long. Try fewer lines.",
+    "window_unresolved": "Loom could not tell which merges to read for these lines.",
+    "before_pr_history": "These lines were last changed before Loom's PR history begins."
+  },
+  "fallback": "Loom could not tell which change wrote these lines ({cause}).",
+  "pr_history_off": "PR history is off on this deployment: an operator sets LOOM_CODE_PR_HISTORY_ENABLED=true.",
+  "repo_not_indexed": "This repository is not indexed on this Loom: add it with Add repository on the Repositories page."
+}

@@ -43,31 +43,31 @@ def _path_of(name: str) -> tuple[str, str, int] | None:
 
 
 async def names_at_head(
-    at: at_commit.AtCommit, names: list[str]
+    at: at_commit.AtCommit, names: list[str], *, op: str = _OP
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """(each of `names` as the head reads it, below the head every `path:symbol`
     anchored as `./path:symbol`, '' for a name of a file the head no longer holds or holds
     as another type, which resolves nothing; a row {name, at_head, line_changed_since_at} for
     each one that differs at the head). A name's path is the file's repository path: one
-    the commit does not hold at that path is refused."""
+    the commit does not hold at that path is refused. `op` names the op in the refusals."""
     spelled = {name: parts for name in names if (parts := _path_of(name))}
     if not at.past or not spelled:
         return list(names), []
-    with code_span("edit_context.at_lines", seeds=len(spelled)):
+    with code_span(f"{op.removeprefix('code.')}.at_lines", seeds=len(spelled)):
         # the files first: a name the commit cannot hold is refused before the range's diff
         paths = {path for path, _, _ in spelled.values()}
-        absent = (await at_commit.files_at(at, paths, op=_OP)).absent
+        absent = (await at_commit.files_at(at, paths, op=op)).absent
         if absent:
             listed = ", ".join(sorted(absent))
             raise ValidationError(
-                f"{_OP}: at_commit {at.sha[:12]} holds no file at {listed} (none there, "
+                f"{op}: at_commit {at.sha[:12]} holds no file at {listed} (none there, "
                 "a directory or a submodule); with at_commit a name gives the file's full "
                 "repository path"
             )
         try:
             records = await gitrepo.name_status_renamed(at.git_dir, at.sha, at.head)
         except gitrepo.GitError as e:
-            raise at_commit.retry(_OP, f"git did not diff {at.sha[:12]}..{at.head[:12]}") from e
+            raise at_commit.retry(op, f"git did not diff {at.sha[:12]}..{at.head[:12]}") from e
         since = {old: (status, new) for status, old, new in records}
         lined = list(
             dict.fromkeys(
@@ -78,7 +78,7 @@ async def names_at_head(
         )
 
         async def diff_file(path: str) -> list[Hunk]:
-            return await _hunks(at, path, since[path][1])
+            return await _hunks(at, path, since[path][1], op=op)
 
         # a refused or failed file cancels the other files' diffs, which kill their git;
         # a refusal already raised is answered before a retry raised beside it
@@ -117,15 +117,15 @@ def at_head_row(name: str, at_head: str, line_changed: bool = False) -> dict[str
     return {"name": name, "at_head": at_head, "line_changed_since_at": line_changed}
 
 
-async def _hunks(at: at_commit.AtCommit, path: str, head_path: str) -> list[Hunk]:
+async def _hunks(at: at_commit.AtCommit, path: str, head_path: str, *, op: str) -> list[Hunk]:
     try:
         headers, cut = await gitrepo.file_hunk_headers(
             at.git_dir, at.sha, path, at.head, head_path, max_headers=_FILE_HUNKS
         )
     except gitrepo.GitError as e:
-        raise at_commit.retry(_OP, f"git did not diff {path} since {at.sha[:12]}") from e
+        raise at_commit.retry(op, f"git did not diff {path} since {at.sha[:12]}") from e
     if cut:
         raise ValidationError(
-            f"{_OP}: the change to {path} since {at.sha[:12]} is too large to place"
+            f"{op}: the change to {path} since {at.sha[:12]} is too large to place"
         )
     return hunks("\n".join(headers))

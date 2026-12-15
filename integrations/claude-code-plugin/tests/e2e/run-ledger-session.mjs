@@ -11,13 +11,16 @@
 //
 // LOOM_API_KEY holds the token. Scenario `ledger`: a prompt, a permission
 // prompt, a test run that fails after it, the same run failing again and then
-// passing, a reply that ends the turn, the session's end. After each step the
-// session drains and the run is read with run.get (straight from the server,
-// so the read is not one of the session's requests). The report is
+// passing, a `git commit`, a `gh pr create` that prints a pull request of the
+// checkout's origin, a reply that ends the turn, the session's end. After each
+// step the session drains and the run is read with run.get (straight from the
+// server, so the read is not one of the session's requests). The report is
 // {session_id, run_id, nonce, requests: [{at_ms, path, body}], outputs:
 // {<event>: stdout}, states: {<step>: run.get's state}, checks: {<step>:
-// run.get's checks and check_runs}}, the steps being prompt, permission, tool,
-// checks, stop and end; `nonce` is in the reply's first sentence.
+// run.get's checks and check_runs}, codes: {<step>: run.get's code}, active:
+// run.active's answer for the pull request after the end}, the steps being
+// prompt, permission, tool, checks, commit, pr, stop and end; `nonce` is in
+// the reply's first sentence.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -102,12 +105,11 @@ function sandbox() {
   for (const d of [path.join(box.home, ".loom"), box.tmp, path.join(box.cwd, "src")])
     fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(box.cwd, "src", "app.py"), "def f1():\n    return 1\n");
-  const git = (...a) =>
-    execFileSync("git", ["-c", "user.name=e2e", "-c", "user.email=e2e@example.com", ...a], {
-      cwd: box.cwd,
-      stdio: "ignore",
-    });
+  const git = (...a) => execFileSync("git", a, { cwd: box.cwd, stdio: "ignore" });
   git("init", "-q", "-b", "main");
+  // The checkout's own committer: the hooks report only the commits it made.
+  git("config", "user.name", "e2e");
+  git("config", "user.email", "e2e@example.com");
   git("remote", "add", "origin", ORIGIN);
   git("add", "-A");
   git("commit", "-q", "-m", "base");
@@ -115,7 +117,7 @@ function sandbox() {
   git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
   git("checkout", "-q", "-b", "fix/f1");
   git("commit", "-q", "--allow-empty", "-m", "work");
-  return { ...box, transcript: path.join(dir, "session.jsonl") };
+  return { ...box, git, transcript: path.join(dir, "session.jsonl") };
 }
 
 /** No job file in two looks a second apart and nothing in flight, then six seconds more. */
@@ -188,41 +190,49 @@ async function main() {
   };
   const states = {};
   const checks = {};
+  const codes = {};
+  let active = null;
   let runId = "";
+  // An op asked of the server straight, not through the session's recorder.
+  const ask = async (op, body) => {
+    const r = await fetch(new URL(`/v1/${op}`, opts.server), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ org: opts.org, namespace: opts.namespace, ...body }),
+    });
+    return r.ok ? await r.json() : {};
+  };
   const snapshot = async (step) => {
     await drained(box, rec);
     runId ||= readRunState(sid, box.tmp).run_id || "";
-    const r = await fetch(new URL("/v1/run.get", opts.server), {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ org: opts.org, namespace: opts.namespace, run_id: runId }),
-    });
-    const got = r.ok ? await r.json() : {};
+    const got = await ask("run.get", { run_id: runId });
     states[step] = got.state ?? null;
     checks[step] = { checks: got.checks ?? [], check_runs: got.check_runs ?? [] };
+    codes[step] = got.code ?? null;
   };
-  const shell = cx
-    ? { tool: "shell", input: { command: ["bash", "-lc", "python3 -m pytest -q"] } }
-    : { tool: "Bash", input: { command: "python3 -m pytest -q", description: "run the tests" } };
-  // One test run: Claude Code runs PostToolUseFailure for a command that
+  const shellOf = (command) =>
+    cx
+      ? { tool: "shell", input: { command: ["bash", "-lc", command] } }
+      : { tool: "Bash", input: { command, description: "run the command" } };
+  const tests = "python3 -m pytest -q";
+  const shell = shellOf(tests);
+  // One shell call: Claude Code runs PostToolUseFailure for a command that
   // failed, with its output in `error`; Codex runs PostToolUse with the output
   // text alone, whatever the status.
   let calls = 0;
-  const testRun = async (output, failed) => {
+  const shellRun = async (command, output, failed = false) => {
+    const { tool, input } = shellOf(command);
     calls += 1;
-    const call = {
-      tool_name: shell.tool,
-      tool_input: shell.input,
-      tool_use_id: `${cx ? "call" : "toolu"}_e2e_${calls}`,
-    };
+    const call = { tool_name: tool, tool_input: input, tool_use_id: `${cx ? "call" : "toolu"}_e2e_${calls}` };
     const [event, result] = cx
       ? ["PostToolUse", { tool_response: output }]
       : failed
         ? ["PostToolUseFailure", { error: `Exit code 1\n${output}` }]
         : ["PostToolUse", { tool_response: { stdout: output, stderr: "", interrupted: false } }];
-    await fire("PreToolUse", call, shell.tool);
-    await fire(event, { ...call, ...result }, shell.tool);
+    await fire("PreToolUse", call, tool);
+    await fire(event, { ...call, ...result }, tool);
   };
+  const testRun = (output, failed) => shellRun(tests, output, failed);
   const failing = "..F\n==== 1 failed, 2 passed in 0.03s ====\n";
   const reply = `Fixed f1 for ${nonce}. The tests pass.`;
 
@@ -239,6 +249,14 @@ async function main() {
     await testRun(failing, true);
     await testRun("...\n==== 3 passed in 0.02s ====\n", false);
     await snapshot("checks");
+    // The commit is made in the checkout before its PostToolUse, as the
+    // shell call made it: the hooks only watch the call.
+    fs.writeFileSync(path.join(box.cwd, "src", "app.py"), "def f1():\n    return 2\n");
+    box.git("commit", "-q", "-am", "Return two from f1");
+    await shellRun('git commit -am "Return two from f1"', "[fix/f1 5d1e2f3] Return two from f1\n 1 file changed\n");
+    await snapshot("commit");
+    await shellRun("gh pr create --fill", "Creating pull request for fix/f1\nhttps://github.com/loom-e2e/app/pull/7\n");
+    await snapshot("pr");
     if (!cx) {
       const usage = { input_tokens: 10, output_tokens: 5 };
       row("assistant", {
@@ -253,11 +271,26 @@ async function main() {
     await snapshot("stop");
     await fire("SessionEnd", { reason: "exit" });
     await snapshot("end");
+    active = await ask("run.active", {
+      repos: ["github.com/loom-e2e/app"],
+      pr_number: 7,
+      closed_within_seconds: 86400,
+    });
   } finally {
     rec.close();
     fs.writeFileSync(
       opts.report,
-      JSON.stringify({ session_id: sid, run_id: runId, nonce, requests: rec.requests, outputs, states, checks }),
+      JSON.stringify({
+        session_id: sid,
+        run_id: runId,
+        nonce,
+        requests: rec.requests,
+        outputs,
+        states,
+        checks,
+        codes,
+        active,
+      }),
     );
     fs.rmSync(box.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

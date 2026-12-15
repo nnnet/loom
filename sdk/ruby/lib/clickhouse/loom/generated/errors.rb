@@ -700,6 +700,11 @@ module ClickHouse
       CODE = "NAMESPACE_TAKEN"
     end
 
+    # `NOT_A_QUESTION_INBOX`: HTTP 422. 422 — `question.ask`'s `to` names an inbox (`inbox`) whose name does not start with `questions-`.
+    class NotAQuestionInbox < Error
+      CODE = "NOT_A_QUESTION_INBOX"
+    end
+
     # `NOT_A_REPO`: Server code
     class NotARepo < Error
       CODE = "NOT_A_REPO"
@@ -925,9 +930,34 @@ module ClickHouse
       CODE = "PROJECTION_BEHIND"
     end
 
+    # `PROVIDER_UNAVAILABLE`: HTTP 503. 503 — a model or embedding provider did not answer after the client's own retries.
+    class ProviderUnavailable < Error
+      CODE = "PROVIDER_UNAVAILABLE"
+    end
+
     # `PUBLICATION_PENDING`: HTTP 503. 503: the write is committed and the delivery worker publishes its rows; it is not to be made again.
     class PublicationPending < Error
       CODE = "PUBLICATION_PENDING"
+    end
+
+    # `QUESTION_ANSWERED`: HTTP 409. 409 — the question was already answered, or an earlier decision settled it; the answer is the decision `decision_key` in `decision_namespace`.
+    class QuestionAnswered < Error
+      CODE = "QUESTION_ANSWERED"
+    end
+
+    # `QUESTION_DISMISSED`: HTTP 409. 409 — the question was dismissed (its task cancelled, marked won't do or failed), so nothing waits for an answer and none is recorded.
+    class QuestionDismissed < Error
+      CODE = "QUESTION_DISMISSED"
+    end
+
+    # `QUESTION_INBOX_TAKEN`: HTTP 409. 409 — the run namespace's default question inbox (`inbox`) is registered to another namespace.
+    class QuestionInboxTaken < Error
+      CODE = "QUESTION_INBOX_TAKEN"
+    end
+
+    # `QUESTION_LIMIT`: HTTP 409. 409 — the run already holds five open questions (`open_questions` lists their ids and titles).
+    class QuestionLimit < Error
+      CODE = "QUESTION_LIMIT"
     end
 
     # `QUOTA_EXCEEDED`: HTTP 409. 409 — the write would take its org past its limit on what it holds, under the Postgres memory authority: `unit` (`memories` or `documents`), `limit`, and the org's `usage` as counted at `measured_at`…
@@ -1013,6 +1043,11 @@ module ClickHouse
     # `RUN_CHECKS_LIMIT`: HTTP 409. 409 — `run.progress` or `run.complete` reported checks whose new ids would take the run past the distinct check ids it may hold (`limit`); `held` is how many it holds.
     class RunChecksLimit < Error
       CODE = "RUN_CHECKS_LIMIT"
+    end
+
+    # `RUN_NOT_ACTIVE`: HTTP 409. 409 — `question.ask` named a run that is closed (`status` says how): only an active run asks a person.
+    class RunNotActive < Error
+      CODE = "RUN_NOT_ACTIVE"
     end
 
     # `RUN_NOT_YOURS`: HTTP 409. 409 — the run is another principal's: only the run's own person, or any writer for a service run, may write this.
@@ -1441,6 +1476,7 @@ module ClickHouse
       "NAMESPACE_NOT_ACCESSIBLE" => NamespaceNotAccessible,
       "NAMESPACE_NOT_FOUND" => NamespaceNotFound,
       "NAMESPACE_TAKEN" => NamespaceTaken,
+      "NOT_A_QUESTION_INBOX" => NotAQuestionInbox,
       "NOT_A_REPO" => NotARepo,
       "NOT_A_SOURCE" => NotASource,
       "NOT_A_TRACKER_NAMESPACE" => NotATrackerNamespace,
@@ -1486,7 +1522,12 @@ module ClickHouse
       "PROBE_UNREACHABLE" => ProbeUnreachable,
       "PROCESS_STOPPING" => ProcessStopping,
       "PROJECTION_BEHIND" => ProjectionBehind,
+      "PROVIDER_UNAVAILABLE" => ProviderUnavailable,
       "PUBLICATION_PENDING" => PublicationPending,
+      "QUESTION_ANSWERED" => QuestionAnswered,
+      "QUESTION_DISMISSED" => QuestionDismissed,
+      "QUESTION_INBOX_TAKEN" => QuestionInboxTaken,
+      "QUESTION_LIMIT" => QuestionLimit,
       "QUOTA_EXCEEDED" => QuotaExceeded,
       "RATE_LIMITED" => RateLimited,
       "READS_LLM_FREE" => ReadsLlmFree,
@@ -1504,6 +1545,7 @@ module ClickHouse
       "RESTRICTED_NOT_OPEN" => RestrictedNotOpen,
       "ROLE_CEILING" => RoleCeiling,
       "RUN_CHECKS_LIMIT" => RunChecksLimit,
+      "RUN_NOT_ACTIVE" => RunNotActive,
       "RUN_NOT_YOURS" => RunNotYours,
       "RUN_REQUIRED" => RunRequired,
       "SANDBOX_UNAVAILABLE" => SandboxUnavailable,

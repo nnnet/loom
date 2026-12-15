@@ -45,6 +45,11 @@ vi.mock("../api", async (importOriginal) => {
     listMine: vi.fn(async () => []),
   };
 });
+// 12 memories rest on the key.
+vi.mock("../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/upstream")>()),
+  countDependents: vi.fn(async () => 12),
+}));
 import { getMemory, restoreMemory } from "../api";
 import { toast, toastError } from "./Toast";
 
@@ -111,6 +116,16 @@ describe("MemoryInspector restore of a superseded row", () => {
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Restored", "ok"));
     expect(onChanged).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("button", { name: "Restore" })).toBeNull());
+  });
+
+  it("says under Restore how many memories rest on the key", async () => {
+    seed("writer");
+    await open();
+    expect(
+      await screen.findByText(
+        "12 memories rest on this key; restoring text other than what they stood behind flags them.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("guards by status when the successor is out of the reader's view", async () => {

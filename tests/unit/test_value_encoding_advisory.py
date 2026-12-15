@@ -143,3 +143,9 @@ async def test_memory_set_with_a_boolean_value_still_answers(
             )
         )
         assert out.advisories == []
+
+
+def test_a_string_of_nested_objects_is_no_envelope() -> None:
+    """Fails when the advisory reads only the parser's `ValueError`: a string nested
+    deeper than the parser reads is checked as text."""
+    assert encoded_value_advisory('{"a":' * 20_000) is None

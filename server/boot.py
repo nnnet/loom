@@ -416,9 +416,11 @@ async def start_postgres(ch: Any) -> None:
 async def require_storage_authority(ch: Any) -> None:
     """The memory authority this replica is configured for, checked against the
     deployment's record (`server.core.pg_profile`), once `start_postgres` and the
-    ClickHouse migrations have run. Raises to refuse the boot."""
+    ClickHouse migrations have run. Raises to refuse the boot. Under Postgres, a
+    replicated ClickHouse needs a cluster listing its replicas, which a confirm asks
+    (`unconfirmed.require_listing`)."""
     from server.code.domain.index import repos
-    from server.core import cell, pg, pg_profile
+    from server.core import cell, pg, pg_profile, unconfirmed
 
     # The heartbeat reports the fingerprint with or without LOOM_CELL, and prepare
     # accepts it from then: it counts the code orgs in every server process.
@@ -428,6 +430,18 @@ async def require_storage_authority(ch: Any) -> None:
         # Both stores record it now: the store identity the cell's fingerprint carries,
         # reported before LOOM_CELL is set too, since prepare reads it from then.
         cell.set_deployment_id(await pg_profile.deployment_id())
+        await unconfirmed.require_listing(ch)
+
+
+async def carry_clickhouse_only_rows(ch: Any) -> None:
+    """The regression suites and instance transfers a ClickHouse-only deployment left,
+    moved into Postgres before this process or a worker it leads serves them from Postgres
+    alone. Under ClickHouse-only each returns before any statement."""
+    from server.identity.app import transfers_boot
+    from server.knowledge.app import suites_boot
+
+    await suites_boot.copy_at_boot(ch)
+    await transfers_boot.carry_at_boot(ch)
 
 
 async def open_storage_authority() -> None:

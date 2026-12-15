@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from server.core.ch_params import chunks
 from server.core.ch_writes import batched_insert_settings
+from server.core.repo_base import query_all_sliced
 from server.tasks.store.rows import RunIntentRow
 
 # Every DDL column, in DDL order.
@@ -103,6 +105,76 @@ LIMIT {{lim:UInt32}}
 _FOR_RUN_IN_REPO = _FOR_RUN_SQL.format(repo=" AND repo_id = {repo_id:String}")
 _FOR_RUN_ANY_REPO = _FOR_RUN_SQL.format(repo="")
 
+# The keys one contested statement returns: a statement that returns this many was cut.
+CONTESTED_ROWS = 5_000  # not a setting: bounds the board's read, as OVERLAP_ROWS does
+# One row a run: a slice of runs holds fewer than this (about 2,500 of the shortest ids
+# and repository ids in 64 KiB), so a slice is never cut short.
+PATH_COUNT_ROWS = 10_000  # not a setting: derived from FIELD_BYTES, one row a run
+PATH_SAMPLE = 10  # not a setting: the files a listed run names
+# The board's live runs: in the bound repositories, active, and of a namespace the call
+# reads, or (the presence arm, only while presence is not off) of another namespace with
+# presence on and activity within `live_s`. Status, repository, presence and activity
+# are a row's newest, so they apply after FINAL.
+_LIVE_WHERE = """WHERE repo_id IN {{repo_ids:Array(String)}} AND status = 'active'
+      AND (has({{nss:Array(String)}}, namespace){presence_arm})"""
+_PRESENCE_ARM = """
+           OR (presence = 'on'
+               AND last_activity_at >= now64(3) - toIntervalSecond({live_s:UInt32}))"""
+# The live set itself, inline in each statement: it can hold more pairs than one bound
+# field, and a count of the runs on a key needs all of it at once, so it is never bound.
+_LIVE_PAIRS = """(SELECT namespace, run_id FROM loom.run_state FINAL
+      PREWHERE org = {{org:String}} {live_where})"""
+# The oldest start in the live set: every intent row of a live run was written after it
+# began, so no row before it is read, and the day partitions before it are skipped. With
+# no live run it is now, and no part is read (`min` over no row would be the epoch).
+_LIVE_SINCE = """(SELECT ifNull(minOrNull(started_at), now64(3)) FROM loom.run_state FINAL
+      PREWHERE org = {{org:String}} {live_where})"""
+# The keys two live runs or more hold, each with every live run's row on it: files
+# (any row with a path) and symbols (symbol rows). No FINAL: the grouped columns are the
+# key, so the count of runs is exact over unmerged rows.
+_CONTESTED_SQL = """
+SELECT repo_id, {key} AS k, groupUniqArray((namespace, run_id, kind, {other})) AS hits
+FROM loom.run_intents
+PREWHERE org = {{org:String}} AND repo_id IN {{repo_ids:Array(String)}}
+     AND last_seen >= {live_since}
+WHERE (namespace, run_id) IN {live_pairs} AND {arm}
+GROUP BY repo_id, {key}
+HAVING uniqExact(namespace, run_id) >= 2
+LIMIT {limit}
+"""
+# Each listed run's count of files in its own repository and a sample of them, from its
+# path rows: a run that reported files in another repository too counts only its own.
+_PATH_COUNTS_SQL = f"""
+SELECT namespace, run_id, uniqExact(path) AS n, groupUniqArray({PATH_SAMPLE})(path) AS sample
+FROM loom.run_intents
+PREWHERE org = {{org:String}} AND repo_id IN {{repo_ids:Array(String)}}
+     AND last_seen >= {{since:DateTime64(3)}}
+WHERE (namespace, run_id, repo_id) IN {{runs:Array(Tuple(String, String, String))}}
+  AND kind = 'path'
+GROUP BY namespace, run_id
+LIMIT {PATH_COUNT_ROWS}
+"""
+
+
+def _contested_sql(axis: str, presence_arm: bool) -> str:
+    """The contested statement of `axis` (`path` or `symbol`), with the live set's
+    presence arm when `presence_arm`."""
+    where = _LIVE_WHERE.format(presence_arm=_PRESENCE_ARM if presence_arm else "")
+    live = {"live_where": where}
+    key, other, arm = (
+        ("path", "symbol", "path != ''")
+        if axis == "path"
+        else ("symbol", "path", "kind = 'symbol' AND symbol != ''")
+    )
+    return _CONTESTED_SQL.format(
+        key=key,
+        other=other,
+        arm=arm,
+        live_since=_LIVE_SINCE.format(**live),
+        live_pairs=_LIVE_PAIRS.format(**live),
+        limit=CONTESTED_ROWS,
+    )
+
 
 async def insert(ch: Any, rows: Sequence[RunIntentRow]) -> None:
     """Write intent rows, answered once they are readable: the overlap read that follows
@@ -165,3 +237,48 @@ async def for_run(
     if not repo_id:
         return list(await ch.query_all(_FOR_RUN_ANY_REPO, params))
     return list(await ch.query_all(_FOR_RUN_IN_REPO, params | {"repo_id": repo_id}))
+
+
+async def contested(
+    ch: Any,
+    org: str,
+    repo_ids: Sequence[str],
+    nss: Sequence[str],
+    *,
+    presence_arm: bool,
+    live_within_s: int = 3600,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """The files and the symbols of `repo_ids` that two live runs or more hold, each with
+    its `hits`, every live run's `(namespace, run_id, kind, symbol)` on a file and
+    `(namespace, run_id, kind, path)` on a symbol, and the causes of a cut. A live run is
+    active, of a namespace of `nss` or, with `presence_arm`, of any namespace with
+    presence on and activity within `live_within_s`. The two statements run concurrently,
+    each holding the live set as a subquery; a statement that returns `CONTESTED_ROWS`
+    keys adds `contested_paths_cut` or `contested_symbols_cut`."""
+    params = {"org": org, "repo_ids": list(repo_ids), "nss": list(nss), "live_s": live_within_s}
+    paths, symbols = await asyncio.gather(
+        ch.query_all(_contested_sql("path", presence_arm), params),
+        ch.query_all(_contested_sql("symbol", presence_arm), params),
+    )
+    causes = [
+        cause
+        for cause, rows in (("contested_paths_cut", paths), ("contested_symbols_cut", symbols))
+        if len(rows) >= CONTESTED_ROWS
+    ]
+    return list(paths), list(symbols), causes
+
+
+async def path_counts(
+    ch: Any, org: str, runs: Sequence[tuple[str, str, str]], *, since: datetime
+) -> list[dict[str, Any]]:
+    """Each run of `runs` (`(namespace, run_id, repo_id)`) that reported files in its
+    repository `repo_id` since `since`: how many (`n`) and up to `PATH_SAMPLE` of them
+    (`sample`). The runs are bound a slice at a time, and each row depends on one run;
+    their repositories, at most one a run, bind whole for the key prefix."""
+    repo_ids = sorted({repo_id for _, _, repo_id in runs})
+    return await query_all_sliced(
+        ch,
+        _PATH_COUNTS_SQL,
+        {"org": org, "repo_ids": repo_ids, "runs": list(runs), "since": since},
+        "runs",
+    )

@@ -57,7 +57,7 @@ from server.memory.domain.resolved_head import stale_hash_refusal
 from server.memory.domain.upstream import counted
 from server.memory.domain.webhook_events import memory_change
 from server.memory.store import operator_edges, upstream_reads
-from server.memory.store.rows import version_over
+from server.memory.store.rows import serves_unread_text, version_over
 from server.observability.budget_shape import note_budget_shape
 
 if TYPE_CHECKING:
@@ -117,12 +117,15 @@ def _destination_input(input: MemoryMoveInput, source: MemoryRow) -> Any:
     (a rename stays with the row's writer). `source_class` is carried only
     when the source's class is one a caller may declare (external / imported
     / derived); the server stamps every other class from the token and the
-    op, so an `asserted` source lands `asserted` again."""
+    op, so an `asserted` source lands `asserted` again. Raises the 422 of a write where the
+    value to carry is a string the source does not hold (`serves_unread_text`)."""
     from server.core.errors import AuthInsufficientError
     from server.memory.domain.proposal_review import pending_review
 
     if pending_review(source):
         raise AuthInsufficientError("An unreviewed proposal must be reviewed before it is moved")
+    if input.value is None and serves_unread_text(source):
+        raise write_mod.nested_value_refusal()
     source_class = str(getattr(source, "source_class", "") or "")
     return MemorySetInput(
         org=source.org,

@@ -151,7 +151,7 @@ import asyncio
 import json
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -159,7 +159,7 @@ from typing import Any
 from loom.cli_apply import APPLY_HINT, add_apply_flags
 from loom.cli_curator import _count, _line, _plural, _session, _session_options, _titled
 from loom.cli_fields import FieldError, with_flags
-from loom.cli_output import _entries, print_notes
+from loom.cli_output import _entries, print_notes, printed_command, session_words
 from loom.cli_skill import _text
 from loom.errors import ValidationError
 
@@ -438,19 +438,21 @@ def _replaced(row: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _contradicted(row: Mapping[str, Any]) -> list[str]:
+def _contradicted(row: Mapping[str, Any], session: Sequence[str]) -> list[str]:
     """The lines of `show` for the rows accepting the proposal flags as contradicted: how
     many (the server's `flagged_total`; an answer without it, from a server a release
-    behind, counts the ids), then the first five ids and the command that reads one. The
-    ids are those of `conflict_with` a keep does not supersede and the rows a keep leaves
-    beside it (`replaces` names both). `conflict_with` keeps every id recorded on trial,
-    among them a row retired since and a replaced row `replaces` does not name, so ids
-    that are not as many as the count are not named. No line when the count is 0."""
+    behind, counts the ids), then the first five ids and the command that reads one,
+    with the options of `session`. The ids are those of `conflict_with` a keep does not
+    supersede and the rows a keep leaves beside it (`replaces` names both).
+    `conflict_with` keeps every id recorded on trial, among them a row retired since and
+    a replaced row `replaces` does not name, so ids that are not as many as the count
+    are not named. No line when the count is 0."""
     named = [_mapping(replaced) for replaced in row.get("replaces") or []]
     superseded = {str(r.get("memory_id")) for r in named if not r.get("by_edit")}
     recorded = [str(i) for i in row.get("conflict_with") or [] if str(i) not in superseded]
     beside = [str(r.get("memory_id")) for r in named if r.get("by_edit")]
-    ids = [_line(i) for i in dict.fromkeys([*recorded, *beside])]
+    stored = list(dict.fromkeys([*recorded, *beside]))
+    ids = [_line(i) for i in stored]
     flagged = row.get("flagged_total")
     count = flagged if isinstance(flagged, int) else len(ids)
     if count <= 0:
@@ -463,7 +465,9 @@ def _contradicted(row: Mapping[str, Any]) -> list[str]:
     return [
         f"  contradicts     {_rows(count)}: {', '.join(shown)}"
         + (f" and {more} more" if more > 0 else ""),
-        f"    read one with: loom call {GET_OP} memory_id={shown[0]}",
+        # The id as stored: the printer quotes and escapes it.
+        "    read one with: "
+        + printed_command(["loom", "call", GET_OP, f"memory_id={stored[0]}"], session),
     ]
 
 
@@ -521,16 +525,17 @@ def _citations(row: Mapping[str, Any], namespace: object) -> list[str]:
     return lines
 
 
-def _evidence(row: Mapping[str, Any], namespace: object) -> list[str]:
+def _evidence(row: Mapping[str, Any], namespace: object, session: Sequence[str]) -> list[str]:
     """The lines of `show` for what the server answered beside the counts: its advice
     with each reason, the proposal's citations as the server checked them for this
     caller, what keeping it replaces, the rows accepting it flags as contradicted, and
-    the checks. `namespace` is the one that holds the proposal."""
+    the checks. `namespace` is the one that holds the proposal, and `session` the
+    options a printed command carries."""
     lines = [f"  advice          {_line(row.get('advice') or '-')}"]
     lines += [f"    {_titled(reason)}" for reason in row.get("advice_reasons") or []]
     lines += _citations(row, namespace)
     lines += _replaced(row)
-    lines += _contradicted(row)
+    lines += _contradicted(row, session)
     checks = _checks(row)
     if not checks:
         return [*lines, "  checks          -"]
@@ -619,13 +624,16 @@ def render_count(answer: Mapping[str, Any], body: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_show(row: Mapping[str, Any], read: Mapping[str, Any]) -> str:
+def render_show(
+    row: Mapping[str, Any], read: Mapping[str, Any], session: Sequence[str] = ()
+) -> str:
     """One proposal: who proposed it, where a copy came from and when it was proposed,
     its label, who said it, how often and that it expires, the source its writer stated,
     the other keys that hold its text, its graded runs and which runs they are, the
     server's advice, citation check, what keeping it replaces, contradictions and
     checks, and the hash of this read, then the value whole. A value that is not text
-    is printed as JSON."""
+    is printed as JSON. `session` is the `--org`, `--server` and `--profile` a printed
+    command carries."""
     value = read.get("value")
     text = value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False)
     label = [f"  label           {_line(row['label'])}"] if row.get("label") else []
@@ -639,7 +647,7 @@ def render_show(row: Mapping[str, Any], read: Mapping[str, Any]) -> str:
         *_source(row),
         *_same_text(row),
         *_graded_lines(row),
-        *_evidence(row, read.get("namespace")),
+        *_evidence(row, read.get("namespace"), session),
         f"  content_sha256  {_line(read.get('content_sha256') or '-')}",
         "",
     ]
@@ -794,7 +802,9 @@ async def _show(args: argparse.Namespace, base_url: str | None) -> int:
         both = [{"proposal": row, "read": read} for row, read in found]
         print(json.dumps(both, indent=2, default=str))
     elif found:
-        shown = [render_show(row, read) for row, read in found]
+        # A printed command reads in the org the listing named.
+        session = session_words(args, org=body.get("org"))
+        shown = [render_show(row, read, session) for row, read in found]
         legend = listed.get("legend")
         if legend and any(row.get("label") for row, _ in found):
             # Once, above the proposals: it explains every label they carry.

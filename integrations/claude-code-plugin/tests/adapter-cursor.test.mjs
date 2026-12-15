@@ -1,11 +1,13 @@
-// Cursor's (Grok Build's) adapter: payload fixtures in Cursor's documented
-// preToolUse and sessionEnd shapes as the policy's calls, each verdict as the
+// Cursor's (Grok Build's) adapter: payload fixtures with the fields recorded
+// Grok Build sessions sent (3.34.14; shell-no-cwd.json 3.34.23; the sessionEnd
+// one in Cursor's documented shape) as the policy's calls, each verdict as the
 // exact bytes Cursor reads, and the entry, started as `PreToolUse cursor` and
 // `SessionEnd cursor`, printing Cursor's allow output and exiting 0 whatever
 // fails or hangs.
 import "./temp-home.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import { ALLOW_BY_CLIENT, CURSOR_ALLOW } from "../lib/allow-output.mjs";
 import {
@@ -59,7 +61,8 @@ test("Cursor's Read, Grep and Shell payloads are the policy's calls; a Read is o
     tool_use_id: "tool_02grep",
     tool: "Grep",
     kind: "grep",
-    grep: { pattern: "renameTempPartAndAdd", path: "src/a.h", glob: "", output_mode: "", wants_lines: false },
+    // The recorded Grep names the directory it searches, the workspace root here, as `file_path`.
+    grep: { pattern: "renameTempPartAndAdd", path: CWD, glob: "", output_mode: "content", wants_lines: false },
     enforce: true,
   });
   // A Shell call runs in its own directory.
@@ -97,10 +100,14 @@ test("a Cursor call that lacks the field it is judged by, or names no directory,
   // A Grep with no path searches the tree, which is never refused.
   const tree = parse({ ...grep, tool_input: { pattern: "f1" } });
   assert.deepEqual([tree.grep.path, tree.enforce], ["", true]);
+  // A file is named as `file_path`; `path` is not Cursor's field and is not read.
+  const file = parse({ ...grep, tool_input: { pattern: "f1", file_path: "src/a.h" } });
+  assert.deepEqual([file.grep.path, file.enforce], ["src/a.h", true]);
+  assert.equal(parse({ ...grep, tool_input: { pattern: "f1", path: "src/a.h" } }).grep.path, "");
   const read = payload("cursor", "read", CWD);
   const unjudged = [
     { ...read, tool_input: {} },
-    { ...grep, tool_input: { path: "src" } },
+    { ...grep, tool_input: { file_path: "src" } },
     { ...payload("cursor", "shell", CWD), tool_input: { cwd: CWD } },
     { ...read, cwd: "", workspace_roots: [] },
     { ...read, cwd: undefined, workspace_roots: undefined },
@@ -286,6 +293,120 @@ test("in an indexed checkout a Cursor Read and a Shell read with no cwd are obse
   }
 });
 
+/** The declaration src/a.h holds, as code.symbol and code.outline answer it. */
+const H_SYMBOL = { path: "src/a.h", start_line: 1, end_line: 1, symbol: "renameTempPartAndAdd" };
+const hOutline = (head) => ({
+  entries: [{ kind: "function", qualified_name: H_SYMBOL.symbol, start_line: 1, end_line: 1 }],
+  total: 1,
+  returned: 1,
+  elided: 0,
+  as_of: { commit: head },
+});
+
+/** The recorded Grep, its file_path narrowed to the file src/a.h. */
+function fileGrep(dir) {
+  const grep = payload("cursor", "grep", dir);
+  return {
+    ...grep,
+    tool_use_id: "tool_06grep",
+    tool_input: { ...grep.tool_input, file_path: path.join(dir, "src", "a.h") },
+  };
+}
+
+test("a Cursor Grep whose file_path names a file is judged like a one-file grep, and one of a directory runs", async () => {
+  const session = await indexedSession({
+    "/v1/code.symbol": () => ({ definitions: [H_SYMBOL] }),
+    "/v1/code.outline": hOutline,
+  });
+  try {
+    const { dir } = session;
+    const one = await session.run(["PreToolUse", "cursor"], fileGrep(dir));
+    assert.equal(one.status, 0);
+    const out = JSON.parse(one.stdout);
+    assert.equal(out.permission, "deny");
+    assert.equal(out.agent_message, out.user_message);
+    assert.match(
+      out.user_message,
+      /^Answered from the Loom code index at [0-9a-f]{7} instead of running Grep on src\/a\.h; this is the result, not an error\.\n"renameTempPartAndAdd" names a symbol\. renameTempPartAndAdd is defined at src\/a\.h:1 /,
+    );
+    // The recorded Grep: its file_path is the workspace root, a tree search, never refused.
+    const tree = await session.run(["PreToolUse", "cursor"], payload("cursor", "grep", dir));
+    assert.deepEqual([tree.status, tree.stdout, tree.stderr], [0, `${CURSOR_ALLOW}\n`, ""]);
+    assert.deepEqual(
+      session.spooled().map((l) => [l.ev.tool, l.ev.path, l.ev.decision, l.ev.reason]),
+      [
+        ["Grep", "src/a.h", "answered", ""],
+        ["Grep", "", "ran_locally", "tree_content_grep"],
+      ],
+    );
+  } finally {
+    session.close();
+  }
+});
+
+/** Every file under `dir`, as text. */
+function filesUnder(dir) {
+  return fs
+    .readdirSync(dir, { recursive: true })
+    .map((rel) => path.join(dir, rel))
+    .filter((p) => fs.lstatSync(p).isFile())
+    .map((p) => fs.readFileSync(p, "utf8"));
+}
+
+/** Whether the detached flusher under `tmp` finished (up to 10 s): it removes its job
+ *  file last, after its claim. */
+async function flusherDone(tmp) {
+  const running = () => fs.readdirSync(tmp).some((n) => /^loom-code-events-job-\d+-\d+\.json$/.test(n));
+  for (let i = 0; i < 100 && running(); i++) await new Promise((r) => setTimeout(r, 100));
+  return !running();
+}
+
+test("the email address Cursor puts in every payload is neither printed, recorded, kept nor sent", async () => {
+  const session = await indexedSession({
+    "/v1/code.symbol": () => ({ definitions: [H_SYMBOL] }),
+    "/v1/code.outline": hOutline,
+    "/v1/code.hook_events": () => ({ accepted: 4 }),
+  });
+  try {
+    const { dir, tmp } = session;
+    const grep = payload("cursor", "grep", dir);
+    const email = grep.user_email;
+    assert.match(email, /@example\.com$/, "the fixtures carry an address to look for");
+    const calls = [
+      payload("cursor", "read", dir),
+      grep,
+      payload("cursor", "shell", dir),
+      payload("cursor", "mcp-symbol", dir),
+      fileGrep(dir),
+    ];
+    const runs = [];
+    for (const call of calls) {
+      assert.equal(call.user_email, email, call.tool_use_id);
+      runs.push(await session.run(["PreToolUse", "cursor"], call));
+    }
+    const events = session.spooled();
+    assert.ok(
+      events.some((l) => l.ev.decision === "answered"),
+      "a call was refused",
+    );
+    session.takeEvents();
+    runs.push(await session.run(["SessionEnd", "cursor"], payload("cursor", "session-end", dir)));
+    const [post] = await posted(session, "/v1/code.hook_events");
+    assert.equal(post.body.events.length, events.length);
+    assert.ok(await flusherDone(tmp), "the flusher finished, so no file under tmp is going away");
+    for (const r of runs) assert.equal(r.status, 0);
+    const seen = [
+      ...runs.flatMap((r) => [r.stdout, r.stderr]),
+      JSON.stringify(events),
+      JSON.stringify(session.seen),
+      ...filesUnder(tmp),
+    ];
+    for (const text of seen) assert.ok(!text.includes(email), text.slice(0, 200));
+  } finally {
+    session.close();
+  }
+});
+
 test("a Cursor conversation's end with the code plane off posts nothing and leaves its spool for the idle sweep", async () => {
   const session = await indexedSession({
     "/v1/code.outline": outlineAt,
@@ -329,8 +450,8 @@ test("a Cursor conversation off the record is neither judged nor recorded, and i
       "a read before the session went off",
     );
     const shell = payload("cursor", "shell", dir);
-    // The record is keyed by the conversation: Cursor's preToolUse payload has no session_id.
-    assert.equal(shell.session_id, undefined);
+    // The record is keyed by the conversation, which the payload names as conversation_id.
+    assert.equal(sessionOf(shell), shell.conversation_id);
     writeDurable(durablePath("sessions", shell.conversation_id, { env: { HOME: tmp } }), {
       ...newRecord({ session_id: shell.conversation_id }, 1, "cursor"),
       off: true,

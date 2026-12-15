@@ -35,7 +35,6 @@ import {
   Loading,
   LoadingSkeleton,
   PageHeader,
-  Panel,
   SectionHeading,
   Tip,
   TipTarget,
@@ -65,7 +64,9 @@ import { DraftSearch } from "../components/ui/DraftSearch";
 import { PHONE_QUERY, useMedia } from "../lib/useMedia";
 import { RunGrade } from "../flows/RunGrade";
 import { CoverageLine, REQUEST_HEADING_ID, RunReliance } from "../flows/RunReliance";
-import { canWrite, useNamespaceRoleRead } from "../lib/namespaceRole";
+import { DETAILS_LOADING, NO_RUN_HERE } from "../lib/runWords";
+import { RunDetailHead, RunDetailSections, Section } from "./runs/RunDetail";
+import { canWrite, roleOnNamespace, useNamespaceRoleRead } from "../lib/namespaceRole";
 import { callReason } from "../lib/callReason";
 import { focusViewHeading } from "../lib/place";
 
@@ -277,13 +278,14 @@ function budgetText(detail: RunGetResponse): string {
   return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
-function KeyChipButtons({ keys, empty }: { keys: string[]; empty: string }) {
+/** The memories of a run, each opening in the run's namespace. */
+function KeyChipButtons({ keys, empty, namespace }: { keys: string[]; empty: string; namespace: string }) {
   const inspect = useStore((s) => s.inspect);
   if (!keys.length) return <span className="text-xs text-text-muted">{empty}</span>;
   return (
     <div className="flex flex-wrap gap-1.5">
       {keys.map((k) => (
-        <Chip key={k} label={k} mono tip="Open this memory" onClick={() => inspect(k, { agent: "*" })} />
+        <Chip key={k} label={k} mono tip="Open this memory" onClick={() => inspect(k, { agent: "*", namespace })} />
       ))}
     </div>
   );
@@ -317,13 +319,8 @@ function bySession(rows: RunRow[]): SessionGroup[] {
   return [...map.values()];
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <Panel tone="surface-2" header={<SectionHeading label={title} />}>
-      {children}
-    </Panel>
-  );
-}
+/** The heading of the replay's figures: Retry, which leaves with the error, hands it the focus. */
+const FIGURES_HEADING_ID = "run-figures-heading";
 
 const ABOUT = "One row per agent execution: the goal, how it ended, the memories it relied on and what it wrote.";
 const ABOUT_MORE =
@@ -593,18 +590,21 @@ interface Shown {
   coverage: Coverage | null;
 }
 
-/** The run the replay is asked for: the list's row when a row opened it, the id alone when
- *  the address named it. */
+/** The run the replay is asked for, in its namespace: the list's row when a row opened it,
+ *  the id alone when the address named it. */
 interface Opened {
   id: string;
+  namespace: string;
   row: RunRow | null;
 }
 
-/** The run the address names (`?run=`), or `current` when it is that run already. */
-function linkedRun(current: Opened | null = null): Opened | null {
+/** The run the address names (`?run=`, in `?run_namespace=` when that is not the page's
+ *  `pageNamespace`), or `current` when it is that run already. */
+function linkedRun(pageNamespace: string, current: Opened | null = null): Opened | null {
   const id = urlParam("run");
   if (!id) return null;
-  return current?.id === id ? current : { id, row: null };
+  const namespace = urlParam("run_namespace") || pageNamespace;
+  return current?.id === id && current.namespace === namespace ? current : { id, namespace, row: null };
 }
 
 const SERVED_KINDS = ["memory", "document", "skill"] as const;
@@ -639,8 +639,6 @@ export function Runs() {
   const roleRead = useNamespaceRoleRead(identity.namespace);
   const roleHere = roleRead.role;
   const whoami = useStore((s) => s.whoami);
-  // Grading stays in view for a role that cannot grade, with the role it needs.
-  const gradeReason = callReason("run.grade", roleRead, whoami, identity.namespace);
   // Below Tailwind's sm breakpoint the toolbar holds the search alone; below Click UI's
   // table breakpoint the runs are list rows.
   const phone = useMedia(PHONE_QUERY);
@@ -683,33 +681,37 @@ export function Runs() {
       query: { session: r.session_id, hours: String(hoursSince(r.started_at)) },
       back: `run ${truncate(goalText(r) || r.run_id, 40)}`,
     });
-  const [opened, setOpened] = useState<Opened | null>(() => linkedRun());
+  const [opened, setOpened] = useState<Opened | null>(() => linkedRun(identity.namespace));
   const [detail, setDetail] = useState<RunGetResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
+  const [detailRetry, setDetailRetry] = useState(0);
   // The id the address named that this namespace holds no run for.
   const [missing, setMissing] = useState<string | null>(null);
   // The goal button (or row) that opened the replay — refocused on close,
   // since a triggerless Radix dialog restores nothing on its own.
   const openerRef = useRef<HTMLElement | null>(null);
   // Opening and closing a run writes and drops `?run=` in the entry: not a navigation.
+  // A row is a run of the page's namespace.
   const openRun = (r: RunRow) => {
     const el = document.activeElement;
     openerRef.current = el instanceof HTMLElement ? el : null;
-    setOpened({ id: r.run_id, row: r });
+    setOpened({ id: r.run_id, namespace: identity.namespace, row: r });
     setViewParam("run", r.run_id);
+    setViewParam("run_namespace", null);
   };
   const closeRun = () => {
     setOpened(null);
     setDetail(null);
     setViewParam("run", null);
+    setViewParam("run_namespace", null);
   };
   // Back or Forward to an entry of this page: the run it names, or none (`useUrlParam` below
   // draws the page again, so the list is the one the entry's `served_key` names).
   useEffect(() => {
     const sync = () => {
       openerRef.current = null;
-      setOpened(linkedRun);
+      setOpened((current) => linkedRun(useStore.getState().identity?.namespace ?? "", current));
     };
     window.addEventListener("popstate", sync);
     return () => window.removeEventListener("popstate", sync);
@@ -759,7 +761,7 @@ export function Runs() {
     setAgent(linkedAgent);
     setPage(0);
     setHideConn(!linkedAgent && !linkedKey);
-    setOpened(linkedRun);
+    setOpened((current) => linkedRun(identity.namespace, current));
   }
 
   // The request the address names (`?request=`): what it served is drawn over the list, which
@@ -805,7 +807,7 @@ export function Runs() {
     setAgent(urlParam("agent") ?? "");
     setServedKey(urlParam("served_key") ?? "");
     setServedKind(linkedKind());
-    setOpened(linkedRun());
+    setOpened(linkedRun(identity.namespace));
     setDetail(null);
   }
   // What the list holds (a change starts it again from page 1), and what one read asked for.
@@ -905,7 +907,9 @@ export function Runs() {
 
   // Opening run Y after X drops X's run.get answer instead of showing it in Y's drawer.
   // For a run the address named, the answer is also what opens it: the replay waits for
-  // the run, and a run this namespace does not hold opens a notice instead.
+  // the run, and a run its namespace does not hold, or the viewer may not read, opens a
+  // notice instead. The run is read in its own namespace, the page's unless the address
+  // names another.
   useEffect(() => {
     if (!opened) return;
     const linked = opened.row === null;
@@ -914,7 +918,7 @@ export function Runs() {
     setDetailError("");
     setMissing(null);
     setDetailLoading(true);
-    getRun({ org: identity.org, namespace: identity.namespace }, opened.id)
+    getRun({ org: identity.org, namespace: opened.namespace }, opened.id)
       .then((d) => {
         if (!live) return;
         if (linked && !d.run) setMissing(opened.id);
@@ -934,7 +938,7 @@ export function Runs() {
     return () => {
       live = false;
     };
-  }, [opened, identity.org, identity.namespace]);
+  }, [opened, identity.org, detailRetry]);
 
   // Against a server that does not page: its newest runs, searched, sorted and paged here.
   const localRows = useMemo(
@@ -973,6 +977,17 @@ export function Runs() {
   // The memories written under the run: run.get's live read, else the list row's.
   const written = detail?.memories_written || open?.memories_written || [];
   const notFound = opened?.row === null && missing === opened.id;
+  // The namespace that holds the open run: its reads, its grade and its memories are there.
+  const runScope = { org: identity.org, namespace: opened?.namespace ?? identity.namespace };
+  const elsewhere = runScope.namespace !== identity.namespace;
+  // Grading stays in view for a role that cannot grade, with the role it needs on the run's
+  // namespace.
+  const gradeReason = callReason(
+    "run.grade",
+    elsewhere ? { ...roleRead, role: roleOnNamespace(whoami, roleRead.rows, runScope.namespace) } : roleRead,
+    whoami,
+    runScope.namespace,
+  );
   // The page the rows on screen are: the pager pages from it while they are what the list
   // shows, so a second Next during a read asks for the same page; for another filter or
   // page size it pages from the page asked for.
@@ -1219,7 +1234,7 @@ export function Runs() {
         <Alert
           role="status"
           state="info"
-          text="No run with this id in this namespace."
+          text={NO_RUN_HERE}
           className="mb-3"
           dismissible
           onDismiss={() => {
@@ -1359,7 +1374,11 @@ export function Runs() {
         <div className="flex items-center gap-2 min-w-0">
           <div className="text-xs text-text-muted font-mono truncate min-w-0">{open?.run_id}</div>
           {open?.run_id && <CopyButton text={open.run_id} label="Copy run id" className="shrink-0" />}
+          {/* The header behind names the page's namespace: a run of another, which its grade
+              and memories go to, names its own. */}
+          {open && elsewhere && <ScopeBadge kind="namespace" value={runScope.namespace} />}
         </div>
+        {detail && <RunDetailHead detail={detail} />}
         {open && (
           <div className="text-xs text-text-muted mt-1 mb-4 flex items-center gap-2 flex-wrap">
             <StatusBadge
@@ -1420,10 +1439,18 @@ export function Runs() {
               }, naming nothing it relied on, and no write was tagged with this run. The fields below say what each one would have needed.`}
             />
           )}
+          {open && detailLoading && <Loading layout="inline" label={DETAILS_LOADING} />}
+          {open && detail && (
+            <RunDetailSections
+              detail={detail}
+              namespace={runScope.namespace}
+              status={replayed?.status ?? open.status}
+            />
+          )}
           {open && (
             <RunReliance
               key={open.run_id}
-              identity={identity}
+              identity={runScope}
               runId={open.run_id}
               metadata={open.metadata}
               ranAt={fetched ? ranAt(fetched) : null}
@@ -1440,13 +1467,13 @@ export function Runs() {
             </Section>
           )}
           <Section title="Memories the agent relied on">
-            <KeyChipButtons keys={open?.memories_used || []} empty={EMPTY_WHY.used} />
+            <KeyChipButtons keys={open?.memories_used || []} empty={EMPTY_WHY.used} namespace={runScope.namespace} />
           </Section>
           <Section title="Memories this run wrote">
-            <KeyChipButtons keys={written} empty={EMPTY_WHY.written} />
+            <KeyChipButtons keys={written} empty={EMPTY_WHY.written} namespace={runScope.namespace} />
           </Section>
           {replayed && <StoreWritesSection run={replayed} written={written.length} />}
-          <Section title="Recalled, observed, cost">
+          <Section title="Recalled, observed, cost" headingId={FIGURES_HEADING_ID}>
             {detailLoading && <Loading layout="inline" label="Loading the run's figures" />}
             {!detailLoading &&
               detail &&
@@ -1513,10 +1540,11 @@ export function Runs() {
             {!detailLoading && detail && detail.recalled_keys.length > 0 && (
               <div className="mt-3">
                 <div className="text-xs text-text-muted mb-1">recalled keys</div>
-                <KeyChipButtons keys={detail.recalled_keys} empty="" />
+                <KeyChipButtons keys={detail.recalled_keys} empty="" namespace={runScope.namespace} />
               </div>
             )}
-            {!detailLoading && detail && open && detail.recalled >= 0 && (
+            {/* The recall history lists the page's namespace: a run of another has none there. */}
+            {!detailLoading && detail && open && detail.recalled >= 0 && !elsewhere && (
               <Button
                 type="empty"
                 htmlType="button"
@@ -1528,8 +1556,19 @@ export function Runs() {
               </Button>
             )}
             {!detailLoading && !detail && detailError && (
-              <div role="alert" className="text-xs text-text-muted">
-                Couldn't load the replay: {detailError}
+              <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
+                <span>Couldn't load the replay: {detailError}</span>
+                <Button
+                  type="secondary"
+                  htmlType="button"
+                  onClick={() => {
+                    // Retry leaves with the error: focus goes to the section's heading.
+                    document.getElementById(FIGURES_HEADING_ID)?.focus();
+                    setDetailRetry((n) => n + 1);
+                  }}
+                >
+                  {words.RETRY}
+                </Button>
               </div>
             )}
           </Section>
@@ -1541,7 +1580,7 @@ export function Runs() {
           {/* A pass is owed no grade, and the server refuses one. */}
           {fetched && fetched.status !== "active" && !isPassRun(fetched) && (
             <Section title="Did it hold up?">
-              <RunGrade key={fetched.run_id} identity={identity} run={fetched} unavailable={gradeReason} />
+              <RunGrade key={fetched.run_id} identity={runScope} run={fetched} unavailable={gradeReason} />
             </Section>
           )}
           {open && Object.keys(open.metadata || {}).length > 0 && (

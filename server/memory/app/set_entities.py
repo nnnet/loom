@@ -395,21 +395,17 @@ def _candidate_entities_from_value(value: Any) -> list[str]:
     from server.memory.domain.graph_quality import canonical_entity_text
 
     surfaces: list[str] = []
-
-    def _walk(v: Any) -> None:
+    stack: list[Any] = [value]  # a loop over its own stack reads a value of any depth
+    while stack:
+        v = stack.pop()
         if isinstance(v, str):
             if v.strip():
                 surfaces.append(v)
-        elif isinstance(v, (int, float, bool)):
-            return  # bare scalars carry no entity signal
         elif isinstance(v, dict):
-            for vv in v.values():
-                _walk(vv)
+            stack.extend(reversed(list(v.values())))
         elif isinstance(v, (list, tuple)):
-            for vv in v:
-                _walk(vv)
-
-    _walk(value)
+            stack.extend(reversed(v))
+        # any other scalar carries no entity signal
     text = " ".join(surfaces)
     if not text.strip():
         return []

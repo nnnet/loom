@@ -161,7 +161,8 @@ def mean_by_kind(rows: list[dict]) -> dict[str, dict[str, float]]:
 # `contains` are two more: the queries ask by meaning, and a search that keeps only the
 # passages holding every word or a literal string is measured by the literal leg of
 # `bench/documents_scale.py`. `include_hidden` stays unset too: it adds the passages an
-# original hid, which no agent's search reads.
+# original hid, which no agent's search reads. `include_turns` lists a meeting hit's
+# turns, which changes no ranking.
 FIXED_FIELDS = (
     "top_k",
     "org",
@@ -189,6 +190,7 @@ FIXED_FIELDS = (
     "order",
     "cursor",
     "include_hidden",
+    "include_turns",
 )
 # The ranking knobs an arm may set. An allow-list: a field added to knowledge.search later
 # is refused until it is named here, and the unit test fails until it is in one list.

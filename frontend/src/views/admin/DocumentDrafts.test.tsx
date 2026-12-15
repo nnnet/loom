@@ -40,10 +40,10 @@ function seed(role: MyNamespaceEntry["role"]) {
 
 const json = (body: object) => new Response(JSON.stringify(body), { status: 200 });
 
-/** Answers knowledge.list with `rows` and namespace.list_mine with `mine`. */
-function stubFetch(rows: object[], mine: object[] = []) {
+/** Answers knowledge.list with `rows` and `drafts`, and namespace.list_mine with `mine`. */
+function stubFetch(rows: object[], mine: object[] = [], drafts: object[] = []) {
   const fetchMock = vi.fn(async (url: string, _init?: RequestInit) =>
-    String(url).endsWith("/v1/namespace.list_mine") ? json({ rows: mine }) : json({ rows, next_cursor: null }),
+    String(url).endsWith("/v1/namespace.list_mine") ? json({ rows: mine }) : json({ rows, drafts, next_cursor: null }),
   );
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
@@ -102,6 +102,59 @@ describe("The Review queue's Document drafts tab", () => {
     expect(await screen.findByText("Document drafts in collections (3)")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Plans" })).toBeInTheDocument();
     expect(await axeViolations(container)).toEqual([]);
+  });
+
+  // Fails if a new document's open draft, which no document row lists, is left out of the
+  // queue or does not say what publishing it marks replaced, or an edit's draft, which
+  // its document's row lists, is shown a second time.
+  it("lists a new document's draft with what it replaces", async () => {
+    const at = new Date(Date.now() - 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
+    const row = {
+      namespace: "team",
+      author: "process:ci-bot",
+      author_kind: "agent",
+      session_id: "s1",
+      content_sha256: "d".repeat(64),
+      state: "open",
+      created_at: at,
+      updated_at: at,
+    };
+    stubFetch(
+      [
+        {
+          namespace: "team",
+          source_uri: "docs/a.md",
+          title: "A",
+          open_drafts: [
+            { draft_id: "d1", author: "process:ci-bot", author_kind: "agent", age_s: 60, clears_marks: [] },
+          ],
+        },
+      ],
+      [],
+      [
+        { ...row, draft_id: "d1", source_uri: "docs/a.md", title: "A", base_revision: 3, replaces: [] },
+        {
+          ...row,
+          draft_id: "d2",
+          source_uri: "docs/runbook-v2.md",
+          title: "Runbook v2",
+          base_revision: 0,
+          replaces: ["docs/runbook.md"],
+          bytes: 300,
+          change_note: "split the runbook",
+        },
+      ],
+    );
+    seed("writer");
+    render(<DocumentDraftsPanel />);
+    const links = await screen.findAllByRole("link", { name: "Review the draft by ci-bot (agent)" });
+    expect(links).toHaveLength(2);
+    expect(links[0].getAttribute("href")).toContain("draft=d1");
+    expect(links[1].getAttribute("href")).toContain("doc=docs%2Frunbook-v2.md");
+    expect(links[1].getAttribute("href")).toContain("draft=d2");
+    expect(screen.getByText("Runbook v2")).toBeInTheDocument();
+    expect(screen.getByText("A new document; publishing marks docs/runbook.md replaced")).toBeInTheDocument();
+    expect(screen.getByText(/1 h ago · \+300 bytes/)).toBeInTheDocument();
   });
 
   it("says none waits", async () => {

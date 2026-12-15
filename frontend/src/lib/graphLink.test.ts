@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { graphSeedHref, onGraphLinkClick, openGraphAt } from "./graphLink";
+import { graphSeedHref, identityHref, onGraphLinkClick, openGraphAt } from "./graphLink";
 import { ALL_VIEWS, useStore } from "./state";
 import { MAIN } from "../layout/Sidebar";
 
@@ -20,6 +20,10 @@ describe("graph as a drill-down", () => {
   it("builds the seed walk href, lower-cased and encoded", () => {
     expect(graphSeedHref("ClickHouse Cloud")).toBe("/graph?seed=clickhouse+cloud");
     expect(graphSeedHref("  ")).toBe("/graph");
+  });
+
+  it("builds the address of a name's Identity section", () => {
+    expect(identityHref("K8s")).toBe("/graph?seed=k8s&panel=identity");
   });
 
   it("opens the Explorer on the entity in place, carrying only the seed", () => {

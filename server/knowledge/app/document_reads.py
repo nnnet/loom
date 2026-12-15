@@ -1428,11 +1428,15 @@ def corpus_chunk(
     stored_at: tuple[str, str] | None = None,
 ) -> CorpusChunk:
     """One chunk as a model reads it: its text, led by its hidden-text label when the
-    original hid it. `stored_at`: a mirrored copy's mirror row (`CorpusChunk.stored_at`)."""
+    original hid it, and where its stored text stands in the document's text.
+    `stored_at`: a mirrored copy's mirror row (`CorpusChunk.stored_at`)."""
     from server.memory.domain.corpus_synthesis import CorpusChunk
 
     meta = read_structure(chunk_metadata)
     text = str(content or "")
+    # A chunk records its place only with a section path; without one the 0 read back
+    # is no place (`search._structure`).
+    start = meta.char_start if meta.section_path else -1
     return CorpusChunk(
         source_uri=source_uri,
         idx=int(idx),
@@ -1441,4 +1445,6 @@ def corpus_chunk(
         revision=meta.revision,
         locator=meta.locator,
         stored_at=stored_at,
+        char_start=start,
+        char_end=start + len(text) if start >= 0 else -1,
     )

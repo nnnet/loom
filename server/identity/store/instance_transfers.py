@@ -1,7 +1,9 @@
 """Repository for instance transfers (migration 156): the ledger `loom.instance_transfers`,
 one row per transfer version read with FINAL; the bytes of a stored bundle,
 `loom.instance_transfer_parts`; and `loom.instance_transfer_orgs`, the orgs each
-transfer's bundle, map or plan names, which an erasure of an org reads to drop it."""
+transfer's bundle, map or plan names, which an erasure of an org reads to drop it. Under
+the Postgres authority a transfer is a job (`pg_transfers`), and a boot carries into jobs
+what a ClickHouse-only build left in the ledger (`page`, `drop_transfers`)."""
 
 from __future__ import annotations
 
@@ -133,6 +135,29 @@ async def recent(limit: int, *, ch: _CHClient | None = None) -> list[dict[str, A
             params={"limit": limit},
         )
     return rows
+
+
+async def page(after: str, limit: int, *, ch: _CHClient | None = None) -> list[dict[str, Any]]:
+    """Up to `limit` transfers whose id sorts after `after`, in id order, each its latest
+    version, map and result included: what a boot under the Postgres authority carries
+    into jobs."""
+    ch = ch or _default_client()
+    with own_write_reads():
+        rows: list[dict[str, Any]] = await ch.query_all(
+            f"SELECT {', '.join(COLUMNS)} FROM {LEDGER} FINAL WHERE id > {{after:String}} "
+            "ORDER BY id LIMIT {limit:UInt32}",
+            params={"after": after, "limit": limit},
+        )
+    return rows
+
+
+async def drop_transfers(transfer_ids: Sequence[str], *, ch: _CHClient | None = None) -> None:
+    """Delete every version of each transfer: one carried into a job."""
+    ch = ch or _default_client()
+    for some in chunks(sorted(transfer_ids)):
+        await ch.execute(
+            f"DELETE FROM {LEDGER} WHERE id IN {{ids:Array(String)}}", params={"ids": some}
+        )
 
 
 async def open_transfers(

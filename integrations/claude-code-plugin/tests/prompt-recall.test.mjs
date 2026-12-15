@@ -77,24 +77,25 @@ const withTurns = (pack, block = turns(), hits = block.citations.length) => ({
   blocks: [...pack.blocks, block],
 });
 const sections = (res, minConfidence) => [...acceptedSections(res, minConfidence)];
+/** PACK with memory's verdict `verdict` on the memory it cites. */
+const judged = (verdict) => ({ ...PACK, section_meta: { memories: { citations: ["memory:ns/m1"], ...verdict } } });
 
 test("acceptedSections takes the memory planes on memory's own abstain and confidence", () => {
   assert.deepEqual(sections(PACK), MEMORY_SECTIONS);
-  assert.deepEqual(sections({ ...PACK, section_meta: { memories: { abstain: true } } }), []);
-  assert.deepEqual(sections({ ...PACK, section_meta: { memories: { retrieval_confidence: 0.2 } } }), []);
-  assert.deepEqual(
-    sections({ ...PACK, section_meta: { memories: { retrieval_confidence: 0.2 } } }, 0.1),
-    MEMORY_SECTIONS,
-  );
+  assert.deepEqual(sections(judged({ abstain: true })), []);
+  assert.deepEqual(sections(judged({ retrieval_confidence: 0.2 })), []);
+  assert.deepEqual(sections(judged({ retrieval_confidence: 0.2 }), 0.1), MEMORY_SECTIONS);
   assert.deepEqual(sections({ ...PACK, blocks: [PACK.blocks[0]] }), [], "profile alone is not recall");
   assert.deepEqual(sections(null), []);
   // No memories section at all (only procedures matched) still passes the gate.
   assert.deepEqual(sections({ blocks: [PACK.blocks[3]], section_meta: {} }), ["procedures"]);
+  // Nor does a memories section that cites no memory: the verdict is on none.
+  assert.deepEqual(sections({ ...PACK, section_meta: { memories: { citations: [] } } }), MEMORY_SECTIONS);
 });
 
 test("acceptedSections takes past-session turns when the pack counts a matched turn, whatever memory says", () => {
   assert.deepEqual(sections(withTurns(PACK)), [...MEMORY_SECTIONS, "conversations"]);
-  const abstained = withTurns({ ...PACK, section_meta: { memories: { abstain: true } } });
+  const abstained = withTurns(judged({ abstain: true }));
   assert.deepEqual(sections(abstained), ["conversations"]);
   assert.deepEqual(sections(withTurns(PACK, turns(), 0)), MEMORY_SECTIONS);
   // An older server's section carries no count: it is not taken.
@@ -209,6 +210,33 @@ test("the cap counts the memory planes only, and only accepted sections are rend
   const memoryOnly = renderRecall(withTurns(PACK), [], { accepted: new Set(MEMORY_SECTIONS) });
   assert.equal(memoryOnly.text, renderRecall(PACK, []).text);
 });
+test("a memories block of lines alone opens the recall and gates no other plane", () => {
+  // The pack of a prompt that names a name a person marked not an entity, where memory
+  // prints no hit and a decision matched.
+  const line = "('todo' is marked not an entity in this namespace)";
+  const pack = {
+    section_meta: { memories: { citations: [] }, decisions: { citations: ["decision:ns/d1"] } },
+    blocks: [{ section: "memories", label: "recall.memories", rendered: line, citations: [] }, PACK.blocks[2]],
+  };
+  const accepted = acceptedSections(pack);
+  assert.deepEqual([...accepted], ["memories", "decisions"]);
+  const out = renderRecall(pack, [], { accepted });
+  assert.deepEqual(recalled(out.text), [
+    "<recall.memories>",
+    line,
+    "</recall.memories>",
+    "<governance.decisions>",
+    "- [ns/d1] pick a store → decided: ClickHouse",
+    "</governance.decisions>",
+  ]);
+  assert.deepEqual(out.seen, ["decision:ns/d1"]);
+  const alone = { ...pack, blocks: [pack.blocks[0]] };
+  assert.deepEqual(recalled(renderRecall(alone, [], { accepted }).text), [line]);
+  // The records come first: in room for the decision alone, the line is left out.
+  const decision = renderRecall({ ...pack, blocks: [pack.blocks[1]] }, [], { accepted }).text;
+  assert.equal(renderRecall(pack, [], { accepted, maxChars: decision.length + 5 }).text, decision);
+});
+
 // What the memories open with when one of them shows its text and names no writer.
 const OWN = "A memory shown with no by= is your own write.";
 
@@ -1340,4 +1368,30 @@ test("recallBody names the keys the pack leaves out, and no field for none", () 
   const scope = { org: "o", namespace: "n", agent: "a" };
   assert.deepEqual(recallBody(scope, {}, "q", { excludeKeys: ["a/b"] }).exclude_keys, ["a/b"]);
   assert.equal("exclude_keys" in recallBody(scope, {}, "q"), false);
+});
+
+// The parts that explain the labels of a line cited from a meeting or chat
+// (server/memory/domain/served_label.py), each kept while a kept line carries its label.
+const SPEAKER_PART = "speaker=: who speaks in the cited text, first speaker first, three at most";
+const AT_PART = "at=: the UTC time on date= when the first cited turn starts";
+const OFFSET_PART =
+  "offset=: how far into the recording the first cited turn starts, as m:ss, or as N/m:ss when it is " +
+  "in recording file N of a meeting stopped and started, while link= opens the recording at its start";
+
+test("the parts that explain who spoke and when stay while a kept line carries their labels", () => {
+  const said =
+    "- [memory:app/sync by=human:ben date=2026-11-03 speaker=Ben,Ana at=14:12Z offset=12:34 " +
+    "link=https://zoom.us/rec/share/xyz] Ben: drop the Redis session cache";
+  const pack = memories([
+    ["", legend(SPEAKER_PART, AT_PART, OFFSET_PART)],
+    ["memory:app/sync", said],
+  ]);
+  assert.deepEqual(recalled(renderRecall(pack, []).text), [legend(SPEAKER_PART, AT_PART, OFFSET_PART), said]);
+  // A line that names its speaker alone keeps that part alone: `date=` is no `at=`.
+  const named = "- [memory:app/sync by=human:ben date=2026-11-03 speaker=Ben] Ben: ship it";
+  const one = memories([
+    ["", legend(SPEAKER_PART, AT_PART, OFFSET_PART)],
+    ["memory:app/sync", named],
+  ]);
+  assert.deepEqual(recalled(renderRecall(one, []).text), [legend(SPEAKER_PART), named]);
 });

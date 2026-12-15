@@ -1,9 +1,15 @@
-import type { Browser, Locator, Page, TestInfo } from "@playwright/test";
+import type { Browser, Locator, Page, Route, TestInfo } from "@playwright/test";
 
 /** A plain JSON object: not null and not an array. Same body as src/lib/guards.ts, which sits
  *  outside the e2e project; request bodies and nested values narrow through this, not a cast. */
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** A routed request's JSON body, or an empty object when it has none. */
+export function posted(route: Route): Record<string, unknown> {
+  const body: unknown = route.request().postDataJSON();
+  return isRecord(body) ? body : {};
 }
 
 /** The value as a string array, or null when it is not an array of strings. */
@@ -158,6 +164,87 @@ const LIST_MINE = {
     },
   ],
 };
+
+/** The `list_mine` rows with `role` on `NAMESPACE`, for a token with no admin claim
+ *  (`viewer: true`), whose role there comes from this row. */
+export const mineAs = (role: "viewer" | "writer") => [{ ...LIST_MINE.rows[0], role }];
+
+/** A row an upstream change names: its key, id and whole writer identity. */
+export interface UpstreamRowFixture {
+  key: string;
+  memory_id: string;
+  agent: string;
+  user_id: string;
+  session_id: string;
+}
+
+/** One changed upstream of a row, as `memory.get`'s `upstream_changes` and an
+ *  `upstream_changed` worklist entry's `upstream` carry it. */
+export interface UpstreamChangeFixture extends UpstreamRowFixture {
+  relation: "depends_on" | "derived_from";
+  change: "revised" | "superseded" | "retired" | "expired";
+  changed_at: string;
+  changed_by: string | null;
+  successor: UpstreamRowFixture | null;
+  since: string;
+  version_then: string | null;
+  version_then_at: string | null;
+  version_then_by: string | null;
+  version_now: string | null;
+  also_settles_other_writers: number;
+  keep_call: { op: "memory.link"; arguments: Record<string, unknown> } | null;
+}
+
+/** The row at `fromKey` rests on `assumption/pg`, which bob revised on 12 Dec after the row
+ *  stood behind alice's text of 3 Dec; `over` replaces any field. The keep call re-affirms
+ *  that edge, as the server builds it. */
+export function upstreamChange(fromKey: string, over: Partial<UpstreamChangeFixture> = {}): UpstreamChangeFixture {
+  const c = {
+    key: "assumption/pg",
+    memory_id: "up-pg",
+    agent: "planner",
+    user_id: "-",
+    session_id: "-",
+    relation: "depends_on" as const,
+    change: "revised" as const,
+    changed_at: "2026-12-12 14:05:00",
+    changed_by: "human:bob",
+    successor: null,
+    since: "2026-12-03 09:00:00",
+    version_then: "100",
+    version_then_at: "2026-12-03 09:00:00",
+    version_then_by: "human:alice",
+    version_now: "200",
+    also_settles_other_writers: 0,
+    ...over,
+  };
+  const keep = { namespace: NAMESPACE, from_key: fromKey, to_key: c.key, relation: c.relation, reaffirm: true };
+  return { keep_call: { op: "memory.link", arguments: keep }, ...c };
+}
+
+/** `memory.get`'s answer for the live row at `key`, written by `planner` (the writer the
+ *  upstream fixtures name), with `over` in place of any field. */
+export function memoryDetail(key: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    found: true,
+    memory_id: `m-${key}`,
+    memory_key: key,
+    value: "We stay on Postgres for the event store.",
+    memory_type: "semantic",
+    confidence: 1,
+    version: 3,
+    pinned: false,
+    created_at: "2026-12-01T09:00:00Z",
+    status: "active",
+    agent: "planner",
+    user_id: "-",
+    session_id: "-",
+    actor: "human:alice",
+    content_sha256: "a".repeat(64),
+    tags: [],
+    ...over,
+  };
+}
 
 const TAXONOMY = {
   tags: [],
@@ -556,8 +643,8 @@ export function agentUseFixture(now = Date.now()): Record<string, unknown> {
       {
         code: "client_experimental",
         client: "cursor",
-        text: "Cursor (Grok Build) support is experimental; checked with version 3.32.10.",
-        detail: { checked_versions: "3.32.10" },
+        text: "Cursor (Grok Build) support is experimental; checked with versions 3.34.14, 3.34.23.",
+        detail: { checked_versions: "3.34.14, 3.34.23" },
       },
       {
         code: "savings_not_measured",

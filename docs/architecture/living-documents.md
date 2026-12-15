@@ -876,7 +876,11 @@ protection (`documents.protections`) is read only for an agent's write that newl
 document. A protected one answers 423 `document_protected` with `refused_action`
 `replaces` and `declared`, the entry as sent, which its text names; a `bulk_add` entry
 answers `refused` with the same `reason`, `refused_action` and `declared`. A frontmatter
-`replaces` is resolved at the document's parse, after its write, and is not judged.
+`replaces` or `supersedes` is judged with the field: the judge reads the frontmatter the
+write stores (`link_targets.declared_of`) and adds each document it names that the field
+does not name (`link_targets.judged`), resolved as the parse after the write resolves it,
+another namespace's only where the caller writes (an unverifiable grant answers 503).
+Only the judge reads that list; the parse still links them.
 
 **Protection is sticky.** The three columns are in `documents.STICKY_COLUMNS`: every
 text write carries them from the row it replaces (`carry_sticky`), a metadata edit
@@ -914,13 +918,29 @@ agent's text write to a live document, or one whose `replaces` newly names a liv
 document (`replaces_existing`, from `document_rules.replaces_live`), and
 `review_required` for its other changes to one and for a job or a promotion over one (a
 promotion held as a draft would answer as published); an unknown stored word reads as
-on. A draft row holds the text and its fields, not an original or the document's links,
-so `writes._verdict` refuses a write judged `draft` that sends `original_bytes_b64`,
-`derived_from` or `replaces` with 403 `review_required` (`writes._judged` a bulk entry
-alone), as it refuses an unchanged write that would rebuild its links. A `draft` verdict
-stores the proposal in `loom.document_drafts` instead of publishing it; nothing a reader,
-the search, the coverage reads or the hook reads ever reads that table but the draft
-reads below ([feature](../features/living-documents.md#agent-drafts)).
+on. A draft row holds the text, its fields and the links the write sent (`replaces`,
+and `derived_from` as JSON), not an original, so `writes._verdict` refuses a write judged
+`draft` that sends `original_bytes_b64` with 403 `review_required` (`writes._judged` a
+bulk entry alone). It refuses the same way a `replaces` a stored row cannot tell apart
+(`drafts.holds_replaces`): `[]` over a document whose field links others, since `[]`
+reads back as not sent, and a list over a document live at revision 0, whose draft would
+read as a new address's. An unchanged write that sends links a draft carries,
+`derived_from` or a non-empty `replaces` (`drafts.Proposal.sends_links`), is held as a
+draft of the live text (`writes._rebuild`); one that sends only `replaces: []` stores
+nothing and answers `unchanged`, since a write judged a draft never applies its links to
+the live row. A write that names its author's open draft (`expected_draft_sha256`) and
+leaves out `derived_from` or `replaces` takes those of the draft it builds on, picked by
+`drafts.builds_on` among the author's drafts stored `open` (`writes._draft_links`, one
+sequential read of the author's drafts, plus one of the text of a new document's draft,
+before the links resolve), so it is judged, stored and published with them: a new
+address's next draft stays a draft, as the field it no longer sends still names a live
+document, and a retry of such a write, whose hash names the draft it replaced, takes the
+same links from its session's draft and stores nothing. No head is read there, so a draft
+a newer revision overtook still lends its links, to a write that stores nothing:
+`DraftBatch.store` answers it a conflict. A
+`draft` verdict stores the proposal in `loom.document_drafts` instead of publishing it;
+nothing a reader, the search, the coverage reads or the hook reads ever reads that table
+but the draft reads below ([feature](../features/living-documents.md#agent-drafts)).
 
 **Storing a draft.** `writes.prepare_text` judges the write before it embeds: a `draft`
 verdict skips chunking and embedding. `writes.commit_text` judges again inside the
@@ -935,25 +955,30 @@ hash of a decided or outdated draft and `draft_unknown` for a hash none of the a
 drafts has), checks the limits for a new draft (20 open per author, 100 per namespace,
 counted by effective state), and stores one version holding the whole proposal and the
 publish dry run: `anchoring.plan_revision` over the draft text, which reads and plans
-only. The dry run's three lists are the marks' parts the publish would clear (`clears`),
-the marks it would leave open (`keeps_open`) and the commits it would anchor at
-(`anchor_commits`). The same insert writes `outdated` on the stale open drafts it read.
-`knowledge.bulk_add` decides its entries the same way through one `drafts.DraftBatch`:
-one read of every held document's drafts, the limits counted across the batch (an entry
-past them reads nothing more), a dry run only for an entry that stores a draft, and one
-insert of every version once all are decided. A write judged `draft` before the claim but
-`publish` under it answers 503 `rules_changed` (it has no embedding); a bulk entry is
-refused the same way.
+only. A draft at a new address also stores its frontmatter's `replaces` entries
+(`drafts.stored_replaces`), so the row reads as a new address's whichever way the write
+named what it replaces. The row keeps one list: an entry the write sent spelled as its
+frontmatter spells one is stored once and publishes as the frontmatter's, so a later
+revision that drops that frontmatter line ends the link, and a next write that leaves
+out `replaces` and drops the line names nothing live and publishes unreviewed. The dry
+run's three lists are the marks' parts the publish would clear (`clears`), the marks it
+would leave open (`keeps_open`) and the commits it would anchor at (`anchor_commits`).
+The same insert writes `outdated` on the stale open drafts it read. `knowledge.bulk_add`
+decides its entries the same way through one `drafts.DraftBatch`: one read of every held
+document's drafts, the limits counted across the batch (an entry past them reads nothing
+more), a dry run only for an entry that stores a draft, and one insert of every version
+once all are decided. A write judged `draft` before the claim but `publish` under it
+answers 503 `rules_changed` (it has no embedding); a bulk entry is refused the same way.
 
 **Effective state.** A stored `open` draft is open while its base holds: the live
-revision equals its `base_revision`. A draft at a new address that replaces others
-(`replaces`, which no write of this build stores) holds while nothing is live there, so
-the build that stores such drafts can serve beside this one. Every reader derives the
-state from the live head (`drafts.effective_state`), so a draft that an N-1 write or a
-crash overtook reads `outdated` everywhere and never counts toward the limits. The
-documents effect of each write (`document_effects`) writes `outdated` on the document's
-stored-open drafts that the new head overtook, except the draft it published, with a
-non-sequential read: a draft it misses already reads outdated.
+revision equals its `base_revision`. A draft at a new address that replaces others (base
+0 with stored `replaces`) holds while nothing is live there, and a base-0 draft without
+them, of a document no write numbered, while that document is live at revision 0. Every
+reader derives the state from the live head (`drafts.effective_state`), so a draft that
+an N-1 write or a crash overtook reads `outdated` everywhere and never counts toward the
+limits. The documents effect of each write (`document_effects`) writes `outdated` on the
+document's stored-open drafts that the new head overtook, except the draft it published,
+with a non-sequential read: a draft it misses already reads outdated.
 
 **The decision.** The transport's writer gate scopes `knowledge.draft_decide` to the
 namespace, then the handler refuses an agent and any call not over HTTP
@@ -970,6 +995,52 @@ stores the draft's `published` version. The revision carries `published_by` and 
 draft's `change_note`; both are per revision (`documents.PER_REVISION_COLUMNS`): a
 metadata edit keeps them and new text resets them.
 
+**A draft's links.** The publish's write carries the draft's `derived_from` and its
+`replaces` but the frontmatter entries a new address's draft stored, which the parse
+links (`drafts.publish_replaces`). It resolves them once before the claim
+(`link_targets.resolve`, as the person), with the embedding, and again under it only
+when it prepares the write there: for a draft of the live text, or one its author
+replaced since. So a replaced document deleted before the publish answers 422
+`replaces_unknown` and the draft stays open when it is in another namespace or one user
+holds it; one of the draft's namespace that no user holds is still linked, as a rename
+that deleted it first (`link_targets.usable_target`). As for any write, a document
+deleted between that resolve and the claim is not checked again. The publish applies the
+links through the write's effects. The person is exempt from the rules, so a protected
+target does not refuse. A new address's draft publishes guarded by revision 0
+(`drafts.publish_guard`), so a document written there meanwhile outdates it. A draft of
+the live text that carries links (`drafts.carries_links`, settled `unchanged` at its
+base) writes no revision: after the audit row, `writes.publish_links` applies the links
+to the live row as a rebuild does, and the draft's `published` version names the live
+revision, its base. Such a version wrote no revision (`drafts.wrote_revision`), so
+neither the revision history's change notes (`document_drafts.published_notes`) nor a
+crash repair (`drafts._landed`) count it, and it outdates no other draft. The review
+lists what publishing newly marks replaced (`link_targets.newly_replaced`): the
+documents the field and the frontmatter name that the links would hold and that the
+document does not replace already, and each entry of the field the person cannot
+replace, which refuses their publish, `readable: false` and named as the author sent it.
+The draft's `replaces` (`DraftOut.replaces`, the Review queue's line, `loom docs
+drafts`) also lists the entries as sent: like the draft's text, an entry is the author's
+words and says nothing of a document at that address, while the review never says why
+it cannot replace one. It lists the sources the publish records
+(`links_read.named_sources`), each at the revision the draft names in the state its new
+link would take (`document_links.new_state`), unreadable when the publish would refuse
+it (`link_targets.usable_source`: deleted, or named past its head, and no live edge of
+the page holds it at that revision); the links the publish ends (`links_read.ended`,
+`document_links.ended`, compared by address as the plans compare them): each document
+the page replaces that neither the field nor the frontmatter names, the field's kept
+when the draft sends no `replaces` (`ends_replaces`), and each source a sent
+`derived_from` leaves out (`ends_derived_from`); whether publishing writes a revision
+(`writes_revision`, `drafts._writes_revision`, through the write path's own
+`settle_text`); and the other open drafts publishing outdates only when it does.
+
+`replaces: []` ends the links the document's field declared, and a stored draft cannot
+tell it from a write that leaves the field out, which keeps them. A write judged a draft
+that sends it is held only when nothing is live at its address or the document's field
+links nothing (`link_targets.declaring_replaces`, read for `[]` alone, once for a
+batch's entries): there it drops the `replaces` of a draft it builds on, and the stored
+draft, which reads as sending none, publishes as `[]` would (`drafts.holds_replaces`).
+Over a document whose field links others it answers 403 `review_required`.
+
 **Only the draft's parts close.** The publish passes the dry run's `anchor_commits`
 (`anchor_at`) and `clears` (`draft_clears`) to `plan_revision`. An open part the dry run
 did not clear is held (`anchor_plan.PlanInput.held`): whatever resolution at the head
@@ -982,11 +1053,22 @@ or turns automatic anchors off.
 **A crash between the revision and the draft's version.** A publish that stored the
 revision but not the `published` version leaves the draft stored `open` with the live
 revision one past its base, holding its fields and change note and published from a
-draft. The next decision on it repairs it (`drafts._landed`): it stores the `published`
-version and writes no second revision. A revision another draft of the document is
-recorded as publishing is not this draft's, so a draft the same as a published one, which
-the outdating missed, is outdated rather than repaired. The revision's author is not
-compared: a publish that keeps the text keeps the document's author.
+draft (any live revision for a new address's draft, which a deleted document there
+numbered past 1: `drafts.lands_at`). The next decision on it repairs it
+(`drafts._landed`): it stores the `published` version and writes no second revision. A
+publish of a draft that carries links fails when its effects fail after the revision is
+stored, since only the draft holds the links, so a publish that repairs it first applies
+the draft's links to that revision again (`drafts._relink_landed`, through
+`writes.publish_links`), which changes nothing when they were applied. When they no
+longer resolve (a source or replaced document deleted since, which no live edge keeps),
+the repair stores the version without them rather than answer a 422 that every later
+decision would repeat. A revision another draft of the document is recorded as writing
+is not this draft's, so a draft the same as a published one, which the outdating missed,
+is outdated rather than repaired. The revision's author is not compared: a publish that
+keeps the text keeps the document's author. A publish of a draft of the live text has no such repair, as it
+writes no revision to find: a crash between its links and its `published` version leaves
+the draft open with its links applied. Publishing it again applies nothing new and
+writes a second audit row; rejecting it leaves the links.
 
 **Expiry and erasure.** The `knowledge_retired_purge` pass deletes, org by org, every
 version of the drafts decided or outdated more than 30 days ago and of the stored-open

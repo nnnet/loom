@@ -171,13 +171,7 @@ def test_coding_listing_is_its_roster_plus_the_code_tools_regardless_of_the_flag
         assert {TOOL_TO_OP[n] for n in names - SYNTHETIC} == _MCP_CODING_OPS | _MCP_CODE_CORE_OPS
     # what the census found no coding client calling is not listed …
     core_only = _names(_listing("core", True)) - _names(_listing("coding", True))
-    assert {
-        "loom_memory_apply",
-        "loom_memory_lock",
-        "loom_memory_pin",
-        "loom_memory_history",
-        "loom_blacklist_add",
-    } <= core_only
+    assert {"loom_memory_lock", "loom_memory_pin", "loom_blacklist_add"} <= core_only
     # … and every one of those stays callable by name (the transport reads the
     # registry, not the roster)
     assert all(
@@ -235,7 +229,7 @@ def test_coding_descriptions_derive_from_the_core_texts():
     assert "Other writes" in CODING_TOOL_DESCRIPTIONS["memory.set"]
     # the removal pick line on memory.delete: listed paths by tool, the rest marked
     expected = {
-        "core": ("loom_memory_apply with", "loom_blacklist_add;"),
+        "core": ("memory.apply (via loom_op) with", "loom_blacklist_add;"),
         "coding": ("memory.apply (via loom_op) with", "blacklist.add (via loom_op);"),
     }
     for toolset, (apply_ref, refuse_ref) in expected.items():

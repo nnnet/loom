@@ -22,6 +22,7 @@ from server.cli import code_backfill_workers
 from server.cli._ch import connect_code_plane
 from server.cli.code_maintenance import _compact_after_bulk
 from server.cli.code_run import _identity, _local_entry, _note, _repo_cfg
+from server.code.store.index.repair_evidence import capture_repair
 from server.core.background import gather_or_cancel
 from server.llm import customer
 
@@ -241,21 +242,25 @@ class _Run:
     async def batch(self, paths: list[str]) -> str:
         """One cursor batch of the index phase: "" once written, else why it stops the
         run: the org's switch held it, or a write of it failed."""
-        held = await _held_batch(
-            self.repo,
-            self.org,
-            self.ns,
-            paths,
-            source=self.source,
-            one=self.one,
-            denylist=self.denylist,
-            git_dir=self.cfg.git_dir,
-            head=self.head,
-            counters=self.counters,
-            embedding_model=self.model_name,
-            # Only an embedding run asks the reuse namespace for vectors.
-            reuse_from=self.cfg.embed_reuse_from if self.embedder is not None else "",
-        )
+        repair = _is_repair(self.args)
+        with capture_repair(self.org, self.ns) if repair else contextlib.nullcontext() as retired:
+            held = await _held_batch(
+                self.repo,
+                self.org,
+                self.ns,
+                paths,
+                source=self.source,
+                one=self.one,
+                denylist=self.denylist,
+                git_dir=self.cfg.git_dir,
+                head=self.head,
+                counters=self.counters,
+                embedding_model=self.model_name,
+                # Only an embedding run asks the reuse namespace for vectors.
+                reuse_from=self.cfg.embed_reuse_from if self.embedder is not None else "",
+            )
+        if retired and not held and not self.counters["errors"] and not unwritten(self.counters):
+            await self.repo.set_repair_done(self.org, self.ns, self.head, retired)
         return held or write_failed(self.counters)
 
     async def edge_one(self, reads: Any, path: str, src: bytes) -> None:

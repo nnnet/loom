@@ -2,9 +2,9 @@
 
 The `instance_transfers` worker takes each transfer `server.identity.app.instance_transfers`
 queues and runs it with the engine the `loom instance` commands run, as the admin who asked
-for it: a ledger transfer under its own lease, and under the Postgres authority a transfer
-kept as a job under the job's claim, whose token each of the run's changes names. An
-export's bundle is stored as a tar in `loom.instance_transfer_parts`, where
+for it: a ledger transfer under its own lease, and under the Postgres authority, where
+every transfer is a job, under the job's claim, whose token each of the run's changes
+names. An export's bundle is stored as a tar in `loom.instance_transfer_parts`, where
 `instance.bundle.put_part` stores an upload's parts as they arrive; the worker checks an
 upload once its last part lands."""
 
@@ -107,7 +107,7 @@ def _idle_before() -> datetime:
 
 async def run_pass() -> int:
     """Run one open transfer no other process runs and the rollout does not hold: the
-    oldest ledger transfer, then under the Postgres authority the oldest due job; how many
+    oldest ledger transfer, or under the Postgres authority the oldest due job; how many
     ran (0 or 1)."""
     from server.core import leases
 
@@ -116,6 +116,8 @@ async def run_pass() -> int:
     refused = await org_registry.work_refused()
     if refused is None:
         return 0
+    if pg.enabled():
+        return await _run_jobs()
     for row in await store.open_transfers(_SCAN, _idle_before(), refused=refused):
         lease = await leases.take(lease_name(row["id"]), ttl_s=_LEASE_S)
         if lease is None:
@@ -124,16 +126,15 @@ async def run_pass() -> int:
             ran = await _run(row["id"])
         if ran:
             return 1
-    if pg.enabled():
-        return await _run_jobs()
     return 0
 
 
 async def _clear_leftovers() -> None:
     """Drop what a run or a delete left behind when it was cut off (a crash, the pass's
-    deadline) after its transfer ended: nothing else reaches it. Under the Postgres
-    authority also drop the parts of failed or deleted jobs, and delete the jobs the
-    ledger's TTL would have dropped."""
+    deadline) after its transfer ended: nothing else reaches it."""
+    if pg.enabled():
+        await _clear_job_leftovers()
+        return
     for left in await store.leftovers(_SCAN):
         try:
             if left["status"] == "deleted" or left["kind"] == "import":
@@ -142,8 +143,11 @@ async def _clear_leftovers() -> None:
                 await store.drop_parts(left["id"])
         except Exception:  # one leftover must not stop the queue: the next pass retries it
             log.exception("instance transfer %s keeps its leftovers for now", left["id"])
-    if not pg.enabled():
-        return
+
+
+async def _clear_job_leftovers() -> None:
+    """Under the Postgres authority: the parts a failed or deleted job's drop left, and the
+    jobs the ledger's TTL would have dropped."""
     retention = timedelta(hours=settings.instance_bundle_retention_hours)
     for left_id in await store.holding_parts(await pg_transfers.ended_bundles(retention)):
         try:

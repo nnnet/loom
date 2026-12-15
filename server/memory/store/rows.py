@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from server.core.datetimes import naive_utc_now
 from server.core.hashing import hash_text
+from server.core.nesting import nests_past
 from server.core.rmt_carry import register
 from server.memory.domain.delete_marks import carried_trace
 from server.memory.domain.expire_reasons import carried_reason
@@ -443,6 +444,29 @@ def stored_value_text(row: Any) -> str:
     return serialize_value(getattr(row, "value", None))
 
 
+# The arrays and objects the JSON column parses inside one another, whatever their mix:
+# the store's `input_format_json_max_depth` of 1000 counts the outermost one.
+_JSON_COLUMN_NESTING = 999
+
+
+def _carried_json(row: Any, rendered: str) -> str:
+    """The `value_json` a version row of `row` carries: `rendered`, the column as the read
+    rendered it, which the insert parses again. The column renders a dotted key as one
+    object per part, and parses a text nested `_JSON_COLUMN_NESTING` arrays and objects:
+    a rendering nested deeper is carried as the stored text of the object it renders,
+    which the column read when the row was written."""
+    if rendered.count("{") + rendered.count("[") <= _JSON_COLUMN_NESTING:
+        return rendered  # too few arrays and objects to nest that deep
+    try:
+        deep = nests_past(json.loads(rendered), _JSON_COLUMN_NESTING)
+    except RecursionError:
+        deep = True
+    except ValueError:
+        return rendered
+    text = stored_value_text(row)
+    return text if deep and text.lstrip().startswith("{") else rendered
+
+
 def written_now() -> datetime:
     """`updated_at` for a version a caller meant to write:
     update, lock/unlock, tombstone, restore, apply label/demote. The builder
@@ -479,6 +503,8 @@ def build_memory_version_row(
             # The stored bytes verbatim, never the parsed value written back
             # (see `stored_value_text`).
             val = stored_value_text(existing)
+        elif col == "value_json" and isinstance(val, str):
+            val = _carried_json(existing, val)
         elif col == "pinned":
             val = 1 if val else 0
         elif col == "requires_review":
@@ -907,6 +933,29 @@ def parse_memory_value(raw: Any) -> Any:
         return raw
 
 
+def read_memory_value(raw: Any) -> Any:
+    """`parse_memory_value` for a read: a text nested deeper than the parser reads at
+    this call is served as the text itself, as a text that is not JSON is. A check that
+    must know the text is that deep calls `parse_memory_value`, which raises."""
+    try:
+        return parse_memory_value(raw)
+    except RecursionError:
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+
+
+def serves_unread_text(row: MemoryRow) -> bool:
+    """Whether a read gave `row.value` a string that its stored text does not hold: the
+    text, or the JSON column's rendering of it, nested deeper than the parser read
+    (`read_memory_value`). A write that kept `row.value` would store that string in place
+    of the value. False for a row read without its text."""
+    if not (isinstance(row.value, str) and row.value_text):
+        return False
+    try:
+        return not isinstance(parse_memory_value(row.value_text), str)
+    except RecursionError:
+        return True
+
+
 def created_month(row: Mapping[str, Any]) -> str:
     """The partition of a loom.memory or loom.memory_embeddings row,
     `toYYYYMM(created_at)`, for splitting an insert by partition (`partition_blocks`)."""
@@ -929,18 +978,23 @@ def _bound_capture(row: Mapping[str, Any]) -> dict[str, str]:
     return {"capture_origin": "", "capture_sha256": ""}
 
 
-def _json_column_text(column: Any) -> str:
+def _json_column_text(column: Any, text: str = "") -> str:
     """A `value_json` cell as the JSON text an insert parses. A statement that selects
     the column as `toString(value_json)` hands the text; the client decodes the bare JSON
-    column into a dict, whose `str()` is no JSON."""
+    column into a dict, whose `str()` is no JSON. A dict nested deeper than the encoder
+    writes is given as `text`, the stored text of the object it holds, which the column
+    read when the row was written."""
     if isinstance(column, dict):
-        return json.dumps(column, default=str)
+        try:
+            return json.dumps(column, default=str)
+        except RecursionError:
+            return text if text.lstrip().startswith("{") else "{}"
     return str(column or "{}")
 
 
 def _hydrate(row: dict[str, Any]) -> MemoryRow:
     """Convert a CH row dict into a typed MemoryRow."""
-    value = parse_memory_value(row.get("value"))
+    value = read_memory_value(row.get("value"))
     # The stored text — `value_text` when the projection
     # aliases it (the FINAL projection serves an object `value` as the JSON type renders it), the
     # raw `value` column otherwise (`SELECT *`, the versions mirror). A
@@ -991,7 +1045,7 @@ def _hydrate(row: dict[str, Any]) -> MemoryRow:
         entities=list(row.get("entities") or []),
         recall_count=int(row.get("recall_count") or 0),
         last_recalled_at=row.get("last_recalled_at"),
-        value_json=_json_column_text(row.get("value_json")),
+        value_json=_json_column_text(row.get("value_json"), value_text),
         redacted_at=row.get("redacted_at"),
         redaction_reason=row.get("redaction_reason", "") or "",
         conflict_with=[str(x) for x in (row.get("conflict_with") or [])],

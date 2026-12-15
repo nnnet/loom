@@ -136,6 +136,7 @@ class Batch:
 PG_ORG_BATCHES: tuple[Batch, ...] = (
     Batch("loom.memory_revisions", (("namespace", "text"), ("seq", "bigint")), leased=True),
     Batch("loom.memory_deliveries", (("namespace", "text"), ("seq", "bigint")), leased=True),
+    Batch("loom.memory_unconfirmed", (("namespace", "text"), ("id", "bigint"))),
     Batch(
         "loom.memory_current",
         tuple((c, "text") for c in ("namespace", "agent", "user_id", "session_id", "memory_key")),

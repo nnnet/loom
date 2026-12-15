@@ -496,7 +496,7 @@ owner's `admin` grant there, and its token names the namespace as a writer's. Th
 so another org, an ended trust and a token that may not write there are refused as on
 any write. It never applies to a [restricted namespace](#restricted-namespaces), and
 it reaches no namespace the agent was lent or granted and no other admin op.
-`conflicts.resolve` refuses to tombstone a locked row (423 `LOCKED`), whoever calls it,
+`conflicts.resolve` refuses to retire a locked row (423 `LOCKED`), whoever calls it,
 so the rule gives the agent no way past a lock that `memory.delete` refuses it. The op
 also records that two definitions of one name both apply
 ([definitions that differ](../concepts/identities-and-namespaces.md#definitions-that-differ)),
@@ -629,6 +629,20 @@ namespace reads the writing agent, the sampled key, the fact reported as harmful
 middle entity of a path, through the body the suite sends as another tenant, so an empty
 answer never passes. `curator.` is a covered group: `curator.status` needs the admin role,
 so it is not a read-only op, and the group is what brings it into the walk.
+
+### Presence across namespaces
+
+`run.active` and `run.intent` are the reads that cross namespaces by repository: they
+answer a run of a namespace the caller does not read when its person chose presence and
+`run_presence_scope` is not `off`. The audience is the grant on the repository's trunk
+code namespace (`row_reach` at admin for a maintainer, at viewer for a reader), asked
+once per request. A maintainer reads the run's presence fields, allow-listed in
+`server/tasks/domain/run_visibility.py`; another reader of the code index reads an
+overlap naming only its own path or symbol, or the run's presence under
+`run_presence_scope=readers`; anyone else reads nothing, not even a count. A run of a
+[restricted namespace](#restricted-namespaces) is shown to no one who cannot read the
+namespace, and an unverifiable grant, an unreadable classification or an unread code
+registry shows nothing ([who sees a run](run-coordination.md#who-sees-a-run)).
 
 ### Confirming a marked section
 

@@ -6,6 +6,7 @@ on the live ClickHouse too. Skips without LOOM_CH_HOST."""
 
 from __future__ import annotations
 
+import math
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -15,7 +16,7 @@ from typing import Any
 import pytest
 
 from server.auth.jwt import mint_token
-from server.core.ch import get_client
+from server.core.ch import get_client, query_tag
 from server.memory.store import entity_identity as identity
 from tests.integration._eventually import eventually
 from tests.integration._resources import unique_org
@@ -274,6 +275,106 @@ async def test_history_page_lists_one_row_per_decision_under_a_prefix(ch: Any) -
     assert [r.name for r in [*first, *rest]] == ["alpha", "issue-123"]
     by_id = await identity.decision_by_id(ch, **p, decision_id=first[0].decision_id)
     assert by_id is not None and by_id.kind == "different"
+
+
+# Rows of `loom.entity_decisions` a granule.
+_DECISION_GRANULE = 256
+
+
+async def _history_reads(ch: Any, history: Any) -> tuple[Any, list[dict[str, Any]]]:
+    """`history`'s answer, and the tables, rows and granules of each read it made."""
+    from server.memory.app.entity_history import handle_entity_history
+
+    tag = f"it.entity_history.{uuid.uuid4().hex[:8]}"
+    with query_tag(tag):
+        out = await handle_entity_history(history)
+    await ch.execute("SYSTEM FLUSH LOGS query_log")
+    reads = await ch.query_all(
+        "SELECT tables, read_rows, ProfileEvents['SelectedMarks'] AS marks FROM system.query_log"
+        " WHERE position(log_comment, {tag:String}) > 0 AND type = 'QueryFinish'"
+        " AND query_kind = 'Select' AND event_time > now() - INTERVAL 10 MINUTE",
+        params={"tag": tag},
+    )
+    return out, reads
+
+
+async def test_history_prefix_reads(ch: Any) -> None:
+    """A prefix narrows `decisions` and `upgrade_separated` on the decision rows the
+    listing reads, never by the blocking keys: beside 100,000 names filed under the token
+    `py`, and another namespace of 10,000 decision rows, no statement reads a key, each
+    statement on the decisions selects at most the namespace's granules twice (its read
+    and the `restored` subquery's), and decisions on names with no key are found."""
+    from server.memory.api.models_entity import EntityHistoryInput
+
+    org, ns = unique_org("ehist-reads"), "hist"
+    now = datetime.now(UTC)
+
+    def rows(
+        namespace: str, kind: str, entity: str, other: str = "", gate: str = ""
+    ) -> list[dict[str, Any]]:
+        return identity.decision_rows(
+            org=org,
+            namespace=namespace,
+            decision_id=str(uuid.uuid4()),
+            kind=kind,
+            entity=entity,
+            other=other,
+            gate_reason=gate,
+            actor="human:ana",
+            source_class="asserted",
+            decided_at=now,
+            version=1,
+        )
+
+    await ch.execute(
+        f"INSERT INTO {identity.KEYS} (org, namespace, kind, key, clen, name)"
+        " SELECT {org:String}, {ns:String}, 't', 'py', 10, concat('py hot ', toString(number))"
+        " FROM numbers(100000)",
+        params={"org": org, "ns": ns},
+    )
+    decided = [
+        *rows(ns, "same", "pyramid-api", "pyramid-svc"),
+        *rows(ns, "different", "python-tools", "snake-tools"),
+        *rows(ns, "not_entity", "py"),
+        *rows(ns, "same", "pyx-1", "pyx-2"),
+        *rows(ns, "upgrade_separated", "pyx-1", "pyx-2", "digit_runs"),
+        *rows(ns, "upgrade_separated", "lib/py/a.yaml", "lib/py/b.yaml", "file_paths"),
+    ]
+    for i in range(200):
+        decided += rows(ns, "different", f"svc-{i:03d}", f"api-{i:03d}")
+        decided += rows(ns, "upgrade_separated", f"svc-{i:03d}", f"svc-{i:03d}-x", "digit_runs")
+    other = [r for i in range(5000) for r in rows("other", "different", f"py-{i}", f"pz-{i}")]
+    await identity.insert_decision_rows(ch, decided + other)
+    # One part: a statement's granules are then the rows its key range holds.
+    await ch.execute(f"OPTIMIZE TABLE {identity.DECISIONS} FINAL")
+    bound = 2 * (math.ceil(len(decided) / _DECISION_GRANULE) + 1)
+
+    separated, separated_reads = await _history_reads(
+        ch,
+        EntityHistoryInput(
+            org=org, namespace=ns, prefix="py", only="upgrade_separated", exclude_restored=True
+        ),
+    )
+    assert [(e.mention, e.former_canonical) for e in separated.upgrade_separated] == [
+        ("lib/py/a.yaml", "lib/py/b.yaml")
+    ]
+    assert separated.upgrade_separated_counts == {"file_paths": 1}
+    listed, listed_reads = await _history_reads(
+        ch, EntityHistoryInput(org=org, namespace=ns, prefix="py", only="decisions")
+    )
+    assert [sorted(d.names) for d in listed.decisions] == [
+        ["py"],
+        ["pyramid-api", "pyramid-svc"],
+        ["python-tools", "snake-tools"],
+        ["pyx-1", "pyx-2"],
+    ]
+    for reads in (separated_reads, listed_reads):
+        assert not [r for r in reads if identity.KEYS in r["tables"]], reads
+        on_decisions = [r for r in reads if identity.DECISIONS in r["tables"]]
+        assert on_decisions and all(int(r["marks"]) <= bound for r in on_decisions), (
+            bound,
+            on_decisions,
+        )
 
 
 async def test_a_preview_counts_what_the_decision_changes(admin: Any, ch: Any) -> None:

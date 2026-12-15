@@ -2212,9 +2212,8 @@ async def test_the_judge_maps_a_404_to_model_unavailable(monkeypatch) -> None:
         (403, resolver.ModelUnavailable),
         (400, resolver.Unjudgeable),
         (422, resolver.Unjudgeable),
-        (408, "transient"),
-        (429, "transient"),
-        (503, "transient"),
+        (501, "transient"),
+        (503, "down"),
     ],
 )
 async def test_the_judge_tells_a_refusal_from_a_transient_failure(
@@ -2223,16 +2222,21 @@ async def test_the_judge_tells_a_refusal_from_a_transient_failure(
     import httpx
 
     import server.llm.client as llm_client
+    from server.clients._retry import unavailable_after_retries
+    from server.core.errors import ProviderUnavailableError
 
     class Failing:
         async def complete(self, *a: Any, **k: Any) -> Any:
             req = httpx.Request("POST", "https://llm.example/v1")
-            raise httpx.HTTPStatusError(
-                f"{status} error", request=req, response=httpx.Response(status, request=req)
-            )
+            # As a provider client raises it: a retried status once its tries are spent.
+            with unavailable_after_retries("openai", "gpt-6.1-sol"):
+                raise httpx.HTTPStatusError(
+                    f"{status} error", request=req, response=httpx.Response(status, request=req)
+                )
 
     monkeypatch.setattr(llm_client, "get_llm_client_without_fallback", lambda m, **kw: Failing())
-    want = httpx.HTTPStatusError if raised == "transient" else raised
+    outcomes = {"transient": httpx.HTTPStatusError, "down": ProviderUnavailableError}
+    want = outcomes.get(raised, raised)
     with pytest.raises(want) as caught:
         await resolver.judge(cr.Note("n", "k", "v"), _PEERS)
     assert type(caught.value) is want

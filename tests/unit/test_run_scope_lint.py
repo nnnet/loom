@@ -29,7 +29,7 @@ ALLOW: dict[str, str] = {
     # Receive the fact leg's already-built clauses (run_id included by
     # `_build_where`) as arguments; they compose, they do not filter.
     "_fact_leg_sql": "vector_search's SQL phase: receives the `where` list _build_where built there (run included)",
-    "key_axis_auto": "corpus-shape probe: key reuse over the whole namespace, no rows read out",
+    "_probe_key_reuse": "the key-axis corpus-shape probe: key reuse over the whole namespace, no rows read out",
     "_chunk_candidates_sql": "receives the chunk leg's predicates (run included) as a string",
     "_chunk_overlap_join": (
         "the entity-overlap join over the parents' embedding rows: joined onto chunks the "

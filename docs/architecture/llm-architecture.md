@@ -485,8 +485,9 @@ them. `LOOM_LLM_ANTHROPIC_EFFORT` sends a thinking effort to Claude models.
   that need less wrap the call (HyDE on `memory.search` waits
   `LOOM_MEMORY_SEARCH_HYDE_TIMEOUT_S`, 6 s).
 - **Fallback model.** `LOOM_LLM_FALLBACK_MODEL` wraps the client in `FallbackLLMClient`
-  (`server/llm/fallback.py`). It hands the call to the second model on an outage
-  (transport error, retryable status, timeout) or a rejected request (400, 413, 422);
+  (`server/llm/fallback.py`). It hands the call to the second model on an outage the
+  client's retries could not clear (`PROVIDER_UNAVAILABLE`: a transport error, a retryable
+  status or a timeout on the last try) or a rejected request (400, 413, 422);
   401, 403 and 404 propagate. Each hand-over is logged and counted (`loom.llm.fallback`),
   and the result names the model that answered. Fallbacks do not chain.
 - **Missing API key.** An OpenAI or Anthropic client without its key uses the fake

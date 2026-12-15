@@ -53,11 +53,14 @@ _PER_ORG = "per-org: one entry per org this process served"
 _PER_MIRROR = "per-mirror: keyed by a mirror directory on this host"
 _OWED = "owed: an entry is work still to do, and leaves when its flush does it"
 _PRUNED = "in-flight: a wait, refusal or scan of the leader's pass, pruned at each pass once over"
-_REPLACED = "replaced: a worker's last good read, replaced whole by its next one"
+_REPLACED = (
+    "replaced: a worker's last good read, replaced whole by the next, never larger than one read"
+)
 TAGS = ("in-flight:", "owed:", "code-keyed:", "per-org:", "per-mirror:", "replaced:")
 
 # Census 2. A map keyed by a namespace, subject, consumer, session, agent, query or
-# commit fits no tag, so it is a TtlCache instead.
+# commit fits no tag, so it is a TtlCache instead, unless it holds a worker's last good
+# read whole (`replaced:`), which is no larger than that read.
 UNBOUNDED: dict[str, str] = {
     "server/assistant/app/runtime.py::_running": _IN_FLIGHT,
     "server/auth/aliases.py::_GENERATION": "per-org: a change count, never dropped (a lower one could equal an in-flight read's)",
@@ -79,7 +82,6 @@ UNBOUNDED: dict[str, str] = {
     "server/code/app/index/bootstrap.py::_MIRROR_JOBS": _PER_MIRROR,
     "server/code/app/index/compiler_tier.py::_unshared_logged": _PER_MIRROR,
     "server/code/app/index/compiler_tier.py::_last_runs": "code-keyed: a configured entry a compiler tier runs here, pruned to them at each pass",
-    "server/code/app/index/ingest_resolve.py::_IN_FLIGHT": _IN_FLIGHT,
     "server/code/app/index/maintainers.py::_UNSYNCED": "code-keyed: an operator entry whose sync waited for the registry's first read",
     "server/code/app/index/mirrors.py::_QUEUED": "in-flight: a mirror leaves when its clone starts",
     "server/code/app/index/mirrors.py::_MERGE_BELOW": "per-mirror: a ledger-merge cursor per mirror and entry on this host",

@@ -61,6 +61,18 @@ def test_code_symbol_prices_the_ranked_brief_lead_and_group_shapes():
     }
 
 
+def test_run_active_prices_its_presence_and_intents_reads_as_shapes():
+    # the org-wide read of other namespaces' runs by repository, which a call that asks
+    # for presence adds to the namespaces' read; and the listed runs' intents and
+    # overlaps, which a call with `with_intents` adds, with or without presence
+    op = next(o for o in ALL_OPERATIONS if o.name == "run.active")
+    assert op.shape_budgets_p99_ms == {"presence": 800, "intents": 1500}
+    note_budget_shape("presence")
+    assert declared_budget_ms("run.active", op.budget_p99_ms) == 800
+    note_budget_shape("intents")
+    assert declared_budget_ms("run.active", op.budget_p99_ms) == 1500
+
+
 @pytest.mark.parametrize(
     ("op_name", "shape"),
     [

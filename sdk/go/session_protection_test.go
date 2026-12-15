@@ -457,19 +457,6 @@ func TestANumberOfAnySizeIsNotARefusal(t *testing.T) {
 	}
 }
 
-// The depth bound counts objects as it counts arrays.
-func TestObjectsNested512DeepAreReadAnd513Withheld(t *testing.T) {
-	objects := func(levels int) []byte {
-		return []byte(strings.Repeat(`{"a":`, levels-1) + "{}" + strings.Repeat("}", levels-1))
-	}
-	if got := observedOutcome(t, objects(512)); got != "clean" {
-		t.Errorf("512 objects: %s, want clean", got)
-	}
-	if got := observedOutcome(t, objects(513)); got != "refused" {
-		t.Errorf("513 objects: %s, want refused", got)
-	}
-}
-
 // The depth is counted in the decoded answer, where a key written twice holds its last
 // value: a first value nested past the bound does not withhold the answer.
 func TestAKeyWrittenTwiceIsReadByItsLastValue(t *testing.T) {

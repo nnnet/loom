@@ -1,0 +1,35 @@
+{
+  "answered_via": {
+    "dashboard": "answered in the dashboard",
+    "in_session": "answered in session",
+    "cli": "answered in a terminal",
+    "mcp": "answered by an agent (<maker>)",
+    "agent_http": "answered by an agent's shell (<maker>)",
+    "http": "answered through the API"
+  },
+  "link_source": {
+    "explicit": "by PR number",
+    "branch": "by branch",
+    "trailer": "by trailer",
+    "sha": "by commit",
+    "direct": "pushed to trunk"
+  },
+  "pending_cause": {
+    "pr_history_off": "Waiting for PR history: an operator turns it on",
+    "repo_not_indexed": "Waiting for this repository to be indexed",
+    "not_merged": "Not merged yet"
+  },
+  "answer_notes": {
+    "anyone": "Later questions like this one will be answered with your choice, without asking anyone.",
+    "you": "Later questions to you like this one will be answered with your choice, without asking you.",
+    "other": "Your answer unblocks <person>'s agent. It is not reused for later questions.",
+    "final": "An answer can't be changed once it is sent."
+  },
+  "unread_question": "It waits on a question in an inbox you do not read.",
+  "plugin_clients": ["claude-code", "codex"],
+  "summary_empty": {
+    "plugin_active": "Written when the run ends.",
+    "plugin_closed": "Not recorded: conversation recording is off for this session.",
+    "other": "No summary recorded."
+  }
+}

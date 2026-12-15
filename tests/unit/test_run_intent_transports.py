@@ -1,7 +1,7 @@
 """`run.intent` takes its run from the `X-Loom-Run-Id` header when the body names none,
 over HTTP and MCP alike; an MCP connection on the assistant toolset, whose header is an
 answer id, claims no run. `GET /v1/health` tells a coding plugin whether to call the op
-before an edit."""
+before an edit, and who sees its run's presence."""
 
 from __future__ import annotations
 
@@ -137,14 +137,10 @@ def test_an_mcp_connection_claims_the_headers_run_except_on_the_assistant_toolse
     assert bound == [claimed]
 
 
-def test_health_advertises_the_edit_hook_by_its_live_setting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """On by default; a plugin reads the key at session start, so turning the setting
-    off at run time changes the next answer, with no restart."""
+def _health(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """`GET /v1/health` over a ClickHouse that answers."""
     from server import boot
     from server.health import health_router
-    from server.settings.catalog import TaskSettings
 
     class _Answering:
         async def query_one(self, sql: str, params: Any = None) -> dict[str, Any]:
@@ -154,9 +150,29 @@ def test_health_advertises_the_edit_hook_by_its_live_setting(
     monkeypatch.setattr(boot, "SKIPPED_PENDING_MIGRATIONS", ())
     app = FastAPI()
     app.include_router(health_router)
-    client = TestClient(app)
+    return TestClient(app)
+
+
+def test_health_advertises_the_edit_hook_by_its_live_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On by default; a plugin reads the key at session start, so turning the setting
+    off at run time changes the next answer, with no restart."""
+    from server.settings.catalog import TaskSettings
+
+    client = _health(monkeypatch)
     assert TaskSettings.model_fields["run_intent_hook_enabled"].default is True
     monkeypatch.setattr(settings, "run_intent_hook_enabled", True)
     assert client.get("/v1/health").json()["run_intent_hook"] is True
     monkeypatch.setattr(settings, "run_intent_hook_enabled", False)
     assert client.get("/v1/health").json()["run_intent_hook"] is False
+
+
+@pytest.mark.parametrize("scope", ["maintainers", "readers", "off"])
+def test_health_advertises_the_presence_scope_by_its_live_setting(
+    monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    """A plugin's presence notice says who sees the run from this key, and reads a
+    missing key as `off`; a change of the setting at run time is in the next answer."""
+    monkeypatch.setattr(settings, "run_presence_scope", scope)
+    assert _health(monkeypatch).get("/v1/health").json()["run_presence_scope"] == scope

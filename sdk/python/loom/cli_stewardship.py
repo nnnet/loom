@@ -564,7 +564,8 @@ async def _show(args: argparse.Namespace, agent: Any) -> int:
         if args.kind == "namespace":
             return _refuse(args, f"{_line(args.namespace)} has no fallback steward")
         never = f"no steward was ever assigned to {_name(args)} in {_line(args.namespace)}"
-        listing = f"`{args.command} list --namespace {_line(args.namespace)}`"
+        words = [*args.command.split(), "list", *cli_output.option("--namespace", args.namespace)]
+        listing = f"`{cli_output.printed_command(words, cli_output.session_words(args))}`"
         named = f"a memory is named by its key and the agent that wrote it; {listing} prints both"
         hint = [f"{named} for every item under stewardship"] if args.kind == "memory" else []
         return _refuse(args, never, *hint)

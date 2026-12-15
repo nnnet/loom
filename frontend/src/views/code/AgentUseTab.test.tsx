@@ -63,7 +63,7 @@ const cursor = reportRow({
 });
 const CURSOR_SAVINGS =
   "Est. tokens saved is not measured for Cursor (Grok Build): Loom has not verified that its refusals reach the model.";
-const CURSOR_EXPERIMENTAL = "Cursor (Grok Build) support is experimental; checked with version 3.32.10.";
+const CURSOR_EXPERIMENTAL = "Cursor (Grok Build) support is experimental; checked with versions 3.34.14, 3.34.23.";
 const CURSOR_FOLLOW =
   "Calls of the tool an answer named are not seen for Cursor (Grok Build); 'followed' is a lower bound.";
 const CURSOR_NOTES = [
@@ -511,7 +511,7 @@ describe("the Agent use tab", () => {
 
   it("says there were no hook events once when the report holds code tool calls alone", async () => {
     const hookless =
-      "No code hook events in this window. Claude Code and Codex: install or enable the Loom plugin; GitHub Copilot CLI, Gemini CLI and OpenCode: loom install --client copilot|gemini|opencode; Cursor (Grok Build): the code hook is not installed until a recorded session confirms the output the hook prints for a call it lets run.";
+      "No code hook events in this window. Claude Code and Codex: install or enable the Loom plugin; Cursor (Grok Build), GitHub Copilot CLI, Gemini CLI and OpenCode: loom install --client cursor|copilot|gemini|opencode.";
     const codex = reportRow({
       client: "codex",
       mcp: { calls: 3, sessions: 0, abstained: 0, followed: 1, fell_back: 0, unattributed_calls: 3 },

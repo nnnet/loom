@@ -76,7 +76,7 @@ async def test_a_marked_section_is_flagged_in_window_text_and_cited_chunks(marke
         ("doc://auth.md", 2): "",
     }
     by_key = {(c.source_uri, c.idx): c for c in out}
-    cited = synthesize._located(by_key, [("doc://auth.md", 1), ("doc://auth.md", 2)], states)
+    cited = synthesize._located(NS, by_key, [("doc://auth.md", 1), ("doc://auth.md", 2)], states)
     assert [c.code_state for c in cited] == ["changed", ""]
 
 

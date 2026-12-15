@@ -10,6 +10,7 @@ code points of the document text (Python string indices), never UTF-16 units or 
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
@@ -19,6 +20,7 @@ from typing import Any, Literal, Protocol, get_args
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from server.knowledge.domain import source_fields
+from server.knowledge.domain.citations import compared_text
 
 Kind = Literal["meeting", "chat"]
 TimePrecision = Literal["turn", "marker", "section"]
@@ -27,6 +29,7 @@ TIME_PRECISIONS: tuple[TimePrecision, ...] = get_args(TimePrecision)
 ITEM_TYPES = ("meeting_transcript", "slack_thread", "slack_channel_day", "other_document")
 # The prefixes of a speaker key, equal to the kinds a person hash takes.
 SpeakerKeyKind = Literal["email", "slack_id", "name"]
+MAX_HIT_TURNS = 20  # not a setting: wire contract, the cited turns one hit may list
 TURNS_PAGE = 200  # not a setting: wire contract, the turns one knowledge.get page lists
 TURNS_CURSOR_CHARS = 512  # not a setting: wire bound of knowledge.get's turns_cursor
 # Query parameters a recording link never keeps: a passcode or a credential in the URL.
@@ -248,18 +251,96 @@ def strip_passcode(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, fragment))
 
 
+@dataclass(frozen=True, slots=True)
+class CitedSpan:
+    """Text a read serves from a document, placed in the document's text, with what the
+    read knows of the document: what a served chunk, passage or quote's `discussion` is
+    built from."""
+
+    namespace: str  # where the document is stored: a mirrored copy's mirror
+    source_uri: str  # its stored address
+    revision: int  # 0 when the chunk recorded none: no map matches
+    doc_start: int  # the cited text's first char in the document's text; -1 when unknown
+    doc_end: int  # exclusive
+    narrow: tuple[int, int] | None  # a narrowed part of the cited text, in the document's text
+    base: int  # served char ranges count from here: a hit's content, else the text's start
+    limit: int | None  # served char ranges are clipped to [0, limit): a hit's content length
+    kind: Kind | Literal[""] | None  # None: the document's metadata is not read yet
+    title: str
+    source_link: str | None  # the document's served link at its source
+    item_time: datetime | None  # the document's source date
+
+
+# A word of a text: what the compared form keeps between two of its spaces.
+_WORD = re.compile(r"\S+")
+
+
+@dataclass(frozen=True, slots=True)
+class RawIndex:
+    """Where each word of a text stands in the text and in its compared form
+    (`citations.compared_text`): a quote found in the compared form maps back to the
+    text a turn map counts in."""
+
+    words: tuple[tuple[int, int], ...]  # (start, end) of each word in the text
+    starts: tuple[int, ...]  # each word's start in the compared form
+
+    def span(self, canonical_start: int, canonical_len: int) -> tuple[int, int] | None:
+        """The (start, end) in the text of the whole words that hold `canonical_len`
+        chars of the compared form from `canonical_start`; None before the first word."""
+        end = canonical_start + max(1, canonical_len) - 1
+        first = bisect_right(self.starts, canonical_start) - 1
+        last = bisect_right(self.starts, end) - 1
+        if first < 0 or last < 0:
+            return None
+        return self.words[first][0], self.words[last][1]
+
+
+def raw_index(text: str, canonical: str) -> RawIndex | None:
+    """The index of `text`, whose compared form is `canonical`. None when the compared
+    forms of its words, joined by one space, are not `canonical` (a form that composes
+    across a word's edge): no turn is named rather than a wrong one."""
+    words: list[tuple[int, int]] = []
+    starts: list[int] = []
+    forms: list[str] = []
+    at = 0
+    for m in _WORD.finditer(text):
+        word = m.group()
+        # ASCII is its own compared form; only the rest is normalized.
+        form = word if word.isascii() else compared_text(word)
+        if not form:
+            continue
+        words.append(m.span())
+        starts.append(at)
+        forms.append(form)
+        at += len(form) + 1
+    if " ".join(forms) != canonical:
+        return None
+    return RawIndex(tuple(words), tuple(starts))
+
+
+def raw_span(text: str, canonical_start: int, canonical_len: int) -> tuple[int, int] | None:
+    """Where in `text` the words stand that hold `canonical_len` chars of its compared
+    form from `canonical_start`; None when its words cannot be placed (`raw_index`). For
+    one quote: several quotes of one text share one `raw_index`."""
+    index = raw_index(text, compared_text(text))
+    return index.span(canonical_start, canonical_len) if index is not None else None
+
+
 __all__ = [
     "ITEM_TYPES",
     "KINDS",
+    "MAX_HIT_TURNS",
     "PASSCODE_PARAMS",
     "TIME_PRECISIONS",
     "TURNS_CURSOR_CHARS",
     "TURNS_PAGE",
+    "CitedSpan",
     "DiscussionItem",
     "DiscussionSource",
     "ItemMeta",
     "Kind",
     "Participant",
+    "RawIndex",
     "SpeakerKeyKind",
     "TimePrecision",
     "Turn",
@@ -268,6 +349,8 @@ __all__ = [
     "discussion_kind",
     "normalize_name",
     "offset_text",
+    "raw_index",
+    "raw_span",
     "section_map",
     "speaker_key",
     "speakers_of",

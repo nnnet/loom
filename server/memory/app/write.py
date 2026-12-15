@@ -18,6 +18,7 @@ from server.core.datetimes import naive_utc_now
 from server.core.errors import ChecksRequiredError, ValidationError
 from server.core.hashing import served_content_sha256
 from server.core.hashing import sha256_value as _content_sha256
+from server.core.nesting import MAX_NESTING, nests_past
 from server.core.vectors import codes_state
 from server.embedding import get_embedder
 from server.identity.app.request_scope import request_scope
@@ -374,17 +375,35 @@ async def _set_expiry(
     return expires_at
 
 
+def nested_value_refusal() -> HTTPException:
+    """The 422 of a write whose value nests past `MAX_NESTING`, and of one that would keep
+    the string a read served in place of such a value (`rows.serves_unread_text`). An
+    HTTPException because `handle_memory_set` counts any other exception as a failure of
+    the store."""
+    return HTTPException(
+        status_code=422,
+        detail=ValidationError(
+            f"the value to store nests arrays and objects more than {MAX_NESTING} deep"
+        ).to_detail(),
+    )
+
+
 async def _set_prepare_value(w: _SetWrite) -> None:
     """Phase 4 of memory.set: serialize the value and gate it before any write.
 
     Sets serialized_value, new_sha, the reinforcement fields, the sensitivity
     tier, the sensitive retention (expires_at, on_expire) and the label tags
-    on `w.input`. Raises 422 CHAR_LIMIT_EXCEEDED / BLACKLISTED.
+    on `w.input`. Raises 422 VALIDATION_FAILED for a value nested past `MAX_NESTING`,
+    CHAR_LIMIT_EXCEEDED / BLACKLISTED.
     """
     from server.observability.otel import traced
 
     input, existing, expires_at, restated = w.input, w.existing, w.expires_at, w.restated
 
+    # Every `memory.set` passes here, one a handler builds around an argument too, so none
+    # stores a value nested past what a restore accepts.
+    if nests_past(input.value, MAX_NESTING):
+        raise nested_value_refusal()
     serialized_value = json.dumps(input.value)
     new_sha = _content_sha256(input.value)
 

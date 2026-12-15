@@ -81,7 +81,8 @@ const others = (n: number) =>
 
 /** What one read covered beyond the run's namespace, for the line under the list. */
 interface Reach {
-  /** The run's namespace: an item of any other opens nothing. */
+  /** The run's namespace: an item of any other shows its namespace, and its report names
+   *  no run. */
   home: string;
   /** The other namespaces the answer covers. */
   read: readonly string[];
@@ -112,8 +113,9 @@ type Load =
  *  other namespaces the signed-in person can read, so the list holds what the run was
  *  served from them; the server refuses the whole read when it may not read one.
  *  `ranAt` is the time the run completed, or started while it is open: the search
- *  page opens on it from "Search as of this run". A memory or document row offers
- *  "Report a problem…", filed in the namespace that holds the item.
+ *  page opens on it from "Search as of this run", for a run of the namespace the page
+ *  reads. A memory or document row offers "Report a problem…", filed in the namespace
+ *  that holds the item.
  *
  *  With `requestId` in place of a run, the panel lists what that one request served in the
  *  namespace: a read of that namespace alone, which names no run, so the sentences and the
@@ -148,8 +150,10 @@ export function RunReliance({
   const title = requestId === undefined ? TITLE : words.servedByRequest(requestId);
   const listing = useMemo(() => ({ title, request: requestId !== undefined }), [title, requestId]);
   const navigate = useStore((s) => s.navigate);
-  // The instant as the search page's address takes it; none for a time that does not parse.
-  const searchAt = parseChTime(ranAt)?.toISOString() ?? null;
+  // The instant as the search page's address takes it; none for a time that does not parse,
+  // or for a run of another namespace than the page's, which the search page does not read.
+  const pageNamespace = useStore((s) => s.identity?.namespace);
+  const searchAt = namespace === pageNamespace ? (parseChTime(ranAt)?.toISOString() ?? null) : null;
   useEffect(() => {
     let live = true;
     setLoad({ at: "loading" });
@@ -479,7 +483,7 @@ function itemRow(
   return {
     id: itemId(item),
     items: [
-      { label: <ItemChip item={item} opens={item.namespace === home} back={back} /> },
+      { label: <ItemChip item={item} back={back} /> },
       ...(elsewhere ? [{ label: <span className="font-mono">{item.namespace}</span> }] : []),
       { label: <Revisions item={item} /> },
       { label: label ? <Badge text={label} state="neutral" size="sm" ellipsisContent={false} /> : null },
@@ -518,22 +522,28 @@ function ReportItem({ item, home, run }: { item: Placed; home: string; run: Run 
   );
 }
 
-/** The item as the chip that opens it: a memory in the inspector, a document in the Library,
- *  a skill on its page of Skills, with its kind beside its name. A memory or a document of
- *  another namespace opens nothing: the inspector and the Library open the namespace the
- *  page reads. A skill's address names its namespace, so it opens from any. A kind this
- *  build does not know opens nothing and is named beside its key. `back` is what Back
- *  names on the skill's page. */
-function ItemChip({ item, opens, back }: { item: Placed; opens: boolean; back: string }) {
+/** The item as the chip that opens it: a memory in the inspector, in the namespace that
+ *  holds it; a document in the Library, which opens the namespace the page reads, so a
+ *  document of any other opens nothing; a skill on its page of Skills, with its kind beside
+ *  its name. A skill's address names its namespace, so it opens from any. A kind this build
+ *  does not know opens nothing and is named beside its key. `back` is what Back names on
+ *  the skill's page. */
+function ItemChip({ item, back }: { item: Placed; back: string }) {
   const inspect = useStore((s) => s.inspect);
   const openDocument = useStore((s) => s.openDocument);
   const navigate = useStore((s) => s.navigate);
+  const pageNamespace = useStore((s) => s.identity?.namespace);
   return (
     <div className="flex min-w-0 items-center gap-2" data-reliance-item={itemId(item)}>
-      {!opens && (item.kind === "memory" || item.kind === "document") ? (
+      {item.kind === "memory" ? (
+        <Chip
+          label={item.key}
+          mono
+          tip="Open this memory"
+          onClick={() => inspect(item.key, { agent: "*", namespace: item.namespace })}
+        />
+      ) : item.kind === "document" && item.namespace !== pageNamespace ? (
         <Chip label={item.key} mono />
-      ) : item.kind === "memory" ? (
-        <Chip label={item.key} mono tip="Open this memory" onClick={() => inspect(item.key, { agent: "*" })} />
       ) : item.kind === "document" ? (
         <Chip label={item.key} mono tip="Open this document in the Library" onClick={() => openDocument(item.key)} />
       ) : (

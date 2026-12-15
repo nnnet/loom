@@ -8,6 +8,7 @@ wait and say where the weekly reminder goes."""
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ import httpx
 import pytest
 from loom import cli, cli_curator
 
-from tests.unit.cli_commands import session_of
+from tests.unit.cli_commands import parsed, session_of
 from tests.unit.cli_notes import NOTED, NOTES
 
 HASH = "ab" * 32
@@ -2483,6 +2484,17 @@ def test_the_newest_reminder_prints_its_task_and_the_commands(
     forged = {**STEWARDSHIP, "last_reminder": {**last, "task_id": "5f0c\nreminders: off"}}
     lines = _stewardship_lines(wire, capsys, forged)
     assert len(lines) == 5 and all("5f0c\\nreminders: off" in line for line in lines[2:])
+    # An id that holds a space and a `;` is one shell word of each command: copied,
+    # neither line runs a second command.
+    spaced = {**STEWARDSHIP, "last_reminder": {**last, "task_id": "5f0c; id"}}
+    read, close = (line.split("`")[1] for line in _stewardship_lines(wire, capsys, spaced)[3:])
+    tasks = ["python", "-m", "loom", "tasks"]
+    assert shlex.split(read) == [*tasks, "show", "5f0c; id", "--namespace", "support"]
+    assert shlex.split(close) == [
+        *tasks,
+        *("dismiss", "5f0c; id", "--namespace", "support", "--reason", "TEXT"),
+    ]
+    assert parsed(read).task_id == "5f0c; id"
     wire.reply = {"stewardship": STEWARDSHIP}
     _, out, _ = _status(capsys, prog="loom")
     assert out.splitlines()[2:] == [line.replace("python -m loom", "loom") for line in REMINDER]

@@ -31,7 +31,7 @@ from server.core.errors import (
     ValidationError,
 )
 from server.erasure.domain.scopes import ERASED
-from server.knowledge.app import document_reads, document_rules
+from server.knowledge.app import document_reads, document_rules, link_targets
 from server.knowledge.app.link_targets import LinkPlan, ResolvedTarget
 from server.knowledge.app.marks_read import DocumentMarks, Key, PageMarks
 from server.knowledge.domain import document_review, mark_notes
@@ -336,6 +336,30 @@ async def test_a_protected_document_the_page_replaces_already_is_not_judged(
         )
     assert refused.value.extra["declared"] == "c.md"
     assert shields.reads == [(NS, ["c.md"])]
+
+
+async def test_the_frontmatter_a_write_stores_is_judged_as_its_replaces(
+    rules: _Rules, shields: _Protections, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A declaration in the text cannot bypass review: an agent's write judges the
+    documents its frontmatter replaces (`link_targets.judged`) as its `replaces` field,
+    and a person's reads nothing of them."""
+    shields.protected = {(NS, "old.md"): PERSON}
+    declared: list[tuple[Any, Any]] = []
+
+    async def targets(_org: str, found: dict[Any, Any]) -> dict[Any, Any]:
+        declared.extend(found.items())
+        plan = _replacing((NS, "old.md"))
+        return {key: list(plan.replaces or ()) for key in found}
+
+    monkeypatch.setattr(link_targets, "_usable_targets", targets)
+    text = "---\nsupersedes: old.md\n---\n# New\n"
+    with pytest.raises(DocumentLockedError) as refused:
+        await _judge("knowledge.add", None, uri="new.md", text=text)
+    assert refused.value.extra["declared"] == "old.md"
+    assert declared == [((NS, "new.md"), [("supersedes", "old.md", (NS, "old.md"))])]
+    await _judge("knowledge.add", None, actor=PERSON, uri="new.md", text=text)
+    assert len(declared) == 1
 
 
 async def test_a_write_and_the_documents_it_replaces_share_one_rules_read(

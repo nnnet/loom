@@ -360,7 +360,8 @@ def _good(report: dict[str, Any]) -> bool:
 def status(args: argparse.Namespace, server: str | None) -> int:
     configured = _configured(args, server)
     if not configured:
-        print("loom skill status: not signed in; run `loom login`", file=sys.stderr)
+        login = cli_output.printed_command(["loom", "login"], cli_output.login_words(args))
+        print(f"loom skill status: not signed in; run `{login}`", file=sys.stderr)
         return 2
     found, unread = _locks(args.dirs)
     for line in unread:

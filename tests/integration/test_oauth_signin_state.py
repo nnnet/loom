@@ -147,6 +147,22 @@ async def test_a_refresh_token_put_back_after_a_failure_works_again(store: Any) 
     assert await store.take_refresh(token, "loom-cli") is not None
 
 
+async def test_an_admit_refusal_leaves_the_session_key_unspent(store: Any) -> None:
+    token = secrets.token_urlsafe(32)
+    grant = _grant("loom-cli")
+    await store.save_refresh(token, grant)
+    key = f"family:{grant['family']}"
+    before = await store._get(key)
+
+    async def suspended(g: Grant) -> None:
+        raise oauth.OrgSuspendedGrantError(g["org"])
+
+    with pytest.raises(oauth.OrgSuspendedGrantError):
+        await store.take_refresh(token, "loom-cli", suspended)
+    assert await store._get(key) == before
+    assert await store.take_refresh(token, "loom-cli") is not None  # still the session's
+
+
 async def test_a_code_presented_five_times_at_once_is_spent_once(store: Any) -> None:
     code = secrets.token_urlsafe(32)
     await store.save_code(code, _grant("loom-mcp"))

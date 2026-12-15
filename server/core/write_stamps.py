@@ -8,6 +8,9 @@ direct write outside any transaction raises it in a transaction of its own befor
 write returns. A raise is skipped while the stamp is within `SLACK_S` of the statement's
 time, so a stamp may trail the namespace's last write by that much: a reader must widen
 its window by it. It is kept for a search to tell whether its legs must read sequentially.
+
+On a replicated ClickHouse a direct write also leaves its unconfirmed markers
+(`server.core.unconfirmed`) in the transaction that raises its stamps.
 """
 
 from __future__ import annotations
@@ -16,6 +19,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+
+from server.core import unconfirmed
 
 TABLE = "loom.namespace_write_stamps"
 
@@ -55,10 +60,12 @@ Pair = tuple[str, str]
 
 
 class Noted:
-    """The stamps of one open `pg.transaction()` block, raised once before its commit."""
+    """The stamps of one open `pg.transaction()` block, raised once before its commit,
+    and the unconfirmed markers inserted with them."""
 
     def __init__(self) -> None:
         self.pairs: set[Pair] = set()
+        self.markers: list[unconfirmed.Marker] = []
         self.open = True
 
 
@@ -73,15 +80,19 @@ async def raise_stamps(conn: Any, pairs: Iterable[Pair]) -> None:
         await conn.execute(RAISE_SQL, [k[0] for k in keys], [k[1] for k in keys])
 
 
-def direct_pairs(table: str, rows: Sequence[Mapping[str, Any]]) -> set[Pair]:
-    """The (org, namespace) pairs a direct write into `table` stamps. A row without both
-    has no namespace to stamp."""
+def direct_rows(table: str, rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The rows of a write into `table` that are a direct write, each with an org and a
+    namespace: a row without both has no namespace to stamp."""
     if table == EMBEDDINGS:
         rows = [r for r in rows if r.get("scope") == "shared"]
     elif table not in DIRECT_TABLES:
-        return set()
-    pairs = {(str(r.get("org") or ""), str(r.get("namespace") or "")) for r in rows}
-    return {(org, ns) for org, ns in pairs if org and ns}
+        return []
+    return [r for r in rows if r.get("org") and r.get("namespace")]
+
+
+def direct_pairs(table: str, rows: Sequence[Mapping[str, Any]]) -> set[Pair]:
+    """The (org, namespace) pairs a direct write into `table` stamps."""
+    return {(str(r["org"]), str(r["namespace"])) for r in direct_rows(table, rows)}
 
 
 @contextmanager
@@ -96,34 +107,43 @@ def collecting() -> Iterator[Noted]:
         _noted.reset(token)
 
 
-def note(pairs: Iterable[Pair]) -> bool:
-    """Add pairs to the innermost open block's set. False when there is none, or its set
-    was already raised (a task that outlived its block)."""
+def note(pairs: Iterable[Pair], markers: Iterable[unconfirmed.Marker] = ()) -> bool:
+    """Add pairs, and markers, to the innermost open block's set. False when there is
+    none, or its set was already raised (a task that outlived its block)."""
     noted = _noted.get()
     if noted is None or not noted.open:
         return False
     noted.pairs.update(pairs)
+    noted.markers.extend(markers)
     return True
 
 
 async def raise_noted(conn: Any, noted: Noted) -> None:
-    """Close the block's set and raise it on the block's connection."""
+    """Close the block's set, raise it and insert its markers on the block's connection."""
     noted.open = False
     await raise_stamps(conn, noted.pairs)
+    await unconfirmed.insert(conn, noted.markers)
 
 
 async def stamp_direct(table: str, rows: Sequence[Mapping[str, Any]]) -> None:
-    """After a direct write returned: note its stamps into the open block, which raises
-    them before its commit, else raise them now in a transaction of their own."""
+    """After a direct write returned: note its stamps, and on a replicated ClickHouse its
+    markers (`unconfirmed.direct_markers`), into the open block, which raises them before
+    its commit, else raise them now in a transaction of their own."""
     from server.core import pg
 
     if not pg.enabled():
         return
-    pairs = direct_pairs(table, rows)
-    if not pairs or note(pairs):
+    direct = direct_rows(table, rows)
+    if not direct:
+        return
+    pairs = {(str(r["org"]), str(r["namespace"])) for r in direct}
+    listing = await unconfirmed.listing()
+    markers = unconfirmed.direct_markers(table, direct, listing) if listing is not None else []
+    if note(pairs, markers):
         return
     async with pg.transaction() as conn:
         await raise_stamps(conn, pairs)
+        await unconfirmed.insert(conn, markers)
 
 
 async def newest_age() -> float | None:

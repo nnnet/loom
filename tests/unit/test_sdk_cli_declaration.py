@@ -497,30 +497,14 @@ def test_every_command_without_json_says_how_it_prints_the_notes() -> None:
 
 
 # The functions that hold a command's words and print no session option, each with
-# why. `<module>` is the text a module holds outside its functions.
-_HINT = "a hint printed without the options"
-_LOGIN = "names loom login, where --org selects a cell"
+# why. `<module>` is the text a module holds outside its functions. An entry is a
+# sentence that names a command, the subject of an error line or a command that runs on
+# this machine; a hint that prints a command to copy, `loom login` included, is never
+# listed.
 _SENTENCE = "names a command in a sentence"
 _SUBJECT = "the subject of an error line"
 _LOCAL = "runs on this machine and takes no session option"
 _NO_SESSION = {
-    # These only shrink: each is a command to print through `cli_output`.
-    "cli._op_help": _HINT,
-    "cli._run": _LOGIN,
-    "cli._run_call": _HINT,
-    "cli._unknown_operation": _HINT,
-    "cli_agent_use._run": _LOGIN,
-    "cli_copy_rule._rule_file": _HINT,
-    "cli_definitions._text_lines": _HINT,
-    "cli_fields._unknown": _HINT,
-    "cli_guardrails._org_rules": _HINT,
-    "cli_namespace._refused_setting": _HINT,
-    "cli_proposals._contradicted": _HINT,
-    "cli_rename._run": _LOGIN,
-    "cli_repo_groups._run": _LOGIN,
-    "cli_reports._act": _HINT,
-    "cli_stewardship._show": _HINT,
-    # These stay.
     "cli_docs.<module>": _SENTENCE,
     "cli_docs.need_terminal": _SUBJECT,
     "cli_git_hook.<module>": _LOCAL,
@@ -531,7 +515,6 @@ _NO_SESSION = {
     "cli_history.run_document": _SENTENCE,
     "cli_history.run_list": _SENTENCE,
     "cli_history.run_search": _SENTENCE,
-    "cli_history_restore._print_write": _SENTENCE,
     "cli_history_served._compare_body": _SENTENCE,
     "cli_instructions._check": _LOCAL,
     "cli_namespace.<module>": _SENTENCE,
@@ -541,7 +524,13 @@ _NO_SESSION = {
 
 _PRINTERS = {
     ("cli_output", name)
-    for name in ("session_words", "session_tail", "printed_command", "shell_command")
+    for name in (
+        "session_words",
+        "session_tail",
+        "printed_command",
+        "shell_command",
+        "typed_command",
+    )
 }
 # `loom <command>` where a line starts to name a command, and the subject of an error
 # line (`loom skill delete: `), which names the command that failed. A formatted value
@@ -557,6 +546,16 @@ def _names_command(text: str) -> bool:
     return any(
         found.group(1) in cli.COMMANDS and not _ERROR_SUBJECT.match(text, found.start())
         for found in _NAMED_COMMAND.finditer(text)
+    )
+
+
+def _joins_with_a_space(node: ast.AST) -> bool:
+    """Whether `node` is the call `" ".join(...)`."""
+    joined = node.func if isinstance(node, ast.Call) else None
+    return (
+        isinstance(joined, ast.Attribute)
+        and joined.attr == "join"
+        and getattr(joined.value, "value", None) == " "
     )
 
 
@@ -650,18 +649,26 @@ def test_every_printed_command_goes_through_the_one_printer() -> None:
     them without the `--org`, `--server` and `--profile` its run was given: the command,
     run as printed, acts on the default session's server and org.
 
-    Two rules. No module but `cli_output` calls `shlex.join`. A function that holds a
+    Two rules. The printer alone joins the words of a command: no module but
+    `cli_output` calls `shlex.join`, and no function that takes the session words
+    (`cli_output.session_words`), itself or from a function of its module, calls
+    `" ".join`, which quotes no word. A function that holds a
     text in which `loom <command>` starts, the word `loom` in a list, or a read of
-    `args.command`, calls `cli_output.session_words`, `session_tail`, `printed_command`
-    or `shell_command`, or `_NO_SESSION` says why not. A function that holds a list of
-    words and nothing else also passes when a function of its module that calls the
-    printer names it: a list is no line yet, and its caller prints it. Fails too when the
-    table names a function that is gone or that the rule does not name.
+    `args.command`, calls `cli_output.session_words`, `session_tail`, `printed_command`,
+    `shell_command` or `typed_command`, or `_NO_SESSION` says why not. A function that
+    holds a list of words and nothing else also passes when a function of its module
+    that calls the printer names it: a list is no line yet, and its caller prints it.
+    Fails too when the table names a function that is gone or that the rule does not
+    name.
 
     Limits. A sentence that names a command cannot be told from a command to run: a new
     sentence costs one line of the table. A line built on a `program` or `command`
     parameter is not seen; the cases of each family hold those. The unit is the
-    function: a second command in a function that calls the printer passes."""
+    function: a second command in a function that calls the printer passes. Which
+    options a line carries is not seen: the cases of each family hold `--org` out of a
+    line that names `loom login` or a form of `loom call` that sends none. A command
+    joined in an f-string is not seen: a text with a space between two values is every
+    message; the cases of each family split a printed line as a shell does."""
     trees = {
         path.stem: ast.parse(path.read_text(encoding="utf-8"))
         for path in sorted(Path(loom.__file__).parent.glob("cli*.py"))
@@ -683,16 +690,26 @@ def test_every_printed_command_goes_through_the_one_printer() -> None:
     }
     helps = _help_names(trees)
     bare: set[str] = set()
+    spaced: set[str] = set()
     for module, tree in trees.items():
         if module == "cli_output":
             continue
         held = {node.name: node for node in tree.body if isinstance(node, _Function)}
         edges = {name: _references(module, node, tree, functions) for name, node in held.items()}
+        taking = {name for name, named in edges.items() if ("cli_output", "session_words") in named}
+        takers = {(module, name) for name in taking}
+        taking |= {name for name, named in edges.items() if named & takers}
+        spaced |= {
+            f"{module}.{name}"
+            for name in taking
+            if any(_joins_with_a_space(node) for node in ast.walk(held[name]))
+        }
         printing = {name for name, named in edges.items() if named & _PRINTERS}
         for name, text in _command_holders(module, tree, helps):
             called = any((module, name) in edges[caller] for caller in printing)
             if name not in printing and (text or not called):
                 bare.add(f"{module}.{name}")
+    assert sorted(spaced) == [], "join the words with cli_output.printed_command"
     assert sorted(bare - set(_NO_SESSION)) == [], "print the command through cli_output"
     assert sorted(set(_NO_SESSION) - bare) == [], "gone, or it calls the printer: remove it"
 

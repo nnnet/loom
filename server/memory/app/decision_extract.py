@@ -341,9 +341,9 @@ def no_model_error() -> str:
 
 
 # What a read or write the run makes may raise, reported per candidate or row (or as the
-# run's error before any model call): a server refusal, or the embedding provider's own
-# error (memory.set and memory.search embed in-process and let an HTTP error or a timeout
-# through as raised).
+# run's error before any model call): a server refusal (an embedding provider that did not
+# answer is PROVIDER_UNAVAILABLE), the provider's refusal of the request, or a timeout
+# (memory.set and memory.search embed in-process and let these through as raised).
 _REPORTED_ERRORS = (HTTPException, LoomServerError, httpx.HTTPError, TimeoutError)
 
 

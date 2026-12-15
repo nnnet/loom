@@ -14,7 +14,7 @@ from server.core import llm_free, request_work
 from server.core.naming import present
 from server.observability import degradations, genai
 from server.transport._common import ledger_identity
-from server.transport.arg_check import _note, attach, search_ignored_block
+from server.transport.arg_check import _note, attach, search_ignored_block, served
 from server.transport.lean_results import keep_coverage, mcp_op_result, tool_text
 from server.transport.mcp_config import TOOL_EXEC_FAILED, _err, _ok
 from server.transport.mcp_identity import default_namespace_note
@@ -160,7 +160,8 @@ async def _success_response(
     shape), then the lean result the client reads."""
     req_id, op, input_obj, arguments = call.req_id, call.op, call.input_obj, call.arguments
     auth, request_id, rl_ns, rl_org = call.auth, call.request_id, call.rl_ns, call.rl_org
-    result_dict = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    handled = result
+    result, result_dict = served(result)  # cut and noted where the encoder cannot write it
     # `degraded` rides the stored replay and the `explain` shape as HTTP's body carries it.
     result_dict = degradations.on_response(_coerce_bigints(result_dict))
     if isinstance(result_dict, dict):
@@ -200,7 +201,11 @@ async def _success_response(
     # structuredContent mirrors the JSON for clients that prefer typed access. Both carry the
     # lean shape (hits and content, not ranking) unless the call said
     # explain=true; the ledger and idempotency store above keep the full one.
-    lean_dict = mcp_op_result(op.name, result_dict, arguments, mentor_hint, toolset=toolset)
+    # A cut answer is not trimmed: each null of the cut stays where its array or object
+    # was, so what the client reads of the value is what HTTP serves.
+    lean_dict = mcp_op_result(
+        op.name, result_dict, arguments, mentor_hint, toolset=toolset, trim=result is handled
+    )
     lean_dict = keep_coverage(op.output_model, result_dict, lean_dict)
     from server.transport.namespace_resolve import RESOLVED
 

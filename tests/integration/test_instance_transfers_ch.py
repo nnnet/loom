@@ -25,6 +25,7 @@ from server.auth import machines
 from server.cli import instance_jobs
 from server.core import pg
 from server.core.ch import get_client
+from server.core.datetimes import to_naive_utc
 from server.core.errors import OverloadedError, PreconditionFailedError
 from server.erasure.store.census import table_residue
 from server.erasure.store.steps_ledgers import drop_instance_transfers
@@ -39,6 +40,7 @@ from server.identity.api.models_instance import (
     TransferListInput,
 )
 from server.identity.app import instance_transfers as h
+from server.identity.app import transfers_boot
 from server.identity.store import instance_transfers as store
 from server.identity.store import pg_transfers
 from server.operations.base import Role
@@ -267,6 +269,44 @@ async def test_an_org_exports_downloads_uploads_and_imports(
         assert len(leases) == 3 and max(leases) <= 0  # the upload's and both imports'
     else:
         assert gone is not None and gone["status"] == "deleted"
+
+
+async def test_a_boot_under_the_postgres_authority_carries_the_ledger_into_jobs(
+    ch: Any,
+) -> None:
+    """Each transfer a ClickHouse-only build left in the ledger becomes a job of its id
+    holding its latest version, and every version of it leaves the ledger. Runs in the
+    `integration-postgres` job; skipped where this process is of another authority."""
+    if not pg.enabled():
+        pytest.skip("this process is not of the Postgres authority")
+    admin = "human:root@example.com"
+    first = store.new_row("export", "queued", admin, 72, orgs=[unique_org("xcar")])
+    await store.write(first)
+    result = '{"source": {}}'
+    await store.write(
+        store.next_row(first, status="ready", parts=1, sha256="ab" * 32, result=result)
+    )
+    receiving = store.new_row("upload", "receiving", admin, 72, parts=2)
+    await store.write(receiving)
+    ids = [first["id"], receiving["id"]]
+    left = {t: await store.get(t) for t in ids}
+    # The whole ledger is carried, rows other tests left included.
+    assert await transfers_boot.carry_at_boot(ch) >= 2
+    assert await _versions(ch, ids) == {}
+    for t, row in left.items():
+        assert row is not None
+        expected = {k: v for k, v in row.items() if k != "version"}
+        for k in ("created_at", "updated_at", "expires_at"):
+            expected[k] = to_naive_utc(expected[k])
+        assert await pg_transfers.get(t) == expected
+    states = await pg.fetch(
+        "SELECT id, state FROM loom.jobs WHERE org = '' AND id = ANY($1::uuid[])",
+        [uuid.UUID(t) for t in ids],
+    )
+    assert {str(r["id"]): r["state"] for r in states} == {
+        first["id"]: "done",
+        receiving["id"]: "ready",
+    }
 
 
 async def test_an_erasure_of_the_org_drops_every_transfer_that_names_it(ch: Any) -> None:

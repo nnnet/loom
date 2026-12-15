@@ -13,6 +13,7 @@ import pytest
 
 from server.code.app.index.gitrepo import DiffEntry
 from server.code.app.index.reconcile import find_stale_paths, heal
+from server.code.store.index.repair_evidence import RetiredRow, capture_written_rows
 from tests.unit.code_fixtures import repo_config
 
 
@@ -21,6 +22,7 @@ class _Repo:
         self.rows = rows
         self.state: dict[str, dict[str, Any]] = {}
         self.calls: list[str] = []
+        self.repair_done: set[RetiredRow] = set()
 
     async def file_identities(self, org, ns):
         return [(p, c, "") for p, c in self.rows]
@@ -32,6 +34,12 @@ class _Repo:
         self.state[key] = {"value": value, "detail": detail}
 
     rewrite_state = set_state
+
+    async def set_repair_done(self, org, ns, head, evidence):
+        self.repair_done.update(evidence)
+
+    async def insert_rows(self, table, rows):
+        capture_written_rows(table, rows)
 
     async def live_symbols_for_paths(self, org, ns, paths, tier):
         return {p: [] for p in paths}
@@ -318,6 +326,7 @@ def test_a_cli_heal_moves_the_state_generation(monkeypatch: pytest.MonkeyPatch) 
     # The dependents step's own rows (its queue) are its tests' to pin.
     writes = [k for k in repo.writes if not k.startswith("dependents_")]
     assert writes == ["name_table"], "no watermark moves: a repair proves nothing else"
+    assert not repo.repair_done
     row = repo.state["name_table"]
     detail = json.loads(row["detail"])
     assert row["value"] == HEAD and (detail["by"], detail["files"]) == ("heal", 2)
@@ -349,8 +358,36 @@ def test_a_heal_that_raises_after_a_write_still_moves_the_generation() -> None:
                 round_files=1,
             )
         )
-    assert repo.writes == ["name_table"]
+    assert repo.writes == ["name_table"], "an aborted heal records no finished repair"
     assert json.loads(repo.state["name_table"]["detail"])["files"] == 1
+
+
+def test_a_heal_with_a_failed_file_records_the_names_but_no_finished_repair() -> None:
+    """A file whose ingest failed may have retired a row before it stopped: the heal
+    returns with the failure counted, moves the generation, and records no `repair_done`."""
+    repo = _Generations()
+
+    async def show_file(git_dir, sha, path, max_bytes=0):
+        return b"int x;"
+
+    async def ingest_file(*_a: Any, path: str = "", **_k: Any) -> Any:
+        if path == "src/b.cpp":
+            raise RuntimeError("failed after its first tombstone")
+        return _Moved()
+
+    res = asyncio.run(
+        heal(
+            repo,
+            _heal_cfg(),
+            HEAD,
+            ["src/a.cpp", "src/b.cpp"],
+            embedder=_Emb(),
+            ingest_file=ingest_file,
+            show_file=show_file,
+        )
+    )
+    assert (res.files, res.errors) == (1, 1)
+    assert repo.writes == ["name_table"]
 
 
 def test_a_heal_that_raises_keeps_its_exception_when_the_state_write_fails() -> None:
@@ -484,6 +521,36 @@ def test_find_stale_paths_falls_back_to_diffs_when_head_cannot_be_listed():
         )
     )
     assert calls == ["c1"] and res.stale == ["src/b.cpp"] and res.by_tree == 0 and res.gone == []
+
+
+def test_the_result_records_whether_the_head_tree_was_read():
+    rows3 = [("src/a.cpp", "c1", "b1")]
+
+    async def broken(git_dir, sha):
+        raise RuntimeError("bad object")
+
+    async def listed(git_dir, sha):
+        return {"src/a.cpp": "b1"}
+
+    async def diff(git_dir, a, b):
+        return []
+
+    def run(ls_tree_blobs):
+        return asyncio.run(
+            find_stale_paths(
+                _RepoWithBlobs(rows3),
+                "/git",
+                "o",
+                "n",
+                HEAD,
+                diff_files=diff,
+                ls_tree_blobs=ls_tree_blobs,
+                in_scope=lambda p: True,
+            )
+        )
+
+    assert run(broken).tree_ok is False
+    assert run(listed).tree_ok is True
 
 
 def test_file_row_records_the_blob_it_parsed():
@@ -862,6 +929,7 @@ async def test_the_count_does_not_subtract_a_path_that_was_never_ingested(monkey
             attempted=3,
             skipped_paths=["b.bin", "c.bin"],
             no_source=1,
+            no_source_paths=["c.bin"],
         )
 
     repo = _Repo([])
@@ -875,8 +943,9 @@ async def test_the_count_does_not_subtract_a_path_that_was_never_ingested(monkey
     ):
         await w._maybe_reconcile(repo, _Cfg(), HEAD, ingest_budget.CodeIngestResult())
     detail = json.loads(repo.state["reconcile"]["detail"])
-    assert detail["missing"] == 0, "one file indexed and two refusals recorded answer all three"
-    assert set(detail["unindexable"]) == {"b.bin", "c.bin"}
+    assert detail["missing"] == 1, "git lists c.bin and its blob read answered missing: owed"
+    assert detail["blob_missing"] == 1
+    assert set(detail["unindexable"]) == {"b.bin"}, "an unreadable blob is not a refusal"
     assert detail["backfilled"] == 1, "the no-source path was never in `files`"
 
 
@@ -1365,6 +1434,40 @@ async def test_a_full_cache_checks_scope_only_for_the_evicted_entry(monkeypatch)
     assert evicted not in detail["unindexable"] and added in detail["unindexable"]
 
 
+def test_a_heal_names_the_paths_it_reached_in_its_finished_repair() -> None:
+    """A heal that stops at its budget attests only to what the reached round wrote."""
+    import time
+
+    repo = _Generations()
+
+    async def show_file(git_dir, sha, path, max_bytes=0):
+        return b"int x;"
+
+    async def ingest_file(reads, org, ns, *, path, **_kw):
+        await reads.insert_rows(
+            "code_files",
+            [{"org": org, "namespace": ns, "path": path, "version": 1, "tombstoned_at": True}],
+        )
+        await asyncio.sleep(0.1)
+        return _Moved()
+
+    res = asyncio.run(
+        heal(
+            repo,
+            _heal_cfg(),
+            HEAD,
+            ["src/a.cpp", "src/b.cpp", "src/c.cpp"],
+            embedder=_Emb(),
+            ingest_file=ingest_file,
+            show_file=show_file,
+            round_files=1,
+            stop_after=time.monotonic() + 0.05,
+        )
+    )
+    assert res.partial and res.attempted == 1
+    assert {row.path for row in repo.repair_done} == {"src/a.cpp"}
+
+
 def test_an_indexed_path_the_entry_rules_refuse_is_gone_not_stale():
     """A row says what was indexed, not what the entry's rules now take. When the scope
     refuses an indexed path — a prefix list edited, an ignore file narrowed — the path is
@@ -1458,7 +1561,7 @@ async def test_a_branch_added_while_an_older_worker_serves_settles_no_path_its_r
 
     tombstoned: list[str] = []
 
-    async def capture(_repo, _cfg, paths):
+    async def capture(_repo, _cfg, _head, paths):
         tombstoned.extend(paths)
         return []
 
@@ -1493,7 +1596,7 @@ class _Pass(_RepoWithBlobs):
     async def get_state(self, org, ns, key):
         return ""
 
-    async def retire(self, _repo, _cfg, paths):
+    async def retire(self, _repo, _cfg, _head, paths):
         self.tombstoned.extend(paths)
         self.rows3 = [r for r in self.rows3 if r[0] not in paths]
         return list(paths)  # one entry a path it tombstoned, as `_tombstone_gone` returns
@@ -1571,3 +1674,37 @@ async def test_a_pass_keeps_a_generated_file_indexed_for_its_declarations(
     if reconcile_enabled:
         detail = json.loads(repo.state["reconcile"]["detail"])
         assert detail["dropped"] == 0 and detail["gone"] == 0
+
+
+@pytest.mark.parametrize("unwritten", [False, True])
+def test_a_heal_attests_only_to_the_tombstones_it_flushed(unwritten):
+    repo = _Repo([])
+
+    async def show_file(_git_dir, _sha, path, max_bytes=0):
+        return None if path == "unread.py" else b"x = 1\n"
+
+    async def ingest_file(reads, org, ns, *, path, **_kw):
+        await reads.insert_rows(
+            "code_files",
+            [{"org": org, "namespace": ns, "path": path, "version": 7, "tombstoned_at": True}],
+        )
+        if unwritten:
+            reads.unwritten["code_symbols"] = 1
+        return _Moved()
+
+    out = asyncio.run(
+        heal(
+            repo,
+            _heal_cfg(),
+            HEAD,
+            ["a.py", "unread.py"],
+            embedder=_Emb(),
+            ingest_file=ingest_file,
+            show_file=show_file,
+            round_files=0,
+        )
+    )
+    assert out.no_source_paths == ["unread.py"]
+    assert out.errors == int(unwritten)
+    expected = set() if unwritten else {RetiredRow("a.py", "code_files", "", "", "", 7)}
+    assert repo.repair_done == expected

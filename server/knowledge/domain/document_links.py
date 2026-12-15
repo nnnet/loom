@@ -250,9 +250,17 @@ def _target_fields(s: SentSource, *, sha: str, state: EdgeState) -> dict[str, ob
     }
 
 
+def new_state(head: TargetHead, revision: int) -> EdgeState:
+    """The state a new link to `revision` of the document `head` heads takes: live when
+    that revision holds the live text, else deleted or revised."""
+    if head.holds_live_text(revision):
+        return "live"
+    return "deleted" if head.deleted else "revised"
+
+
 def _new_edge(s: SentSource, edge_id: str) -> LinkDiff:
     """A link the stored edges do not hold: live when the named revision holds the live
-    text, else revised (or deleted) with its part opened at once."""
+    text, else revised (or deleted) with its part opened at once (`new_state`)."""
     address = {
         "edge_id": edge_id,
         "kind": "derived_from",
@@ -261,11 +269,11 @@ def _new_edge(s: SentSource, edge_id: str) -> LinkDiff:
         "target_uri": s.target_uri,
         "target_key": s.target_key,
     }
-    if s.head.holds_live_text(s.revision):
+    state = new_state(s.head, s.revision)
+    if state == "live":
         return LinkDiff(
             (EdgeWrite(None, address | _target_fields(s, sha=s.head.content_sha256, state="live")),)
         )
-    state: Literal["deleted", "revised"] = "deleted" if s.head.deleted else "revised"
     part = _part(edge_id, state, s.revision, s.head.revision, 0)
     return LinkDiff((EdgeWrite(None, address | _target_fields(s, sha="", state=state)),), (part,))
 
@@ -392,6 +400,30 @@ def plan_replaces(
 def end_all(current: Sequence[EdgeFacts]) -> LinkDiff:
     """Every edge of `current` ended: a deleted document replaces nothing."""
     return LinkDiff(tuple(EdgeWrite(e, {}, end=True) for e in current))
+
+
+def ended(
+    current: Sequence[EdgeFacts],
+    *,
+    sources: Collection[tuple[str, str]] | None,
+    field: Collection[tuple[str, str]] | None,
+    frontmatter: Collection[tuple[str, str]],
+) -> list[EdgeFacts]:
+    """The live edges of `current` that still name a document and that a write of the
+    page ends, by address: a derived_from edge whose source the sent `sources` leave out
+    (`plan_derived`), and a replaces edge whose target neither the text's `frontmatter`
+    nor the `field` names, or, when the field was not sent (None), one the field did not
+    declare (`plan_replaces`). `sources` None: none sent, which keeps them."""
+
+    def ends(e: EdgeFacts) -> bool:
+        at = (e.target_namespace, e.target_uri)
+        if e.kind == "derived_from":
+            return sources is not None and at not in sources
+        if at in frontmatter:
+            return False
+        return at not in field if field is not None else e.declared_by != "field"
+
+    return [e for e in current if e.target_key and ends(e)]
 
 
 def _repository_path(raw: str, repo_path: str) -> str:

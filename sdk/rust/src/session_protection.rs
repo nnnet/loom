@@ -458,12 +458,13 @@ mod tests {
 
     /// The shared rows this client withholds and the other clients read, each with
     /// the reason.
-    const WITHHELD_BY_THIS_CLIENT: [(&str, &str); 2] = [
+    const WITHHELD_BY_THIS_CLIENT: [(&str, &str); 3] = [
         ("body-nested-512", "nested past the decoder's bound"),
         (
             "body-text-nested-512",
             "its text block's object is nested past the decoder's bound",
         ),
+        ("body-objects-nested-512", "nested past the decoder's bound"),
     ];
 
     /// Every vector has the outcome every Loom client gives it, but for the rows of

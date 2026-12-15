@@ -55,7 +55,13 @@ from server.knowledge.api.models_knowledge import (
     KnowledgeSearchOutput,
     _SearchHit,
 )
-from server.knowledge.app import copy_freshness, lexical_leg, search, vector_index_read
+from server.knowledge.app import (
+    copy_freshness,
+    discussion_hits,
+    lexical_leg,
+    search,
+    vector_index_read,
+)
 from server.knowledge.domain.chunk_metadata import read_structure
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store import past_time as store
@@ -563,6 +569,9 @@ async def search_past(input: KnowledgeSearchInput) -> KnowledgeSearchOutput:
             if input.narrow_spans and top:
                 await live._narrow_spans(embedder, query_vec, top)
             await _mark(org, ns, top, restores, heads, found)
+            await discussion_hits.attach_discussion(
+                org, top, include_turns=input.include_turns, narrow=input.narrow_spans
+            )
             undone = sorted(restores.in_second)
             found.in_second = len(undone) + await store.retired_in_second(
                 org, ns, asked.k_s, besides=undone

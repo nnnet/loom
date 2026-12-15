@@ -5,6 +5,7 @@ The only module here that imports handlers; the model modules stay free of them.
 
 from __future__ import annotations
 
+from server.code.api.models_branch import CodeBranchDiffInput, CodeBranchDiffOutput
 from server.code.api.models_context import (
     CodeContextPackInput,
     CodeContextPackOutput,
@@ -40,6 +41,8 @@ from server.code.api.models_history import (
     CodeHistoryOutput,
     CodeSymbolHistoryInput,
     CodeSymbolHistoryOutput,
+    CodeWhyInput,
+    CodeWhyOutput,
 )
 from server.code.api.models_hooks import CodeChangedPathsInput, CodeChangedPathsOutput
 from server.code.api.models_ingest import (
@@ -141,6 +144,7 @@ from server.code.app.backport import handle_code_backport_gap
 from server.code.app.backport_gaps import handle_code_backport_gaps
 from server.code.app.bisect import handle_code_bisect_candidates
 from server.code.app.blame import handle_code_blame_range
+from server.code.app.branch_diff import handle_code_branch_diff
 from server.code.app.changed_paths import handle_code_changed_paths
 from server.code.app.citations import handle_code_verify_citations
 from server.code.app.context import (
@@ -203,6 +207,7 @@ from server.code.app.symbol import (
     handle_code_verify,
 )
 from server.code.app.symbol_history import handle_code_symbol_history
+from server.code.app.why import handle_code_why
 from server.operations.base import Operation, Role
 
 OPERATIONS: list[Operation] = [
@@ -320,6 +325,29 @@ OPERATIONS: list[Operation] = [
         input_model=CodeBlameRangeInput,
         output_model=CodeBlameRangeOutput,
         handler=handle_code_blame_range,
+        idempotent=True,
+        required_role=Role.VIEWER,
+    ),
+    # The handler authorizes the repository's code namespace and each linked run's
+    # namespace: a call naming only `repo` has no namespace for the gate to check, and a
+    # refusal answers as an unknown repository.
+    Operation(
+        name="code.why",
+        maturity="experimental",
+        input_model=CodeWhyInput,
+        output_model=CodeWhyOutput,
+        handler=handle_code_why,
+        idempotent=True,
+        required_role=Role.VIEWER,
+        skip_namespace_authz=True,
+        row_scoped=True,
+    ),
+    Operation(
+        name="code.branch.diff",
+        maturity="experimental",
+        input_model=CodeBranchDiffInput,
+        output_model=CodeBranchDiffOutput,
+        handler=handle_code_branch_diff,
         idempotent=True,
         required_role=Role.VIEWER,
     ),

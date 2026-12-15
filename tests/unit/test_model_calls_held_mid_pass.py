@@ -390,10 +390,17 @@ def test_a_held_commit_ends_the_entrys_pass_with_no_error(monkeypatch, error) ->
     monkeypatch.setattr("server.workers.cost_event.emit_worker_cost_event_for", lambda **k: None)
     result = ps.CodeIngestResult()
     cfg = SimpleNamespace(org="acme", namespace="code-a", git_dir="/x", label="a")
-    stream = ps.CommitStream(cfg, object(), "h", "w", ["c1", "c2"], result)
+    state: dict[str, str] = {}
+
+    class _Repo:
+        async def set_state(self, org: str, ns: str, key: str, value: str, **k: Any) -> None:
+            state[key] = value
+
+    stream = ps.CommitStream(cfg, _Repo(), "h", "w", ["c1", "c2"], result)
     stream._ctx = {}
     assert asyncio.run(stream.step(clock=None)) is False
-    assert not result.errors and stream.remaining == 0  # the watermark stays at "w"
+    assert not result.errors and stream.remaining == 0
+    assert state == {ps.SLICE_KEY: "w..c1:0"}  # the watermark stays at "w"
 
 
 @held

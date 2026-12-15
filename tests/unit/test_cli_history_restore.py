@@ -21,6 +21,7 @@ from server.memory.api.models_crud import (
 )
 from server.memory.api.models_instructions import InstructionRef
 from server.memory.api.models_temporal import _MemoryHistoryRow
+from tests.unit.cli_commands import parsed, session_of
 from tests.unit.test_cli_curator import _wired
 from tests.unit.test_cli_history import COVERAGE
 
@@ -424,9 +425,30 @@ def test_an_id_no_writable_live_row_carries_exits_1(
         "loom history restore: nothing was restored: the memory id reaches no one live "
         "row this token can write. The row was deleted since it was read, the token is "
         "not a writer of 'team', or another namespace it writes holds the same id (revise "
-        "that row by its key with loom call memory.update)"
+        "that row by its key with loom call memory.update --org acme)"
     ]
     assert MEMORY_ID not in err
+
+
+def test_the_call_a_restore_that_reached_no_row_names_carries_the_session_options(
+    wire: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom call memory.update` named to a restore that reached no row
+    leaves out the `--org` and `--server` the run was given: completed and run, it
+    revises a row in the default org on the default server. Fails too when it names the
+    run's namespace, which is not the one that holds the row, or when a run given no
+    session option prints one."""
+    wire.serve(HEAD, VERSION, update=(200, {"updated": False}))
+    code, _, err = _restore(capsys, *APPLY, "--server", "https://ci:s3cret@loom.example")
+    call = err.strip().rpartition("with ")[2].removesuffix(")")
+    assert code == 1 and call == "loom call memory.update --org acme --server https://loom.example"
+    again = parsed(call)
+    assert (again.cmd, again.target, again.namespace) == ("call", "memory.update", None)
+    assert session_of(call) == ("acme", "https://loom.example", None)
+    wire.serve(HEAD, VERSION, update=(200, {"updated": False}))
+    argv = ["history", "restore", "deploy/window", "--namespace", "team", "--version", str(OLDER)]
+    assert cli.main([*argv, *APPLY]) == 1
+    assert capsys.readouterr().err.endswith("by its key with loom call memory.update)\n")
 
 
 def test_any_other_refusal_prints_the_servers_words(

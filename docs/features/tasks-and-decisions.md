@@ -6,14 +6,15 @@ seo:
 
 # Tasks, decisions and policies
 
-Three planes sit beside memory for coordination between agents. Every op is callable by name on any MCP listing;
+Three planes sit beside memory for coordination between agents, and questions join the first two. Every op is callable by name on any MCP listing;
 which ones the `all` listing shows is set out in [MCP toolsets](../reference/mcp.md#toolsets).
 
-| Plane          | Answers                                                         | Ops                 |
-| -------------- | --------------------------------------------------------------- | ------------------- |
-| Task inbox     | "This work belongs to another agent. How do I hand it over?"    | `inbox.*`, `task.*` |
-| Decisions      | "What did we decide in a case like this, why, and did it work?" | `decision.*`        |
-| History policy | "May this agent do this now, given what it just did?"           | `policy.*`          |
+| Plane          | Answers                                                               | Ops                 |
+| -------------- | --------------------------------------------------------------------- | ------------------- |
+| Task inbox     | "This work belongs to another agent. How do I hand it over?"          | `inbox.*`, `task.*` |
+| Decisions      | "What did we decide in a case like this, why, and did it work?"       | `decision.*`        |
+| History policy | "May this agent do this now, given what it just did?"                 | `policy.*`          |
+| Questions      | "I need a person to choose. Who answers, and does it hold next time?" | `question.*`        |
 
 **The owner decides.** Loom stores the mode an owner sets and applies it. It never promotes a poster to trusted, never
 auto-accepts a triaged task, and never moves a policy rule from shadow to enforce. Where Loom offers evidence (a
@@ -173,7 +174,8 @@ issue its `origin` names with [a receiver it runs](../guides/post-task-results.m
 | Brief misses a `require_evidence` field | 422, with the missing field names                      |
 
 The kind `namespace_reminder` is reserved for the
-[reminder Loom posts](../architecture/stewardship.md#reminders): `create` with it is refused with 422.
+[reminder Loom posts](../architecture/stewardship.md#reminders), and the kind `question` for
+[`question.ask`](#questions): `create` with either is refused with 422.
 
 ### Pull, work, finish
 
@@ -226,18 +228,19 @@ A crash between the read and the save replays events, so `reconcile` must tolera
 
 ### Operations
 
-| Group                     | Ops                                                                                                                    |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Inbox setup (admin)       | `inbox.register`, `inbox.policy_set`, `inbox.principals`; `inbox.list`, `inbox.policy_list` (viewer)                   |
-| Posting (sender)          | `task.create`, `task.updates`, `task.cancel`                                                                           |
-| Working (owner)           | `task.pull`, `task.claim`, `task.heartbeat`, `task.progress`, `task.complete`, `task.fail`, `task.defer`, `task.block` |
-| Triage and repair (owner) | `task.accept`, `task.wont_do`, `task.unblock`, `task.resume`, `task.reopen`, `task.update`, `task.reassign`            |
-| Reading                   | `task.get`, `task.list`, `task.counts`, `task.history`                                                                 |
+| Group                     | Ops                                                                                                                      |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Inbox setup (admin)       | `inbox.register`, `inbox.policy_set`, `inbox.principals`; `inbox.list`, `inbox.policy_list` (viewer)                     |
+| Posting (sender)          | `task.create`, `task.updates`, `task.cancel`                                                                             |
+| Working (owner)           | `task.pull`, `task.claim`, `task.heartbeat`, `task.progress`, `task.complete`, `task.fail`, `task.defer`, `task.block`   |
+| Triage and repair (owner) | `task.accept`, `task.wont_do`, `task.unblock`, `task.resume`, `task.reopen`, `task.update`, `task.reassign`              |
+| Reading                   | `task.get`, `task.list`, `task.counts`, `task.history`                                                                   |
+| Questions                 | `question.ask` (writer, the asking agent), `question.answer` (writer of the inbox's namespace) ([questions](#questions)) |
 
 The Python SDK exposes them as `agent.tasks`. Over MCP, `?toolset=tasks` lists the ones a working agent uses:
 `task.pull`, `task.create`, `task.complete`, `task.fail`, `task.wont_do`, `task.defer`, `task.heartbeat`,
-`task.updates`, `task.list`, `task.get`, `inbox.list`, and `run.active`, the state of the runs an orchestrator
-started ([active runs](runs.md#active-runs)).
+`task.updates`, `task.list`, `task.get`, `inbox.list`, `run.active`, the state of the runs an orchestrator
+started ([active runs](runs.md#active-runs)), and `question.ask`.
 
 The dashboard's **Tasks** page lists every inbox of the namespace, with tiles for what needs a person, rows grouped by
 next step, Accept / Won't do inline, and a panel per task (`task.update` with `if_match_version`). A writer moves a
@@ -358,17 +361,19 @@ superseded in the record plane and does not keep the record.
 - **Retires the record**: `memory.delete` or `memory.delete_version` of the writer's decision row, including
   `memory.apply` with `action="delete"`, which deletes through `memory.delete_version` (under Postgres through
   `memory.delete`, held to the version the call names); `memory.move` with `keep_redirect=false`, which tombstones the
-  source row itself; `conflicts.resolve` and `memory.dedup_resolve` for the side they tombstone; `blacklist.add` with
-  `sweep=true` and `blacklist.sweep`. `decision.chain`, `decision.precedents` and `decision.outcome` stop serving it,
-  and `memory.record.history` shows the last version with `status="tombstoned"`. Two retirements that race can each
-  write a tombstoned version, so history may list the tombstone twice.
+  source row itself; the row a `conflicts.resolve` `contract` tombstones; `memory.dedup_resolve` for the side it
+  tombstones; `blacklist.add` with `sweep=true` and `blacklist.sweep`. `decision.chain`, `decision.precedents` and
+  `decision.outcome` stop serving it, and `memory.record.history` shows the last version with `status="tombstoned"`.
+  Two retirements that race can each write a tombstoned version, so history may list the tombstone twice.
 - **After a retirement**: a reversible automatic retirement can be restored, but this revives the row without the
   record; call `decision.record` again. A row moved with `keep_redirect=false` is no longer a decision: its new key
   has no record, and `decision.record` with the same category and scenario records it again under its derived key.
 - **Leaves the record active**: a delete of another identity's row; `memory.clear` and `namespace.rollback`, which
   tombstone rows another way; `memory.move` with `keep_redirect=true`, whose redirect row still counts as the
   writer's live row under the old key; a `memory.set` under the writer's identity that rewrites the key with another
-  `memory_type`; the expiry sweep's tombstone of an expired writer row.
+  `memory_type`; the expiry sweep's tombstone of an expired writer row; a supersession of the writer's row, by the
+  conflict resolver or by a `conflicts.resolve` `revise` that keeps another row, after which `decision.chain` keeps
+  serving the record and `decision.outcome` answers not-found for it.
 - **A record with no decision row**: `memory.record.write` on the `decision` schema writes the record alone.
   `decision.chain` serves it, and `decision.outcome` answers not-found for it; record decisions with `decision.record`.
 - **`decision.outcome`**: writes under the record's writer, keeping a pinned row's pin, and answers not-found when
@@ -378,8 +383,8 @@ superseded in the record plane and does not keep the record.
   leaves the row's value as it was, so the outcome also checks the writer's record before its row write and again
   before its record write, and answers the same 409 when it moved; caught at the second check, the row holds the
   outcome's statement and outcome tags until the call is made again, and that call counts as a restatement of the
-  row. The condition is on the row's value, not its pin: a `memory.unpin` that lands between the outcome's read and
-  its write is undone, as the outcome writes the row pinned again.
+  row. The condition is on the row's value, not its pin or status: a `memory.unpin` or a supersession that lands
+  between the outcome's read and its write is undone, as the outcome writes the row pinned and serves it again.
 
 | Operation             | Role   | Does                                                                                                                                                           |
 | --------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -741,6 +746,154 @@ every decision row ([Decisions](#decisions)). Extracted into a repository's trun
 `loom_search` from a checkout of the repository, as every decision recorded there does
 ([unified search](unified-search.md#reading-the-memory-section)); that surface marks no pin state, nor whether its
 source changed, so an extracted row reads there as any decision does.
+
+## Questions
+
+An agent that needs a person's choice asks it with `question.ask`: the question, two to six options and the one it
+recommends. A writer of the namespace answers with `question.answer`, and the answer is recorded there as a
+[decision](#decisions). A later question that a person already decided comes back answered, without asking anyone.
+Both ops are [experimental](../reference/status.md#operations).
+
+```python
+async with agent.run_scope(goal="Migrate the billing job") as run:
+    q = await run.ask(
+        "Which retry policy should the billing job use?",
+        [
+            {"id": "a", "label": "Exponential backoff", "why": "Fewer duplicate charges"},
+            {"id": "b", "label": "Fixed 30 s", "why": "Simpler to reason about"},
+        ],
+        recommended="a",
+        recommended_reason="The upstream rate-limits bursts.",
+    )
+    await q.wait()  # until it is answered, settled or dismissed
+    if q.status in ("answered", "settled_by_precedent"):
+        policy = q.label
+```
+
+### Before you start
+
+- **A run asks.** A question names an active run (`run_id`, or the run the call is inside). A person's run, begun with
+  that person's token, takes questions only from the same token (409 `RUN_NOT_YOURS`), and its questions are for that
+  person (`addressed_to` is `human:<subject>`). A service account's run asks anyone. A run that ended answers 409
+  `RUN_NOT_ACTIVE`.
+- **Where it waits.** A question waits in the run namespace's question inbox, `questions-<namespace>` (a name past 128
+  characters, or with a character an inbox name refuses, is cut and ends in 8 hex characters of its hash). The first
+  question registers it, owned by the run's namespace, so the namespace's writers answer it; an admin of the namespace
+  may register it first with `inbox.register`, to set a webhook. `inbox.register` refuses any other new name that
+  starts with `questions-` (422), so no namespace takes another's question inbox. `to` names another namespace's
+  question inbox, registered by its first question or its admin, to ask that namespace's people. A question inbox
+  another namespace holds (two namespaces whose names map to one inbox) refuses a question asked without `to` (409
+  `QUESTION_INBOX_TAKEN`); a `to` that does not start with `questions-` answers 422 `NOT_A_QUESTION_INBOX`.
+- **Who may post.** The inbox's posters and policy rows apply as for `task.create`. A row that denies the kind
+  `question` refuses the ask (403 `TASK_POSTER_DENIED`). In every other mode, `review` and `auto` alike, the question
+  waits for a person: it never lands in triage.
+
+### Asking
+
+`question.ask` takes `question` (up to 1,000 characters), `context` (2,000), `options` (each `id`, `label` and an
+optional `why`), `recommended` (an option's id), `recommended_reason`, `links` (`files`, `pr_number`, `urls`), `to`,
+`deadline`, `force`, `idempotency_key` and `wait_seconds` (0 to 30). The ids `other` and `recommended` name no option.
+
+- **Masked and checked.** Control characters are dropped and credential-shaped spans read `[redacted]` before anything
+  is stored or searched. Text that matches a blacklist pattern of the inbox's namespace is refused (422
+  `BLACKLISTED`) before any precedent search.
+- **Asked once.** Without `idempotency_key`, the key is derived from the run, the question (spacing and case aside) and
+  the option ids: the same question asked again on the same run answers the first.
+- **Five open a run.** A run holds at most five open questions. The sixth answers 409 `QUESTION_LIMIT`, whose
+  `open_questions` names the five; wait for an answer, or dismiss one with `task.cancel`.
+- **Precedents.** Unless `force`, the ask searches the decisions answered to earlier questions (category `question`) in
+  the run's namespace, and in the inbox's namespace when the caller reads it. The answer lists the three most similar
+  in `precedents`. When the caller's grant on the inbox's namespace cannot be read, only the run's namespace is
+  searched and `degraded` names `identity: question_precedents_unverified`.
+
+The most similar decided precedent settles the question, without asking, when all of these hold:
+
+| Condition   | Holds when                                                                                                                                                                                        |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Similar     | its similarity is at least `LOOM_QUESTION_PRECEDENT_MIN_SIMILARITY` (0.85). A precedent recorded for the same question text that chose one of this question's options counts, and is listed, as 1 |
+| A person    | a person answered it (`answered_via` is `dashboard`, `cli` or `in_session`); any answer counts with `LOOM_QUESTION_PRECEDENT_FROM_AGENTS`                                                         |
+| Its people  | it was for anyone, or it was for this question's person and that person answered it                                                                                                               |
+| Uncontested | no other decided precedent at or above the threshold has a different outcome                                                                                                                      |
+
+A settled question is stored as a task that is done at once, with status `settled_by_precedent` and the precedent's
+answer. Every answer to one question text in one namespace revises the same decision, so the precedent that decides is
+the latest answer, and it is for whoever that answer was for.
+
+### Waiting for the answer
+
+`question.ask` with `question_id` reads a question again. Send `to` as the `inbox` the ask answered, so the read goes
+to that inbox alone; without it, the read tries the body namespace's question inbox, then every task of the org.
+`wait_seconds` holds the call until the question closes: an answer on the same server process wakes it at once, one on
+another within about 2 s. The asking fields a poll does not use are named in `ignored_args`.
+
+| `status`               | Means                                                                                         |
+| ---------------------- | --------------------------------------------------------------------------------------------- |
+| `open`                 | Waiting for a person.                                                                         |
+| `expired`              | The `deadline` passed and nobody answered. It stays open: an answer still records a decision. |
+| `answered`             | Answered with `question.answer`; `answer` holds it.                                           |
+| `settled_by_precedent` | A decision answered it when it was asked; `answer` holds that decision's answer.              |
+| `dismissed`            | Cancelled with `task.cancel`: nobody answers it and no decision is recorded.                  |
+
+`run_ended` is true once the asking run is no longer active, and `next` says what to do next. `answer` holds `choice`,
+`label`, `text` (an `other` answer's own words), `note`, `answered_by`, `answered_via`, `answered_at`, `decision_key`,
+`decision_namespace` and `decision_record_id`. The label of an `other` or a settled answer, the text, the note and
+the answerer are read from the decision record version that answer wrote: a later answer to the same question text
+revises the decision, and each question still serves its own answer. Once that version is erased, they read empty. A
+settled question's decision can be in another namespace; for a caller who cannot read it they read empty too, and when
+the caller's grant there cannot be read, `degraded` names `identity: question_reads_unverified`. A settled answer
+with an empty label has a `next` that says so instead of naming the label.
+
+The SDK's `Question.wait()` polls until the question closes; the blocking client waits with
+`questions.wait(question_id, inbox=...)`. `agent.questions.list(namespaces=[...])` lists the open questions for you in those namespaces.
+
+### Answering
+
+`question.answer` takes `question_id`, `choice` (an option's id, `recommended`, or `other` with `text`) and an
+optional `note`, from a writer of the inbox's namespace. It records a decision there first: category `question`, the
+question as its scenario, the chosen label (or the text) as its outcome, the other options as `<label>: <why>`
+alternatives, the note as its reasoning (else the recommended reason, when the recommended option was chosen), the
+token's principal as its maker and the asking run's id. Then the question is done and the asker's wait returns.
+The decision carries `question_id`, whom the question was for, and how the answer came
+([how a decision was answered](#how-a-decision-was-answered)): `mcp` over MCP; `agent_http` from consumer
+`loom-cli-agent` or an HTTP call that names its run; `dashboard` from consumer `loom-ui`; `cli` from `loom-cli`;
+`http` otherwise. A `dashboard` or `cli` answer settles later questions; the others do not, unless
+`LOOM_QUESTION_PRECEDENT_FROM_AGENTS` is on.
+
+| Refusal                                                                                                   | Answer                                                                |
+| --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Not a writer of the inbox's namespace, or not a question                                                  | 404, as for a missing question                                        |
+| Already answered                                                                                          | 409 `QUESTION_ANSWERED`, with `decision_key` and `decision_namespace` |
+| Dismissed                                                                                                 | 409 `QUESTION_DISMISSED`                                              |
+| Another answer is being recorded                                                                          | 409 `PRECONDITION_FAILED`; retry                                      |
+| `choice` names no option, or `other` without `text`                                                       | 422                                                                   |
+| The answer matches a blacklist pattern                                                                    | 422 `BLACKLISTED`; the question stays open                            |
+| An agent's answer to a decided question, where the [review rule](memory/writing.md#the-review-rule) is on | 409 `KEY_HOLDS_FACT`; the question stays open                         |
+
+`text` sent with an option's id is named in `ignored_args` and stored nowhere. Where the namespace's review rule is on,
+an answer from a writer who is not a person, such as an agent's, is stored as a proposed decision, like any
+`decision.record` call of that writer.
+
+### The question as a task
+
+A question is a task of kind `question`: `task.get`, `task.list`, `task.history` and the Tasks board read it, and
+`task.cancel` dismisses it.
+
+- **Only these ops write it.** `task.create` refuses the kind (422), and `task.update`, `task.unblock`, `task.reopen` and
+  `task.reassign` refuse a question (422), so its brief, poster and inbox stay as the ask wrote them.
+- **No answer on the task.** Its `outcome` holds the choice and where the decision is, never the answer's text, its
+  note or who answered. The answer's `done` event and the task's `last_actor` name `process:question_answer`: who
+  answered is in the decision alone.
+- **For you.** `task.list` with `for_me` leaves out the questions for another person. `task.counts` answers `for_me` on
+  each row, and with `question_namespaces` (up to 20) it also counts the open questions of those namespaces in
+  `questions`, leaving one you cannot read out of `question_namespaces_read`.
+- **Worklists and runs.** `namespace.worklist` lists the open questions under the kind `question`, with no text of
+  them. `run.get` lists a run's questions under `questions`.
+- **Narrowed tokens.** A token narrowed to one user or session reads no question and is refused both ops.
+- **Webhooks.** A settled question writes its `created` and `done` events together, so an inbox webhook announces
+  both at once.
+- **Erasure.** A user erasure deletes the questions for that user and those the user's token asked. The decision an
+  answer recorded is a row of the namespace: a namespace erasure removes it, and the answerer's user erasure does
+  not.
 
 ## History policies
 

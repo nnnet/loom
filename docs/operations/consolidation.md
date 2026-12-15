@@ -93,8 +93,9 @@ vector search once the worker's walk over every memory reaches them, one slice o
    Each problem says what settles it. Where a map entry does, the run prints the entries
    as YAML to copy into the map. The dry run builds every memory the bundle brings into a
    namespace it lands, as the run would write it, so one the target cannot store (a date
-   past 2106, a value nested deeper than Loom reads, text the Postgres memory authority
-   refuses, or in a merge a value past its `char_limit`) is named here, not part way
+   past 2106, a value nested more than 100 arrays and objects deep, text the Postgres
+   memory authority refuses, or in a merge a value past its `char_limit`) is named here,
+   not part way
    through the run; it may name one the run would then leave out, such as a key the
    target holds. Under the Postgres authority it also names a document whose address
    holds text Postgres cannot store.
@@ -187,8 +188,9 @@ to apply it. No answer of these ops is kept in the replay cache.
 Under the Postgres authority a transfer is kept as a Postgres job, which a run claims by its
 token instead of a named lease (`server/core/leases.py`): a delete is refused while a run
 holds it, and an erasure that finds one waits out its run's lease before it drops the
-bundle. A transfer queued before the upgrade to this version stays in the ClickHouse ledger
-and is served as before.
+bundle. A transfer queued before the upgrade to this version, or before a move from the
+ClickHouse authority, is moved from the ClickHouse ledger into a job when the server boots,
+keeping its id.
 
 An erasure of any scope in an org deletes, in the same way, every transfer whose bundle,
 map or plan names the org, and the stored bundle of each such import that began to

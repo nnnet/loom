@@ -86,6 +86,7 @@ from server.memory.api import ops_user_corrections as user_corrections
 from server.memory.api import ops_webhook as webhook
 from server.memory.api import ops_working_memory as working_memory
 from server.operations.base import Operation
+from server.tasks.api import ops_question as question
 from server.tasks.api import ops_revision as run_revision
 from server.tasks.api import ops_run as run
 from server.tasks.api import ops_task as task
@@ -161,6 +162,7 @@ _OPERATION_MODULES = (
     policy,
     tracker,
     task,
+    question,
     ui,
     curator,
     skills,

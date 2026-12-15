@@ -988,7 +988,7 @@ def test_codex_plugin_mcp_mount_is_checked_without_redundant_user_entry(tmp_path
                 "mcpServers": {
                     "loom": {
                         "type": "http",
-                        "url": "https://loom.test/mcp?toolset=core,coding,tracker,tasks",
+                        "url": "https://loom.test/mcp?toolset=coding",
                         "http_headers_helper": "node helper.mjs",
                     }
                 }

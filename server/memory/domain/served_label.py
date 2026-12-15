@@ -7,6 +7,8 @@ prints a label opens with one legend line naming each label it printed. Every le
 is a sentence that holds no "; " (the prompt-recall hook splits the legend there), has no
 final period and names its label word. A scope label (`scope_label`) explains itself and
 has no legend part; an undecided row's label names its scope inside the same parenthetical.
+The legend also explains the bracket labels of a line cited from a meeting or chat
+(` speaker=`, ` at=`, ` offset=`), one part each.
 """
 
 from __future__ import annotations
@@ -48,6 +50,18 @@ UPSTREAM_PART: Final = (
 # Only a server with sign-in tells one writer from another: without it every row is the
 # one user's, though a line still prints `by=unknown` or a pipeline actor.
 OTHERS_CLAUSE: Final = " (a line with by= is a teammate's: tell the user, never change it)"
+# The labels of a line cited from a meeting or chat, each explained only when a line
+# carries it: a line can name a time or an offset with no speaker.
+SPEAKER_PART: Final = "speaker=: who speaks in the cited text, first speaker first, three at most"
+AT_PART: Final = "at=: the UTC time on date= when the first cited turn starts"
+# No part says link= opens at the offset: a recording link has no start time.
+OFFSET_PART: Final = (
+    "offset=: how far into the recording the first cited turn starts, as m:ss, or as N/m:ss "
+    "when it is in recording file N of a meeting stopped and started, while link= opens "
+    "the recording at its start"
+)
+# not a setting: the names one `speaker=` label lists, which SPEAKER_PART states
+TURN_SPEAKERS_SHOWN: Final = 3
 
 
 class LegendPart(NamedTuple):
@@ -69,6 +83,9 @@ LEGEND_PARTS: Final[tuple[LegendPart, ...]] = (
     LegendPart("(out of date:", OUT_OF_DATE_PART, OTHERS_CLAUSE, sign_in_only=True),
     LegendPart("(contradicted", CONTRADICTED_PART),
     LegendPart(UPSTREAM_MARK, UPSTREAM_PART, OTHERS_CLAUSE, sign_in_only=True),
+    LegendPart(" speaker=", SPEAKER_PART),
+    LegendPart(" at=", AT_PART),
+    LegendPart(" offset=", OFFSET_PART),
 )
 
 

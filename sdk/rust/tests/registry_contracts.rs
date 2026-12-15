@@ -7430,6 +7430,11 @@ fn context_pack() {
         "context.pack:use_guidance"
     );
     assert_eq!(
+        encoded["discussion"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "context.pack:discussion"
+    );
+    assert_eq!(
         encoded["section_meta"],
         serde_json::from_str::<serde_json::Value>("{}").unwrap(),
         "context.pack:section_meta"
@@ -11979,6 +11984,21 @@ fn run_get() {
             .unwrap(),
         "run.get:code"
     );
+    assert_eq!(
+        encoded["questions"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "run.get:questions"
+    );
+    assert_eq!(
+        encoded["visible_to"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "run.get:visible_to"
+    );
+    assert_eq!(
+        encoded["cwd"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "run.get:cwd"
+    );
 }
 #[test]
 fn run_active() {
@@ -12003,6 +12023,16 @@ fn run_active() {
         encoded["namespaces_read"],
         serde_json::from_str::<serde_json::Value>("[]").unwrap(),
         "run.active:namespaces_read"
+    );
+    assert_eq!(
+        encoded["repos_read"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "run.active:repos_read"
+    );
+    assert_eq!(
+        encoded["presence_scope"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "run.active:presence_scope"
     );
     assert_eq!(
         encoded["generated_at"],
@@ -13776,6 +13806,11 @@ fn code_blame_range() {
         "code.blame_range:lines"
     );
     assert_eq!(
+        encoded["unmapped_commits"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.blame_range:unmapped_commits"
+    );
+    assert_eq!(
         encoded["legs"],
         serde_json::from_str::<serde_json::Value>("{}").unwrap(),
         "code.blame_range:legs"
@@ -13799,6 +13834,186 @@ fn code_blame_range() {
         encoded["trace_run_id"],
         serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
         "code.blame_range:trace_run_id"
+    );
+}
+#[test]
+fn code_why() {
+    let value: clickhouse_loom::CodeWhyInput =
+        serde_json::from_str("{\"path\":\"sample\",\"start_line\":1,\"end_line\":1}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    let value: clickhouse_loom::CodeWhyOutput = serde_json::from_str("{}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    assert_eq!(
+        encoded["verdict"],
+        serde_json::from_str::<serde_json::Value>("\"unknown\"").unwrap(),
+        "code.why:verdict"
+    );
+    assert_eq!(
+        encoded["causes"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.why:causes"
+    );
+    assert_eq!(
+        encoded["repo"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "code.why:repo"
+    );
+    assert_eq!(
+        encoded["namespace"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "code.why:namespace"
+    );
+    assert_eq!(
+        encoded["path"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "code.why:path"
+    );
+    assert_eq!(
+        encoded["range"],
+        serde_json::from_str::<serde_json::Value>("{}").unwrap(),
+        "code.why:range"
+    );
+    assert_eq!(
+        encoded["mapped"],
+        serde_json::from_str::<serde_json::Value>("{}").unwrap(),
+        "code.why:mapped"
+    );
+    assert_eq!(
+        encoded["prs"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.why:prs"
+    );
+    assert_eq!(
+        encoded["runs"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.why:runs"
+    );
+    assert_eq!(
+        encoded["related_decisions"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.why:related_decisions"
+    );
+    assert_eq!(
+        encoded["pr_history_from"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "code.why:pr_history_from"
+    );
+    assert_eq!(
+        encoded["trace_run_id"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "code.why:trace_run_id"
+    );
+}
+#[test]
+fn code_branch_diff() {
+    let value: clickhouse_loom::CodeBranchDiffInput =
+        serde_json::from_str("{\"against\":\"sample\"}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    let value: clickhouse_loom::CodeBranchDiffOutput = serde_json::from_str("{}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    assert_eq!(
+        encoded["compares"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "code.branch.diff:compares"
+    );
+    assert_eq!(
+        encoded["head"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "code.branch.diff:head"
+    );
+    assert_eq!(
+        encoded["base"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "code.branch.diff:base"
+    );
+    assert_eq!(
+        encoded["divergence"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "code.branch.diff:divergence"
+    );
+    assert_eq!(
+        encoded["heads_stable"],
+        serde_json::from_str::<serde_json::Value>("true").unwrap(),
+        "code.branch.diff:heads_stable"
+    );
+    assert_eq!(
+        encoded["files_added"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.branch.diff:files_added"
+    );
+    assert_eq!(
+        encoded["files_removed"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.branch.diff:files_removed"
+    );
+    assert_eq!(
+        encoded["files_changed"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.branch.diff:files_changed"
+    );
+    assert_eq!(
+        encoded["files_added_total"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "code.branch.diff:files_added_total"
+    );
+    assert_eq!(
+        encoded["files_removed_total"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "code.branch.diff:files_removed_total"
+    );
+    assert_eq!(
+        encoded["files_changed_total"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "code.branch.diff:files_changed_total"
+    );
+    assert_eq!(
+        encoded["definitions"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.branch.diff:definitions"
+    );
+    assert_eq!(
+        encoded["definitions_total"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "code.branch.diff:definitions_total"
+    );
+    assert_eq!(
+        encoded["definitions_moved"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "code.branch.diff:definitions_moved"
+    );
+    assert_eq!(
+        encoded["definitions_complete"],
+        serde_json::from_str::<serde_json::Value>("true").unwrap(),
+        "code.branch.diff:definitions_complete"
+    );
+    assert_eq!(
+        encoded["truncated"],
+        serde_json::from_str::<serde_json::Value>("false").unwrap(),
+        "code.branch.diff:truncated"
+    );
+    assert_eq!(
+        encoded["overlaps"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.branch.diff:overlaps"
+    );
+    assert_eq!(
+        encoded["overlaps_skipped"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "code.branch.diff:overlaps_skipped"
+    );
+    assert_eq!(
+        encoded["as_of"],
+        serde_json::from_str::<serde_json::Value>("{}").unwrap(),
+        "code.branch.diff:as_of"
+    );
+    assert_eq!(
+        encoded["against_as_of"],
+        serde_json::from_str::<serde_json::Value>("{}").unwrap(),
+        "code.branch.diff:against_as_of"
     );
 }
 #[test]
@@ -17417,6 +17632,16 @@ fn task_counts() {
     let value: clickhouse_loom::TaskCountsOutput = serde_json::from_str("{\"counts\":[]}").unwrap();
     let encoded = serde_json::to_value(value).unwrap();
     assert!(encoded.is_object());
+    assert_eq!(
+        encoded["questions"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "task.counts:questions"
+    );
+    assert_eq!(
+        encoded["question_namespaces_read"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "task.counts:question_namespaces_read"
+    );
 }
 #[test]
 fn task_history() {
@@ -17441,6 +17666,80 @@ fn task_updates() {
         serde_json::from_str("{\"events\":[],\"next_seq\":1,\"waited_ms\":1}").unwrap();
     let encoded = serde_json::to_value(value).unwrap();
     assert!(encoded.is_object());
+}
+#[test]
+fn question_ask() {
+    let value: clickhouse_loom::QuestionAskInput =
+        serde_json::from_str("{\"org\":\"sample\",\"namespace\":\"sample\"}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    let value: clickhouse_loom::QuestionAskOutput = serde_json::from_str(
+        "{\"question_id\":\"sample\",\"run_id\":\"sample\",\"status\":\"settled_by_precedent\"}",
+    )
+    .unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    assert_eq!(
+        encoded["inbox"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "question.ask:inbox"
+    );
+    assert_eq!(
+        encoded["addressed_to"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "question.ask:addressed_to"
+    );
+    assert_eq!(
+        encoded["precedents"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "question.ask:precedents"
+    );
+    assert_eq!(
+        encoded["answer"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "question.ask:answer"
+    );
+    assert_eq!(
+        encoded["run_ended"],
+        serde_json::from_str::<serde_json::Value>("false").unwrap(),
+        "question.ask:run_ended"
+    );
+    assert_eq!(
+        encoded["next"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "question.ask:next"
+    );
+    assert_eq!(
+        encoded["waited_ms"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "question.ask:waited_ms"
+    );
+    assert_eq!(
+        encoded["ignored_args"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "question.ask:ignored_args"
+    );
+}
+#[test]
+fn question_answer() {
+    let value: clickhouse_loom::QuestionAnswerInput = serde_json::from_str("{\"org\":\"sample\",\"namespace\":\"sample\",\"question_id\":\"sample\",\"choice\":\"sample\"}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    let value: clickhouse_loom::QuestionAnswerOutput =
+        serde_json::from_str("{\"question_id\":\"sample\",\"status\":\"answered\",\"answer\":{}}")
+            .unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    assert_eq!(
+        encoded["next"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "question.answer:next"
+    );
+    assert_eq!(
+        encoded["ignored_args"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "question.answer:ignored_args"
+    );
 }
 #[test]
 fn ui_vitals() {

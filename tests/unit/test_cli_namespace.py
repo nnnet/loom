@@ -49,6 +49,7 @@ from server.identity.api.models_namespace_tune import (
     NamespaceTuneOutput,
     TuneProposal,
 )
+from tests.unit import cli_commands
 from tests.unit.test_cli_curator import _wired
 
 # The header over rows whose widest role and kind are `viewer` and `memory`.
@@ -364,6 +365,20 @@ def test_a_row_that_reads_no_prints_the_take_up_line(
     assert out == [HEADER, "team       viewer  memory  yes", ""]
 
 
+def test_the_take_up_line_prints_a_served_name_as_one_shell_word(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when a namespace of the answer that holds a space, a `;` or a line feed
+    reaches the take-up command as more than one shell word, or unescaped: copied, the
+    line runs a second command."""
+    _wired(monkeypatch, tmp_path, _Wire([_row("a b; id\n", False)]))
+    code, out, err = _list(capsys)
+    assert (code, err) == (0, "")
+    assert out[-2:] == [TAKE_UP + "'a b; id\\n' --org acme", ""]
+    command = shlex.split(out[-2].removeprefix("Take one up: "))
+    assert command == ["loom", "namespace", "take-up", "a b; id\\n", "--org", "acme"]
+
+
 def test_an_inherited_row_that_reads_no_names_the_creator(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -633,7 +648,7 @@ def test_set_refuses_what_is_not_a_setting(
         "set",
         "tag_registry is not set here: namespace.register adds or replaces an entry by its "
         "memory_type and removes none, so no before and after can be printed; send it with "
-        "loom call namespace.register",
+        "loom call namespace.register --namespace support --org acme",
         "tag_registry:=[]",
     )
     for name in ("user_corrections", "retention_days"):
@@ -1054,8 +1069,8 @@ def test_take_up_records_the_visit(server: _Server, capsys: pytest.CaptureFixtur
     assert (code, err) == (0, "")
     assert out.split("\n") == [
         f"Took up support (visit recorded {SEEN_AT}).",
-        "`loom namespace list` shows whether it is in your sessions: a memory namespace you "
-        "hold no grant on, or a namespace a token inherits, is not.",
+        "`loom namespace list --org acme` shows whether it is in your sessions: a memory "
+        "namespace you hold no grant on, or a namespace a token inherits, is not.",
         "",
     ]
     assert server.calls == [(MARK_SEEN, SUPPORT)]
@@ -1094,6 +1109,47 @@ def test_the_commands_the_output_prints_parse(
     assert f"`loom namespace tune support --from {shlex.quote(kept)} --only INDEX`" in (
         capsys.readouterr().out
     )
+
+
+def test_the_commands_set_and_take_up_name_carry_the_options_of_the_run(
+    server: _Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when a command `set` or `take-up` names for the person to run next leaves
+    out an option of the run that it reads: copied, the op's help is read from the
+    default server, the `tag_registry` call writes to the token's first namespace in the
+    default org, and the listing lists the default org. Fails too when the op's help,
+    which reads no org, carries `--org`, or when a run given no option prints one."""
+    # Both refusals of `set` come before any request, so the profile needs no session.
+    given = ("--server", "https://loom.example", "--profile", "work")
+    code, out, err = _run(capsys, "set", "support", *given)
+    fields = err.split("`")[1]
+    assert (code, out) == (2, "")
+    assert fields == (
+        "loom call namespace.register --help --server https://loom.example --profile work"
+    )
+    assert cli_commands.session_of(fields) == (None, "https://loom.example", "work")
+    code, out, err = _run(capsys, "set", "support", "tag_registry:=[]", *given)
+    call = cli_commands.parsed(err.strip().partition("send it with ")[2])
+    assert (code, out) == (2, "")
+    assert (call.target, call.namespace) == ("namespace.register", "support")
+    assert (call.org, call.server, call.profile) == ("acme", "https://loom.example", "work")
+    assert server.calls == []
+    _signed_in_elsewhere(tmp_path)
+    code, out, _ = _run(capsys, "take-up", "support", *ELSEWHERE)
+    listing = out.split("\n")[1].split("`")[1]
+    assert code == 0 and listing == f"loom namespace list --org acme{REPEATED}"
+    listed = cli_commands.parsed(listing)
+    assert (listed.cmd, listed.action, listed.org) == ("namespace", "list", "acme")
+    assert ("--server", listed.server, "--profile", listed.profile) == ELSEWHERE
+    # A run given no session option names none, and the call names the run's namespace.
+    assert cli.main(["namespace", "set", "support"]) == 2
+    assert "; `loom call namespace.register --help` lists them\n" in capsys.readouterr().err
+    assert cli.main(["namespace", "set", "support", "tag_registry:=[]"]) == 2
+    assert capsys.readouterr().err.endswith(
+        "send it with loom call namespace.register --namespace support\n"
+    )
+    assert cli.main(["namespace", "take-up", "support"]) == 0
+    assert capsys.readouterr().out.split("\n")[1].startswith("`loom namespace list` shows ")
 
 
 def test_the_help_names_the_settings_and_the_two_forms_of_tune(

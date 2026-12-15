@@ -35,6 +35,7 @@ from server.knowledge.api.models_live_search import (
     LiveSourceRef,
 )
 from server.knowledge.app import (
+    discussion_hits,
     document_rules,
     hit_documents,
     hit_marks,
@@ -153,7 +154,7 @@ class _SearchRenderer:
         if self.document_fields:
             # The reads go to the stored addresses: a hit `fill` drops is not applied.
             found, marked, rules = await asyncio.gather(
-                hit_documents.fill(self.input.org, top),
+                _documented(self.input, top),
                 hit_marks.read(self.input.org, top, op="knowledge.search"),
                 hit_marks.reader_rules(self.input.org, top, op="knowledge.search"),
             )
@@ -196,6 +197,18 @@ class _SearchRenderer:
             output.next_cursor = next_cursor
         output._query_vec, output._missed = self.query_vec, missed
         return output
+
+
+async def _documented(
+    input: KnowledgeSearchInput, hits: list[_SearchHit]
+) -> dict[Key, PageDocument]:
+    """`hit_documents.fill`, then the `discussion` of each hit of a meeting or chat, from
+    the kind `fill` read: the rows read, by stored address."""
+    found = await hit_documents.fill(input.org, hits)
+    await discussion_hits.attach_discussion(
+        input.org, hits, include_turns=input.include_turns, narrow=input.narrow_spans
+    )
+    return found
 
 
 @dataclasses.dataclass
@@ -1067,6 +1080,7 @@ def _as_search_hits(results_per_ns: list[tuple[str, list[ChunkHit]]]) -> list[_S
             )
             hit._context = h.context  # per hit: two versions of one chunk carry their own
             hit._stored_at = h.stored_at
+            hit._char_start = h.char_start
             hit._dated_at = h.dated_at
             hit._doc_version = h.doc_version
             all_hits.append(hit)

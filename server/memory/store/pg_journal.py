@@ -89,6 +89,22 @@ def behind(now: datetime, tables: set[str]) -> list[str]:
     return sorted(name for name in tables if hour_of(name) <= cutoff)
 
 
+def ahead(now: datetime, attached: set[str]) -> timedelta:
+    """From `now` to the start of the first hour, from the current one on, with no
+    partition in `attached`: how long until a commit finds none for its hour."""
+    hour = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    while partition_name(hour) in attached:
+        hour += timedelta(hours=1)
+    return hour - now
+
+
+def oldest_end(tables: set[str]) -> datetime | None:
+    """When the hour of the oldest of `tables` ended; None for none."""
+    if not tables:
+        return None
+    return min(hour_of(name) for name in tables) + timedelta(hours=1)
+
+
 async def existing() -> Partitions:
     """The Postgres clock and the journal's tables."""
     row = await pg.fetchrow(_TABLES)

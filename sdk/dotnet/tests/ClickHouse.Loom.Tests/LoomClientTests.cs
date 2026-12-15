@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Xunit;
 
 namespace ClickHouse.Loom.Tests;
@@ -213,12 +214,13 @@ public class LoomClientTests
 
     private LoomClient ClientWith(ISessionProtectionStore? store) => new(Protection.Options(store), new HttpClient(_stub));
 
-    // `levels` arrays, each the only item of the one above.
-    private static string Arrays(int levels) => new string('[', levels) + new string(']', levels);
+    // `levels` arrays, each the only item of the one above; the deepest holds `innermost`.
+    private static string Arrays(int levels, string innermost = "") =>
+        new string('[', levels) + innermost + new string(']', levels);
 
-    // `levels` objects, each a value of the one above, which opens with `open`.
-    private static string Objects(int levels, string open = """{"a":""") =>
-        string.Concat(Enumerable.Repeat(open, levels - 1)) + "{}" + new string('}', levels - 1);
+    // `levels` objects, each a value of the one above, which opens with `open`; the deepest is `innermost`.
+    private static string Objects(int levels, string open = """{"a":""", string innermost = "{}") =>
+        string.Concat(Enumerable.Repeat(open, levels - 1)) + innermost + new string('}', levels - 1);
 
     // A memory.get answer whose arrays and objects nest `levels` deep: the answer object, then the value's arrays.
     private static string AnswerOfArrays(int levels) => """{"found":true,"value":""" + Arrays(levels - 1) + "}";
@@ -400,6 +402,267 @@ public class LoomClientTests
         {
             return e is LoomException failed ? $"{e.GetType().Name} {failed.Code}" : e.GetType().Name;
         }
+    }
+
+    // A type of the caller's: each holds the next in its one property.
+    private sealed record Link
+    {
+        public Link? Next { get; init; }
+    }
+
+    // The kinds of value a caller hands the client. The deepest array or object of each is empty, or holds a null property.
+    private static readonly string[] Shapes = ["element", "node", "list", "dictionary", "record"];
+
+    // The kinds whose deepest array or object holds the number 1.
+    private static readonly string[] ScalarShapes =
+        ["list of 1", "dictionary of 1", "element of arrays of 1", "element of objects of 1"];
+
+    private static JsonElement Element(string text)
+    {
+        using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 1_000 });
+        return doc.RootElement.Clone();
+    }
+
+    // A value of one shape whose arrays and objects nest `levels` deep, and the JSON it is sent as.
+    private static (object Value, string Text) Nested(string shape, int levels)
+    {
+        switch (shape)
+        {
+            case "element":
+                return (Element(Arrays(levels)), Arrays(levels));
+            case "node":
+                JsonNode node = new JsonArray();
+                for (var i = 1; i < levels; i++)
+                {
+                    node = new JsonArray(node);
+                }
+                return (node, Arrays(levels));
+            case "list":
+            case "list of 1":
+                var list = shape == "list" ? new List<object?>() : new List<object?> { 1 };
+                for (var i = 1; i < levels; i++)
+                {
+                    list = [list];
+                }
+                return (list, Arrays(levels, shape == "list" ? "" : "1"));
+            case "dictionary":
+            case "dictionary of 1":
+                var dictionary = shape == "dictionary" ? new Dictionary<string, object?>() : new Dictionary<string, object?> { ["a"] = 1 };
+                for (var i = 1; i < levels; i++)
+                {
+                    dictionary = new Dictionary<string, object?> { ["a"] = dictionary };
+                }
+                return (dictionary, Objects(levels, innermost: shape == "dictionary" ? "{}" : """{"a":1}"""));
+            case "record":
+                var link = new Link();
+                for (var i = 1; i < levels; i++)
+                {
+                    link = new Link { Next = link };
+                }
+                return (link, Objects(levels, """{"Next":""", """{"Next":null}"""));
+            case "element of arrays of 1":
+                return (Element(Arrays(levels, "1")), Arrays(levels, "1"));
+            case "element of objects of 1":
+                var objects = Objects(levels, innermost: """{"a":1}""");
+                return (Element(objects), objects);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(shape), shape, "not a shape");
+        }
+    }
+
+    private static TheoryData<string, int> Rows(string[] shapes, params int[] depths)
+    {
+        var rows = new TheoryData<string, int>();
+        foreach (var levels in depths)
+        {
+            foreach (var shape in shapes)
+            {
+                rows.Add(shape, levels);
+            }
+        }
+        return rows;
+    }
+
+    // 65 is one level more than System.Text.Json serializes by default and 256 is the client's bound;
+    // 100, 101 and 253 lie between the two.
+    public static TheoryData<string, int> ValuesNestedUpToTheBound() => Rows(Shapes, 65, 100, 101, 253, 256);
+
+    [Theory]
+    [MemberData(nameof(ValuesNestedUpToTheBound))]
+    public async Task AValueNestedUpToTheBoundIsSent(string shape, int levels)
+    {
+        var (value, text) = Nested(shape, levels);
+        await Client().SetAsync("k", value);
+
+        Assert.Equal(text, _stub.Seen.Single().Body.GetProperty("value").GetRawText());
+    }
+
+    // The serializer counts a scalar inside a list or a dictionary as one level more, and one inside a
+    // JsonElement as none: the client's bound counts arrays and objects alone, whatever the kind of value.
+    public static TheoryData<string, int> ScalarsInsideTheDeepestArrayOrObject() => Rows(ScalarShapes, 64, 65, 256);
+
+    [Theory]
+    [MemberData(nameof(ScalarsInsideTheDeepestArrayOrObject))]
+    public async Task AValueWhoseDeepestArrayOrObjectHoldsAScalarIsSentToTheBound(string shape, int levels)
+    {
+        var (value, text) = Nested(shape, levels);
+        await Client().SetAsync("k", value);
+
+        Assert.Equal(text, _stub.Seen.Single().Body.GetProperty("value").GetRawText());
+    }
+
+    [Fact]
+    public async Task EveryCallSendsAnInputFieldNestedToTheBound()
+    {
+        var (deep, text) = Nested("dictionary of 1", 256);
+        var fields = new Dictionary<string, object?> { ["metadata"] = deep };
+        _stub.Answer(200, """{"found":true,"results":[]}""");
+        var client = Client();
+        var store = new RecordingStore();
+
+        await client.SetAsync("k", "v", fields);
+        await client.GetAsync("k", fields);
+        await client.SearchAsync("q", 5, fields);
+        await client.DeleteAsync("k", fields);
+        await client.CallAsync("memory.list", fields);
+        await client.WithRun("run-1").CallAsync("memory.list", fields);
+        await ClientWith(store).WithAutomaticCapture().SetAsync("k", "v", fields);
+
+        Assert.Equal(7, _stub.Seen.Count);
+        Assert.All(_stub.Seen, s => Assert.Equal(text, s.Body.GetProperty("metadata").GetRawText()));
+        Assert.Equal("run-1", _stub.Seen[5].Header(RunHeader));
+        Assert.Equal(0, store.Marks);
+    }
+
+    [Fact]
+    public async Task AValueTheClientReadIsSentBack()
+    {
+        var value = Arrays(253);
+        _stub.Answer(200, """{"found":true,"value":""" + value + "}");
+        var client = Client();
+
+        var read = await client.GetAsync("k");
+        await client.SetAsync("k", read.Value!.Value);
+
+        Assert.Equal(value, _stub.Seen[1].Body.GetProperty("value").GetRawText());
+    }
+
+    public static TheoryData<string> ArgumentsPastTheBound()
+    {
+        var rows = new TheoryData<string>();
+        foreach (var shape in Shapes.Concat(ScalarShapes).Append("list that holds itself"))
+        {
+            rows.Add(shape);
+        }
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(ArgumentsPastTheBound))]
+    public async Task AnArgumentPastTheBoundIsRefusedAndNothingIsSent(string shape)
+    {
+        object value;
+        if (shape == "list that holds itself")
+        {
+            var loop = new List<object?>();
+            loop.Add(loop);
+            value = loop;
+        }
+        else
+        {
+            value = Nested(shape, 257).Value;
+        }
+        var fields = new Dictionary<string, object?> { ["metadata"] = value };
+        var clean = new RecordingStore();
+        var marked = new RecordingStore(SessionProtectionState.Protected);
+        LoomClient[] clients =
+        [
+            Client(),
+            ClientWith(clean),
+            ClientWith(clean).WithAutomaticCapture(),
+            ClientWith(marked).WithAutomaticCapture(),
+        ];
+
+        foreach (var client in clients)
+        {
+            Refused("value", await Assert.ThrowsAsync<ArgumentException>(() => client.SetAsync("k", value)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.SetAsync("k", "v", fields)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.GetAsync("k", fields)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.SearchAsync("q", 5, fields)));
+            Refused("metadata", await Assert.ThrowsAsync<ArgumentException>(() => client.DeleteAsync("k", fields)));
+            // CallAsync is not async: it throws from the call, as its null check does.
+            Refused("metadata", Assert.Throws<ArgumentException>(() => { _ = client.CallAsync("memory.list", fields); }));
+        }
+
+        Assert.Empty(_stub.Seen);
+        Assert.All(new[] { clean, marked }, store => Assert.Equal((0, 0), (store.Reads, store.Marks)));
+    }
+
+    // The refusal names the field and the bound, and quotes neither the value nor the serializer's path through it.
+    private static void Refused(string field, ArgumentException e)
+    {
+        Assert.Equal(field, e.ParamName);
+        Assert.Contains("256", e.Message);
+        Assert.DoesNotContain("$", e.Message);
+        Assert.DoesNotContain("Next", e.Message);
+        Assert.IsAssignableFrom<JsonException>(e.InnerException);
+    }
+
+    // A send that needed more stack than a small thread has would end the test process here.
+    [Fact]
+    public async Task TheDeepestArgumentIsSentOnASmallStack()
+    {
+        const string answer = """{"version":1}""";
+        // The control: a send that fails here says the stack is too small for a call of any depth.
+        var values = new List<(string Shape, object Value, string Text)> { ("shallow", "v", "\"v\"") };
+        foreach (var shape in Shapes)
+        {
+            var (value, text) = Nested(shape, 256);
+            values.Add((shape, value, text));
+        }
+        var store = new RecordingStore();
+        (string Name, LoomClient Client)[] clients = [("no store", ClientWith(null)), ("store", ClientWith(store))];
+
+        // Each client's first calls are made here: loading and compiling the path takes stack once.
+        _stub.Answer(200, answer);
+        foreach (var (_, client) in clients)
+        {
+            Assert.Equal(1L, (await client.SetAsync("k", "v")).Version);
+            Assert.Equal(1L, (await client.CallAsync("memory.set", new Dictionary<string, object?> { ["value"] = "v" })).GetProperty("version").GetInt64());
+        }
+        var before = _stub.Seen.Count;
+
+        var outcomes = new List<string>();
+        var thread = new Thread(
+            () =>
+            {
+                // An exception that left this thread would end the process as a stack overflow does,
+                // so every outcome is kept and asserted after the join.
+                foreach (var (shape, value, _) in values)
+                {
+                    var input = new Dictionary<string, object?> { ["value"] = value };
+                    foreach (var (name, client) in clients)
+                    {
+                        outcomes.Add($"{name}, SetAsync, {shape}: " + Outcome(() => client.SetAsync("k", value), r => r.Raw, answer));
+                        outcomes.Add($"{name}, CallAsync, {shape}: " + Outcome(() => client.CallAsync("memory.set", input), r => r, answer));
+                    }
+                }
+            },
+            256 * 1024);
+        thread.Start();
+        thread.Join();
+
+        var unsent = outcomes.Where(row => !row.EndsWith(": read", StringComparison.Ordinal)).ToList();
+        if (unsent.Count > 0)
+        {
+            Assert.Fail(string.Join("\n", unsent));
+        }
+        Assert.Equal(values.Count * clients.Length * 2, outcomes.Count);
+        // Each value four times: both clients, both calls.
+        Assert.Equal(
+            values.SelectMany(v => Enumerable.Repeat(v.Text, clients.Length * 2)),
+            _stub.Seen.Skip(before).Select(s => s.Body.GetProperty("value").GetRawText()));
+        Assert.Equal(0, store.Marks);
     }
 
     [Fact(Timeout = 10_000)]
@@ -590,7 +853,8 @@ internal sealed class Stub : HttpMessageHandler
             request.RequestUri!.ToString(),
             request.Headers.ToDictionary(h => h.Key, h => string.Join(", ", h.Value), StringComparer.OrdinalIgnoreCase),
             request.Content.Headers.ContentType?.MediaType,
-            JsonDocument.Parse(body).RootElement.Clone()));
+            // A request's arrays and objects nest deeper than the parser reads by default.
+            JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 1_000 }).RootElement.Clone()));
         if (Hang)
         {
             await Task.Delay(Timeout.Infinite, cancellationToken);

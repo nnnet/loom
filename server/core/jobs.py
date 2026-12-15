@@ -312,6 +312,17 @@ USER_RESIDUE = (
     "SELECT (SELECT count(*) FROM loom.job_users WHERE org = $1 AND user_id = $2) "
     "+ (SELECT count(*) FROM loom.job_memories WHERE org = $1 AND user_id = $2)"
 )
+# The jobs such an erasure reaches that were enqueued after $3.
+NAMESPACE_ENQUEUED_AFTER = (
+    "SELECT count(*) FROM loom.jobs j WHERE j.org = $1 AND j.created_at > $3 "
+    "AND (j.namespace = ANY($2::text[]) OR j.id IN (SELECT m.job_id FROM loom.job_memories m "
+    "WHERE m.org = $1 AND m.namespace = ANY($2::text[])))"
+)
+USER_ENQUEUED_AFTER = (
+    "SELECT count(*) FROM loom.jobs j WHERE j.org = $1 AND j.created_at > $3 AND j.id IN ("
+    "SELECT u.job_id FROM loom.job_users u WHERE u.org = $1 AND u.user_id = $2 "
+    "UNION SELECT m.job_id FROM loom.job_memories m WHERE m.org = $1 AND m.user_id = $2)"
+)
 
 
 class JobLost(Exception):

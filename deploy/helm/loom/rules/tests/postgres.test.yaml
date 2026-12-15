@@ -442,3 +442,203 @@ tests:
       - eval_time: 10m
         alertname: LoomXminHorizonHeld
         exp_alerts: []
+  - name: a session's transaction 61 s old and a slot's xmin held 10 s
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="backend"}
+        values: 61x5
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="replication_slot"}
+        values: 10x5
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="prepared_xact"}
+        values: "0x5"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomSnapshotHeld
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              holder: backend
+            exp_annotations:
+              summary: A backend has held a Postgres snapshot for more than 60 seconds
+              description: "While it does, vacuum leaves the delivery queues' dead rows and the publication lanes' claims slow down."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsnapshotheld
+  - name: snapshots under a minute old
+    interval: 1m
+    input_series:
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="backend"}
+        values: 59x5
+      - series: loom_pg_database_oldest_snapshot_age_s_seconds{job="loom/loom.loom",instance="workers-1",holder="replication_slot"}
+        values: 59x5
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LoomSnapshotHeld
+        exp_alerts: []
+  - name: the standbys dropped on one process's check
+    interval: 1m
+    input_series:
+      - series: loom_pg_sync_standbys_dropped_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 0 1 1
+      - series: loom_pg_sync_standbys_dropped_ratio{job="loom/loom.loom",instance="web-2"}
+        values: "0x2"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: LoomSyncStandbysDropped
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: LoomSyncStandbysDropped
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "synchronous_standby_names is empty: the primary alone acknowledges commits"
+              description: A failover now can lose acknowledged writes; the HA manager dropped the synchronous requirement.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomsyncstandbysdropped
+  - name: the standbys named
+    interval: 1m
+    input_series:
+      - series: loom_pg_sync_standbys_dropped_ratio{job="loom/loom.loom",instance="web-1"}
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomSyncStandbysDropped
+        exp_alerts: []
+  - name: no partition added for 6 hours and a minute
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 151140-60x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No memory journal partition has been added for at least 6 hours
+              description: "The partitions run less than 42 of their 48 hours ahead, or no process has read them in the last 6 hours: the partition worker's DDL is refused pass after pass, its reads fail, or it does not run."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionrefused
+  - name: no partition added for 5 hours 59 minutes
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 151260x10
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+  - name: the journal readings stop at 30 minutes
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="workers-1"}
+        values: 100x420
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 172800x30
+    alert_rule_test:
+      - eval_time: 380m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 400m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No memory journal partition has been added for at least 6 hours
+              description: "The partitions run less than 42 of their 48 hours ahead, or no process has read them in the last 6 hours: the partition worker's DDL is refused pass after pass, its reads fail, or it does not run."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionrefused
+  - name: the release exports its telemetry but has read no journal partition yet
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="web-1"}
+        values: 100x30
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: No memory journal partition has been added for at least 6 hours
+              description: "The partitions run less than 42 of their 48 hours ahead, or no process has read them in the last 6 hours: the partition worker's DDL is refused pass after pass, its reads fail, or it does not run."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionrefused
+  - name: the whole release stops exporting for 7 hours
+    interval: 1m
+    input_series:
+      - series: loom_process_open_fds_ratio{job="loom/loom.loom",instance="workers-1"}
+        values: 100x20
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 172800x20
+    alert_rule_test:
+      - eval_time: 300m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+      - eval_time: 420m
+        alertname: LoomJournalPartitionRefused
+        exp_alerts: []
+  - name: journal partitions 23 hours ahead
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 82800x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LoomJournalPartitionsShort
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomJournalPartitionsShort
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+            exp_annotations:
+              summary: The memory journal's partitions run less than 24 hours ahead
+              description: A commit whose hour has no partition fails; the partition worker is not adding them.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpartitionsshort
+  - name: journal partitions 48 hours ahead
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_ahead_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 172800x5
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomJournalPartitionsShort
+        exp_alerts: []
+  - name: a journal partition 2 hours and a minute past the horizon
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_past_horizon_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: 7260x10
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LoomJournalPastHorizon
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomJournalPastHorizon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: A memory journal partition is more than 2 hours past the horizon
+              description: The partition worker has not dropped a partition whose hour ended before the horizon.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomjournalpasthorizon
+  - name: the oldest journal partition inside the horizon
+    interval: 1m
+    input_series:
+      - series: loom_pg_journal_past_horizon_s_seconds{job="loom/loom.loom",instance="workers-1"}
+        values: -169200x5
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LoomJournalPastHorizon
+        exp_alerts: []

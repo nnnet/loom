@@ -16,8 +16,11 @@ transcripts?" question on a terminal) registers this hook for you: it keeps the 
 `~/.loom/code-hook/<version>/cursor/loom-session-hook.sh`, that sets `LOOM_BASE_URL`,
 `LOOM_NAMESPACE` (the token's one namespace) and the `loom` CLI's directory on `PATH`,
 then runs this hook from the bundle `loom` ships, and adds the wrapper to
-`~/.cursor/hooks.json` as a `sessionEnd` entry. Step 5 is still yours.
-`loom install --client cursor --no-record-sessions` takes the entry and the wrapper out.
+`~/.cursor/hooks.json` as a `sessionEnd` entry. It installs the capture with the code hook,
+so it needs Node 18 or newer on `PATH` and a passing hook self-test; when the code hook
+fails, it adds no capture. The steps by hand below need neither. Step 5 is still yours.
+`loom install --client cursor --no-record-sessions` takes the entry and the wrapper out,
+even when the code hook fails, and leaves the rest of `~/.cursor/hooks.json` as it is.
 `loom install --remove --client cursor` takes them out too, and also removes the MCP entry
 `loom install` wrote.
 

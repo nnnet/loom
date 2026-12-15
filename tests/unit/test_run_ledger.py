@@ -114,11 +114,16 @@ def env(monkeypatch):
     async def no_code(*_: Any, **__: Any) -> RunCode:
         return RunCode()
 
+    async def no_questions(*_: Any, **__: Any) -> list[Any]:
+        return []
+
     monkeypatch.setattr(memory_repo, "record_usage_event", record)
     # run.get's decisions come from the memory plane's own client, its commits from the
     # code plane's.
     monkeypatch.setattr(run_progress, "decisions_for_runs", no_decisions)
     monkeypatch.setattr(run_progress.run_links, "for_run", no_code)
+    # And its questions from the task plane's.
+    monkeypatch.setattr(run_progress, "questions_for_run", no_questions)
     monkeypatch.setattr(h, "_now", lambda: datetime(2026, 9, 11, 12, 0, 42, 500000))
     with patch.object(h, "get_client", return_value=fake):
         yield fake, events, h

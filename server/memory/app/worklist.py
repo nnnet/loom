@@ -94,6 +94,7 @@ from server.memory.store.lifecycle import served_rows
 from server.memory.store.rows import version_time
 from server.observability import degradations
 from server.settings import settings
+from server.tasks.app.questions import open_questions_for
 
 log = logging.getLogger(__name__)
 
@@ -251,6 +252,7 @@ LISTERS: dict[str, Lister] = {
     CURATOR_DRAFT_KIND: _curator_drafts,
     "definition_dispute": _definition_disputes,
     DOCUMENT_DRAFT: document_drafts_waiting,
+    "question": open_questions_for,
     "report": open_reports,
     "review": _reviews,
     "skill_draft": waiting_drafts,

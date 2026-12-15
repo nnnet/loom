@@ -58,23 +58,22 @@ def classify(subject: str, obj: str, text_norm: str) -> str:
 
 def carrier_text(value: object) -> str:
     """The prose a triple can be checked against: a string value as is; a
-    structured value flattened to its string leaves."""
+    structured value flattened to its string leaves, in the value's order. A loop over
+    its own stack, so a value of any depth is read."""
     if isinstance(value, str):
         return value
     parts: list[str] = []
-
-    def _walk(v: object) -> None:
+    stack: list[object] = [value]
+    while stack:
+        v = stack.pop()
         if isinstance(v, str):
             parts.append(v)
         elif isinstance(v, dict):
-            for k, x in v.items():
-                parts.append(str(k))
-                _walk(x)
+            for k, x in reversed(list(v.items())):
+                stack.append(x)
+                stack.append(str(k))
         elif isinstance(v, (list, tuple)):
-            for x in v:
-                _walk(x)
+            stack.extend(reversed(v))
         elif v is not None:
             parts.append(str(v))
-
-    _walk(value)
     return " ".join(parts)

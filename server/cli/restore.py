@@ -5,7 +5,10 @@ or redacted after it comes back (docs/operations/backup-and-recovery.md).
 Run it with every server and worker stopped: nothing it does waits for one, and a live
 delivery worker would publish what it holds back before the erasures it predates. It
 refuses while a worker reported a pass within two workers-lease terms
-(`LOOM_SUPERVISOR_LEASE_TTL_S`, a minute by default), unless `--allow-live`.
+(`LOOM_SUPERVISOR_LEASE_TTL_S`, a minute by default), unless `--allow-live`. After a
+Postgres restore it also refuses when Postgres holds a write committed after an erasure it
+would run again completed, in that erasure's scope (`_later_writes`): the promoted node of a
+failover holds what the deployment wrote on it before it stopped.
 
 `loom restore-cleanup`: after a restore of a ClickHouse-only deployment or of a Loom Lite
 directory, end the connected-account and crawl-source authority the restored copy
@@ -204,7 +207,30 @@ async def _refusal(restored: str, point: datetime, *, live: bool, ch: Any) -> st
         return str(e)
     except Exception:  # noqa: BLE001 — unverified worker history refuses reconcile
         return "source worker history could not be verified"
+    if restored == "postgres":
+        return await _later_writes(point)
     return ""
+
+
+async def _later_writes(point: datetime) -> str:
+    """Why running again the erasures Postgres lost by a restore to `point` would delete a
+    write committed after them, or ''. A restore holds none; the promoted node of a failover
+    holds what the deployment committed on it before it stopped."""
+    from server.erasure.app import replay as erasure_replay
+
+    found = [
+        f"{entry['id']} ({entry['scope_type']}, {count} rows)"
+        for entry, count in await erasure_replay.later_writes(point)
+    ]
+    if not found:
+        return ""
+    return (
+        "Postgres holds writes committed after an erasure it would run again completed, in "
+        f"that erasure's scope: {', '.join(found)}. Running it again would delete them, "
+        "which no writer asked for. A failover's promoted node took them before the "
+        "deployment stopped: restore Postgres to the point from a backup instead "
+        "(docs/operations/backup-and-recovery.md, after a Postgres failover)"
+    )
 
 
 async def _private_sources(ch: Any, *, apply: bool, restored: Restored) -> int:
@@ -402,9 +428,10 @@ async def _copy_refusals_back(
 async def _listed(
     store: Restored, point: datetime, after: datetime, steps: list[StepTime]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """The erasures to run again, those still open and the redactions to run again,
-    printed with the sources to ingest again."""
+    """The erasures to run again, each named with its scope, those still open and the
+    redactions to run again, printed with the sources to ingest again."""
     from server.erasure.app import replay as erasure_replay
+    from server.erasure.domain.scopes import shown_scope
     from server.knowledge.app import restore_reconcile as knowledge_reconcile
     from server.memory.app import restore_reconcile
 
@@ -419,6 +446,9 @@ async def _listed(
         step.rows = len(erasures) + len(still_open) + len(redactions) + len(lost)
     print(f"restored: {store}, point {point.isoformat()}, counting from {after.isoformat()}")
     print(f"  erasures completed since, to run again: {len(erasures)}")
+    for e in erasures:
+        scope = shown_scope(e["scope_type"], e["scope_value"])
+        print(f"    erasure {e['id']}: org {e['org']}, {e['scope_type']} {scope}")
     print(
         f"  erasures still open: {len(still_open)}, left to the recovery worker unless "
         "the restored ledger shows them ended"

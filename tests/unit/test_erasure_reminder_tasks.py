@@ -1,7 +1,8 @@
-"""A user erasure of reminder tasks: every row version of a reminder whose brief names
-the user under any of their spellings goes, a reminder that names others and a task of
-another kind stay, and the step runs under the lease the namespace's task erasure holds.
-The deletes run as real SQL on clickhouse-local."""
+"""A user erasure of the tasks that name a person: every row version of a reminder whose
+brief names the user under any of their spellings goes, and so does every version of a
+question addressed to them or posted by their token; a reminder or question of others
+and a task of another kind stay, and the step runs under the lease the namespace's task
+erasure holds. The deletes run as real SQL on clickhouse-local."""
 
 from __future__ import annotations
 
@@ -18,8 +19,9 @@ from server.core.errors import BackendUnavailableError
 from server.erasure.app import saga_steps
 from server.erasure.store import steps_ledgers as ledger_steps
 from server.erasure.store.census import _CENSUS
-from server.erasure.store.predicates import REMINDER_ACCOUNTS
+from server.erasure.store.predicates import PERSON_TASKS, REMINDER_ACCOUNTS, label_actors
 from server.observability.budget_notifications import writer_lease_name
+from server.tasks.domain.questions import QUESTION_KIND
 from server.tasks.domain.reminders import REMINDER_KIND, REMINDER_SUBJECT
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 
@@ -99,7 +101,7 @@ async def test_a_user_erasure_deletes_reminders_that_name_the_user(
     erin = {"spellings": ["erin.jones", "erin@example.com"]}
     assert (await ch.query_one(NAMED, erin))["n"] == 3
 
-    await saga_steps._step_delete_reminder_tasks_by_user("o", "Erin@Example.com")
+    await saga_steps._step_delete_person_tasks_by_user("o", "Erin@Example.com")
 
     assert (await ch.query_one(NAMED, erin))["n"] == 0
     rows = await ch.query_all("SELECT toString(task_id) AS id, version FROM loom.tasks")
@@ -126,12 +128,12 @@ async def test_a_reminder_that_names_others_is_kept(
             _version(T4, 1, accounts=("erin@example.com",), org="other"),
         ),
     )
-    assert await ledger_steps.delete_reminder_tasks_by_user("o", ["erin@example.com"], ch=ch) == 0
+    assert await ledger_steps.delete_person_tasks_by_user("o", ["erin@example.com"], ch=ch) == 0
     rows = await ch.query_all("SELECT toString(task_id) AS id FROM loom.tasks ORDER BY id")
     assert [r["id"] for r in rows] == [T1, T2, T3, T4]
     # An organization with no reminder task: the step counts zero and runs no mutation.
     empty = KeptCH(tmp_path / "empty", ddl("tasks"))
-    assert await ledger_steps.delete_reminder_tasks_by_user("o", ["erin"], ch=empty) == 0
+    assert await ledger_steps.delete_person_tasks_by_user("o", ["erin"], ch=empty) == 0
 
 
 async def test_the_step_holds_the_tasks_writer_lease(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,7 +154,7 @@ async def test_the_step_holds_the_tasks_writer_lease(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(ledger_steps, "_delete_many", AsyncMock(return_value=0))
     ch = object()
 
-    assert await ledger_steps.delete_reminder_tasks_by_user("o", ["b", "a", "b"], ch=ch) == 2
+    assert await ledger_steps.delete_person_tasks_by_user("o", ["b", "a", "b"], ch=ch) == 2
     await ledger_steps.delete_tasks_by_namespace("o", "support", ch=ch)
     user, namespace = leases
     assert user == namespace
@@ -161,15 +163,15 @@ async def test_the_step_holds_the_tasks_writer_lease(monkeypatch: pytest.MonkeyP
     delete.assert_awaited_once_with(
         "loom.tasks",
         org="o",
-        scope_where=REMINDER_ACCOUNTS,
-        params={"spellings": ["a", "b"]},
+        scope_where=PERSON_TASKS,
+        params={"spellings": ["a", "b"], "label_actors": label_actors(["a", "b"])},
         ch=ch,
     )
 
     granted = False
     delete.reset_mock()
     with pytest.raises(BackendUnavailableError, match="not settled"):
-        await ledger_steps.delete_reminder_tasks_by_user("o", ["a"], ch=ch)
+        await ledger_steps.delete_person_tasks_by_user("o", ["a"], ch=ch)
     delete.assert_not_awaited()
 
 
@@ -177,15 +179,74 @@ def test_the_census_counts_what_the_step_deletes() -> None:
     """Fails when the user census of `loom.tasks` and the step read different
     predicates, or the step is not the row's owner in the user scope."""
     (row,) = [s for s in _CENSUS if s.table == "loom.tasks"]
-    assert row.user_pred is REMINDER_ACCOUNTS
+    assert row.user_pred is PERSON_TASKS
     assert (row.owner("namespace"), row.owner("user_id")) == (
         "tasks.delete",
-        "tasks.reminder_delete",
+        "tasks.person_delete",
     )
     # One step of the user saga, after the stewardship scrub, which reads the user's
     # spellings too; the namespace saga has none, since `tasks.delete` takes every task
     # there.
     user = [name for name, _ in saga_steps.USER_STEPS]
-    assert user.count("tasks.reminder_delete") == 1
-    assert user.index("tasks.reminder_delete") > user.index("stewardship.scrub")
-    assert "tasks.reminder_delete" not in {name for name, _ in saga_steps.NAMESPACE_STEPS}
+    assert user.count("tasks.person_delete") == 1
+    assert user.index("tasks.person_delete") > user.index("stewardship.scrub")
+    assert "tasks.person_delete" not in {name for name, _ in saga_steps.NAMESPACE_STEPS}
+
+
+def _question(
+    task_id: str,
+    version: int,
+    *,
+    addressed_to: str,
+    poster: str,
+    status: str = "blocked",
+) -> str:
+    brief = json.dumps(
+        {
+            "v": 1,
+            "question": "Which retry policy?",
+            "run_id": "r1",
+            "run_namespace": "support",
+            "addressed_to": addressed_to,
+        }
+    )
+    return (
+        f"('o', 'questions-support', 'support', '{task_id}', '{QUESTION_KIND}', '{status}',"
+        f" 'human', 'Which retry policy?', '{brief}', 'agent-1', '{poster}', {version})"
+    )
+
+
+@sql
+async def test_a_user_erasure_deletes_the_questions_that_name_the_user(
+    tmp_path: Path, held: list[tuple[str, dict[str, Any]]]
+) -> None:
+    """Fails when a version of a question addressed to the user, or one their token posted
+    under another case, survives, or when a question of someone else goes: the predicate
+    reads the computed `q_addressed_to` and the poster's subject case-folded."""
+    ch = KeptCH(
+        tmp_path,
+        ddl("tasks"),
+        _versions(
+            # Addressed to erin: the open version and the answered one go.
+            _question(T1, 1, addressed_to="human:erin@example.com", poster="sa:factory"),
+            _question(
+                T1, 2, addressed_to="human:erin@example.com", poster="sa:factory", status="done"
+            ),
+            # Posted by erin's token, spelled with capitals; addressed to nobody.
+            _question(T2, 1, addressed_to="", poster="Erin@Example.com"),
+            # Someone else's.
+            _question(T3, 1, addressed_to="human:alice@example.com", poster="alice@example.com"),
+            # Another kind whose brief names erin as its addressee.
+            _version(T4, 1, accounts=("alice@example.com",), kind="review"),
+        ),
+    )
+    named = f"SELECT count() AS n FROM loom.tasks WHERE org = 'o' AND {PERSON_TASKS}"
+    erin = ["erin@example.com"]
+    params = {"spellings": erin, "label_actors": label_actors(erin)}
+    assert (await ch.query_one(named, params))["n"] == 3
+
+    assert await ledger_steps.delete_person_tasks_by_user("o", erin, ch=ch) == 3
+
+    assert (await ch.query_one(named, params))["n"] == 0
+    rows = await ch.query_all("SELECT toString(task_id) AS id FROM loom.tasks ORDER BY id")
+    assert [r["id"] for r in rows] == [T3, T4]

@@ -155,3 +155,110 @@ async def test_a_failed_marks_read_serves_the_pack_unknown(monkeypatch: pytest.M
     assert served[0].use_guidance.freshness.code == "unknown"
     # the note names the op that served the passages
     assert "context.pack: marks_unread (ConnectionError)" in degradations.current()
+
+
+@pytest.fixture
+def attached(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], list[Any], bool]]:
+    """`attach_discussion` as it answers a meeting's passages: a passage whose document
+    row its caller hands over names Ben, one with no row nobody; each call logged."""
+    from server.knowledge.app import discussion_hits
+
+    calls: list[tuple[list[str], list[Any], bool]] = []
+
+    async def attach(
+        org: str, hits: Any, *, include_turns: bool, narrow: bool = False, rows: Any = None
+    ) -> None:
+        calls.append(([h.source_uri for h in hits], sorted(rows or {}), include_turns))
+        for hit in hits:
+            if (hit.namespace, hit.source_uri) in (rows or {}):
+                hit.discussion = _BEN
+
+    monkeypatch.setattr(discussion_hits, "attach_discussion", attach)
+    return calls
+
+
+def _ben() -> Any:
+    from server.knowledge.api.models_discussion import DiscussionHit
+
+    return DiscussionHit(
+        kind="meeting", title="Weekly", time_precision="turn", speakers=["Ben"], turn_count=1
+    )
+
+
+_BEN = _ben()
+
+
+async def test_a_pack_names_who_said_its_passages_from_the_rows_its_marks_read(
+    marked: None, attached: list[tuple[list[str], list[Any], bool]]
+) -> None:
+    """Fails when the pack's passages read their documents again for their speakers, or
+    when the marks' document read does not hand its rows to the attach."""
+    await _served(_passage("doc://a"), _passage("doc://b"))
+    assert attached == [(["doc://a", "doc://b"], [(NS, "doc://a"), (NS, "doc://b")], False)]
+
+
+class _Pool:
+    """The knowledge pool a `CheckedPack` reads: what its current and its ordinary
+    selection answer, and whether the current one is still fresh."""
+
+    lost = False
+
+    def __init__(self, *, fresh: bool) -> None:
+        self._fresh = fresh
+
+    async def current(self) -> list[_SearchHit]:
+        return [_passage("doc://a", content="the current answer")]
+
+    async def ordinary(self) -> list[_SearchHit]:
+        return [_passage("doc://a", content="the ordinary answer")]
+
+    def fresh(self) -> bool:
+        return self._fresh
+
+    def discard(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("path", "fresh", "served"),
+    [
+        ("current", True, "the current answer"),
+        ("ordinary", True, "the ordinary answer"),
+        # stale once marked: the attach does not keep the stale answer from falling back
+        ("current", False, "the ordinary answer"),
+    ],
+)
+async def test_every_pack_path_names_who_said_its_passages(
+    marked: None,
+    attached: list[tuple[list[str], list[Any], bool]],
+    path: str,
+    fresh: bool,
+    served: str,
+) -> None:
+    """Fails when `current()`, `_fallback()` (through `ordinary()`) or the fallback of a
+    stale `current()` serves a passage without its speakers."""
+    prefix = context_pack._PackState(ContextPackInput(org=ORG, namespace=NS, agent="a"), {})
+    pack = context_pack.CheckedPack(prefix, None, _Pool(fresh=fresh), False)  # type: ignore[arg-type]
+    out = await getattr(pack, path)()
+    [line] = [x for x in out.rendered.splitlines() if x.startswith("- [knowledge:")]
+    assert " speaker=Ben]" in line and line.endswith(served)
+    assert [d.discussion for d in out.discussion] == [_BEN]
+
+
+async def test_a_failed_rules_read_keeps_the_rows_that_name_the_speakers(
+    marked: None,
+    attached: list[tuple[list[str], list[Any], bool]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a rules read that fails throws away the document rows read beside it:
+    the passages would lose their speakers with their code state."""
+
+    async def fails(*_a: Any, **_k: Any) -> Any:
+        raise ConnectionError("clickhouse is away")
+
+    monkeypatch.setattr(hit_marks, "reader_rules", fails)
+    degradations.begin()
+    [hit] = await _served(_passage("doc://a"))
+    assert hit.discussion == _BEN and attached[0][1] == [(NS, "doc://a")]
+    assert hit.use_guidance is not None and hit.use_guidance.freshness.code == "unknown"
+    assert "context.pack: marks_unread (ConnectionError)" in degradations.current()

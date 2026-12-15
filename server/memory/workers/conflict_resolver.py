@@ -20,6 +20,7 @@ import httpx
 from server.core import org_registry
 from server.core.ch import set_query_tag
 from server.core.ch_params import fitting
+from server.core.errors import ProviderUnavailableError
 from server.core.leases import LeaseUnavailable
 from server.llm import customer
 from server.memory.app import conflict_resolver as resolver
@@ -198,7 +199,7 @@ async def _resolve_one(
         except (resolver.Unjudgeable, resolver.Unanswered) as e:
             counts.errored += 1
             await _refused(p, r, e)
-        except (httpx.HTTPError, TimeoutError) as e:
+        except (ProviderUnavailableError, httpx.HTTPError, TimeoutError) as e:
             # A provider outage (5xx, 429, a timeout, no connection): the row stays owed,
             # no attempt; the same outage row after row stops the pass.
             counts.errored += 1

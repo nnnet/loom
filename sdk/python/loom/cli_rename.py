@@ -51,7 +51,6 @@ from loom import _checkout, cli_output
 from loom.cli_curator import _line, _plural, _session_options
 from loom.cli_repo_groups import _agent, _mappings
 from loom.errors import AuthInvalid, ValidationError
-from loom.transport import _without_userinfo
 
 OP = "code.rename_plan"
 # The server's limit on `changed_paths` (CodeRenamePlanInput); a test holds them equal.
@@ -153,8 +152,9 @@ async def _run(args: argparse.Namespace, base_url: str | None, top: str | None) 
             # says that one is needed.
             if agent.transport.has_credential:
                 raise
-            server = _without_userinfo(agent.transport.base_url)
-            print(f"loom: not signed in to {_line(server)}; run loom login", file=sys.stderr)
+            server = cli_output.server_shown(agent.transport.base_url)
+            login = cli_output.printed_command(["loom", "login"], cli_output.login_words(args))
+            print(f"loom: not signed in to {_line(server)}; run {login}", file=sys.stderr)
             return 5
         print(json.dumps(reply, indent=2))
         return _EXIT.get(str(reply.get("verdict")), 3)

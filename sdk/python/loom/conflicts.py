@@ -8,7 +8,7 @@ This client exposes that triage surface to agents + scripts.
   agent.conflicts.resolve(memory_id, decision, ...) → close a conflict
 
 Decisions:
-  - "revise":   memory_id wins; peer(s) tombstoned
+  - "revise":   memory_id wins; peer(s) superseded behind it
   - "contract": memory_id is wrong; tombstoned; peer(s) restored to active
   - "allow":    both legitimately different; flip all back to active. With a
                 peer_id the memory does not list as a conflict: two definitions

@@ -128,7 +128,7 @@ class _Batching:
             self.audits.append(len(rows))
 
         async def _landed(landed: Any) -> None:
-            self.landed += landed
+            self.landed += [(c.seq, c.done) for c in landed]
 
         async def _heads(keys: Any, **_: Any) -> dict[Any, Any]:
             self.clock.advance(self.heads_take)

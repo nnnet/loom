@@ -532,7 +532,7 @@ def test_install_reads_the_saved_token_and_the_shared_base_url(
     monkeypatch.setenv("LOOM_BASE_URL", "https://hosted.example")
     p = argparse.ArgumentParser()
     cli._add_install_flags(p)
-    args = p.parse_args(["--client", "cursor"])
+    args = p.parse_args(["--client", "cursor", "--no-hook"])
     assert args.server_url == "https://hosted.example"
     cfg = tmp_path / "cursor" / "mcp.json"
     monkeypatch.setattr(cli, "resolve_install_path", lambda c: cfg)
@@ -1579,7 +1579,16 @@ def test_zed_refuses_a_bad_number_and_still_installs_cursor(
     parser = argparse.ArgumentParser()
     cli._add_install_flags(parser)
     args = parser.parse_args(
-        ["--client", "zed", "cursor", "--token", "T", "--server-url", "http://localhost:7777"]
+        [
+            "--client",
+            "zed",
+            "cursor",
+            "--no-hook",
+            "--token",
+            "T",
+            "--server-url",
+            "http://localhost:7777",
+        ]
     )
     assert cli._cmd_install(args) == 1
     assert zed.read_bytes() == before

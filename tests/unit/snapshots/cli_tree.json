@@ -26209,7 +26209,7 @@
        "nargs": 0,
        "type": null,
        "required": false,
-       "help": "The code hook of copilot, gemini and opencode; cursor gets none until a recorded session confirms the output the hook prints for a call it lets run, so --hook --client cursor exits 2. A client named with --client gets it unless --no-hook; auto-detect asks on a terminal, and --hook installs it for every detected client without asking.",
+       "help": "The code hook of cursor, copilot, gemini and opencode. A client named with --client gets it unless --no-hook; auto-detect asks on a terminal, and --hook installs it for every detected client without asking.",
        "metavar": null
       },
       {
@@ -26330,7 +26330,7 @@
        "nargs": 0,
        "type": null,
        "required": false,
-       "help": "Keep full session transcripts in a namespace that is yours alone (record_sessions). claude-code: set in the plugin's option and its settings env; codex: set in ~/.loom/config.json; cursor, named with --client and without --no-hook: installs the transcript capture hook. Unset, Codex and Cursor ask on a terminal and Claude Code asks at `claude plugin install`.",
+       "help": "Keep full session transcripts in a namespace that is yours alone (record_sessions). claude-code: set in the plugin's option and its settings env; codex: set in ~/.loom/config.json; cursor: installs the transcript capture hook when this run installs Cursor's code hook (named with --client, or chosen with --hook or a yes on auto-detect). Unset, Codex and Cursor ask on a terminal and Claude Code asks at `claude plugin install`.",
        "metavar": null
       }
      ]
@@ -28310,6 +28310,30 @@
      ],
      "mutually_exclusive": [],
      "arguments": []
+    },
+    "why": {
+     "prog": "loom why",
+     "usage": null,
+     "description": null,
+     "epilog": null,
+     "formatter_class": "argparse:HelpFormatter",
+     "add_help": false,
+     "allow_abbrev": true,
+     "defaults": {},
+     "groups": [
+      {
+       "title": "positional arguments",
+       "description": null,
+       "dests": []
+      },
+      {
+       "title": "options",
+       "description": null,
+       "dests": []
+      }
+     ],
+     "mutually_exclusive": [],
+     "arguments": []
     }
    },
    "aliases_of": {
@@ -28418,7 +28442,8 @@
     "tasks": "loom tasks",
     "git-hook": "loom git-hook",
     "runs": "loom runs",
-    "guardrails": "loom guardrails"
+    "guardrails": "loom guardrails",
+    "why": "loom why"
    },
    "choices_help": [
     {
@@ -28768,7 +28793,7 @@
     },
     {
      "dest": "install",
-     "help": "Wire Loom into a local AI client's config. Writes the MCP server block into the client's config file (Claude Desktop, Cursor (Grok Build), VS Code, Gemini CLI, GitHub Copilot CLI, OpenCode and others), atomically, merging with anything already there; for Claude Code it runs (or prints) `claude mcp add` and for Codex `codex mcp add`. For GitHub Copilot CLI, Gemini CLI and OpenCode it also installs the code hook (macOS and Linux; Node 18 or newer for GitHub Copilot CLI and Gemini CLI), which answers whole-file reads and one-file symbol searches from the code index; for Cursor (Grok Build) it installs none until a recorded session confirms the output the hook prints for a call it lets run. `--remove` takes out what it added. Restart the client afterwards.",
+     "help": "Wire Loom into a local AI client's config. Writes the MCP server block into the client's config file (Claude Desktop, Cursor (Grok Build), VS Code, Gemini CLI, GitHub Copilot CLI, OpenCode and others), atomically, merging with anything already there; for Claude Code it runs (or prints) `claude mcp add` and for Codex `codex mcp add`. For Cursor (Grok Build), GitHub Copilot CLI, Gemini CLI and OpenCode it also installs the code hook (macOS and Linux; Node 18 or newer, except for OpenCode), which answers whole-file reads and one-file symbol searches from the code index. `--remove` takes out what it added. Restart the client afterwards.",
      "metavar": "install"
     },
     {
@@ -28950,6 +28975,11 @@
      "dest": "guardrails",
      "help": "Show, set and clear the extraction rules of an org or a namespace, and list, add, remove and sweep the patterns a namespace never saves (`loom guardrails --help`).",
      "metavar": "guardrails"
+    },
+    {
+     "dest": "why",
+     "help": "Print why lines of a file exist: the merged pull requests that last changed them, the runs behind each and the decisions linked to the file (`loom why --help`).",
+     "metavar": "why"
     }
    ]
   }

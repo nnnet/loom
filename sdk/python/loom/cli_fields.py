@@ -44,6 +44,15 @@ class FieldError(Exception):
     """A usage error in a field token. Its text quotes only what the person typed."""
 
 
+class UnknownField(FieldError):
+    """A token names no field of `op`'s body. Its text ends where the route's command
+    follows, which the caller that holds the run's options prints."""
+
+    def __init__(self, text: str, op: str) -> None:
+        super().__init__(text)
+        self.op = op
+
+
 @dataclass(frozen=True)
 class FieldForm:
     """How one field of an op's body is written as a token."""
@@ -146,14 +155,14 @@ def _is_list(hint: Any) -> bool:
     return len(members) == 1 and typing.get_origin(members[0]) is list
 
 
-def _unknown(op: str, path: Sequence[str], depth: int, keys: Sequence[str]) -> FieldError:
+def _unknown(op: str, path: Sequence[str], depth: int, keys: Sequence[str]) -> UnknownField:
     """The refusal of `path`, whose segment at `depth` is none of `keys`."""
     near = difflib.get_close_matches(path[depth], keys, n=1)
     guess = f"; did you mean {'.'.join([*path[:depth], *near])!r}?" if near else "."
-    return FieldError(
+    return UnknownField(
         f"{op} has no field {'.'.join(path[: depth + 1])!r}{guess} A field this SDK does "
-        "not know goes in --data, or call the route, which fills in and types nothing: "
-        f"loom call /v1/{op}"
+        "not know goes in --data, or call the route, which fills in and types nothing",
+        op,
     )
 
 

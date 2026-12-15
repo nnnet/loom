@@ -1203,6 +1203,18 @@ class CodeSettings(BaseModel):
     # A touched function is "widely called" when its hop-1 callers span more
     # than this many `src/<dir>` directories (rule wide_callers_untested).
     code_conventions_wide_caller_dirs: int = 5
+    # --- code.branch.diff ---
+    # Files one side's manifest may hold under the path prefix before the call asks for
+    # a narrower `path_prefix` (the largest indexed repository holds about 40 thousand).
+    code_branch_diff_max_manifest_files: int = Field(default=200_000, ge=1)
+    # Differing paths whose definitions are read; the rest are counted and the answer
+    # says `definitions_complete: false`.
+    code_branch_diff_max_definition_paths: int = Field(default=2_000, ge=1)
+    # Readable sibling namespaces `overlaps` compares; the rest are named `over_cap`.
+    code_branch_diff_max_overlap_namespaces: int = Field(default=16, ge=1)
+    # Seconds each git read of `divergence` (the merge-base and the ahead/behind
+    # count) may take before the answer is `unknown`.
+    code_branch_diff_divergence_timeout_s: float = Field(default=2.0, gt=0)
     # --- multi-repo and self-service ---
     # Multi-repo: JSON array of repo configs (code/domain/index/repos.py); an
     # empty array configures no entry and is no error, while unset reads the
@@ -4382,8 +4394,8 @@ class MemorySearchSettings(BaseModel):
     # key_dist) and reads both vector columns (measured 399 vs 203 MB/query on
     # a 30k-row namespace); "off" reads the value vector only; "auto" turns it
     # on per namespace when its key-reuse share is at or above
-    # memory_search_key_axis_auto_reuse_share (cached for
-    # memory_search_key_axis_auto_ttl_seconds; a failed probe reads as off).
+    # memory_search_key_axis_auto_reuse_share (re-read in the background once
+    # memory_search_key_axis_auto_ttl_seconds old; a failed first probe reads as off).
     # A per-request `key_axis` wins.
     memory_search_key_axis: Annotated[Literal["auto", "on", "off"], CaseFolded, LIVE] = "auto"
     # "auto" key-axis threshold: share of a namespace's keys written more than
@@ -4391,7 +4403,8 @@ class MemorySearchSettings(BaseModel):
     memory_search_key_axis_auto_reuse_share: Annotated[float, LIVE] = Field(
         default=0.05, ge=0.0, le=1.0
     )
-    # Seconds a namespace's "auto" key-axis probe result is cached before it is re-read.
+    # Seconds after which a namespace's "auto" key-axis probe is re-read in the background;
+    # the cached result decides searches until the new one lands.
     memory_search_key_axis_auto_ttl_seconds: Annotated[int, LIVE] = Field(default=600, ge=1)
     # No-probe fallback for the query-rewrite gate the calibration reports
     # (calibration.get's scalar row): ≈ question→fact P10 for
@@ -6639,6 +6652,10 @@ class StorageSettings(BaseModel):
     # Publication lanes a cell runs, which publish the revisions a request did not; a
     # process holds at most this many divided by the live processes, rounded up.
     pg_publish_lanes: int = Field(default=2, ge=1)
+    # On a replicated ClickHouse, ms a publication lane waits for every replica to show
+    # its send before it clears the deliveries with unconfirmed markers, which a read in
+    # their namespace waits on (self-managed replicas) or reads sequentially past (shared).
+    pg_publish_confirm_budget_ms: Annotated[int, LIVE] = Field(default=1000, ge=0)
     # Seconds the delivery workers hold a memory revision's or a knowledge document's
     # delivery before another may take it; also how long the conflict resolver sets aside
     # a row whose flagged peer is not yet in ClickHouse.
@@ -6820,6 +6837,26 @@ class TaskSettings(BaseModel):
     # run.intent before the first edit of a file only while it is on. No plugin calls
     # run.intent, and the op answers either way.
     run_intent_hook_enabled: Annotated[bool, LIVE] = True
+    # Who sees the presence of runs in namespaces they cannot read, which shows at most
+    # the person, agent, client, namespace, branch, files and symbols, state, check
+    # results, open questions and PR numbers of an active run, and the start, outcome and
+    # requirement ids of a run linked to a PR; never goals, summaries, replies or commands.
+    # "maintainers" (admins of the repository's code namespace; its other readers get
+    # anonymous overlaps), "readers" (every reader of its code index, who then sees
+    # unpushed branch names and paths) or "off". No one outside a restricted namespace
+    # sees its runs. Advertised in GET /v1/health as run_presence_scope.
+    run_presence_scope: Annotated[Literal["maintainers", "readers", "off"], CaseFolded, LIVE] = (
+        "maintainers"
+    )
+
+    # ---- questions ----
+    # Similarity at or above which a person's decided precedent settles a new question
+    # without asking anyone. The search scores a precedent's whole decision statement
+    # against the question; a precedent recorded for the same question text counts as 1.
+    question_precedent_min_similarity: Annotated[float, LIVE] = Field(default=0.85, ge=0.5, le=1.0)
+    # Whether a precedent an agent answered (over MCP or an agent's shell) also settles
+    # questions: for a factory whose orchestrator answers its workers.
+    question_precedent_from_agents: Annotated[bool, LIVE] = False
 
 
 # ===== Tracker ================================================================
@@ -7218,6 +7255,13 @@ OP_BUDGETS_P99_MS: dict[str, int] = {
     # (≤400 lines, 5 s cap, cached 10 min) beside one rev-list and two
     # ledger reads, gathered; optional bounded tracker reads
     "code.blame_range": 6000,
+    # two keyed manifest reads (one row per file, ~40k on the largest index), then per
+    # side, gathered, the symbol rows of the differing paths (≤ 2000, rounds of 100) and
+    # their chunk fingerprints (one statement per 500 paths); `overlaps` repeats the
+    # manifest (≤ 4 statements), symbol and fingerprint reads per sibling namespace (≤ 16),
+    # gathered; beside the manifests, two git reads of the shared mirror (2 s cap
+    # each) for the divergence. A design target, not measured on a large index.
+    "code.branch.diff": 3000,
     # At the default probe count, five ClickHouse reads, two writes and the sampling. A
     # remote embedder's probe calls are provider waits, which the budget does not judge;
     # the local embedder runs in process, so under it raise `latency_budget_overrides`
@@ -7353,6 +7397,11 @@ OP_BUDGETS_P99_MS: dict[str, int] = {
     # (batched), items by number, one name lookup per qualified name
     # (<=8 gathered); the optional mirror leg is capped at 20 calls / 5 s
     "code.verify_citations": 1500,
+    # The ledger's oldest merge (cached 10 min) beside an `at_commit` placement, then one
+    # code.blame_range in process for the lines alone, no tracker facts or release points
+    # (its blame bounded at 6 s, warm p50 about 1 s), then the linked runs and the file's
+    # decisions at once.
+    "code.why": 7000,
     "collection.budget_set": 80,
     "collection.create": 80,
     # It runs the purging erasure inline, as `erasure.request` does.
@@ -8017,9 +8066,16 @@ OP_BUDGETS_P99_MS: dict[str, int] = {
     "profile_schema.get": 50,
     # One synchronous insert.
     "profile_schema.set": 100,
+    # The question's load, a lease, its re-read, then decision.record's write and the
+    # task's close.
+    "question.answer": 2500,
+    # The run, its person, three or four reads side by side (among them a precedent
+    # search, which embeds the question), the blacklist check, then the task's insert.
+    "question.ask": 1500,
     # One read of the live state of up to 5,000 runs by the namespaces' key prefix, then
     # two pairs reads side by side, four slices at a time: the run rows, and the check
-    # summaries folded in SQL (one row a run and check name).
+    # summaries folded in SQL (one row a run and check name). With 5,000 active runs
+    # and 500 listed, 170 ms at p50 and 210 ms at most.
     "run.active": 400,
     # For a sent run id, its Keeper claim and the run row's read; then the run row's insert
     # beside its live state's write, then the claim's release. For a run that exists, that
@@ -8374,6 +8430,24 @@ OP_SHAPE_BUDGETS_P99_MS: dict[str, dict[str, int]] = {
     # "model": `draft_entity_types` waited for the model, up to
     # `namespace_tune_types_timeout_s` (default 20 s), on top of the op's 8 s.
     "namespace.tune": {"model": 28000},
+    # "wait": a poll that waited for the answer, up to MAX_WAIT_SECONDS (30 s,
+    # models_task.py) by design; the budget is that plus 3 s (test_op_budgets.py ties the
+    # two).
+    "question.ask": {"wait": 33000},
+    # "presence": the runs of other namespaces in the repositories asked for (`repos`,
+    # `my_repos`): the caller's audience on each (two grant checks a repository), one
+    # read of up to 2,000 live-state rows of the org through the `repo_id` bloom index,
+    # the grant check of each of their namespaces, and a third pairs read of their run
+    # rows. With 5,000 active runs over 10 repositories, the read scans 27,000 rows in
+    # 35 ms at p50 and the call takes 300 ms at p50, 340 ms at p95.
+    # "intents": `with_intents`, with or without presence: the listed runs' paths, two
+    # grouped reads of the contested intent keys of their repositories since the oldest
+    # live run began, beside one of their path counts, then the live state of the other
+    # runs on those keys. With a million intent rows a repository and 500 listed
+    # runs, the call reads 0.5 to 0.8 million rows when every live run began today and 13
+    # to 18 million when the oldest began 20 or 25 days ago; it takes 820 to 900 ms at
+    # p50 and 1,020 ms at most with 5,000 active runs, 380 to 470 ms at p50 with 1,000.
+    "run.active": {"presence": 800, "intents": 1500},
     "session.brief_save": {
         "model": 90000,
     },

@@ -156,3 +156,23 @@ async def test_memory_set_returns_both_lines_for_a_large_double_encoded_value(
         )
     )
     assert fixed.advisories == []
+
+
+@pytest.mark.parametrize("text", ["[" * 20_000, '{"a":' * 20_000], ids=["arrays", "objects"])
+@pytest.mark.asyncio
+async def test_a_string_of_nested_brackets_is_a_string_and_the_write_answers(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    """Fails when the advisory reads only the parser's `ValueError`: a string nested
+    deeper than the parser reads is no document, and the write that stored it answers."""
+    assert double_encoded_json_advisory(text) is None
+
+    async def _inner(input: MemorySetInput, **_: object) -> MemorySetOutput:
+        return MemorySetOutput(version=1)
+
+    monkeypatch.setattr(_mw, "_handle_memory_set", _inner)
+    out = await write_mod.handle_memory_set(
+        MemorySetInput(org="t", namespace="n", agent="a", memory_key="k", value=text)
+    )
+    assert out.version == 1
+    assert not any("double-encoded" in line for line in out.advisories)

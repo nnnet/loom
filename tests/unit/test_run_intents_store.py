@@ -5,6 +5,7 @@ every row a person reported."""
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ import pytest
 from server.core.datetimes import naive_utc_now_ms
 from server.erasure.store import steps_ledgers
 from server.tasks.store import run_intents as store
+from server.tasks.store import run_state as state_store
 from server.tasks.store.rows import RunIntentRow
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 from tests.unit.schema_ddl import column_names
@@ -434,3 +436,290 @@ async def test_a_user_erasure_reaches_a_key_two_principals_reported(tmp_path: Pa
     assert await steps_ledgers.delete_run_ledger_by_user(ORG, "ben", ["ben@x.io"], ch=ch) == 1
     rows = await ch.query_all("SELECT actor, summary FROM loom.run_intents")
     assert rows == [{"actor": "process:orch", "summary": "plan"}]
+
+
+# ---- the board: contested keys and path counts -----------------------------------------
+
+
+def _board_state(run_id: str, ns: str = NS, **over: Any) -> dict[str, Any]:
+    return _state(run_id, ns, **{"repo_id": REPO, "presence": "off", **over})
+
+
+async def _contested(
+    ch: KeptCH, nss: list[str] | None = None, *, presence_arm: bool = True
+) -> tuple[dict[str, set[tuple[str, ...]]], dict[str, set[tuple[str, ...]]], list[str]]:
+    paths, symbols, causes = await store.contested(
+        ch, ORG, [REPO], nss or [NS], presence_arm=presence_arm
+    )
+
+    def keyed(rows: list[dict[str, Any]]) -> dict[str, set[tuple[str, ...]]]:
+        return {r["k"]: {tuple(h) for h in r["hits"]} for r in rows}
+
+    return keyed(paths), keyed(symbols), causes
+
+
+_PARAMS = {"org": ORG, "repo_ids": [REPO], "nss": [NS], "live_s": 3600}
+
+
+async def _minmax_parts(ch: KeptCH, sql: str) -> tuple[int, int]:
+    """The parts the `last_seen` min-max index of `sql`'s plan keeps, of those it
+    examines: `EXPLAIN indexes = 1` names it `MinMax` or `Min-Max` by version."""
+    plan = [r["explain"] for r in await ch.query_all(f"EXPLAIN indexes = 1 {sql}", _PARAMS)]
+    start = next(i for i, line in enumerate(plan) if re.fullmatch(r"\s*Min-?Max", line))
+    parts = next(line for line in plan[start:] if "Parts:" in line)
+    kept, of = re.search(r"Parts: (\d+)/(\d+)", parts).groups()  # type: ignore[union-attr]
+    return int(kept), int(of)
+
+
+def test_each_contested_statement_holds_the_live_set_itself() -> None:
+    """Both statements carry the live set as their own subqueries, never a `WITH`, whose
+    reach into a second branch depends on the analyzer, nor a `UNION ALL`; the presence
+    arm is only in those built with it."""
+    for axis in ("path", "symbol"):
+        for arm in (True, False):
+            sql = store._contested_sql(axis, arm)
+            assert sql.count("FROM loom.run_state FINAL") == 2, "the pairs and their start"
+            assert not re.search(r"\bWITH\b", sql) and "UNION" not in sql
+            assert ("presence = 'on'" in sql) is arm
+
+
+@pytest.mark.asyncio
+async def test_contested_keys_are_those_two_live_runs_hold(tmp_path: Path) -> None:
+    """A file two live runs change is contested, with every live run's row on it; a file
+    one run changes is not, nor one a closed run shares; a symbol row is contested by its
+    symbol whatever its file."""
+    ch = await _kept(
+        tmp_path,
+        _board_state("r1"),
+        _board_state("r2"),
+        _board_state("done", status="completed"),
+    )
+    await store.insert(
+        ch,
+        [
+            _intent("r1", "src/a.py"),
+            _intent("r2", "src/a.py"),
+            _intent("r1", "src/only.py"),
+            _intent("done", "src/only.py"),
+            _intent("r1", "", "pkg.f", "symbol"),
+            _intent("r2", "", "pkg.f", "symbol"),
+        ],
+    )
+    paths, symbols, causes = await _contested(ch)
+    assert paths == {"src/a.py": {("n", "r1", "path", ""), ("n", "r2", "path", "")}}
+    assert symbols == {"pkg.f": {("n", "r1", "symbol", ""), ("n", "r2", "symbol", "")}}
+    assert causes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("presence", "idle_min", "arm", "contested"),
+    [
+        ("on", 5, True, True),
+        # The presence arm is off under scope `off`.
+        ("on", 5, False, False),
+        # A run whose person chose no presence never counts outside the call's namespaces.
+        ("off", 5, True, False),
+        # Silent for over an hour: no longer live.
+        ("on", 90, True, False),
+    ],
+)
+async def test_a_run_of_another_namespace_counts_while_it_shows_presence(
+    tmp_path: Path, presence: str, idle_min: int, arm: bool, contested: bool
+) -> None:
+    last = naive_utc_now_ms() - timedelta(minutes=idle_min)
+    ch = await _kept(
+        tmp_path,
+        _board_state("mine"),
+        _board_state(
+            "theirs",
+            "other",
+            presence=presence,
+            last_activity_at=last,
+            started_at=last - timedelta(minutes=5),
+        ),
+    )
+    await store.insert(
+        ch, [_intent("mine", "src/a.py"), _intent("theirs", "src/a.py", namespace="other")]
+    )
+    paths, _, _ = await _contested(ch, presence_arm=arm)
+    assert ("src/a.py" in paths) is contested
+
+
+@pytest.mark.asyncio
+async def test_a_large_board_reads_only_the_contested_keys(tmp_path: Path) -> None:
+    """3,000 live runs each on its own file and two on one shared file: one key comes
+    back, and no day before the oldest live run's start is read."""
+    ch = await _kept(tmp_path)
+    now = naive_utc_now_ms()
+    await ch.execute(
+        f"""
+        INSERT INTO loom.run_state
+            (org, namespace, run_id, actor, repo_id, status, presence, started_at,
+             last_activity_at, version)
+        SELECT 'o', 'n', concat('r', toString(number)), 'human:x', '{REPO}', 'active', 'off',
+               now64(3) - toIntervalMinute(5), now64(3), 1
+        FROM numbers(3000)
+        """
+    )
+    await ch.execute(
+        f"""
+        INSERT INTO loom.run_intents
+            (org, repo_id, path, symbol, namespace, run_id, source, kind, actor,
+             first_seen, last_seen)
+        SELECT 'o', '{REPO}', if(number < 2, 'src/shared.py', concat('src/f', toString(number))),
+               '', 'n', concat('r', toString(number)), 'edited', 'path', 'human:x',
+               now64(3), now64(3)
+        FROM numbers(3000)
+        """
+    )
+    # A row of three days ago on the shared file, in its own day: no live run's row is
+    # older than its start, so that day is never read.
+    await store.insert(
+        ch,
+        [
+            _intent(
+                "r0",
+                "src/shared.py",
+                first_seen=now - timedelta(days=3),
+                last_seen=now - timedelta(days=3),
+            )
+        ],
+    )
+    paths, symbols, causes = await _contested(ch)
+    assert set(paths) == {"src/shared.py"} and len(paths["src/shared.py"]) == 2
+    assert symbols == {} and causes == []
+    sql = store._contested_sql("path", True)
+    # Today's part and the part of three days ago: the bound keeps today's alone.
+    assert await _minmax_parts(ch, sql) == (1, 2)
+    unbounded = sql.replace("AND last_seen >=", "AND toDateTime64('2000-01-01', 3) <")
+    assert ch.rows_read(sql, _PARAMS) < ch.rows_read(unbounded, _PARAMS), "the old day is read"
+
+
+@pytest.mark.asyncio
+async def test_a_run_begun_weeks_ago_still_meets_a_run_of_today(tmp_path: Path) -> None:
+    """The bound is the oldest live start, never the newest start or the last activity:
+    a run begun 20 days ago that reported a file then, and has been active since, meets
+    a run begun today on that file. A row older than every live run's start is not read:
+    a closed run's row of 25 days ago on another file shares no partition kept."""
+    now = naive_utc_now_ms()
+    long_ago = now - timedelta(days=20)
+    ch = await _kept(
+        tmp_path,
+        _board_state("long", started_at=long_ago - timedelta(minutes=1)),
+        _board_state("today"),
+        _board_state("done", status="completed"),
+    )
+    await store.insert(
+        ch,
+        [
+            _intent("long", "src/a.py", first_seen=long_ago, last_seen=long_ago),
+            _intent("today", "src/a.py"),
+        ],
+    )
+    older = now - timedelta(days=25)
+    await store.insert(ch, [_intent("done", "src/old.py", first_seen=older, last_seen=older)])
+    paths, _, _ = await _contested(ch)
+    assert paths == {"src/a.py": {("n", "long", "path", ""), ("n", "today", "path", "")}}
+    for axis in ("path", "symbol"):
+        assert await _minmax_parts(ch, store._contested_sql(axis, True)) == (2, 3)
+
+
+@pytest.mark.asyncio
+async def test_with_no_live_run_the_statements_read_no_part(tmp_path: Path) -> None:
+    """No active run in the named repositories: the oldest live start is now, so the
+    min-max index keeps no part of the table, where the epoch a plain `min` answers would
+    keep them all."""
+    ch = await _kept(
+        tmp_path,
+        _board_state("done", status="completed"),
+        _board_state("elsewhere", repo_id=MEMBER),
+    )
+    # One part a row, each on its own day.
+    for days, path, symbol, kind in (
+        (0, "src/a.py", "", "path"),
+        (3, "", "pkg.f", "symbol"),
+        (10, "src/b.py", "", "path"),
+    ):
+        seen = naive_utc_now_ms() - timedelta(days=days, minutes=5)
+        await store.insert(
+            ch, [_intent("done", path, symbol, kind, first_seen=seen, last_seen=seen)]
+        )
+    assert await _contested(ch) == ({}, {}, [])
+    for axis in ("path", "symbol"):
+        sql = store._contested_sql(axis, True)
+        assert await _minmax_parts(ch, sql) == (0, 3)
+        epoch = sql.replace("ifNull(minOrNull(started_at), now64(3))", "min(started_at)")
+        assert await _minmax_parts(ch, epoch) == (3, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_contested_read_at_its_bound_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three contested files reach the bound of two, and the one contested symbol stays
+    whole: each statement has its own bound and its own cause."""
+    monkeypatch.setattr(store, "CONTESTED_ROWS", 2)
+    ch = await _kept(tmp_path, _board_state("r1"), _board_state("r2"))
+    await store.insert(
+        ch,
+        [_intent(r, p) for r in ("r1", "r2") for p in ("src/a.py", "src/b.py", "src/c.py")]
+        + [_intent(r, "", "pkg.f", "symbol") for r in ("r1", "r2")],
+    )
+    paths, symbols, causes = await _contested(ch)
+    assert len(paths) == 2 and set(symbols) == {"pkg.f"}
+    assert causes == ["contested_paths_cut"]
+
+
+@pytest.mark.asyncio
+async def test_path_counts_answer_each_runs_files_and_a_sample(tmp_path: Path) -> None:
+    """Each run counts its files in its own repository: r2's file in the other listed
+    repository, which it reported there too, and r3, not listed, are not counted."""
+    ch = await _kept(tmp_path)
+    rows = [_intent("r1", f"src/f{i}.py") for i in range(12)]
+    rows += [_intent("r1", "", "pkg.f", "symbol"), _intent("r2", "src/a.py")]
+    rows += [_intent("r2", "docs/b.md", repo_id=MEMBER), _intent("r3", "src/b.py")]
+    rows += [_intent("m1", "docs/c.md", repo_id=MEMBER)]
+    await store.insert(ch, rows)
+    since = naive_utc_now_ms() - timedelta(hours=1)
+    runs = [(NS, "r1", REPO), (NS, "r2", REPO), (NS, "m1", MEMBER)]
+    found = await store.path_counts(ch, ORG, runs, since=since)
+    by_run = {r["run_id"]: r for r in found}
+    assert set(by_run) == {"r1", "r2", "m1"}
+    assert by_run["r1"]["n"] == 12 and len(by_run["r1"]["sample"]) == store.PATH_SAMPLE
+    assert (by_run["r2"]["n"], by_run["r2"]["sample"]) == (1, ["src/a.py"])
+    assert (by_run["m1"]["n"], by_run["m1"]["sample"]) == (1, ["docs/c.md"])
+
+
+class _SentCH(KeptCH):
+    """KeptCH that keeps the last statement read and its params."""
+
+    sent: tuple[str, dict[str, Any]] = ("", {})
+
+    async def query_all(
+        self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None
+    ) -> list[Any]:
+        self.sent = (sql, dict(params or {}))
+        return await super().query_all(sql, params, settings=settings)
+
+
+@pytest.mark.asyncio
+async def test_the_presence_read_uses_the_repository_index(tmp_path: Path) -> None:
+    """The org's runs of other namespaces are read through the `repo_id` bloom index; a
+    run of an excluded namespace, closed, or with presence off is not answered."""
+    ch = _SentCH(tmp_path, ddl("run_state"))
+    await ch.insert(
+        "loom.run_state",
+        [
+            _board_state("mine", presence="on"),
+            _board_state("theirs", "other", presence="on"),
+            _board_state("quiet", "other", presence="off"),
+            _board_state("done", "other", presence="on", status="completed"),
+            _board_state("elsewhere", "other", presence="on", repo_id=MEMBER),
+        ],
+    )
+    found = await state_store.repo_states(ch, ORG, [REPO], exclude_nss=[NS])
+    assert [(r["namespace"], r["run_id"]) for r in found] == [("other", "theirs")]
+    sql, params = ch.sent
+    plan = await KeptCH.query_all(ch, f"EXPLAIN indexes = 1 {sql}", params)
+    assert "repo_id_bloom_idx" in "\n".join(r["explain"] for r in plan)

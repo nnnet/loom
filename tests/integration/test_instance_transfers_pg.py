@@ -1,12 +1,14 @@
 """Instance transfers kept as Postgres jobs, on a database of the test's own (LOOM_PG_DSN),
 with the ClickHouse side (the ledger, a bundle's parts and the org index) in memory: the
 handlers queue new transfers as jobs, the worker claims a transfer job once and runs it
-under its token, a run whose token was taken writes nothing more, the handlers serve a
-ledger transfer and a job side by side, an org's erasure fences a job, waits out its run
-and deletes it, and the sweep keeps a job as long as the ledger's TTL keeps a row
-(server/identity/store/pg_transfers.py, server/cli/instance_jobs.py,
+under its token, a run whose token was taken writes nothing more, a boot carries each
+ledger transfer into a job of its id and every path serves the jobs after it, an erasure
+refuses while the ledger holds a transfer no boot carried yet, an org's erasure fences a
+job, waits out its run and deletes it, and the sweep keeps a job as long as the ledger's
+TTL keeps a row (server/identity/store/pg_transfers.py,
+server/identity/app/transfers_boot.py, server/cli/instance_jobs.py,
 `drop_instance_transfers` in server/erasure/store/steps_ledgers.py). An export's round trip
-through jobs on a real ClickHouse is in test_instance_transfers_ch.py."""
+through jobs, and the carry, on a real ClickHouse are in test_instance_transfers_ch.py."""
 
 from __future__ import annotations
 
@@ -14,14 +16,12 @@ import asyncio
 import base64
 import hashlib
 import io
-import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -29,6 +29,7 @@ from server.auth import machines
 from server.cli import instance_export, instance_jobs
 from server.cli.instance_bundle import SECTIONS, BundleWriter, TransferRefused, pack
 from server.core import jobs, org_registry, pg
+from server.core.datetimes import naive_utc_now
 from server.core.errors import BackendUnavailableError, NotFoundError, PreconditionFailedError
 from server.erasure.store import steps_ledgers
 from server.identity.api.models_instance import (
@@ -41,6 +42,7 @@ from server.identity.api.models_instance import (
     TransferListInput,
 )
 from server.identity.app import instance_transfers as h
+from server.identity.app import transfers_boot
 from server.identity.domain import transfer_jobs
 from server.identity.store import instance_transfers as store
 from server.identity.store import pg_transfers
@@ -57,34 +59,39 @@ ADMIN = principal(
 
 
 class _ClickHouse:
-    """The ledger's latest version per id, a bundle's parts and the org index, in memory;
-    `refused` and `named_leases` stand in for the org registry and `leases.take`."""
+    """The ledger's latest version per id, which the boot's carry reads and an erasure
+    checks, a bundle's parts and the org index, in memory; `refused` stands in for the org
+    registry. It is also the client the boot and the erasure step are given, which answers
+    the step's two reads and refuses a write."""
 
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
         self.parts: dict[tuple[str, int], bytes] = {}
         self.orgs: set[tuple[str, str]] = set()
         self.refused: list[str] = []
-        self.named_leases: list[str] = []  # the names `leases.take` was called with
+        self.dropped: list[list[str]] = []  # the ledger's deletes, a call each
+        self.drop_fails = False
 
-    async def write(self, row: dict[str, Any]) -> None:
-        held = self.rows.get(row["id"])
-        if held is None or row["version"] >= held["version"]:
-            self.rows[row["id"]] = dict(row)
+    async def query_all(self, sql: str, *, params: dict[str, Any]) -> list[dict[str, Any]]:
+        assert "FROM loom.instance_transfer_orgs" in sql, sql
+        return [{"transfer_id": t} for o, t in sorted(self.orgs) if o == params["org"]]
 
-    async def get(self, transfer_id: str) -> dict[str, Any] | None:
-        row = self.rows.get(transfer_id)
-        return dict(row) if row else None
+    async def query_one(self, sql: str, *, params: dict[str, Any]) -> dict[str, Any]:
+        assert "FROM loom.instance_transfers " in sql, sql
+        return {"n": len(set(params["ids"]) & set(self.rows))}
 
-    async def recent(self, limit: int) -> list[dict[str, Any]]:
-        listed = [r for r in self.rows.values() if r["status"] != "deleted"]
-        return [{**r, "map_yaml": "", "result": ""} for r in listed][:limit]
+    async def execute(self, sql: str, **_: Any) -> None:
+        raise AssertionError(sql)
 
-    async def open_transfers(self, limit: int, idle_before: Any, **_: Any) -> list[dict[str, Any]]:
-        return [r for r in self.rows.values() if r["status"] in ("queued", "running")][:limit]
+    async def page(self, after: str, limit: int, **_: Any) -> list[dict[str, Any]]:
+        return [dict(self.rows[i]) for i in sorted(self.rows) if i > after][:limit]
 
-    async def leftovers(self, limit: int) -> list[dict[str, Any]]:
-        return []
+    async def drop_transfers(self, transfer_ids: list[str], **_: Any) -> None:
+        if self.drop_fails:
+            raise BackendUnavailableError("the ledger's delete failed")
+        self.dropped.append(sorted(transfer_ids))
+        for i in transfer_ids:
+            self.rows.pop(i, None)
 
     async def put_part(self, transfer_id: str, seq: int, data: bytes, expires_at: Any) -> None:
         self.parts[(transfer_id, seq)] = data
@@ -104,9 +111,6 @@ class _ClickHouse:
     async def drop_parts(self, transfer_id: str) -> None:
         self.parts = {k: v for k, v in self.parts.items() if k[0] != transfer_id}
 
-    async def drop_older_versions(self, transfer_id: str, below: int = 0) -> None:
-        pass
-
     async def erased_since(self, orgs: list[str], since: Any, **_: Any) -> list[str]:
         return []
 
@@ -120,21 +124,30 @@ async def clickhouse(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIt
         monkeypatch.setattr(settings, "instance_transfer_work_dir", str(tmp_path / "scratch"))
         monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
         for name in (
-            "write",
-            "get",
-            "recent",
-            "open_transfers",
-            "leftovers",
+            "page",
+            "drop_transfers",
             "put_part",
             "part",
             "held_parts",
             "holding_parts",
             "index_orgs",
             "drop_parts",
-            "drop_older_versions",
             "erased_since",
         ):
             monkeypatch.setattr(store, name, getattr(fake, name))
+
+        def clickhouse_only(*_: Any, **__: Any) -> Any:
+            raise AssertionError("a ClickHouse-only path ran under the Postgres authority")
+
+        for name in (
+            "write",
+            "get",
+            "recent",
+            "open_transfers",
+            "leftovers",
+            "drop_older_versions",
+        ):
+            monkeypatch.setattr(store, name, clickhouse_only)
 
         async def fleet_at(ch: Any, migration: int) -> bool:
             return True
@@ -145,29 +158,13 @@ async def clickhouse(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIt
         async def work_refused() -> list[str]:
             return fake.refused
 
-        class _Lease:
-            def __init__(self, name: str) -> None:
-                self.name = name
-                self.renewed_at = time.monotonic()
-
-            @asynccontextmanager
-            async def renewed(self) -> AsyncIterator[None]:
-                yield
-
-            async def release(self) -> None:
-                pass
-
-        async def take(name: str, **_: Any) -> _Lease:
-            fake.named_leases.append(name)
-            return _Lease(name)
-
         from server.core import leases
         from server.erasure.store import org_deletions
 
         monkeypatch.setattr(machines, "fleet_at", fleet_at)
         monkeypatch.setattr(org_deletions, "retired_orgs", retired_orgs)
         monkeypatch.setattr(org_registry, "work_refused", work_refused)
-        monkeypatch.setattr(leases, "take", take)
+        monkeypatch.setattr(leases, "take", clickhouse_only)
         try:
             with acting_as(ADMIN):
                 yield fake
@@ -250,7 +247,7 @@ async def test_an_export_is_a_job_two_runners_take_once_and_it_downloads_as_stor
     # A job, which an erasure of its org finds through the org index from the start.
     assert clickhouse.rows == {} and clickhouse.orgs == {("acme", tid)}
     assert sorted(await asyncio.gather(_pass(), _pass())) == [0, 1]
-    assert ran == [["acme"]] and clickhouse.named_leases == []  # no `leases.take`
+    assert ran == [["acme"]]
     row = await _state(tid)
     assert (row["state"], row["token"]) == ("done", 1)
     done = await h.handle_get(TransferGetInput(transfer_id=tid))
@@ -277,38 +274,135 @@ async def test_a_run_whose_token_was_taken_writes_no_part_and_no_outcome(
     assert clickhouse.parts == {}
 
 
-async def test_a_ledger_transfer_and_a_job_are_served_side_by_side(
+def _left(kind: str, status: str, minutes_ago: int, **fields: Any) -> dict[str, Any]:
+    """A transfer a ClickHouse-only build left in the ledger, queued `minutes_ago`."""
+    at = naive_utc_now() - timedelta(minutes=minutes_ago)
+    row = store.new_row(kind, status, "human:root@example.com", 72, **fields)
+    return {**row, "created_at": at, "updated_at": at + timedelta(seconds=1)}
+
+
+async def _jobs() -> dict[str, Any]:
+    rows = await pg.fetch(
+        "SELECT id, state, token, lease_until, created_at, updated_at, finished_at, last_error "
+        "FROM loom.jobs WHERE org = $1 AND kind = $2",
+        transfer_jobs.ORG,
+        transfer_jobs.KIND,
+    )
+    return {str(r["id"]): r for r in rows}
+
+
+def _utc(at: datetime) -> datetime:
+    return at.replace(tzinfo=UTC)
+
+
+async def test_the_boot_carries_each_ledger_transfer_into_a_job_of_its_id(
     clickhouse: _ClickHouse, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def export(ch: Any, *, orgs: list[str], namespaces: Any, out: Path) -> dict[str, Any]:
         return _bundle(out, orgs)
 
     monkeypatch.setattr(instance_export, "export", export)
-    # One a build before this one queued, in the ledger.
-    before = store.new_row("export", "queued", "human:root@example.com", 72, orgs=["beta"])
-    await clickhouse.write(before)
-    await clickhouse.index_orgs(before["id"], ["beta"], before["expires_at"])
-    tid = await _export("acme")
-    assert tid not in clickhouse.rows and await pg_transfers.get(before["id"]) is None
+    monkeypatch.setattr(transfers_boot, "_PAGE", 2)  # three pages
+    queued = _left("export", "queued", 50, orgs=["beta"])
+    receiving = _left("upload", "receiving", 40, parts=1)
+    sha256 = hashlib.sha256(b"tar").hexdigest()
+    stored = _left("export", "ready", 30, orgs=["beta"], parts=1, size=3, sha256=sha256)
+    failed = _left("import", "failed", 20, map_yaml="orgs: {a: t}", error="refused \x00")
+    deleted = _left("export", "deleted", 10)
+    left = [queued, receiving, stored, failed, deleted]
+    clickhouse.rows = {r["id"]: r for r in left}
+    clickhouse.parts[(stored["id"], 0)] = b"tar"
+    assert await transfers_boot.carry_at_boot(clickhouse) == 5
+    assert clickhouse.rows == {} and len(clickhouse.dropped) == 3
+    # Each job holds its ledger row but the version, every field as it was.
+    for row in left:
+        expected = {k: v for k, v in row.items() if k != "version"}
+        if row is failed:
+            expected["error"] = "refused ?"  # jsonb holds no NUL
+        assert await pg_transfers.get(row["id"]) == expected
+    carried = await _jobs()
+    assert {t: (j["state"], j["token"]) for t, j in carried.items()} == {
+        queued["id"]: ("ready", 0),
+        receiving["id"]: ("ready", 0),
+        stored["id"]: ("done", 0),
+        failed["id"]: ("failed", 0),
+        deleted["id"]: ("cancelled", 0),
+    }
+    # Due in the order queued, a receiving upload once it took no part for an hour; a
+    # finished one ended when its row was last written.
+    assert carried[queued["id"]]["lease_until"] == _utc(queued["created_at"])
+    assert carried[receiving["id"]]["lease_until"] == _utc(receiving["updated_at"]) + timedelta(
+        hours=1
+    )
+    for row in left:
+        job = carried[row["id"]]
+        assert (job["created_at"], job["updated_at"]) == (
+            _utc(row["created_at"]),
+            _utc(row["updated_at"]),
+        )
+        finished = row in (stored, failed, deleted)
+        assert job["finished_at"] == (_utc(row["updated_at"]) if finished else None)
+    assert carried[failed["id"]]["last_error"] == "refused ?"
+    assert await transfers_boot.carry_at_boot(clickhouse) == 0  # the next boot finds nothing
+
+    # From here every path serves the jobs, and none reads or writes the ledger.
     listed = await h.handle_list(TransferListInput(limit=10))
-    assert [t.id for t in listed.transfers] == [tid, before["id"]]  # newest first
-    assert [t.id for t in (await h.handle_list(TransferListInput(limit=1))).transfers] == [tid]
-    # One a pass, the ledger's under a named lease, the job by its claim.
-    assert await _pass() + await _pass() == 2
-    assert clickhouse.named_leases == [h.lease_name(before["id"])]  # no `leases.take` for the job
-    for t in (before["id"], tid):
-        assert (await h.handle_get(TransferGetInput(transfer_id=t))).status == "ready"
-        assert await store.held_parts(t)
-    for t in (before["id"], tid):
-        gone = await h.handle_delete(TransferDeleteInput(transfer_id=t))
-        assert gone.status == "deleted" and not await store.held_parts(t)
-        with pytest.raises(NotFoundError):
-            await h.handle_get(TransferGetInput(transfer_id=t))
-    row = await _state(tid)
-    assert row["state"] == "cancelled" and row["payload"]["result"] == ""
-    assert (await h.handle_list(TransferListInput(limit=10))).transfers == []
-    # A retry finishes the drops.
-    assert (await h.handle_delete(TransferDeleteInput(transfer_id=tid))).status == "deleted"
+    assert [t.id for t in listed.transfers] == [
+        failed["id"],
+        stored["id"],
+        receiving["id"],
+        queued["id"],
+    ]
+    assert await _download(stored["id"]) == b"tar"
+    with pytest.raises(NotFoundError):
+        await h.handle_get(TransferGetInput(transfer_id=deleted["id"]))
+    assert await _pass() == 1  # the queued export, by its claim
+    assert (await h.handle_get(TransferGetInput(transfer_id=queued["id"]))).status == "ready"
+    assert await _pass() == 0  # the upload is not idle for an hour yet
+    t = await h.handle_put_part(_part(1, b"x", receiving["id"], last=True, sha256="0" * 64))
+    assert (t.status, t.parts) == ("queued", 2)
+    gone = await h.handle_delete(TransferDeleteInput(transfer_id=stored["id"]))
+    assert gone.status == "deleted" and not await store.held_parts(stored["id"])
+    # A transfer no job holds is missing: the ledger is not asked.
+    missing = str(uuid4())
+    with pytest.raises(NotFoundError):
+        await h.handle_get(TransferGetInput(transfer_id=missing))
+    with pytest.raises(NotFoundError):
+        await h.handle_delete(TransferDeleteInput(transfer_id=missing))
+
+
+async def test_a_carry_cut_off_before_the_ledgers_delete_inserts_nothing_twice(
+    clickhouse: _ClickHouse,
+) -> None:
+    row = _left("export", "queued", 5, orgs=["beta"])
+    clickhouse.rows = {row["id"]: row}
+    clickhouse.drop_fails = True
+    with pytest.raises(BackendUnavailableError):
+        await transfers_boot.carry_at_boot(clickhouse)
+    run = await pg_transfers.claim(60)  # the job changed since, as a run would change it
+    assert run is not None and str(run.id) == row["id"]
+    clickhouse.drop_fails = False
+    assert await transfers_boot.carry_at_boot(clickhouse) == 0
+    assert clickhouse.rows == {}
+    job = (await _jobs())[row["id"]]
+    assert (job["state"], job["token"]) == ("running", run.token)  # kept as it was
+
+
+async def test_a_boot_carries_only_once_another_boots_carry_ended(
+    clickhouse: _ClickHouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One that read the ledger while another carried could insert again a job an erasure
+    deleted since."""
+    row = _left("export", "queued", 5, orgs=["beta"])
+    clickhouse.rows = {row["id"]: row}
+    # The other boot's session is another process's: it takes no place of this one's.
+    monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 2)
+    async with pg.migration_session() as conn:
+        await pg_transfers.lock_carry(conn)
+        waiting = asyncio.create_task(transfers_boot.carry_at_boot(clickhouse))
+        await asyncio.sleep(0.5)
+        assert not waiting.done() and clickhouse.rows and await _jobs() == {}
+    assert await waiting == 1 and clickhouse.rows == {}
 
 
 async def test_a_delete_waits_for_a_live_run_and_ends_one_cut_off(
@@ -452,7 +546,7 @@ async def test_an_error_jsonb_cannot_hold_is_stored_with_a_mark_for_it(
     assert "bad ? name ?" in (await h.handle_get(TransferGetInput(transfer_id=tid))).error
 
 
-async def test_an_erasure_fences_a_job_waits_out_its_run_and_deletes_it(
+async def test_an_erasure_fences_a_job_waits_out_its_run_and_deletes_it_with_no_ledger_write(
     clickhouse: _ClickHouse, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tid = await _export("acme")
@@ -475,29 +569,49 @@ async def test_an_erasure_fences_a_job_waits_out_its_run_and_deletes_it(
         order.append(table)
         return 1
 
-    class _CH:
-        async def query_all(self, sql: str, **_: Any) -> list[dict[str, Any]]:
-            return [{"transfer_id": t} for o, t in sorted(clickhouse.orgs) if o == "acme"]
+    monkeypatch.setattr(pg, "wait_out", wait_out)
+    monkeypatch.setattr(steps_ledgers, "count_then_mutate", count_then_mutate)
+    monkeypatch.setattr(steps_ledgers, "delete_scoped", delete_scoped)
+    assert await steps_ledgers.drop_instance_transfers("acme", "acme", ch=clickhouse) == 1
+    assert order == ["wait", "loom.instance_transfer_parts", "loom.instance_transfer_orgs"]
+    with pytest.raises(jobs.JobLost):
+        await pg_transfers.save(run, {**pg_transfers.row_of(run), "status": "running"})
 
-        async def query_one(self, sql: str, **_: Any) -> dict[str, Any]:
-            return {"n": 0}
 
-        async def execute(self, sql: str, **_: Any) -> None:
-            order.append("ledger")
+async def test_an_erasure_before_the_boot_carried_the_ledger_refuses_and_deletes_nothing(
+    clickhouse: _ClickHouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As one run from the CLI in the upgrade's stop, before the first boot: it would find no
+    job of the queued import, and the boot would then carry the import's map into a job no
+    org row finds."""
+    row = _left("import", "queued", 5, map_yaml="orgs: {acme: t}")
+    clickhouse.rows = {row["id"]: row}
+    clickhouse.orgs = {("acme", row["id"]), ("t", row["id"])}
+    deleted: list[str] = []
+
+    async def wait_out(leases: list[float]) -> None:
+        pass  # no run of the queued import to wait for
+
+    async def count_then_mutate(table: str, **_: Any) -> int:
+        deleted.append(table)
+        return 0
+
+    async def delete_scoped(table: str, *, org: str, **_: Any) -> int:
+        deleted.append(table)
+        clickhouse.orgs = {(o, t) for o, t in clickhouse.orgs if o != org}
+        return 1
 
     monkeypatch.setattr(pg, "wait_out", wait_out)
     monkeypatch.setattr(steps_ledgers, "count_then_mutate", count_then_mutate)
     monkeypatch.setattr(steps_ledgers, "delete_scoped", delete_scoped)
-    assert await steps_ledgers.drop_instance_transfers("acme", "acme", ch=_CH()) == 1
-    assert order == [
-        "wait",
-        "loom.instance_transfer_parts",
-        "ledger",
-        "loom.instance_transfers",
-        "loom.instance_transfer_orgs",
-    ]
-    with pytest.raises(jobs.JobLost):
-        await pg_transfers.save(run, {**pg_transfers.row_of(run), "status": "running"})
+    with pytest.raises(BackendUnavailableError, match="until a server boots"):
+        await steps_ledgers.drop_instance_transfers("acme", "acme", ch=clickhouse)
+    assert deleted == [] and ("acme", row["id"]) in clickhouse.orgs
+    assert await transfers_boot.carry_at_boot(clickhouse) == 1
+    assert await steps_ledgers.drop_instance_transfers("acme", "acme", ch=clickhouse) == 1
+    assert deleted == ["loom.instance_transfer_parts", "loom.instance_transfer_orgs"]
+    assert await _jobs() == {} and clickhouse.rows == {}
+    assert clickhouse.orgs == {("t", row["id"])}
 
 
 async def test_a_job_is_kept_as_long_as_the_ledger_ttl_keeps_a_row(

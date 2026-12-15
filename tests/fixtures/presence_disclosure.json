@@ -1,0 +1,35 @@
+{
+  "active": {
+    "run_id": "",
+    "repo": "",
+    "repo_id": "",
+    "presence_only": "",
+    "namespace": "namespace",
+    "agent": "agent",
+    "client": "client",
+    "actor": ["you", "person"],
+    "branch": "branch",
+    "state": "state",
+    "reason": "state",
+    "state_since": "state",
+    "last_activity_at": "state",
+    "started_at": "state",
+    "intents": "files and symbols",
+    "checks": "check results",
+    "open_questions": "open questions",
+    "pr_numbers": "PR numbers"
+  },
+  "linked": {
+    "run_id": "",
+    "presence_only": "",
+    "link_source": "",
+    "pr_number": "",
+    "namespace": "namespace",
+    "client": "client",
+    "started_by": ["you", "person"],
+    "started_at": "start",
+    "outcome": "outcome",
+    "checks": "check results",
+    "requirements": "requirement ids"
+  }
+}

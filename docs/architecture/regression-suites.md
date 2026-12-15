@@ -842,14 +842,15 @@ one revision's title and text, and no title or text. It names no user, so a pers
 erasure leaves it, and so does the deletion of the document: the address and the hash
 stay stored until the namespace is erased.
 
-Under the Postgres authority the step also deletes the Postgres rows, which the census
-counts as `pg:loom.suite_revisions`, `pg:loom.suite_result_sets` and
-`pg:loom.suite_drafts`. It runs on the saga's long session and takes the namespaces'
-suite locks exclusive, so no write and no page of the boot's copy commits beside it. It
-deletes the three tables' ClickHouse rows, which a ClickHouse-only deployment left, each
-mutation waited for to its end, then their Postgres rows, and commits. The transaction
-sends nothing to Postgres until the three mutations are done, so its idle timeout
-covers the three whole waits (`erasure_mutation_wait_s` each).
+Under the Postgres authority that step deletes the ClickHouse rows a ClickHouse-only
+deployment left, and a later one, `pg_suites.delete`, deletes the Postgres rows, which the
+census counts as `pg:loom.suite_revisions`, `pg:loom.suite_result_sets` and
+`pg:loom.suite_drafts`. `pg_suites.delete` runs on the saga's long session, in one
+transaction that takes the namespaces' suite locks exclusive, so no write and no page of the
+boot's copy commits beside it, and records itself in the erasure's ledger row. A copy page
+that read a ClickHouse row before the first step deleted it has committed by then, and the
+second deletes its copy. As a Postgres step it runs again after a Postgres restore and not
+after a ClickHouse one ([backup and recovery](../operations/backup-and-recovery.md)).
 
 A user's erasure deletes the reports the user filed. A case written from one keeps that
 report's id, a digest of 32 hexadecimal characters with no text, in a table with no

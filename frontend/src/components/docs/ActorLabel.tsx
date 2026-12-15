@@ -1,6 +1,6 @@
 import type { CloseOut } from "../../api/knowledge";
 import { docsText } from "../../lib/docsText";
-import { actorName } from "../../lib/tasks";
+import { actorName } from "../../lib/grantSubject";
 
 /** Who closed a mark, with what they are and the client a person used: "Dana (person)",
  *  "ci-bot (agent)", "Dana (person, via CLI, unattended)". A worker's close names it alone;

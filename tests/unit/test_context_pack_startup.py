@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from server.memory.api.models_search import MemorySearchOutput
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl, run
 
 
@@ -507,7 +508,7 @@ def test_startup_slack_includes_out_of_line(monkeypatch: pytest.MonkeyPatch) -> 
             hit("rule2", (), "-"),
             hit("rule3", (), "-"),
         ]
-        return SimpleNamespace(
+        return MemorySearchOutput.model_construct(
             results=results,
             abstain=False,
             abstain_reason="",

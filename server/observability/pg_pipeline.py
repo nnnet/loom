@@ -21,6 +21,18 @@
   ages, the swept tables' vacuum statistics and the database's ages and horizon, each a
   reading of the last retention pass under the same two-export-period rule, and their
   reading ages exported without it (docs/operations/monitoring.md#retention-sweeps).
+- Confirmed publication on a replicated ClickHouse (`server.memory.store.visibility`):
+  `loom.pg.publish_confirm_ms` {outcome}, from a lane's send to its confirm on every
+  replica (`confirmed`) or to the budget's end (`marked`, which also counts on
+  `loom.pg.publish_confirm_budget_total`), and `loom.pg.unconfirmed_markers` with
+  `loom.pg.unconfirmed_oldest_age_s`, from the last sweep of each of this process's lanes
+  (at most 1,000 rows of its share each), under the same two-export-period rule.
+- The publication alerts' readings, each under the same rule: `loom.pg.isolated_deliveries`
+  from the memory backlog read; `loom.pg.publish_lane_unheld_s` and
+  `loom.pg.sync_standbys_dropped` from each process's lane check
+  (`server.memory.app.pg_lanes`); `loom.pg.journal_ahead_s` and
+  `loom.pg.journal_past_horizon_s` from the journal's partition worker; and
+  `loom.pg.database.oldest_snapshot_age_s` {holder} from the retention pass's database read.
 - `loom.ch.inserts` and `loom.ch.insert_rows` {table}: the memory write path's inserts of
   memory rows and search documents (`memory.store.inserts`) and the audit writers' rows
   (`observability.audit`, `pg_publish`), under either authority. Memory rows and search
@@ -43,6 +55,8 @@ _search_wait: Any = None
 _projection_lag: Any = None
 _inserts: Any = None
 _insert_rows: Any = None
+_confirm: Any = None
+_confirm_budget: Any = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +69,8 @@ class Backlog:
     parked: int
     oldest_age_s: float | None
     capped: bool = False
+    # Memory deliveries owed and sent alone (isolated), up to the cap; 0 for other sources.
+    isolated: int = 0
 
 
 def backlog_from(row: Any, cap: int) -> Backlog:
@@ -87,7 +103,9 @@ def table_stats_from(row: Any) -> TableStats:
     )
 
 
-# The holders of the xmin horizon `pg.database_stats` reads.
+# The holders of the xmin horizon `pg.database_stats` reads: a session's snapshot or
+# transaction (a physical walsender's carries a standby's feedback), a replication slot's
+# xmin, a prepared transaction.
 HOLDERS = ("backend", "replication_slot", "prepared_xact")
 
 
@@ -98,15 +116,51 @@ class DatabaseStats:
     # Transaction ids by holder (HOLDERS), 0 for one that holds none.
     oldest_xmin_age: dict[str, int]
     catalog_xmin_age: int
+    # Seconds by holder (HOLDERS) the oldest snapshot it keeps the horizon at has been held,
+    # 0 for one that holds none.
+    snapshot_age_s: dict[str, float]
 
 
-def database_stats_from(row: Any) -> DatabaseStats:
+def database_stats_from(row: Any, replication_s: float) -> DatabaseStats:
+    """A `pg.database_stats` row, with `replication_s`: how long the reads have seen the
+    slot's or the standby's xmin the row names (`replication_xmin`) hold the horizon."""
+    seconds = {
+        "backend": float(row["backend_s"]),
+        "replication_slot": 0.0,
+        "prepared_xact": float(row["prepared_xact_s"]),
+    }
+    if row["replication_xmin"] is not None:
+        holder = row["replication_xmin"][1]
+        seconds[holder] = max(seconds[holder], replication_s)
     return DatabaseStats(
         int(row["xid_age"]),
         int(row["mxid_age"]),
         {h: int(row[h]) for h in HOLDERS},
         int(row["catalog_xmin_age"]),
+        seconds,
     )
+
+
+@dataclass(frozen=True)
+class Journal:
+    """The journal partition worker's reading."""
+
+    # From now to the first hour, from the current one on, with no partition: a commit
+    # whose hour has none fails.
+    ahead_s: float
+    # How long past the horizon the oldest partition's hour ended (negative inside it);
+    # None with no partition.
+    past_horizon_s: float | None
+
+
+@dataclass(frozen=True)
+class LaneCheck:
+    """A process's lane check."""
+
+    # Seconds a lane slot has had no live row; 0 while each has one.
+    unheld_s: float
+    # Whether `synchronous_standby_names` is empty under LOOM_PG_DURABILITY=synchronous.
+    standbys_dropped: bool
 
 
 # Each reading with the monotonic time it was taken, by its label.
@@ -118,6 +172,10 @@ _tables: dict[str, tuple[TableStats, float]] = {}
 _database: dict[str, tuple[DatabaseStats, float]] = {}
 # When each retention worker last read the statistics (nothing but the time).
 _stats_reads: dict[str, tuple[None, float]] = {}
+# Each lane's last sweep: markers read and the oldest one's age (None for none).
+_unconfirmed: dict[str, tuple[tuple[int, float | None], float]] = {}
+_lane_checks: dict[str, tuple[LaneCheck, float]] = {}
+_journal: dict[str, tuple[Journal, float]] = {}
 _lock = threading.Lock()
 
 
@@ -166,6 +224,19 @@ def set_database_stats(stats: DatabaseStats) -> None:
 def stats_read(worker: str) -> None:
     """`worker` has just read the statistics."""
     _put(_stats_reads, worker, None)
+
+
+def set_unconfirmed(lane: int, count: int, oldest_age_s: float | None) -> None:
+    """A lane's sweep's read of its share of the unconfirmed markers."""
+    _put(_unconfirmed, str(lane), (count, oldest_age_s))
+
+
+def set_lane_check(check: LaneCheck) -> None:
+    _put(_lane_checks, "", check)
+
+
+def set_journal(reading: Journal) -> None:
+    _put(_journal, "", reading)
 
 
 def fresh_readings() -> dict[str, tuple[Backlog, float]]:
@@ -223,9 +294,21 @@ def record_insert(table: str, rows: int) -> None:
         pass
 
 
+def record_confirm(outcome: str, wait_ms: float) -> None:
+    """A lane's confirm: `confirmed` on every replica, or `marked` at the budget's end.
+    Never raises."""
+    try:
+        if _confirm is not None:
+            _confirm.record(max(0.0, wait_ms), attributes={"outcome": outcome})
+        if outcome == "marked" and _confirm_budget is not None:
+            _confirm_budget.add(1)
+    except Exception:  # noqa: BLE001 — telemetry must never fail a publish
+        pass
+
+
 def register(meter: Any) -> None:
     """The instruments, on `meter`."""
-    global _search_wait, _projection_lag, _inserts, _insert_rows
+    global _search_wait, _projection_lag, _inserts, _insert_rows, _confirm, _confirm_budget
     _search_wait = meter.create_histogram(
         name="loom.pg.search_wait_ms",
         description="Time a read waited at the Postgres barrier for ClickHouse to hold "
@@ -297,20 +380,113 @@ def register(meter: Any) -> None:
         description="Seconds since the backlog reading of each source was taken",
         unit="s",
     )
+    _confirm = meter.create_histogram(
+        name="loom.pg.publish_confirm_ms",
+        description="From a publication lane's send to every replica showing it "
+        "(outcome=confirmed) or to LOOM_PG_PUBLISH_CONFIRM_BUDGET_MS (outcome=marked)",
+        unit="ms",
+    )
+    _confirm_budget = meter.create_counter(
+        name="loom.pg.publish_confirm_budget_total",
+        description="Lane sends cleared with unconfirmed markers at the confirm budget",
+        unit="1",
+    )
+
+    def _markers(_options: Any) -> Any:
+        from opentelemetry.metrics import Observation
+
+        read = [r for r, _ in _fresh(_unconfirmed).values()]
+        return [Observation(sum(n for n, _ in read))] if read else []
+
+    def _marker_age(_options: Any) -> Any:
+        from opentelemetry.metrics import Observation
+
+        ages = [age for (_, age), _ in _fresh(_unconfirmed).values() if age is not None]
+        return [Observation(max(ages))] if ages else []
+
+    meter.create_observable_gauge(
+        name="loom.pg.unconfirmed_markers",
+        callbacks=[_markers],
+        description="Unconfirmed markers this process's lanes read at their last sweeps, "
+        "at most 1,000 each",
+        unit="1",
+    )
+    meter.create_observable_gauge(
+        name="loom.pg.unconfirmed_oldest_age_s",
+        callbacks=[_marker_age],
+        description="Age of the oldest unconfirmed marker this process's lanes read at "
+        "their last sweeps",
+        unit="s",
+    )
+    _register_publication(meter)
     _register_retention(meter)
+
+
+def _gauge(meter: Any, name: str, unit: str, description: str, points: Any) -> None:
+    """An observable gauge of `points()`, each a (value, attributes) pair; a None value is
+    left out."""
+    from opentelemetry.metrics import Observation
+
+    def callback(_options: Any) -> Any:
+        return [Observation(v, attrs) for v, attrs in points() if v is not None]
+
+    meter.create_observable_gauge(
+        name=name, callbacks=[callback], description=description, unit=unit
+    )
+
+
+def _register_publication(meter: Any) -> None:
+    """The lanes' and the journal's gauges."""
+
+    def lane_checks() -> list[LaneCheck]:
+        return [r for r, _ in _fresh(_lane_checks).values()]
+
+    def journals() -> list[Journal]:
+        return [r for r, _ in _fresh(_journal).values()]
+
+    _gauge(
+        meter,
+        "loom.pg.isolated_deliveries",
+        "1",
+        "Memory deliveries owed that are sent alone (isolated), from the last delivery pass, "
+        "counted up to LOOM_PG_BACKLOG_COUNT_CAP",
+        lambda: [(r.isolated, {}) for s, r in fresh_backlog().items() if s == "memory"],
+    )
+    _gauge(
+        meter,
+        "loom.pg.publish_lane_unheld_s",
+        "s",
+        "Seconds a publication lane slot has had no live row, at this process's last check; "
+        "0 when each slot has one",
+        lambda: [(c.unheld_s, {}) for c in lane_checks()],
+    )
+    _gauge(
+        meter,
+        "loom.pg.sync_standbys_dropped",
+        "1",
+        "1 when synchronous_standby_names is empty under LOOM_PG_DURABILITY=synchronous, at "
+        "this process's last lane check, else 0",
+        lambda: [(float(c.standbys_dropped), {}) for c in lane_checks()],
+    )
+    _gauge(
+        meter,
+        "loom.pg.journal_ahead_s",
+        "s",
+        "Seconds from now to the first hour with no memory journal partition",
+        lambda: [(j.ahead_s, {}) for j in journals()],
+    )
+    _gauge(
+        meter,
+        "loom.pg.journal_past_horizon_s",
+        "s",
+        "Seconds the oldest memory journal partition's hour ended past the horizon "
+        "(LOOM_PG_PAYLOAD_RESTORE_HORIZON_MINUTES); negative inside it",
+        lambda: [(j.past_horizon_s, {}) for j in journals()],
+    )
 
 
 def _register_retention(meter: Any) -> None:
     """The retention workers' gauges."""
-    from opentelemetry.metrics import Observation
-
-    def gauge(name: str, unit: str, description: str, points: Any) -> None:
-        def callback(_options: Any) -> Any:
-            return [Observation(v, attrs) for v, attrs in points() if v is not None]
-
-        meter.create_observable_gauge(
-            name=name, callbacks=[callback], description=description, unit=unit
-        )
 
     def by_table(field: str) -> Any:
         return lambda: [(getattr(r, field), {"table": t}) for t, (r, _) in _fresh(_tables).items()]
@@ -318,14 +494,16 @@ def _register_retention(meter: Any) -> None:
     def database(value: Any) -> Any:
         return lambda: [value(r) for r, _ in _fresh(_database).values()]
 
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.sweep_backlog_age_s",
         "s",
         "Seconds since the first row a retention sweep would delete from its cursor became "
         "deletable, by table; 0 for none",
         lambda: [(age, {"table": t}) for t, (age, _) in _fresh(_sweep_backlogs).items()],
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.sweep_rescan_age_s",
         "s",
         "Seconds since a retention sweep last completed a walk from the head of its index, "
@@ -335,50 +513,64 @@ def _register_retention(meter: Any) -> None:
             for t, (done, _) in _fresh(_sweep_rescans).items()
         ],
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.sweep_reading_age_s",
         "s",
         "Seconds since each table's retention backlog was last read, however old",
         lambda: [(age, {"table": t}) for t, age in _ages(_sweep_backlogs).items()],
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.stats_reading_age_s",
         "s",
         "Seconds since each retention worker last read the vacuum statistics, however old",
         lambda: [(age, {"worker": w}) for w, age in _ages(_stats_reads).items()],
     )
-    gauge("loom.pg.table.dead_tuples", "1", "Dead rows of a swept table", by_table("dead_tuples"))
-    gauge(
+    _gauge(
+        meter,
+        "loom.pg.table.dead_tuples",
+        "1",
+        "Dead rows of a swept table",
+        by_table("dead_tuples"),
+    )
+    _gauge(
+        meter,
         "loom.pg.table.dead_tuple_ratio",
         "1",
         "Dead rows of a swept table over its row estimate (pg_class.reltuples)",
         by_table("dead_tuple_ratio"),
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.table.vacuum_age_seconds",
         "s",
         "Seconds since a swept table's last vacuum",
         by_table("vacuum_age_s"),
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.table.xid_age",
         "1",
         "Age of a swept table's oldest unfrozen transaction id",
         by_table("xid_age"),
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.database.xid_age",
         "1",
         "Age of the database's oldest unfrozen transaction id; Postgres stops writes near 2^31",
         database(lambda r: (r.xid_age, {})),
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.database.mxid_age",
         "1",
         "Age of the database's oldest unfrozen multixact id",
         database(lambda r: (r.mxid_age, {})),
     )
-    gauge(
+    _gauge(
+        meter,
         "loom.pg.database.oldest_xmin_age",
         "1",
         "Transaction ids since the oldest one each holder (backend|replication_slot|"
@@ -389,7 +581,23 @@ def _register_retention(meter: Any) -> None:
             for h, age in r.oldest_xmin_age.items()
         ],
     )
-    gauge(
+    _gauge(
+        meter,
+        "loom.pg.database.oldest_snapshot_age_s",
+        "s",
+        "Seconds each holder (backend|replication_slot|prepared_xact) has held the oldest "
+        "snapshot it keeps the vacuum horizon at: a session's open transaction from its "
+        "start, a prepared one from its prepare, a slot's or a standby's xmin (a standby's "
+        "under backend, as its walsender holds it) from the first read that found it behind "
+        "every running transaction; 0 for none",
+        lambda: [
+            (age, {"holder": h})
+            for r, _ in _fresh(_database).values()
+            for h, age in r.snapshot_age_s.items()
+        ],
+    )
+    _gauge(
+        meter,
         "loom.pg.database.catalog_xmin_age",
         "1",
         "Transaction ids since the oldest catalog_xmin a replication slot holds; 0 for none",

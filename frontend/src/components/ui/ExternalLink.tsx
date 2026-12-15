@@ -10,6 +10,8 @@ type ExternalLinkProps = {
       children: ReactNode;
       /** The surrounding text's size: md is 14 px (`text-sm`), sm is 12 px (`text-xs`). */
       size?: "sm" | "md";
+      /** The id of the text that describes where the link leads (`aria-describedby`). */
+      describedBy?: string;
       label?: never;
     }
   | {
@@ -17,6 +19,7 @@ type ExternalLinkProps = {
       /** The name of the icon-only link. */
       label: string;
       size?: never;
+      describedBy?: never;
     }
 );
 
@@ -50,6 +53,7 @@ export function ExternalLink(props: ExternalLinkProps) {
       target="_blank"
       rel="noopener noreferrer"
       size={props.size ?? "md"}
+      aria-describedby={props.describedBy}
       className={`inline ${className}`}
     >
       {props.children} <span className="sr-only">(opens in a new tab)</span>

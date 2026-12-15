@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from server.memory.api.models_context import ContextPackInput
+from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.context_pack import _PackState, _render_checked_pack, handle_context_pack
 from server.memory.domain.context_layout import served_rows
 from server.memory.domain.read_receipts import DOCUMENT, MEMORY, Item
@@ -145,7 +146,7 @@ def test_a_chunk_the_pack_serves_records_its_parent_fact(monkeypatch: pytest.Mon
             valid_at="",
             memory_type="semantic",
         )
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=[hit],
             abstain=False,
             abstain_reason="",
@@ -193,7 +194,7 @@ def test_a_receipt_names_the_row_a_line_was_printed_from_at_its_version(
     _stub_all_but_the_stack(monkeypatch, [_entry("pinned", "pin", 20)])
 
     async def _search(*a: Any, **k: Any) -> Any:
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=[
                 _fact("shared", "the other session's row", 0.4, version=5),
                 _fact("shared", "the row printed", 0.9, version=7),
@@ -243,7 +244,7 @@ def test_a_key_holding_a_hash_is_recorded_whole(monkeypatch: pytest.MonkeyPatch)
             valid_at="",
             memory_type="semantic",
         )
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=[hit],
             abstain=False,
             abstain_reason="",
@@ -283,7 +284,7 @@ def test_a_pack_cut_to_its_budget_records_nothing_past_the_cut(
             valid_at="",
             memory_type="semantic",
         )
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=[hit],
             abstain=False,
             abstain_reason="",
@@ -330,7 +331,7 @@ def test_a_pack_whose_search_abstained_serves_none_of_its_hits_and_receipts_each
                 memory_type=kind,
             )
 
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=[hit("weak", "semantic"), hit("dec", "decision")],
             abstain=True,
             abstain_reason="low_confidence",
@@ -537,7 +538,7 @@ def _pack_of_linked_hits(
             )
             for key, of_key in links.items()
         ]
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=hits,
             abstain=False,
             abstain_reason="",

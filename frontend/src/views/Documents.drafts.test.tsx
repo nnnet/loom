@@ -1,7 +1,7 @@
 // The Library marks each document an agent's draft waits on and lists only those under the
 // Has draft filter; a server a release behind ignores the filter, which is then dropped and
 // said; a review link (`?doc=&draft=`) and the Review queue open the draft's review over
-// its document's preview.
+// its document's preview, and a link to a new document's draft opens its review alone.
 import { act, cleanup, fireEvent, render, screen, within } from "../test/rtl";
 import { afterEach, expect, it, vi } from "vitest";
 import { ageSince, reviewQuery } from "../api/documentDrafts";
@@ -22,6 +22,8 @@ const ROWS = [
   { namespace: "team", source_uri: "runbooks/deploy.md", title: "Deploy", tags: [], open_drafts: [WAITING] },
   { namespace: "team", source_uri: "notes/b.md", title: "Notes B", tags: [], open_drafts: [] },
 ];
+// The address of a new document held as a draft, which no row lists.
+const NEW = "runbooks/deploy-v2.md";
 
 // The bodies knowledge.list and knowledge.get were sent, and the fields the server names as ignored.
 let lists: Record<string, unknown>[] = [];
@@ -44,6 +46,9 @@ function stubNetwork() {
         lists.push(sent);
         const rows = sent.has_open_draft && !ignored.length ? ROWS.filter((r) => r.open_drafts.length) : ROWS;
         body = { rows, next_cursor: null, ignored_args: ignored };
+      } else if (path === "/v1/knowledge.get" && sent.source_uri === NEW) {
+        gets.push(sent);
+        body = { found: false, draft: sent.draft_id ? held : null };
       } else if (path === "/v1/knowledge.get") {
         gets.push(sent);
         body = {
@@ -79,6 +84,19 @@ const open = (arrive = () => {}) => {
 
 const URI = "runbooks/deploy.md";
 const REVIEW = docsText("ui.review.title", { uri: URI });
+// The draft d1 as a read naming it answers it, with its text.
+const HELD = {
+  ...DRAFT,
+  namespace: "team",
+  source_uri: URI,
+  title: "Deploy",
+  session_id: "s1",
+  base_revision: 4,
+  content_sha256: "d".repeat(64),
+  updated_at: DRAFT.created_at,
+  content: "Run new.sh",
+  review: null,
+};
 const address = () => new URLSearchParams(window.location.search);
 
 /** The review, after its document's preview opened under it: the preview stays open and
@@ -181,18 +199,7 @@ it("opens a draft from its document's preview", async () => {
 // Fails if the preview under the review keeps the text and the drafts list it read before
 // a publish.
 it("reads the preview under the review again after a publish", async () => {
-  held = {
-    ...DRAFT,
-    namespace: "team",
-    source_uri: URI,
-    title: "Deploy",
-    session_id: "s1",
-    base_revision: 4,
-    content_sha256: "d".repeat(64),
-    updated_at: DRAFT.created_at,
-    content: "Run new.sh",
-    review: null,
-  };
+  held = HELD;
   window.history.replaceState(null, "", `/library?doc=${encodeURIComponent(URI)}&draft=d1`);
   open(() => useStore.getState().bootView("knowledge"));
   await settle();
@@ -211,4 +218,22 @@ it("opens the Review queue's draft over its document's preview", async () => {
   open(() => useStore.getState().navigate("knowledge", { query: reviewQuery("team", URI, "d1") }));
   await settle();
   await reviewOverPreview();
+});
+
+// Fails if a link to a new document's draft, at an address no document holds, opens no
+// review or opens it over a preview, or if closing it leaves the address in the URL.
+it("opens a review link's draft of a new document alone, which closing it leaves", async () => {
+  held = { ...HELD, source_uri: NEW, base_revision: 0, replaces: [URI] };
+  window.history.replaceState(null, "", `/library?doc=${encodeURIComponent(NEW)}&draft=d1`);
+  open(() => useStore.getState().bootView("knowledge"));
+  await settle();
+  const review = await screen.findByRole("dialog", { name: docsText("ui.review.title", { uri: NEW }) });
+  expect(screen.getAllByRole("dialog", { hidden: true })).toEqual([review]);
+  const byline = { author: "ci-bot (agent)", age: ageSince(DRAFT.created_at), base: "0" };
+  expect(within(review).getByText(docsText("ui.review.byline_new", byline))).toBeInTheDocument();
+  expect(within(review).getByText(docsText("ui.review.side_none"))).toBeInTheDocument();
+  fireEvent.click(within(review).getByRole("button", { name: "Close" }));
+  await settle();
+  expect(screen.queryAllByRole("dialog", { hidden: true })).toEqual([]);
+  expect([address().get("doc"), address().get("draft")]).toEqual([null, null]);
 });

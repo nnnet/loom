@@ -288,6 +288,82 @@ describe("Runs page", () => {
     ).toBeInTheDocument();
   });
 
+  // Fails when a failed read leaves the replay with no way to ask again, or the focus on
+  // nothing once Retry leaves.
+  it("a replay that could not load reads the run again on Retry", async () => {
+    listRuns.mockResolvedValue([full]);
+    getRun
+      .mockRejectedValueOnce(new Error("the run store did not answer"))
+      .mockResolvedValue(detail({ run: full, checks: [], summary: { done: "fixed the thing", dropped: [] } }));
+    render(<Runs />);
+    fireEvent.click(await screen.findByRole("button", { name: "fix the thing" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText("Couldn't load the replay: the run store did not answer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    // The button leaves with the error: the focus goes to the section's heading.
+    expect(within(dialog).getByRole("heading", { name: "Recalled, observed, cost" })).toHaveFocus();
+    expect(await within(dialog).findByText("fixed the thing")).toBeInTheDocument();
+    expect(getRun).toHaveBeenCalledTimes(2);
+    expect(within(dialog).queryByText(/Couldn't load the replay/)).toBeNull();
+  });
+
+  // Fails when the replay drops the run's live state or its sections, or draws a section a
+  // server a release behind did not send.
+  it("the replay shows the run's state and sections when run.get carries them, and none when it does not", async () => {
+    listRuns.mockResolvedValue([full]);
+    getRun.mockResolvedValue(
+      detail({
+        run: full,
+        own: true,
+        state: {
+          state: "working",
+          reason: "",
+          state_since: "",
+          repo: "acme/api",
+          repo_id: "0123456789",
+          branch: "feat/invoice",
+          head_sha: "",
+          base_commit: "",
+          task_id: "",
+          turn_open: true,
+          waiting: "",
+          waiting_since: "",
+          live_signal_at: "2026-09-21T17:00:05Z",
+          last_activity_at: "2026-09-21T17:01:00Z",
+          doing: "",
+          last_action: "",
+          presence: "off",
+          client: "claude-code",
+          actor: "human:dev@example.com",
+        },
+        checks: [],
+        decisions: [],
+      }),
+    );
+    render(<Runs />);
+    fireEvent.click(await screen.findByRole("button", { name: "fix the thing" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText("Working")).toBeInTheDocument();
+    expect(within(dialog).getByText("feat/invoice")).toBeInTheDocument();
+    expect(within(dialog).getByRole("heading", { name: "Checks" })).toBeInTheDocument();
+    expect(within(dialog).getByText("No checks reported")).toBeInTheDocument();
+    expect(within(dialog).getByText("No decisions recorded under this run")).toBeInTheDocument();
+    // Not sent, not drawn.
+    expect(within(dialog).queryByRole("heading", { name: "Summary" })).toBeNull();
+    expect(within(dialog).queryByRole("heading", { name: "Questions" })).toBeNull();
+    cleanup();
+    window.history.replaceState(null, "", "/runs");
+
+    getRun.mockResolvedValue(detail({ run: full }));
+    render(<Runs />);
+    fireEvent.click(await screen.findByRole("button", { name: "fix the thing" }));
+    const behind = await screen.findByRole("dialog");
+    await within(behind).findByText("Observations");
+    for (const name of ["Summary", "Checks", "Commits and PRs", "Intents", "Decisions", "Questions"]) {
+      expect(within(behind).queryByRole("heading", { name })).toBeNull();
+    }
+  });
+
   it("a recalled key opens the memory and the replay links to Recall history for the run", async () => {
     listRuns.mockResolvedValue([full]);
     getRun.mockResolvedValue(detail({ recalled: 2, recalled_keys: ["fact_a", "fact_c"], turns: 3, cost_usd: 0.0123 }));

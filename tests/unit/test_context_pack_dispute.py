@@ -5,14 +5,13 @@ prefers no claim, with its own writer, inside the section's budget."""
 from __future__ import annotations
 
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from server.memory import app as memory_app
 from server.memory.api.models_context import ContextPackInput
-from server.memory.api.models_search import _MemorySearchHit
+from server.memory.api.models_search import MemorySearchOutput, _MemorySearchHit
 from server.memory.app import context_pack, read_receipts
 from server.memory.app.context_pack import _PackState, _render_checked_pack
 from server.memory.app.search_tag_filter import stamp_row_tags
@@ -104,7 +103,7 @@ async def _memories(
         hit.rank_score = 1.0 - rank / 100
 
     async def search(search_input: Any) -> Any:
-        return SimpleNamespace(
+        return MemorySearchOutput.model_construct(
             results=hits,
             taken_up_results=[],
             abstain=False,

@@ -54,7 +54,7 @@ from server.core.ch import sequential_reads
 from server.core.datetimes import utc_now
 from server.core.tombstone_purge import TOMBSTONE_DAYS
 from server.knowledge.api.models_anchors import MarkRef
-from server.knowledge.app import client_channel, mark_refs
+from server.knowledge.app import client_channel, frontmatter_reads, mark_refs
 from server.knowledge.app.document_rules import (
     NamespaceAnchorRules,
     anchor_rules_of,
@@ -86,7 +86,7 @@ from server.knowledge.domain.anchor_plan import (
 )
 from server.knowledge.domain.anchor_rows import AnchorRow, anchor_row, tombstones, version_after
 from server.knowledge.domain.document_links import LinkWarning
-from server.knowledge.domain.frontmatter import Frontmatter, read_frontmatter
+from server.knowledge.domain.frontmatter import Frontmatter
 from server.knowledge.domain.marks import (
     ClientChannel,
     Close,
@@ -101,7 +101,6 @@ from server.knowledge.domain.marks import (
     stored_channel,
 )
 from server.knowledge.domain.md_links import TextLinks
-from server.knowledge.domain.section_split import frontmatter_block
 from server.knowledge.domain.sections import DOCUMENT_KEY, DocSection, SectionLookup, from_record
 from server.knowledge.domain.sections import to_record as sections_to_record
 from server.knowledge.domain.sources import REPO_DOCUMENTS_ACTOR, SYNC_WORKER_ACTOR
@@ -113,9 +112,6 @@ from server.knowledge.store.documents import DocumentRow
 
 # not a setting: above this many characters a parse runs off the event loop
 _PARSE_IN_THREAD_CHARS = 16_384
-# not a setting: above this many characters a frontmatter is read off the event loop; the
-# pure-Python YAML loader takes about as long for these as a parse for the bound above
-_FRONTMATTER_IN_THREAD_CHARS = 2_048
 
 WriterReads = Callable[[str], Awaitable[bool]]
 Links = tuple[tuple[str, str], ...]  # a parse's frontmatter replaces: (key, entry)
@@ -283,7 +279,7 @@ class _Setting:
         cls, row: DocumentRow, wave: WaveReads, writer_reads: WriterReads | None
     ) -> _Setting:
         org, ns = row.org, row.namespace
-        fm = await _frontmatter(row.content)
+        fm = await frontmatter_reads.read(row.content)
         inputs = _ScopeInputs.of(org, ns, fm, await wave.rules(org, ns))
         scope = inputs.scope(row, fm)
         targets = await wave.targets(org, scope.repo_ids)
@@ -541,13 +537,6 @@ async def dry_run(
         text.links,
         frozenset(t.repository.code_namespace for t in setting.readable.values()),
     )
-
-
-async def _frontmatter(text: str) -> Frontmatter:
-    yaml_start, yaml_end, _ = frontmatter_block(text)
-    if yaml_end - yaml_start > _FRONTMATTER_IN_THREAD_CHARS:
-        return await asyncio.to_thread(read_frontmatter, text)
-    return read_frontmatter(text)
 
 
 @dataclass(frozen=True)

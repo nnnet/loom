@@ -152,6 +152,8 @@ def test_writes_stamp_reads_label_ledger_and_code_never() -> None:
         assert not mcp_runs.takes_run(ops[name]), name
     code = [o for n, o in ops.items() if n.startswith("code.")]
     assert code and not any(mcp_runs.takes_run(o) for o in code)
+    # A question is asked on the run the call names or claims, never the session's.
+    assert not mcp_runs.takes_run(ops["question.ask"])
 
 
 def test_the_label_is_the_id_of_the_sessions_run_and_empty_where_it_has_none() -> None:

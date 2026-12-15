@@ -1,8 +1,8 @@
 """The Python SDK's `knowledge.search` and `knowledge.list` send `since`, `until` and
-`tags_every`, and `knowledge.search` its `order`, `cursor`, `match` and `contains`, when
-they are given and no key for one that is not, so a server that predates a field is not
-sent it by a call that does not use it. `search_page` returns a page with the cursor of
-the next."""
+`tags_every`, `knowledge.search` its `order`, `cursor`, `match` and `contains`, and
+`knowledge.search` and `knowledge.synthesize` `include_turns`, when they are given and no
+key for one that is not, so a server that predates a field is not sent it by a call that
+does not use it. `search_page` returns a page with the cursor of the next."""
 
 from __future__ import annotations
 
@@ -180,3 +180,34 @@ def test_a_server_that_ignores_a_match_is_not_read_as_filtered(field: str) -> No
     # A call that did not send the field depends on nothing the server ignored.
     page, _sent_body = _answered(stale, "deploy")
     assert len(page.hits) == 1
+
+
+@pytest.mark.parametrize(("method", "args"), [("search", ("deploy",)), ("synthesize", (None, "t"))])
+def test_include_turns_is_sent_only_when_asked(method: str, args: tuple[Any, ...]) -> None:
+    """Fails when `include_turns=True` does not reach the request, or when a call without
+    it sends the key to a server that predates it, which would name it as ignored."""
+    assert _sent(method, *args, include_turns=True)["include_turns"] is True
+    if method == "search":
+        assert _answered({"results": []}, "deploy", include_turns=True)[1]["include_turns"]
+        assert "include_turns" not in _answered({"results": []}, "deploy")[1]
+    plain = _sent(method, *args)
+    assert "include_turns" not in plain
+    if method == "synthesize":
+        assert set(plain) == {
+            "org",
+            "namespace",
+            "user_id",
+            "source_uris",
+            "task",
+            "window_chars",
+            "max_answer_chars",
+            "max_windows",
+        }
+
+
+def test_a_hit_keeps_its_discussion() -> None:
+    from loom.knowledge import _hit
+
+    said = {"kind": "meeting", "speakers": ["Ben"], "turns": [], "time_precision": "turn"}
+    assert _hit(_HIT | {"similarity": 0.0, "discussion": said}).discussion == said
+    assert _hit(_HIT | {"similarity": 0.0, "discussion": None}).discussion is None

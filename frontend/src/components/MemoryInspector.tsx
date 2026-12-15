@@ -170,6 +170,8 @@ import {
   type OpenRow,
 } from "./UpstreamChangesSection";
 import { RestsOnPicker } from "./RestsOnPicker";
+import { EntityChipIdentity } from "./EntityChipIdentity";
+import { DecisionHost } from "./entityDecisions";
 import { BusyButton } from "./ui/BusyButton";
 import { MenuTrigger } from "./ui/Menu";
 import { GatedItem, menuReasons } from "./ui/GatedItem";
@@ -2670,6 +2672,8 @@ export function MemoryInspector({
               )
             }
           />
+          {/* The entity chips' decisions open their dialog here, over the drawer. */}
+          <DecisionHost />
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -3611,6 +3615,8 @@ function EntityChip({
           readMentions={readMentions}
           onInspect={(key) => leave(() => onInspect(key))}
           onWalk={elsewhere ? undefined : () => leave(() => onWalk(entity))}
+          elsewhere={elsewhere}
+          onLeave={leave}
         />
       )}
     </AnchoredPopover>
@@ -3619,13 +3625,15 @@ function EntityChip({
 
 /** The popover's body: what the entity is and where else it appears. Reads when opened —
  *  the memory's `memory.related` rows (read once per memory, kept to the ones sharing
- *  this entity) and one hop of `facts.related`. */
+ *  this entity), one hop of `facts.related` and the entity's identity (`EntityChipIdentity`). */
 function EntitySummary({
   entity,
   identity,
   readMentions,
   onInspect,
   onWalk,
+  elsewhere,
+  onLeave,
 }: {
   entity: string;
   identity: Identity;
@@ -3633,6 +3641,8 @@ function EntitySummary({
   onInspect: (key: string) => void;
   /** Absent for an entity read in another namespace than the page's: no walk is offered. */
   onWalk?: () => void;
+  elsewhere: boolean;
+  onLeave: (go: () => void) => void;
 }) {
   const [mentions, setMentions] = useState<{ keys: string[]; capped: boolean } | null | { failed: string }>(null);
   const [neighbours, setNeighbours] = useState<string[] | null | { failed: string }>(null);
@@ -3736,6 +3746,13 @@ function EntitySummary({
           </ul>
         )}
       </section>
+      {/* After the mentions: the popover's first link stays the first memory. */}
+      <EntityChipIdentity
+        entity={entity}
+        scope={{ org: identity.org, namespace: identity.namespace }}
+        elsewhere={elsewhere}
+        onLeave={onLeave}
+      />
       <div className="border-t border-border pt-2">
         {onWalk ? (
           <Link

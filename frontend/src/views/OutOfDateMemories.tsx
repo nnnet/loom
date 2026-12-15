@@ -6,7 +6,7 @@ import { getOutOfDateMemories, type MemoryHealth } from "../api/maintenance";
 import { Chip, ListRow } from "../components/ui";
 import { ListState } from "../components/ui/ListState";
 import { type OutOfDateChipView, outOfDateChip } from "../lib/outOfDate";
-import { actorName } from "../lib/tasks";
+import { actorName } from "../lib/grantSubject";
 import { useRowNav } from "../lib/useRowNav";
 
 /**

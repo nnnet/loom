@@ -17,10 +17,10 @@ from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
-from server.core import pg
+from server.core import pg, unconfirmed
 from server.core.ch import sequential_reads, sequential_reads_active
 from server.core.hashing import hash_text
-from server.memory.app.pg_admission import ProjectionBehindError, wait_searchable
+from server.memory.app.pg_admission import ProjectionBehindError, wait_confirmed, wait_searchable
 from server.memory.app.search.telemetry import record_page
 from server.memory.app.set_chunks import set_chunk_identities
 from server.memory.domain.redaction_lineage import is_content_hash
@@ -53,23 +53,37 @@ async def admit(
     parked delivery of these namespaces owing one of `owed` (`pg_memory.Parked`): nothing
     waits for it, so the search reads without its rows and its answer names
     `memory.search: writes_parked` in `degraded`. A delivery waited for can park during
-    the wait, which then ends without it, so the namespaces waited for are probed again."""
+    the wait, which then ends without it, so the namespaces waited for are probed again.
+
+    On a replicated ClickHouse the statement also captures the newest unconfirmed marker
+    of these namespaces (`server.core.unconfirmed`): on SharedMergeTree a marker makes the
+    read sequential, which sees every acknowledged insert; on self-managed replicas the
+    wait confirms the markers up to it, and those its own publication of what is owed
+    leaves (`wait_confirmed`)."""
     if not pg.enabled():
         return False
     window_s = 0.0
     if stamps and read_your_writes_enabled() and not sequential_reads_active():
         window_s = settings.ch_read_your_writes_window_s
-    seen = await pg_memory.barrier(org, namespaces, owed, window_s, parked=parked)
+    listing = await unconfirmed.listing()
+    seen = await pg_memory.barrier(
+        org, namespaces, owed, window_s, parked=parked, marked=listing is not None
+    )
     if seen.parked:
         _note_parked()
-    if not seen.behind:
-        return seen.fresh
+    confirming = listing if listing is not None and not listing.shared else None
+    if not seen.behind and not (confirming and seen.marked):
+        return seen.fresh or bool(seen.marked)
     started = time.monotonic()
     wait_s = settings.pg_projection_wait_ms / 1000
     deadline = started + (wait_s if cap_s is None else min(wait_s, cap_s))
     try:
         for namespace, through in sorted(seen.behind.items()):
             await wait_searchable(org, namespace, through, deadline=deadline, owed=owed)
+        if confirming is not None:
+            await wait_confirmed(
+                org, namespaces, seen.marked, seen.behind, confirming, deadline=deadline
+            )
     except ProjectionBehindError:
         # The wait reached its deadline: the op answers 503 PROJECTION_BEHIND, a report
         # that may skip the projection reads on.

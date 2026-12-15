@@ -9,7 +9,7 @@ await agent.namespaces.register(
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from loom.errors import LoomError
 
@@ -54,6 +54,7 @@ class NamespaceClient:
         proposal_policy: dict[str, Any] | None = None,
         user_corrections: bool | None = None,
         coverage_sweep: bool | None = None,
+        document_review: Literal["off", "agent_drafts"] | None = None,
     ) -> dict[str, Any]:
         """Register this Agent's namespace, or rewrite its row.
 
@@ -83,6 +84,13 @@ class NamespaceClient:
         and {"mode": "manual"} clears it; `user_corrections=False` records no
         user correction from session captures; `coverage_sweep` turns the
         extraction coverage sweep on or off.
+
+        `document_review` — `agent_drafts` holds an agent's text edit of a
+        published document as a draft a person publishes or rejects, and
+        refuses its other changes to one; `off` publishes them. Only a
+        person's call changes it, and the answer's `document_rules` holds
+        the rules as stored. Raises `NotAppliedError` when the server that
+        answered stored the row without it.
         """
         payload: dict[str, Any] = {
             "org": self._agent.org,
@@ -110,6 +118,7 @@ class NamespaceClient:
             "proposal_policy": proposal_policy,
             "user_corrections": user_corrections,
             "coverage_sweep": coverage_sweep,
+            "document_review": document_review,
         }
         payload.update({k: v for k, v in optional.items() if v is not None})
         return await self._agent.transport.post("/v1/namespace.register", payload)

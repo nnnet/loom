@@ -801,8 +801,12 @@ def _provider_span(name: str, attrs: dict[str, Any], *, attach: bool = True) -> 
             with contextlib.suppress(Exception):
                 from opentelemetry.trace import Status, StatusCode
 
-                span.set_attribute("error.type", type(e).__name__)
-                span.set_status(Status(StatusCode.ERROR, type(e).__name__))
+                from server.clients._retry import last_failure
+
+                # What the provider's last try failed with, not PROVIDER_UNAVAILABLE.
+                failure = type(last_failure(e)).__name__
+                span.set_attribute("error.type", failure)
+                span.set_status(Status(StatusCode.ERROR, failure))
         raise
     finally:
         if span is not None:

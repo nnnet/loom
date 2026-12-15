@@ -2326,7 +2326,7 @@ def _gzipped(response: Any) -> Any:
 def _fault(name: str, w: World, monkeypatch: pytest.MonkeyPatch, settings_override: Any) -> None:
     import httpx
 
-    from server.core.errors import EmbedTimeoutError
+    from server.core.errors import EmbedTimeoutError, ProviderUnavailableError
     from server.core.object_store import ObjectStoreError
     from server.knowledge.app import extractors
     from server.knowledge.store import blobs
@@ -2374,6 +2374,8 @@ def _fault(name: str, w: World, monkeypatch: pytest.MonkeyPatch, settings_overri
         w.fail_embed = BackendUnavailableError("provider down", operation="embed")
     elif name == "embedder past its deadline":
         w.fail_embed = EmbedTimeoutError("embedding took past its deadline")
+    elif name == "embedder down after its client's retries":
+        w.fail_embed = ProviderUnavailableError("no answer", provider="openai", model="m")
     elif name == "embedder defect":
         w.fail_embed = ValueError("the provider answered 3 vectors for 4 inputs")
     else:
@@ -2396,6 +2398,7 @@ FAULTS = [
     ("bucket refuses the artifact's write", "retries_exhausted"),
     ("embedder down", "retries_exhausted"),
     ("embedder past its deadline", "retries_exhausted"),
+    ("embedder down after its client's retries", "retries_exhausted"),
     ("embedder defect", "internal"),
     ("document row refused after the chunks", "internal"),
 ]

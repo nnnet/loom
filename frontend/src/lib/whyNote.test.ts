@@ -62,6 +62,13 @@ describe("signed / whyTerms", () => {
     expect(terms.map((t) => t.label)).toEqual(["code changed", "upstream changed"]);
   });
 
+  it("names the stored name a hit matched an entity through on the entity term", () => {
+    const terms = whyTerms({ entity_ann_boost_effective: 0.2, semantic: 0.1 }, "memorycard.tsx");
+    expect(terms.map((t) => t.label)).toEqual(["entity (via memorycard.tsx)", "semantic"]);
+    // No alias: the term reads as it always did.
+    expect(whyTerms({ entity_ann_boost_effective: 0.2 }, null).map((t) => t.label)).toEqual(["entity"]);
+  });
+
   it("shows an unknown component under its own spelling rather than hiding it", () => {
     expect(whyTerms({ brand_new_term: 0.2 })).toEqual([{ label: "brand new term", value: 0.2 }]);
   });

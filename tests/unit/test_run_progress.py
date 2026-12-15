@@ -1,7 +1,7 @@
 """`run.progress`: the run a report names, who may report a run's live state, what a
 report stores, the row a run begun before live state gets, the task inbox a report
-records, the checks a report stores and the limit on them, and the rate-limit bucket
-reports draw."""
+records, the checks a report stores and the limit on them, the rate-limit bucket
+reports draw, and what `run.get`'s state reads a run as waiting on."""
 
 from __future__ import annotations
 
@@ -384,13 +384,146 @@ async def test_run_get_reads_the_idle_setting_for_an_open_turn(
     monkeypatch.setattr(run_progress, "naive_utc_now_ms", lambda: START + timedelta(minutes=30))
     monkeypatch.setattr(settings, "run_stuck_idle_seconds", idle_s)
     monkeypatch.setattr(run_progress, "decisions_for_runs", _no_decisions)
-    ch = RecordingCH().on("FROM loom.run_state FINAL", [_state()])
+    ch = RecordingCH().on("FROM loom.run_state FINAL", [_state()]).on("FROM loom.tasks", [])
     story = await run_progress.run_story(
         ch, _ledger(), RunGetInput(org="o", namespace="n", run_id="r1")
     )
     view = story["state"]
     assert view is not None and story["own"]
     assert (view.state, view.reason) == ((state, "idle") if state == "stuck" else (state, ""))
+
+
+def _asked_in(namespace: str, *, ago_min: int, run_ns: str = "n") -> dict[str, Any]:
+    """The open-counts row of one open question of run `run_ns`/r1 in `namespace`."""
+    return {
+        "run_ns": run_ns,
+        "rid": "r1",
+        "namespace": namespace,
+        "n": 1,
+        "oldest": START - timedelta(minutes=ago_min),
+        "oldest_q": (str(uuid.uuid4()), f"questions-{namespace}"),
+    }
+
+
+async def _state_of_run(
+    monkeypatch: pytest.MonkeyPatch,
+    ledger: dict[str, Any],
+    stored: list[dict[str, Any]],
+    *,
+    questions: list[dict[str, Any]],
+    tasks: list[dict[str, Any]],
+) -> tuple[Any, RecordingCH]:
+    monkeypatch.setattr(run_progress, "naive_utc_now_ms", lambda: START + timedelta(minutes=5))
+    monkeypatch.setattr(run_progress, "decisions_for_runs", _no_decisions)
+    ch = (
+        RecordingCH(strict=False)
+        .on("FROM loom.run_state FINAL", stored)
+        .on("q_run_id IN", questions)
+        .on("(inbox, task_id) IN", tasks)
+        .install(monkeypatch)
+    )
+    story = await run_progress.run_story(
+        ch, ledger, RunGetInput(org="o", namespace="n", run_id="r1")
+    )
+    return story["state"], ch
+
+
+@pytest.mark.asyncio
+async def test_run_get_counts_every_open_question_of_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run waits on a person since its oldest open question, one that waits in another
+    namespace included; a question of a run of the same id in another namespace does not
+    count."""
+    questions = [
+        _asked_in("n", ago_min=5),
+        _asked_in("secret", ago_min=30),
+        _asked_in("other", ago_min=90, run_ns="other"),
+    ]
+    view, ch = await _state_of_run(
+        monkeypatch, _ledger(), [_state()], questions=questions, tasks=[]
+    )
+    assert (view.state, view.reason, view.state_since) == (
+        "waiting_on_person",
+        "question",
+        "2030-01-01T08:30:00.000Z",
+    )
+    (read,) = ch.statements("q_run_id IN")
+    assert read.params["run_ids"] == ["r1"]
+
+
+@pytest.mark.asyncio
+async def test_run_get_reads_the_task_its_state_names_by_inbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked = {"inbox": "triage", "tid": READABLE_TASK, "updated_at": START}
+    stored = _state(task_id=READABLE_TASK, task_inbox="triage")
+    view, ch = await _state_of_run(monkeypatch, _ledger(), [stored], questions=[], tasks=[blocked])
+    assert (view.state, view.reason, view.state_since) == (
+        "waiting_on_person",
+        "task_blocked",
+        "2030-01-01T09:00:00.000Z",
+    )
+    (read,) = ch.statements("(inbox, task_id) IN")
+    assert [tuple(p) for p in read.params["pairs"]] == [("triage", READABLE_TASK)]
+
+
+@pytest.mark.asyncio
+async def test_run_get_of_a_closed_run_reads_no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    closed = _ledger("completed", completed_at=START)
+    view, ch = await _state_of_run(
+        monkeypatch,
+        closed,
+        [_state(task_id=READABLE_TASK, task_inbox="triage")],
+        questions=[_asked_in("n", ago_min=5)],
+        tasks=[],
+    )
+    assert (view.state, view.reason) == ("completed", "completed")
+    assert ch.statements("q_run_id IN") == ch.statements("(inbox, task_id) IN") == []
+
+
+@pytest.mark.asyncio
+async def test_run_get_of_a_run_with_no_state_row_counts_its_questions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run begun by a build that predates live state has no row, and its questions still
+    make it wait on a person."""
+    view, _ = await _state_of_run(
+        monkeypatch, _ledger(), [], questions=[_asked_in("n", ago_min=5)], tasks=[]
+    )
+    assert (view.state, view.reason) == ("waiting_on_person", "question")
+
+
+@pytest.mark.asyncio
+async def test_run_get_with_its_waits_unreadable_keeps_its_state_and_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed read of what the run waits on leaves its state computed without it, notes
+    `waits_failed`, and keeps `own` and the intents."""
+    from server.observability import degradations
+
+    def down(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        raise RuntimeError("tasks unreadable")
+
+    noted: list[tuple[str, str]] = []
+    monkeypatch.setattr(degradations, "partial", lambda p, e, r="": noted.append((p, e)))
+    monkeypatch.setattr(run_progress, "naive_utc_now_ms", lambda: START + timedelta(minutes=5))
+    monkeypatch.setattr(run_progress, "decisions_for_runs", _no_decisions)
+    intent = {"repo_id": "", "path": "src/a.py", "symbol": "", "source": "edited", "kind": "path"}
+    ch = (
+        RecordingCH(strict=False)
+        .on("FROM loom.run_state FINAL", [_state()])
+        .on("FROM loom.run_intents", [{**intent, "seen_first": START, "seen_last": START}])
+        .on("q_run_id IN", down)
+        .install(monkeypatch)
+    )
+    story = await run_progress.run_story(
+        ch, _ledger(), RunGetInput(org="o", namespace="n", run_id="r1")
+    )
+    view = story["state"]
+    assert view is not None and (view.state, view.reason) == ("working", "")
+    assert story["own"] and [i.path for i in story["intents"]] == ["src/a.py"]
+    assert ("run_get", "waits_failed") in noted and ("run_get", "state_failed") not in noted
 
 
 def test_the_seed_starts_with_no_live_signal() -> None:

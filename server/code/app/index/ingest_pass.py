@@ -39,6 +39,7 @@ from server.code.app.index.pass_budget import (
 from server.code.app.index.pass_fetch import _publish_clone_head, fetch_entry, prefetch_mirrors
 from server.code.app.index.pass_stream import ingest_round_robin
 from server.code.domain.index.repo_documents import STATE_KEY as REPO_DOCUMENTS_KEY
+from server.code.store.index.repair_evidence import RetiredRow, capture_repair
 from server.core import leases, org_registry, pg
 from server.core.errors import caller_text
 from server.llm import customer
@@ -672,28 +673,34 @@ async def _scope_of(cfg: Any, head: str) -> Any:
     return lambda path: takes_path(cfg.path_prefixes, denylist, path, declared=True)
 
 
-async def _tombstone_gone(repo: Any, cfg: Any, paths: list[str]) -> list[FileIngestStats]:
-    """Tombstone indexed paths the head tree no longer has; returns each one's stats
-    (the names and ids it retired)."""
+async def _tombstone_gone(
+    repo: Any, cfg: Any, head: str, paths: list[str]
+) -> list[FileIngestStats]:
+    """Tombstone paths the head no longer indexes and record each successful write."""
     if not paths:
         return []
     from server.code.app.index.ingest import tombstone_file
     from server.embedding.embedder import get_embedder
 
     done: list[FileIngestStats] = []
+    evidence: set[RetiredRow] = set()
     for path in paths:
         try:
-            done.append(
-                await tombstone_file(
-                    repo,
-                    cfg.org,
-                    cfg.namespace,
-                    path=path,
-                    embedding_model=get_embedder().model_name,
+            with capture_repair(cfg.org, cfg.namespace) as retired:
+                done.append(
+                    await tombstone_file(
+                        repo,
+                        cfg.org,
+                        cfg.namespace,
+                        path=path,
+                        embedding_model=get_embedder().model_name,
+                    )
                 )
-            )
+            evidence.update(retired)
         except Exception as e:  # noqa: BLE001 — one bad path must not stop the pass
             logger.warning("code_ingest: reconcile tombstone %s failed: %s", path, e)
+    if evidence:
+        await repo.set_repair_done(cfg.org, cfg.namespace, head, evidence)
     return done
 
 
@@ -846,7 +853,7 @@ async def _retire_refused(
                 if await _retire_spent(budget, keep, after, result, cfg, f"retire@0/{len(batch)}"):
                     return
                 await owe_dependents(repo, cfg, owed, batch)
-                done = await _tombstone_gone(repo, cfg, batch)
+                done = await _tombstone_gone(repo, cfg, head, batch)
                 _report_retired(result, cfg, len(done), len(batch))
                 if not await _settle_retired_dependents(
                     repo, cfg, head, owed, result, budget, keep, after
@@ -989,10 +996,10 @@ def _owed_after_backfill(
     prior-cache paths the cap evicted that are still at head, in scope and without a
     row, as the next measure excludes paths with a row. The eviction check walks the
     prior cache, at most 2,000 entries, so an empty cache costs no scope calls.
-    `no_source`
-    names the `skipped_paths` producer that never reached ingest, so
-    `files - len(refused) + no_source` is the indexed count without treating
-    cancelled or failed peers as indexed.
+    A path whose blob read answered missing (`HealResult.no_source_paths`) is neither
+    indexed nor a refusal: `refused` leaves it out, so `files - len(refused)` is the
+    indexed count without treating cancelled, failed or unreadable peers as indexed, and
+    the path stays owed.
     """
     tree = getattr(found, "tree", {})
     in_scope = getattr(found, "in_scope", None) or (lambda _p: True)
@@ -1006,7 +1013,7 @@ def _owed_after_backfill(
     )
     if backfilled is None:
         return len(found.missing) + evicted
-    indexed = int(backfilled.files - len(refused) + backfilled.no_source)
+    indexed = int(backfilled.files - len(refused))
     recorded = sum(1 for p in refused if p in kept)
     return max(0, len(found.missing) - (indexed + recorded)) + evicted
 
@@ -1092,7 +1099,7 @@ async def _maybe_reconcile(
         gone_paths = list(getattr(found, "gone", ()) or ())
         gone_budget = max(0, left - (backfilled.files if backfilled else 0))
         await owe_dependents(repo, cfg, owed, gone_paths[:gone_budget])
-        gone_stats = await _tombstone_gone(repo, cfg, gone_paths[:gone_budget])
+        gone_stats = await _tombstone_gone(repo, cfg, head, gone_paths[:gone_budget])
         deps = await resolve_owed_dependents(
             repo,
             cfg,
@@ -1119,6 +1126,7 @@ async def _maybe_reconcile(
                     "truncated": found.truncated,
                     "took_ms": found.took_ms,
                     "by_tree": getattr(found, "by_tree", 0),
+                    "tree_ok": bool(getattr(found, "tree_ok", False)),
                     "gone": len(gone_paths),
                     "dropped": len(getattr(found, "dropped", ()) or ()),
                     "gone_tombstoned": len(gone_stats),
@@ -1130,9 +1138,16 @@ async def _maybe_reconcile(
                     # Indexed files and refusals the cache still records are answered;
                     # untried, failed, cancelled, dropped and evicted paths stay owed.
                     "missing": _owed_after_backfill(found, backfilled, refused, kept, prior),
-                    "backfilled": (
-                        backfilled.files - len(refused) + backfilled.no_source if backfilled else 0
+                    # Tracked paths whose blob read answered missing: git lists them, their
+                    # bytes are not there, so the heal repaired nothing for them. Owed on
+                    # its own, whatever the tree listing said (`tree_ok`).
+                    "blob_missing": len(
+                        {
+                            *(getattr(healed, "no_source_paths", None) or ()),
+                            *(getattr(backfilled, "no_source_paths", None) or ()),
+                        }
                     ),
+                    "backfilled": backfilled.files - len(refused) if backfilled else 0,
                     "unindexable": kept,
                     "dependents_drained": drained.files if drained else 0,
                     "dependents_pending": (

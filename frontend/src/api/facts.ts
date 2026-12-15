@@ -29,6 +29,22 @@ export interface TraversalNode {
   degree?: number;
 }
 
+/** One asked name the namespace's identity widened to more stored names, or hides
+ *  (`server/memory/api/models_identity.py::IdentityEntry`). */
+export interface IdentityEntry {
+  asked: string;
+  namespace?: string | null;
+  display_name: string;
+  /** At most 10: the asked name first, then the display name, then by graph degree. */
+  members_used: string[];
+  members_total: number;
+  /** A person marked the asked name not an entity: the read matched nothing for it. */
+  hidden?: boolean;
+  /** The `same` that joined its cluster, or the `not_entity` that hides it; null when the
+   *  join is automatic. */
+  decision?: { decision_id: string; decision: "same" | "not_entity"; actor: string; decided_at: string } | null;
+}
+
 export interface TraverseResponse {
   seed: string;
   seed_community_id: number | null;
@@ -39,6 +55,9 @@ export interface TraverseResponse {
   hubs?: string[];
   // Set when `as_of` was sent: the graph is today's, filtered by that date.
   coverage?: Coverage | null;
+  // What the namespace's identity did to the seed: widened it to other stored names, or
+  // hides it; absent when it did neither.
+  identity?: IdentityEntry[];
 }
 
 export async function traverseFacts(
@@ -172,6 +191,10 @@ export interface FactRow {
   // release behind.
   subject_type?: string;
   object_type?: string;
+  // False when the identity joins this subject with another stored name that states a
+  // newer value of this single-valued relation; absent from a server a release behind.
+  current?: boolean;
+  not_current_reason?: string | null;
 }
 
 export async function listFacts(

@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 import server.llm.anthropic as anthropic_mod
+from server.core.errors import ProviderUnavailableError
 from server.llm import traits
 from server.llm.anthropic import AnthropicLLMClient
 from server.llm.client import _build_llm_client
@@ -553,8 +554,9 @@ async def test_outcomes_reach_provider_health(monkeypatch: pytest.MonkeyPatch, k
 
     monkeypatch.setattr(anthropic_mod, "_http_client", lambda: _FailingHTTP())
     monkeypatch.setattr("server.clients._retry.wait_exponential", lambda **kw: lambda rs: 0)
-    with pytest.raises(httpx.ConnectError):
+    with pytest.raises(ProviderUnavailableError) as down:
         await AnthropicLLMClient("claude-haiku-4-5").complete("s", "u")
+    assert isinstance(down.value.__cause__, httpx.ConnectError)
     assert provider_health.status()["degraded"] is True
     provider_health.reset()
 

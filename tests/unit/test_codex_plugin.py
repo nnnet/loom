@@ -254,7 +254,7 @@ def test_codex_plugin_bundles_its_mcp_entry() -> None:
     entry = servers["loom"]
     assert entry["type"] == "http"
     defaults = json.loads((CODEX / "plugin-defaults.json").read_text())
-    assert entry["url"] == f"{defaults['server_url']}/mcp?toolset=core,coding,tracker,tasks"
+    assert entry["url"] == f"{defaults['server_url']}/mcp?toolset=coding"
     # `loom doctor --client` judges the plugin add by this URL, and install.sh
     # prints it as the one the plugin always uses.
     assert defaults["server_url"] == DEFAULT_BASE_URL

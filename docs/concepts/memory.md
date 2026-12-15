@@ -348,7 +348,8 @@ stateDiagram-v2
     [*] --> proposed: memory.set(proposed=true)
     active --> conflicted: a later close write
     conflicted --> active: conflicts.resolve (revise, allow)
-    conflicted --> tombstoned: conflicts.resolve (contract, or peer revised)
+    conflicted --> superseded: conflicts.resolve (peer revised)
+    conflicted --> tombstoned: conflicts.resolve (contract)
     proposed --> active: memory.proposal_decide (accept)
     proposed --> conflicted: memory.proposal_decide (accept, contradicted on trial)
     proposed --> rejected: memory.proposal_decide (reject)
@@ -1107,7 +1108,7 @@ with what it holds now:
 | New content on a row (a write, an update, an amend, `decision.record` again, `decision.outcome` on a decision) | `revised`                                               |
 | A row live now that was not live then: another writer's new row, or a write after the key's rows went          | `revised`, unless it restates a claim the key held then |
 | The first write of a key that had no memory history when the edge was written                                  | none; later changes count                               |
-| Superseded, by a row at this key or another                                                                    | `superseded`, naming the row that replaced it           |
+| Superseded, by a row at this key or another, or by the peer a `conflicts.resolve` `revise` keeps               | `superseded`, naming the row that replaced it           |
 | Rejected, marked a duplicate or deleted                                                                        | `retired`, naming the row that replaced it when one did |
 | `expires_at` or `valid_to` passed (an expiry that demotes the row serves the same text and raises none)        | `expired`                                               |
 | Restored to the claim it held then                                                                             | clears the note                                         |
@@ -1157,7 +1158,9 @@ drawer's Upstream changes section do the same
 
 Limits: a note is not kept once the upstream's history is gone, so an upstream erased by an
 erasure or dropped by the retention TTL reads as never written. Edges join keys of one
-namespace. A bulk revision clears a row's notes without listing them.
+namespace. A bulk revision clears a row's notes without listing them. An edge's write
+time and a verification's time are stored to the second, so an upstream change in the
+same second as either counts as one the resting memory saw.
 
 ## Time
 

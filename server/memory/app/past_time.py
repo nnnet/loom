@@ -81,7 +81,7 @@ from server.memory.store import refusals as refusal_store
 from server.memory.store.history import HistoryVersion
 from server.memory.store.past_time import Head, KeyBounds, KeyId, Registration
 from server.memory.store.refusals import ReadProbe
-from server.memory.store.rows import MemoryRow, parse_memory_value, version_time
+from server.memory.store.rows import MemoryRow, read_memory_value, version_time
 from server.settings import settings
 
 Since = Literal["current", "changed", "deleted"]
@@ -1896,7 +1896,7 @@ async def history_guard(
         return await refusal_store.refused_values(
             ch,
             (org, namespace, user_id),
-            [parse_memory_value(r.value) for r in members],
+            [read_memory_value(r.value) for r in members],
             erasure_only=erasure_only,
         )
 

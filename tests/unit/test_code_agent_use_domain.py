@@ -4,6 +4,7 @@ summary."""
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, date, datetime
 
 import pytest
@@ -360,33 +361,56 @@ def test_no_hook_events_names_every_hook_client_and_how_to_install() -> None:
     (note,) = au.build_notes(rows, totals, facts())
     assert note.code == "no_hook_events"
     assert "Claude Code and Codex: install or enable the Loom plugin" in note.text
-    assert (
-        "GitHub Copilot CLI, Gemini CLI and OpenCode: loom install --client copilot|gemini|opencode;"
-        in note.text
+    assert note.text.endswith(
+        "; Cursor (Grok Build), GitHub Copilot CLI, Gemini CLI and OpenCode: "
+        "loom install --client cursor|copilot|gemini|opencode."
     )
-    # `loom install --client cursor` writes no code hook while Cursor's allow output waits.
-    assert note.text.endswith(f"; Cursor (Grok Build): {ALLOW_UNVERIFIED}.")
     assert _codes([], [], reachable=False) == []
+
+
+def _cursor_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The registry with Cursor's allow output not yet confirmed by a recorded session."""
+    table = dict(HOOK_CLIENTS)
+    table["cursor"] = dataclasses.replace(table["cursor"], allow_verified=False)
+    monkeypatch.setattr(au, "HOOK_CLIENTS", table)
+
+
+def test_no_hook_events_says_why_a_waiting_client_gets_no_install_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _cursor_waiting(monkeypatch)
+    rows, totals = fold(direct=[au.DirectCalls("acme/api", "sdk", WEEK, 1, 0, 0, 1, (0, 0, 0))])
+    (note,) = au.build_notes(rows, totals, facts())
+    # `loom install` writes no code hook for a client whose allow output waits.
+    assert note.text.endswith(
+        "; GitHub Copilot CLI, Gemini CLI and OpenCode: loom install --client "
+        f"copilot|gemini|opencode; Cursor (Grok Build): {ALLOW_UNVERIFIED}."
+    )
 
 
 def test_mcp_without_hook_names_the_plugin_or_the_install_command() -> None:
     direct = [
         au.DirectCalls("", "codex", WEEK, 4, 0, 0, 1, (0, 0, 0)),
         au.DirectCalls("", "gemini", WEEK, 2, 0, 0, 1, (0, 0, 0)),
+        au.DirectCalls("", "cursor", WEEK, 3, 0, 0, 1, (0, 0, 0)),
         au.DirectCalls("", "sdk", WEEK, 2, 0, 0, 1, (0, 0, 0)),
     ]
     rows, totals = fold(funnel=[funnel("answered")], direct=direct)
     notes = [n for n in au.build_notes(rows, totals, facts()) if n.code == "mcp_without_hook"]
     assert [(n.client, n.detail) for n in notes] == [
         ("codex", {"calls": "4"}),
+        ("cursor", {"calls": "3"}),
         ("gemini", {"calls": "2"}),
     ]
     assert "install or enable the Loom plugin" in notes[0].text
-    assert notes[1].text.endswith("no code hook reported: loom install --client gemini.")
+    assert notes[1].text.endswith("no code hook reported: loom install --client cursor.")
+    assert notes[2].text.endswith("no code hook reported: loom install --client gemini.")
 
 
-def test_mcp_without_hook_names_no_command_for_a_client_whose_hook_waits() -> None:
-    assert not HOOK_CLIENTS["cursor"].allow_verified
+def test_mcp_without_hook_names_no_command_for_a_client_whose_hook_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _cursor_waiting(monkeypatch)
     direct = [au.DirectCalls("", "cursor", WEEK, 3, 0, 0, 1, (0, 0, 0))]
     rows, totals = fold(funnel=[funnel("answered")], direct=direct)
     (note,) = [n for n in au.build_notes(rows, totals, facts()) if n.code == "mcp_without_hook"]
@@ -432,7 +456,7 @@ def test_client_notes_follow_the_registry() -> None:
     assert ("follow_by_tool_unmeasured", "codex") not in by_code
     assert not {c for code, c in by_code if c == "claude-code"}
     experimental = next(n for n in notes if n.code == "client_experimental")
-    assert experimental.detail == {"checked_versions": "3.32.10"}
+    assert experimental.detail == {"checked_versions": "3.34.14, 3.34.23"}
 
 
 def test_no_own_sessions_only_for_a_reader_without_any() -> None:

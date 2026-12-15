@@ -1273,6 +1273,13 @@ def test_only_answers_whole_without_the_namespace_leave_an_unverified_refusal_un
         # (the merge times of a run's pull requests, from its repository's code namespace:
         # `run_links: merges_unread`)
         ("server/code/app/run_links.py", "_merge_times", never),
+        # (the trunk ledger a release-branch namespace's `code.why` horizon reads beside its
+        # own: `identity: why_trunk_unverified`)
+        ("server/code/app/why.py", "ledger_horizon", never),
+        # (an inbox owner's settled questions an ask searches, and a run's questions in other
+        # namespaces and the decisions of their answers: `identity: question_precedents_unverified`
+        # and `identity: question_reads_unverified`)
+        ("server/tasks/app/questions.py", "_reads", never),
         # (the session start's out-of-date slot: none, and every memory stays in the pack)
         ("server/memory/app/event_ref_reads.py", "out_of_date_slot", never),
         # The memory is readable without guidance about its supporting source.
@@ -1307,6 +1314,9 @@ def test_only_answers_whole_without_the_namespace_leave_an_unverified_refusal_un
         # again: an unverified verdict marks.
         ("server/memory/app/id_namespace.py", "namespace_for_id", cond),
         ("server/memory/app/handlers.py", "_history_namespace_of_id", cond),
+        # (a polled question's settled answer, whose label is the decision's alone; the
+        # verdict is also named in `degraded`: `identity: question_reads_unverified`)
+        ("server/tasks/app/questions.py", "_reads_decisions", cond),
         # The namespace an apply everywhere names with a key: an unverified verdict marks.
         ("server/memory/app/apply_everywhere.py", "_resolve", cond),
         ("server/identity/app/registration.py", "refused_as_in_use", cond),
@@ -1322,6 +1332,9 @@ def test_only_answers_whole_without_the_namespace_leave_an_unverified_refusal_un
         # A document or source is served either way; this picks whether its legal hold
         # fields are shown.
         ("server/knowledge/app/legal_holds.py", "admin_held_sets", never),
+        # A meeting or chat document is served either way; this picks whether its
+        # participants' emails are shown.
+        ("server/knowledge/app/discussion_hits.py", "document_discussion", never),
         # Each namespace a legal hold listing names: an unverified verdict marks.
         ("server/knowledge/app/legal_holds.py", "_named_scope", cond),
         # (the ADMIN check refused the link; this picks 403 or NOT_A_TRACKER_NAMESPACE)
@@ -1393,6 +1406,17 @@ def test_only_answers_whole_without_the_namespace_leave_an_unverified_refusal_un
         # A worker registration the op's gate admitted the caller to read: list and
         # inspect show it either way; this picks whether its binding is shown.
         ("server/knowledge/app/sources.py", "_role", never),
+        # A document is served either way; this picks what a writer reads of its drafts:
+        # the other authors' drafts, the marks an open draft clears and what publishing
+        # the named draft does. An unread writer check marks where it alone withholds the
+        # draft the caller named.
+        ("server/knowledge/app/drafts.py", "get_reads", cond),
+        # The runs of other namespaces that Loom lists or names on its own (presence rows
+        # and overlaps), and the caller's audience on their repositories: an unverified
+        # verdict shows nothing of a run and refuses nothing, and is named in `degraded`
+        # (`identity: run_visibility_unverified`).
+        ("server/tasks/app/run_visibility.py", "_reach", never),
+        ("server/tasks/app/run_visibility.py", "tiers", never),
         # The SQL users whose grant covers a namespace are listed either way; this picks
         # whether their names are shown.
         ("server/insights/app/sql_access.py", "handle_insights_sql_access", never),

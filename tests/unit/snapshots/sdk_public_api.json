@@ -336,6 +336,10 @@
               "body",
               "options"
             ],
+            "branch_diff": [
+              "body",
+              "options"
+            ],
             "calibrate": [
               "body",
               "options"
@@ -569,6 +573,10 @@
               "options"
             ],
             "verify_citations": [
+              "body",
+              "options"
+            ],
+            "why": [
               "body",
               "options"
             ]
@@ -2193,6 +2201,19 @@
             ]
           }
         },
+        "question": {
+          "class": "QuestionOps",
+          "methods": {
+            "answer": [
+              "body",
+              "options"
+            ],
+            "ask": [
+              "body",
+              "options"
+            ]
+          }
+        },
         "run": {
           "class": "RunOps",
           "methods": {
@@ -2838,6 +2859,15 @@
           "base_namespace",
           "pr_number",
           "limit"
+        ],
+        "why": [
+          "path",
+          "start_line",
+          "end_line",
+          "repo",
+          "at_commit",
+          "limit_prs",
+          "namespace"
         ]
       }
     },
@@ -3410,7 +3440,9 @@
           "revision",
           "include_hidden",
           "include_turns",
-          "turns_cursor"
+          "turns_cursor",
+          "draft",
+          "draft_id"
         ],
         "grep": [
           "pattern",
@@ -3497,6 +3529,7 @@
           "match",
           "contains",
           "include_hidden",
+          "include_turns",
           "extra"
         ],
         "search_page": [
@@ -3513,6 +3546,7 @@
           "match",
           "contains",
           "include_hidden",
+          "include_turns",
           "extra"
         ],
         "synthesize": [
@@ -3522,7 +3556,8 @@
           "window_chars",
           "max_answer_chars",
           "max_windows",
-          "user_id"
+          "user_id",
+          "include_turns"
         ],
         "upload": [
           "data",
@@ -4169,7 +4204,8 @@
           "reminder_inbox",
           "proposal_policy",
           "user_corrections",
-          "coverage_sweep"
+          "coverage_sweep",
+          "document_review"
         ],
         "register_category": [
           "name",
@@ -4349,6 +4385,54 @@
         ]
       }
     },
+    "questions": {
+      "class": "QuestionsClient",
+      "methods": {
+        "answer": [
+          "question_id",
+          "choice",
+          "text",
+          "note",
+          "namespace"
+        ],
+        "ask": [
+          "question",
+          "options",
+          "recommended",
+          "run_id",
+          "recommended_reason",
+          "context",
+          "links",
+          "to",
+          "deadline",
+          "force",
+          "idempotency_key",
+          "wait_seconds"
+        ],
+        "dismiss": [
+          "question_id",
+          "reason",
+          "namespace"
+        ],
+        "get": [
+          "question_id",
+          "inbox"
+        ],
+        "list": [
+          "all",
+          "namespaces",
+          "statuses",
+          "inboxes",
+          "limit",
+          "newest_first"
+        ],
+        "wait": [
+          "question_id",
+          "inbox",
+          "timeout_s"
+        ]
+      }
+    },
     "run": {
       "class": "RunClient",
       "methods": {
@@ -4363,7 +4447,9 @@
           "pr_number",
           "closed_within_seconds",
           "stuck_idle_seconds",
-          "limit"
+          "limit",
+          "my_repos",
+          "with_intents"
         ],
         "begin": [
           "goal",
@@ -4513,7 +4599,8 @@
         "cancel": [
           "task_id",
           "reason",
-          "fence"
+          "fence",
+          "namespace"
         ],
         "claim": [
           "task_id",
@@ -4526,7 +4613,8 @@
           "note"
         ],
         "counts": [
-          "inbox"
+          "inbox",
+          "question_namespaces"
         ],
         "create": [
           "inbox",
@@ -4573,7 +4661,9 @@
           "kinds",
           "owner",
           "limit",
-          "fields"
+          "fields",
+          "newest_first",
+          "for_me"
         ],
         "list_inboxes": [
           "mine_everywhere",
@@ -4843,6 +4933,7 @@
     "OpsClient",
     "PastTimeNotAnswered",
     "PreconditionFailed",
+    "Question",
     "ROLE_RANK",
     "RateLimit",
     "RateLimited",

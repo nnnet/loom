@@ -51,9 +51,9 @@ INTENT_SUMMARY_CHARS = 200
 INTENT_SUBAGENT_CHARS = 128
 # The rows one call writes, per kind: what it names is bounded above, and the code index
 # can add symbols a diff touches and their callers.
-PATH_ROWS = 200
-SYMBOL_ROWS = 250
-RADIUS_ROWS = 500
+PATH_ROWS = 200  # not a setting: one call's file rows, the most paths a call names
+SYMBOL_ROWS = 250  # not a setting: one call's symbol rows, named and touched by its diff
+RADIUS_ROWS = 500  # not a setting: one call's caller rows, the bound of its caller read
 # What one answer lists.
 OVERLAPS = 20
 THEIR_PATHS = 5
@@ -163,8 +163,9 @@ def classify(mine: Mine, theirs: Iterable[IntentHit]) -> list[OverlapPair]:
       `radius`/`called_by`, once per such symbol.
 
     Each overlap comes once, at the most recently seen of the rows that make it; the rows
-    of one symbol of a run are one `same_symbol`, at its file when one of them has one. A
-    radius row against the caller's radius is never an overlap."""
+    of one symbol of a run are one `same_symbol`, at its file when one of them has one,
+    and at the first file by name of rows that tie, so the answer does not depend on the
+    order of `theirs`. A radius row against the caller's radius is never an overlap."""
     own = mine.paths | mine.def_paths
     out: list[tuple[tuple[object, ...], OverlapPair]] = []
     for hit in theirs:
@@ -184,10 +185,17 @@ def classify(mine: Mine, theirs: Iterable[IntentHit]) -> list[OverlapPair]:
     closest: dict[tuple[object, ...], OverlapPair] = {}
     for key, pair in out:
         held = closest.get(key)
-        # A row with a file before one with none: only a symbol's key holds both.
-        if held is None or (bool(pair.their_path), pair.seen) > (bool(held.their_path), held.seen):
+        if held is None or _closer(pair, held):
             closest[key] = pair
     return list(closest.values())
+
+
+def _closer(pair: OverlapPair, held: OverlapPair) -> bool:
+    """Whether `pair` is answered for its overlap rather than `held`: a row with a file
+    before one with none (only a symbol's key holds both), then the most recently seen,
+    then the first file by name."""
+    new, old = (bool(pair.their_path), pair.seen), (bool(held.their_path), held.seen)
+    return new > old or (new == old and pair.their_path < held.their_path)
 
 
 def _pair(
@@ -218,3 +226,66 @@ def rank(pairs: Iterable[OverlapPair]) -> list[OverlapPair]:
         rounds.append(taken[p.other])
         taken[p.other] += 1
     return [p for _, p in sorted(zip(rounds, ordered, strict=True), key=lambda t: t[0])]
+
+
+def their_paths(pairs: Iterable[OverlapPair]) -> dict[tuple[str, str], list[str]]:
+    """Each other run's files that meet the caller's, in the order of `pairs`, at most
+    `THEIR_PATHS`."""
+    out: dict[tuple[str, str], list[str]] = {}
+    for p in pairs:
+        listed = out.setdefault(p.other, [])
+        if p.their_path and p.their_path not in listed and len(listed) < THEIR_PATHS:
+            listed.append(p.their_path)
+    return out
+
+
+def own_intent(hits: Iterable[IntentHit]) -> Mine:
+    """What a run changes, read back from its own rows: the files of its path rows, the
+    files and names of its symbol rows, and each file of its radius rows with the symbols
+    that file calls."""
+    paths: set[RepoPath] = set()
+    defs: set[RepoPath] = set()
+    symbols: set[RepoSymbol] = set()
+    callers: dict[RepoPath, set[str]] = {}
+    for h in hits:
+        if h.kind == "path":
+            paths.add((h.repo_id, h.path))
+        elif h.kind == "symbol":
+            symbols.add((h.repo_id, h.symbol))
+            if h.path:
+                defs.add((h.repo_id, h.path))
+        elif h.kind == "radius":
+            callers.setdefault((h.repo_id, h.path), set()).add(h.symbol)
+    return Mine(
+        paths=frozenset(paths),
+        def_paths=frozenset(defs),
+        symbols=frozenset(symbols),
+        caller_paths={k: frozenset(v) for k, v in callers.items()},
+    )
+
+
+def shared_pairs(
+    hits: Iterable[IntentHit], runs: Iterable[tuple[str, str]]
+) -> dict[tuple[str, str], list[OverlapPair]]:
+    """Each of `runs`' overlaps with the other runs, from the rows of the keys two runs
+    or more hold: a file (`(repo_id, path)`, any kind of row on it) or a symbol
+    (`(repo_id, symbol)` of a symbol row). Every overlap `classify` answers meets on one
+    such key, so each run is classified against the other runs' rows on the keys it holds,
+    its own rows on them read back as its intent (`own_intent`). A run with no overlap is
+    absent."""
+    by_key: dict[tuple[str, str, str], list[IntentHit]] = {}
+    held: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
+    for h in hits:
+        keys = [("path", h.repo_id, h.path)] if h.path else []
+        if h.kind == "symbol" and h.symbol:
+            keys.append(("symbol", h.repo_id, h.symbol))
+        for key in keys:
+            by_key.setdefault(key, []).append(h)
+            held.setdefault((h.namespace, h.run_id), set()).add(key)
+    out: dict[tuple[str, str], list[OverlapPair]] = {}
+    for run in runs:
+        near = {h for key in held.get(run, ()) for h in by_key[key]}
+        mine = own_intent(h for h in near if (h.namespace, h.run_id) == run)
+        if pairs := classify(mine, (h for h in near if (h.namespace, h.run_id) != run)):
+            out[run] = pairs
+    return out

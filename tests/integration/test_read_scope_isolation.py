@@ -1339,6 +1339,50 @@ def test_a_pinned_token_reports_live_state_only_on_its_own_users_run(
     assert got["check_runs"] == [] and got["checks"] == [], got
 
 
+def test_a_pinned_token_reaches_no_question(
+    control_plane_url: str, seed: _Seed, tokens: dict[str, str]
+) -> None:
+    """A question has no user axis: a token pinned to one user is refused question.ask and
+    question.answer, and task.list and task.get serve it no question of the namespace,
+    while a namespace-wide token lists it."""
+    ns_tok, w_tok = tokens["namespace"], tokens["pinned_w"]
+    base = {"org": seed.org, "namespace": seed.ns, "agent": "a"}
+    nonce = f"QV{uuid.uuid4().hex[:10]}"
+    run_id = _write(control_plane_url, ns_tok, "run.begin", {**base, "goal": "asks"})["run_id"]
+    asked = _write(
+        control_plane_url,
+        ns_tok,
+        "question.ask",
+        {
+            **base,
+            "run_id": run_id,
+            "question": f"rotate the vault code {nonce}?",
+            "options": [{"id": "a", "label": "rotate"}, {"id": "b", "label": "keep"}],
+            "recommended": "a",
+        },
+    )
+    qid, inbox = asked["question_id"], asked["inbox"]
+    for op, body in (
+        ("question.ask", {"question_id": qid, "to": inbox}),
+        ("question.ask", {"run_id": run_id, "question": "another", "recommended": "a"}),
+        ("question.answer", {"question_id": qid, "choice": "a"}),
+    ):
+        r = _post(control_plane_url, w_tok, op, {**base, "user_id": W, **body})
+        assert r.status_code == 403, f"{op}: {r.status_code} {r.text[:300]}"
+        assert nonce not in r.text, op
+    listed = _post(control_plane_url, w_tok, "task.list", {**base, "user_id": W, "inbox": inbox})
+    assert listed.status_code in (200, 403, 404), listed.text[:300]
+    if listed.status_code == 200:
+        assert listed.json()["tasks"] == [], listed.text[:300]
+    got = _post(control_plane_url, w_tok, "task.get", {**base, "user_id": W, "task_id": qid})
+    assert got.status_code in (200, 403, 404), got.text[:300]
+    if got.status_code == 200:
+        assert got.json()["found"] is False, got.text[:300]
+    assert nonce not in listed.text and nonce not in got.text
+    seen = _write(control_plane_url, ns_tok, "task.list", {**base, "inbox": inbox})
+    assert [t["task_id"] for t in seen["tasks"]] == [qid], seen
+
+
 def _rows_by_user(ch: Any, org: str, ns: str) -> dict[str, list[tuple[Any, ...]]]:
     out: dict[str, list[tuple[Any, ...]]] = {}
     for r in sorted(_memory_rows(ch, org, ns), key=lambda r: (r["user_id"], r["memory_key"])):

@@ -43,6 +43,7 @@ from server.knowledge.api.models_reports import (
     ResolutionKindWire,
     TargetKindWire,
 )
+from tests.unit.cli_commands import parsed
 from tests.unit.clock_fake import ManualClock
 from tests.unit.test_cli_curator import _wired
 
@@ -565,7 +566,7 @@ def test_a_version_conflict_says_the_report_changed_and_is_not_sent_again(
     assert (code, out) == (1, "")
     assert err == (
         "loom reports ask-evidence: the report changed after it was read; run"
-        f' "loom reports show {RID} --namespace team" and try again\n'
+        f' "loom reports show {RID} --namespace team --org acme" and try again\n'
     )
     assert server.ops() == [GET, UPDATE]
     # A 409 with another code is the server's own line: only the version check is the
@@ -574,6 +575,32 @@ def test_a_version_conflict_says_the_report_changed_and_is_not_sent_again(
     code, out, err = _run(capsys, "take", RID)
     assert (code, out) == (1, "")
     assert err == "loom reports: [PINNED_CONFLICT] a pinned row\n"
+
+
+def test_the_show_a_changed_report_names_carries_the_session_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom reports show` named for a report that changed leaves out the
+    `--org` and `--server` the run was given: copied, it reads the default org on the
+    default server, where the report is another one or none. Fails too when a run given
+    neither prints one."""
+    server = _wired(monkeypatch, tmp_path, _Server([_report()]))
+    changed = {"code": "PRECONDITION_FAILED", "message": "the report changed"}
+    server.refusals[UPDATE] = (409, changed)
+    given = ("--server", "https://loom.example")
+    code, _, err = _run(capsys, "dismiss", RID, "--reason", "dup", tail=given)
+    show = parsed(err.split('"')[1])
+    assert code == 1
+    assert (show.cmd, show.action, show.report_id, show.namespace) == (
+        "reports",
+        "show",
+        RID,
+        "team",
+    )
+    assert (show.org, show.server, show.profile) == ("acme", "https://loom.example", None)
+    # A run given no session option.
+    assert cli.main(["reports", "take", RID, "--namespace", "team"]) == 1
+    assert f'run "loom reports show {RID} --namespace team" and' in capsys.readouterr().err
 
 
 def test_a_refusal_prints_the_servers_code_and_reason_and_exits_1(

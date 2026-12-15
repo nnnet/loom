@@ -240,11 +240,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     boot.require_migrated(rc, _migrate_mod.FAILED_MIGRATION)
     await boot.require_keeper(ch)
     await boot.require_storage_authority(ch)
-    # The regression suites a ClickHouse-only deployment left, copied before this process
-    # or a worker it leads serves them from Postgres alone.
-    from server.knowledge.app import suites_boot
-
-    await suites_boot.copy_at_boot(ch)
+    await boot.carry_clickhouse_only_rows(ch)
     await boot.require_session_protection(ch)
     # The deployment's cell state, before the first heartbeat reports this process
     # serving and before the lease is decided on it.

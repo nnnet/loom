@@ -39,6 +39,175 @@ export interface RunRow {
   graded_at: string;
 }
 
+// A run's live state, checks, code, intents, decisions and questions, as run.get answers
+// them (server/tasks/api/models_run.py, models_question.py, server/memory/api/models_decision.py).
+// A time the server has not got arrives as "" (some as null): both read as no value.
+
+export type RunStateName = "working" | "waiting_on_person" | "stuck" | "unknown" | "completed" | "failed" | "cancelled";
+export type CheckResult = "pass" | "fail" | "error" | "skipped";
+
+/** CheckSummaryView: one check name with its newest result and how many in a row ended so. */
+export interface CheckSummary {
+  name: string;
+  latest: CheckResult;
+  streak: number;
+  failures?: number;
+  last_ran_at?: string | null;
+  requirements?: string[];
+}
+
+/** CheckRowView: one check the run reported. */
+export interface CheckRow {
+  check_id: string;
+  name: string;
+  command: string;
+  result: CheckResult;
+  summary: string;
+  requirement: string;
+  source: "hook" | "agent" | "ci" | "";
+  subagent: string;
+  ran_at: string;
+  duration_ms: number;
+  actor: string;
+}
+
+/** RunStateView: the facts the run reported and the state computed from them. */
+export interface RunStateView {
+  state: RunStateName;
+  reason: string;
+  state_since: string | null;
+  repo: string;
+  repo_id: string;
+  branch: string;
+  head_sha: string;
+  base_commit: string;
+  task_id: string;
+  turn_open: boolean | null;
+  waiting: string;
+  waiting_since: string | null;
+  live_signal_at: string | null;
+  last_activity_at: string | null;
+  doing: string;
+  last_action: string;
+  presence: "on" | "off";
+  client: string;
+  actor: string;
+}
+
+/** VisibleTo: who sees the caller's own run. */
+export interface VisibleTo {
+  kind: "you" | "namespace_readers" | "repo_maintainers" | "repo_readers";
+  name: string;
+}
+
+export interface RunSummaryWire {
+  done: string;
+  dropped: string[];
+}
+
+/** RequirementView: a requirement run.begin stored, and whether a passing check covers it. */
+export interface RequirementCoverage {
+  id: string;
+  text?: string;
+  covered: boolean;
+}
+
+/** How a commit or a pull request is linked to its run; "" while pending. */
+export type LinkSource = "explicit" | "trailer" | "branch" | "sha" | "direct" | "";
+
+export interface RunCommit {
+  sha: string;
+  repo_id: string;
+  branch: string;
+  subject: string;
+  committed_at: string | null;
+  pr_number: number;
+  state: "pending" | "linked" | "direct";
+  source: LinkSource;
+  merged: boolean;
+  merged_at: string | null;
+}
+
+export interface RunPr {
+  repo_id: string;
+  pr_number: number;
+  source: LinkSource;
+  merged: boolean;
+  merged_at: string | null;
+  merge_sha: string;
+}
+
+export type PendingCause = "pr_history_off" | "repo_not_indexed" | "not_merged";
+
+export interface RunPending {
+  sha: string;
+  repo_id: string;
+  cause: PendingCause;
+}
+
+/** RunCode: the commits and pull requests the run produced. */
+export interface RunCode {
+  commits: RunCommit[];
+  prs: RunPr[];
+  pending: RunPending[];
+}
+
+/** IntentView: a file or symbol the run reported changing; `radius` rows are other files
+ *  that call a symbol it changes. */
+export interface RunIntent {
+  repo_id: string;
+  path: string;
+  symbol: string;
+  source: "edited" | "declared";
+  kind: "path" | "symbol" | "radius";
+  first_seen: string;
+  last_seen: string;
+}
+
+/** DecisionRow: a decision recorded under the run's id. */
+export interface RunDecision {
+  memory_key: string;
+  namespace?: string;
+  scenario: string;
+  outcome: string;
+  reasoning: string;
+  alternatives: string[];
+  decision_maker: string;
+  run_id?: string;
+  made_at: string;
+  answered_via?: string;
+  addressed_to?: string;
+}
+
+export type QuestionStatus = "open" | "answered" | "settled_by_precedent" | "dismissed" | "expired";
+
+/** QuestionAnswer: an answer as served, with the decision it is. */
+export interface QuestionAnswerWire {
+  choice: string;
+  label: string;
+  text: string;
+  note: string;
+  answered_by: string;
+  answered_via: string;
+  answered_at: string | null;
+  decision_key: string;
+  decision_namespace: string;
+  decision_record_id: string;
+}
+
+/** QuestionSummary: one question the run asked a person. */
+export interface QuestionSummary {
+  question_id: string;
+  title: string;
+  status: QuestionStatus;
+  inbox: string;
+  inbox_namespace: string;
+  addressed_to: string;
+  asked_at: string;
+  deadline?: string;
+  answer: QuestionAnswerWire | null;
+}
+
 export interface RunGetResponse {
   found: boolean;
   run: RunRow | null;
@@ -51,6 +220,25 @@ export interface RunGetResponse {
   unpriced_turns: number;
   elapsed_seconds: number;
   over_budget: ("cost" | "time")[];
+  // Absent from a server a release behind, which knows none of them: a missing field is
+  // "no value", never an empty list.
+  own?: boolean;
+  state?: RunStateView | null;
+  summary?: RunSummaryWire | null;
+  requirements?: RequirementCoverage[];
+  checks?: CheckSummary[];
+  check_runs?: CheckRow[];
+  code?: RunCode;
+  intents?: RunIntent[];
+  intents_expired?: boolean;
+  decisions?: RunDecision[];
+  questions?: QuestionSummary[];
+  // Only on the caller's own run.
+  visible_to?: VisibleTo[];
+  cwd?: string;
+  // `run_get: <part>_failed` for each part of the answer that could not be read, which is
+  // then answered empty: checks, state, intents, code, decisions or questions.
+  degraded?: string[];
 }
 
 export type RunOrder =

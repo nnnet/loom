@@ -182,7 +182,7 @@ export function retainFor(env = process.env) {
  *  keys and no `extras`; any other carries which store it saved to,
  *  `storeWrites` (lib/store-writes.mjs's storeWritesAtEnd, which the caller
  *  loads so that this module's other importers do not), and the fields of
- *  `extras` (the session's checks). */
+ *  `extras` (the session's checks and commits). */
 export function completeBody(
   scope,
   payload,

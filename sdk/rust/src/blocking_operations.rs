@@ -6542,6 +6542,40 @@ impl crate::blocking::Client {
     ) -> Result<crate::CallResult<crate::CodeBlameRangeOutput>, crate::CallFailure> {
         self.call("code.blame_range", &request, options)
     }
+    /// Call `code.why`.
+    pub fn code_why(
+        &self,
+        request: crate::CodeWhyInput,
+    ) -> Result<crate::CodeWhyOutput, crate::Error> {
+        self.code_why_with_options(request, crate::CallOptions::default())
+            .map(|result| result.data)
+            .map_err(|failure| failure.error)
+    }
+    /// Call `code.why` with per-request options and metadata.
+    pub fn code_why_with_options(
+        &self,
+        request: crate::CodeWhyInput,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<crate::CodeWhyOutput>, crate::CallFailure> {
+        self.call("code.why", &request, options)
+    }
+    /// Call `code.branch.diff`.
+    pub fn code_branch_diff(
+        &self,
+        request: crate::CodeBranchDiffInput,
+    ) -> Result<crate::CodeBranchDiffOutput, crate::Error> {
+        self.code_branch_diff_with_options(request, crate::CallOptions::default())
+            .map(|result| result.data)
+            .map_err(|failure| failure.error)
+    }
+    /// Call `code.branch.diff` with per-request options and metadata.
+    pub fn code_branch_diff_with_options(
+        &self,
+        request: crate::CodeBranchDiffInput,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<crate::CodeBranchDiffOutput>, crate::CallFailure> {
+        self.call("code.branch.diff", &request, options)
+    }
     /// Call `code.setting_facts`.
     pub fn code_setting_facts(
         &self,
@@ -8292,6 +8326,40 @@ impl crate::blocking::Client {
         options: crate::CallOptions,
     ) -> Result<crate::CallResult<crate::TaskUpdatesOutput>, crate::CallFailure> {
         self.call("task.updates", &request, options)
+    }
+    /// Call `question.ask`.
+    pub fn question_ask(
+        &self,
+        request: crate::QuestionAskInput,
+    ) -> Result<crate::QuestionAskOutput, crate::Error> {
+        self.question_ask_with_options(request, crate::CallOptions::default())
+            .map(|result| result.data)
+            .map_err(|failure| failure.error)
+    }
+    /// Call `question.ask` with per-request options and metadata.
+    pub fn question_ask_with_options(
+        &self,
+        request: crate::QuestionAskInput,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<crate::QuestionAskOutput>, crate::CallFailure> {
+        self.call("question.ask", &request, options)
+    }
+    /// Call `question.answer`.
+    pub fn question_answer(
+        &self,
+        request: crate::QuestionAnswerInput,
+    ) -> Result<crate::QuestionAnswerOutput, crate::Error> {
+        self.question_answer_with_options(request, crate::CallOptions::default())
+            .map(|result| result.data)
+            .map_err(|failure| failure.error)
+    }
+    /// Call `question.answer` with per-request options and metadata.
+    pub fn question_answer_with_options(
+        &self,
+        request: crate::QuestionAnswerInput,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<crate::QuestionAnswerOutput>, crate::CallFailure> {
+        self.call("question.answer", &request, options)
     }
     /// Call `ui.vitals`.
     pub fn ui_vitals(

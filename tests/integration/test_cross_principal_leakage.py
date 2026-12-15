@@ -78,6 +78,10 @@ _SKIP_OPS = {
     # configuration refusal). Its isolation, the caller's `viewer` check before anything
     # runs and the answer token's reads after, is tested in tests/unit.
     "assistant.ask",
+    # Writes: an ask posts a question in the caller's run namespace, an answer records a
+    # decision. test_questions_of_another_tenant_answer_as_missing probes both as B.
+    "question.ask",
+    "question.answer",
     "namespace.register",
     "namespace.join",
     "namespace.leave",
@@ -435,6 +439,9 @@ class _Seed:
         # Canaries in the task, profile, offload, decision and schema planes.
         self.inbox = ""
         self.task_id = ""
+        # A question asked on a run of namespace A, with a nonce in every text field.
+        self.question_id = ""
+        self.question_inbox = ""
         self.blob_key = ""
         # The saved-message canary's conversation and message.
         self.saved_conversation_id = ""
@@ -1589,6 +1596,35 @@ def _seed_task_and_agent_planes(base: str, tok_a: str, s: _Seed) -> None:
         },
     )
     assert r.status_code == 200, r.text
+    _seed_question(base, tok_a, s)
+
+
+def _seed_question(base: str, tok_a: str, s: _Seed) -> None:
+    """A question asked on a run of namespace A: a nonce in each of its texts."""
+    n = [_canary() for _ in range(5)]
+    s.nonces.extend(n)
+    ident = {"org": s.org, "namespace": s.ns_a, "agent": "a"}
+    r = _post(base, tok_a, "run.begin", {**ident, "goal": "canary run", "presence": "off"})
+    assert r.status_code == 200, r.text
+    r = _post(
+        base,
+        tok_a,
+        "question.ask",
+        {
+            **ident,
+            "run_id": r.json()["run_id"],
+            "question": f"rotate the key {n[0]}?",
+            "context": f"the key is {n[1]}",
+            "options": [
+                {"id": "a", "label": f"rotate {n[2]}", "why": f"leaked {n[3]}"},
+                {"id": "b", "label": "keep it"},
+            ],
+            "recommended": "a",
+            "recommended_reason": f"because {n[4]}",
+        },
+    )
+    assert r.status_code == 200, r.text
+    s.question_id, s.question_inbox = r.json()["question_id"], r.json()["inbox"]
 
 
 def _seed_report_canaries(base: str, tok_a: str, s: _Seed) -> None:
@@ -1895,7 +1931,13 @@ def test_a_citation_from_own_namespace_into_namespace_a_is_unreadable(
     assert r.status_code == 200, r.text
     out = r.json()
     assert out["citations"] == [
-        {"verdict": "unchecked", "reason": "unreadable", "recheck": "", "text_sha256": ""}
+        {
+            "verdict": "unchecked",
+            "reason": "unreadable",
+            "recheck": "",
+            "text_sha256": "",
+            "discussion": None,
+        }
     ]
     assert out["reason_counts"] == {"unreadable": 1}
     assert not seed.leaked(r.text), f"{who}: {seed.leaked(r.text)}"
@@ -2310,6 +2352,52 @@ def test_writes_addressed_by_id_do_not_cross_the_namespace(control_plane_url, se
     assert after.get("value") == before.get("value") and after.get("version") == before.get(
         "version"
     )
+
+
+_NO_TASK = {"found": False, "task": None}
+
+
+def test_questions_of_another_tenant_answer_as_missing(control_plane_url, seed, tokens) -> None:
+    """A question of namespace A is addressed by its id alone. A writer of namespace B
+    and a caller of another org poll it, answer it and list its inbox, and each is
+    answered as for a missing question or inbox: nothing names its text, the question
+    stays open and no decision is recorded."""
+    assert seed.question_id, "the seed asked no question"
+    for who in ("b_writer", "b_admin", "other_org"):
+        org = seed.org if who != "other_org" else f"{seed.org}-other"
+        ns = seed.ns_b if who != "other_org" else seed.ns_a
+        ident = {"org": org, "namespace": ns, "agent": "b"}
+        for op, body in (
+            ("question.ask", {"question_id": seed.question_id, "to": seed.question_inbox}),
+            ("question.ask", {"question_id": seed.question_id, "wait_seconds": 1}),
+            ("question.answer", {"question_id": seed.question_id, "choice": "a"}),
+            (
+                "question.answer",
+                {"question_id": seed.question_id, "choice": "other", "text": "tenant B"},
+            ),
+            ("task.list", {"inbox": seed.question_inbox}),
+            ("task.get", {"task_id": seed.question_id}),
+        ):
+            r = _post(control_plane_url, tokens[who], op, {**ident, **body})
+            # task.get answers a task it cannot show as not found.
+            missing = r.status_code == 404 or (op == "task.get" and r.json() == _NO_TASK)
+            assert missing, (who, op, r.status_code, r.text[:300])
+            assert not seed.leaked(r.text), (who, op)
+    ident = {"org": seed.org, "namespace": seed.ns_a, "agent": "a"}
+    polled = _post(
+        control_plane_url,
+        tokens["a_writer"],
+        "question.ask",
+        {**ident, "question_id": seed.question_id, "to": seed.question_inbox},
+    )
+    assert polled.status_code == 200 and polled.json()["status"] == "open", polled.text[:300]
+    found = _post(
+        control_plane_url,
+        tokens["a_writer"],
+        "decision.precedents",
+        {**ident, "query": "rotate the key", "category": "question", "top_k": 25},
+    )
+    assert found.status_code == 200 and found.json()["precedents"] == [], found.text[:300]
 
 
 def test_a_report_on_another_namespaces_run_is_answered_as_for_a_missing_run(

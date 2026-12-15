@@ -3426,8 +3426,8 @@ async def test_the_dry_run_names_a_memory_whose_value_is_nested_deeper_than_a_re
 ) -> None:
     """Fails when the dry run of a merge parses a value before the target's check: the
     plan ends in a RecursionError where a created and a merged landing each name the
-    memory. A row the merge leaves out is not named, and a value nested far below the
-    parser's depth lands."""
+    memory. A value nested one level deeper than a write accepts is named too. A row the
+    merge leaves out is not named, and a value nested as deep as a write accepts lands."""
     from server.cli import instance_import as imp
     from server.cli.instance_plan import Plan
 
@@ -3435,12 +3435,15 @@ async def test_the_dry_run_names_a_memory_whose_value_is_nested_deeper_than_a_re
     monkeypatch.setattr(imp, "utc_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
 
     deep = "[" * 20_000 + "]" * 20_000
-    shallow = "[" * 200 + "]" * 200
+    past = "[" * 101 + "]" * 101
+    shallow = "[" * 100 + "]" * 100
     w = BundleWriter(tmp_path / "b")
     with w.section("memories") as sink:
         sink.write(_head("notes", "deep", value=deep))
+        sink.write(_head("notes", "past", value=past))
         sink.write(_head("notes", "shallow", value=shallow))
         sink.write(_head("team", "deep", value=deep))
+        sink.write(_head("team", "past", value=past))
         sink.write(_head("team", "shallow", value=shallow))
         sink.write(_head("team", "gone", value=deep, status="tombstoned"))  # left out
     _finish(w, {"source": {"deployment_id": SOURCE}})
@@ -3459,7 +3462,9 @@ async def test_the_dry_run_names_a_memory_whose_value_is_nested_deeper_than_a_re
     await imp.check(None, Bundle.open(tmp_path / "b"), p, {"acme": EMPTY})
     assert [x.split(":")[0] for x in p.problems] == [
         "acme/notes memory 'deep'",
+        "acme/notes memory 'past'",
         "acme/team memory 'deep'",
+        "acme/team memory 'past'",
     ], p.problems
     assert all("its value is nested deeper than Loom reads" in x for x in p.problems)
 

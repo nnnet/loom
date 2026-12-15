@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
 from server.core import ch_params
 from server.core.error_summary import error_summary
 from server.knowledge.api.models_anchors import (
+    DerivedFromIn,
     DerivedFromOut,
     DerivedIntoOut,
     ReplacedByOut,
@@ -145,7 +146,7 @@ def _served(edge: LinkRow, readable: set[Address], titles: Mapping[Address, str]
     )
 
 
-async def _titles(org: str, targets: Sequence[Address]) -> dict[Address, str]:
+async def titles(org: str, targets: Sequence[Address]) -> dict[Address, str]:
     """The live documents among `targets`, each with its title, a read per form field's
     worth."""
     rows = [
@@ -170,7 +171,7 @@ async def serve(org: str, links: PageLinks) -> ServedLinks:
         live: dict[Address, str] = {}
     else:
         readable = await link_targets.readable(org, targets | replacers)
-        live = await _titles(org, sorted(readable | replacers))
+        live = await titles(org, sorted(readable | replacers))
     derived = {k: _of_kind(rows, "derived_from") for k, rows in links.declared.items()}
     by_edge = {e["edge_id"]: _served(e, readable, live) for rows in derived.values() for e in rows}
     sources = {
@@ -306,6 +307,78 @@ def derived_from_out(sources: Sequence[ServedSource]) -> list[DerivedFromOut]:
     return [source_out(s) for s in ordered]
 
 
+async def named_sources(
+    org: str, page: Key, sent: Sequence[DerivedFromIn], edges: Sequence[LinkRow]
+) -> list[DerivedFromOut]:
+    """The sources an agent's write of `page` names (`derived_from`, which an agent never
+    names by `@me`) on the wire, as the reader may know of them: each at the revision
+    named and in the state its new link would take now (`rules.new_state`; gone when
+    nothing is at its address). A source the reader's write of the page could not record
+    (`link_targets.usable_source`: deleted or named past its head, and no live edge of the
+    page in `edges`, its live ones as `page_links` reads them, holds it at that revision)
+    is unreadable, as that write refuses it. One read of their heads, then the readable
+    ones' titles."""
+    if not sent:
+        return []
+    named = [(link_targets.address(org, page[0], s.namespace, s.source_uri), s) for s in sent]
+    targets = sorted({at for at, _ in named})
+    readable, held = await asyncio.gather(
+        link_targets.readable(org, targets), link_targets.heads(org, targets)
+    )
+    carried = {
+        ((e["target_namespace"], e["target_uri"]), int(e["target_revision"]))
+        for e in _of_kind(edges, "derived_from")
+    }
+    shown = await titles(org, sorted(readable)) if readable else {}
+    out: list[ServedSource] = []
+    for at, s in named:
+        head = held.get(at)
+        state = rules.new_state(head, s.revision) if head is not None else "gone"
+        if (
+            head is None
+            or at not in readable
+            or not link_targets.usable_source(head, s.revision, carried=(at, s.revision) in carried)
+        ):
+            out.append(ServedSource(False, state, *_UNSHOWN))
+            continue
+        now = head.revision if state != "live" else 0
+        display = rules.display(*at, page[0])
+        out.append(ServedSource(True, state, *at, display, shown.get(at, ""), s.revision, now))
+    return derived_from_out(out)
+
+
+async def ended(
+    org: str,
+    page: Key,
+    edges: Sequence[LinkRow],
+    *,
+    sources: Sequence[DerivedFromIn] | None,
+    field: Collection[Address] | None,
+    frontmatter: Collection[Address],
+) -> tuple[list[ReplacesOut], list[DerivedFromOut]]:
+    """The links of `page` (its live `edges` of both kinds, as `page_links` reads them) a
+    write ends (`rules.ended`: `sources` its `derived_from`, `field` the documents its
+    `replaces` names, each None when not sent, `frontmatter` those its text names), as
+    the reader may know of them: the documents the page stops replacing and the sources
+    it stops recording. `serve`'s reads for the ended ones alone."""
+    sent = None
+    if sources is not None:
+        sent = {link_targets.address(org, page[0], s.namespace, s.source_uri) for s in sources}
+    ending = {
+        e.edge_id
+        for e in rules.ended(
+            [document_links.facts(e) for e in edges],
+            sources=sent,
+            field=field,
+            frontmatter=frontmatter,
+        )
+    }
+    if not ending:
+        return [], []
+    served = await serve(org, PageLinks({page: [e for e in edges if e["edge_id"] in ending]}))
+    return list(served.replaces.get(page, ())), derived_from_out(served.sources(page))
+
+
 async def derived_from(org: str, docs: Sequence[Key]) -> dict[Key, list[DerivedFromOut]]:
     """Each of `docs`' sources on the wire as a read of its marks serves them: a source an
     open part names in the part's state, which only a part has for a source back to the
@@ -354,20 +427,20 @@ async def _dependants(org: str, edges: Sequence[LinkRow]) -> list[tuple[Key, Der
     edge names."""
     pages = {(e["namespace"], e["source_uri"]) for e in edges}
     readable = await link_targets.readable(org, pages) if pages else set()
-    titles = await _titles(org, sorted(readable)) if readable else {}
+    live = await titles(org, sorted(readable)) if readable else {}
     return [
         (
             (e["target_namespace"], e["target_uri"]),
             DerivedIntoOut(
                 namespace=e["namespace"],
                 source_uri=e["source_uri"],
-                title=titles[(e["namespace"], e["source_uri"])],
+                title=live[(e["namespace"], e["source_uri"])],
                 revision=int(e["target_revision"]),
                 state=cast(Literal["live", "revised", "deleted"], e["state"]),
             ),
         )
         for e in edges
-        if (e["namespace"], e["source_uri"]) in titles
+        if (e["namespace"], e["source_uri"]) in live
     ]
 
 

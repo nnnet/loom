@@ -28,9 +28,10 @@ CHECK_INTERVAL_S = 60.0
 
 # Ops that never take the session run: the ledger's own verbs (an explicit
 # `run.begin` must mint its own id; a `run.complete` without an id must not
-# close the session's run by accident) and the code plane (its identity is
-# the deployment's, resolved in the handler).
-_NEVER_STAMPED_PREFIXES = ("run.", "code.")
+# close the session's run by accident), the code plane (its identity is
+# the deployment's, resolved in the handler) and questions (a question is asked
+# on the run the call names or claims, never on the session's own).
+_NEVER_STAMPED_PREFIXES = ("run.", "code.", "question.")
 # Ops whose `run_id` is part of the row's SCOPE, not its
 # provenance. A working-memory block written with the session's run lands at
 # run scope, where no other connection, the primer, or a later `replace`

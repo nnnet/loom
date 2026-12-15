@@ -128,8 +128,9 @@ export const STEWARDSHIP_ITEM_KEYS = ["target_kind", "target_key", "target_agent
  * `?seed=` rode along into every other view's URL. */
 const VIEW_QUERY_KEYS: Partial<Record<View, readonly string[]>> = {
   // Patterns mode links a cell or an issue with
-  // `?mode=patterns&component=…&severity=…&issue=N`; path mode links `?path=a->b`.
-  graph: ["seed", "mode", "component", "severity", "issue", "path"],
+  // `?mode=patterns&component=…&severity=…&issue=N`; path mode links `?path=a->b`;
+  // `?seed=<entity>&panel=identity` opens the seed's Identity section (Open identity).
+  graph: ["seed", "mode", "component", "severity", "issue", "path", "panel"],
   // Repositories carries the open repository and its tab (`?tab=`), and a session's timeline
   // (`?session=`, the session it is compared with and the hours it reads).
   code: ["repo", "tab", "session", "compare", "hours"],
@@ -197,11 +198,12 @@ const VIEW_QUERY_KEYS: Partial<Record<View, readonly string[]>> = {
   ],
   // Conversations also carries the search hit whose turns are open (`?ref=`).
   sessions: ["thread", "ref", ...HANDOFF_QUERY_KEYS],
-  // The Runs page also starts its agent filter from the address (`?agent=`), so a link
+  // The Runs page also carries the namespace of the open run when it is not the page's
+  // (`?run_namespace=`), starts its agent filter from the address (`?agent=`), so a link
   // opens on one agent's runs, keeps the runs that were served one memory, document or skill
   // (`?served_key=`, with `?served_kind=` for the last two), and shows what one request
   // served (`?request=`).
-  runs: ["run", "agent", "served_key", "served_kind", "request"],
+  runs: ["run", "run_namespace", "agent", "served_key", "served_kind", "request"],
   // The skill whose page is open (`?skill=builtin/<name>`, or `?skill=<namespace>/<name>`
   // with the revision shown), and the tab open on it.
   skills: ["skill", "tab", "revision"],
@@ -389,6 +391,8 @@ export const SWITCH_CLEARS = [
   // The report a list of corrections is filtered to.
   "for_report",
   "run",
+  // The namespace of the open run, when it is not the page's.
+  "run_namespace",
   "suite",
   "agent",
   "served_key",

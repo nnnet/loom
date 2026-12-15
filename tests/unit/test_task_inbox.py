@@ -102,6 +102,15 @@ class FakeLeases:
         return task_id not in self.rows
 
 
+def _addressed_to(row: dict) -> str:
+    """The person a question task is for, as ClickHouse computes `q_addressed_to` from its
+    brief; '' on every task of another kind."""
+    if row.get("kind") != "question":
+        return ""
+    brief = row.get("brief") or "{}"
+    return str((json.loads(brief) if isinstance(brief, str) else brief).get("addressed_to") or "")
+
+
 class FakeRepo:
     """The repository surface the handlers use, over dicts. Version rows
     replace by key like ReplacingMergeTree FINAL would."""
@@ -114,6 +123,7 @@ class FakeRepo:
 
     resolve_policy = staticmethod(repo.resolve_policy)
     create_key_digest = staticmethod(repo.create_key_digest)
+    is_uuid = staticmethod(repo.is_uuid)
 
     def __init__(self) -> None:
         self.inboxes: dict[tuple[str, str], dict[str, Any]] = {}
@@ -159,9 +169,11 @@ class FakeRepo:
         )
 
     # tasks
-    async def fetch_task(self, org, task_id):
+    async def fetch_task(self, org, task_id, *, inbox=""):
         row = self.tasks.get(str(task_id))
-        return None if row is None or row["org"] != org or row.get("is_deleted") else dict(row)
+        if row is None or row["org"] != org or row.get("is_deleted"):
+            return None
+        return dict(row) if not inbox or row["inbox"] == inbox else None
 
     async def fetch_task_by_idempotency_key(self, org, inbox, subject, key):
         await asyncio.sleep(0)  # a racing create runs meanwhile
@@ -203,8 +215,11 @@ class FakeRepo:
         limit=100,
         fields=None,
         newest_first=False,
+        for_me=None,
     ):
         rows = [r for r in self.tasks.values() if r["org"] == org and not r.get("is_deleted")]
+        if for_me is not None:
+            rows = [r for r in rows if _addressed_to(r) in ("", *for_me)]
         if inbox:
             rows = [r for r in rows if r["inbox"] == inbox]
         if statuses:
@@ -272,8 +287,8 @@ class FakeRepo:
         ]
         return missing[:limit], []
 
-    async def inbox_counts(self, org, *, namespace=None, inbox=None):
-        out: dict[tuple[str, str, str], int] = {}
+    async def inbox_counts(self, org, *, namespace=None, inbox=None, me=()):
+        out: dict[tuple[str, str, str, int], int] = {}
         for r in self.tasks.values():
             if r["org"] != org or r.get("is_deleted"):
                 continue
@@ -281,11 +296,12 @@ class FakeRepo:
                 continue
             if namespace and r["namespace"] != namespace:
                 continue
-            key = (r["inbox"], r["status"], r.get("blocked_on") or "")
+            for_me = int(_addressed_to(r) in ("", *me))
+            key = (r["inbox"], r["status"], r.get("blocked_on") or "", for_me)
             out[key] = out.get(key, 0) + 1
         return [
-            {"inbox": i, "status": s, "blocked_on": b, "n": n, "oldest": None}
-            for (i, s, b), n in out.items()
+            {"inbox": i, "status": s, "blocked_on": b, "for_me": f, "n": n, "oldest": None}
+            for (i, s, b, f), n in out.items()
         ]
 
     # events
@@ -445,6 +461,13 @@ def test_projection_keeps_identity_columns_and_drops_unknown_names() -> None:
     cols = repo._projection(["title", "drop table", "nope"], repo.TASK_COLS, repo.TASK_FIELDS)
     assert cols == "title, org, inbox, task_id, status, version"
     assert repo._projection(None, repo.TASK_COLS, repo.TASK_FIELDS) == repo.TASK_COLS
+
+
+def test_list_projection_reads_the_question_columns() -> None:
+    """A list may name the computed question columns; a version insert never writes them."""
+    cols = repo._projection(["q_addressed_to", "title"], repo.TASK_COLS, repo.TASK_READ_FIELDS)
+    assert cols.startswith("q_addressed_to, title")
+    assert "q_addressed_to" not in repo.TASK_FIELDS and "q_addressed_to" not in repo.TASK_COLS
 
 
 # ------------------------------------------------------------ create + trust
@@ -1243,6 +1266,23 @@ async def test_principals_need_the_admin_side(
 
 
 @pytest.mark.asyncio
+async def test_a_question_inbox_name_registers_only_as_its_namespaces_own(
+    fake: FakeRepo,
+) -> None:
+    """A `questions-` name is the question inbox of the namespace it spells: another
+    namespace cannot register it first and so refuse that namespace's questions."""
+    with pytest.raises(HTTPException) as e:
+        await _register(fake, inbox="questions-team", owner_ns="elsewhere")
+    assert e.value.status_code == 422 and e.value.detail["field"] == "inbox"
+    assert "questions-elsewhere" in e.value.detail["message"]
+    assert not fake.inboxes
+    registered = await _register(fake, inbox="questions-team", owner_ns="team")
+    assert registered.created and registered.inbox.owner_namespace == "team"
+    # Its owner edits it again; an inbox of another prefix is untouched by the rule.
+    assert not (await _register(fake, inbox="questions-team", owner_ns="team")).created
+    assert (await _register(fake, inbox="question-board", owner_ns="elsewhere")).created
+
+
 async def test_an_inbox_owned_elsewhere_names_its_owner_only_to_its_readers(
     fake: FakeRepo, monkeypatch: pytest.MonkeyPatch
 ) -> None:

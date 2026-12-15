@@ -22,6 +22,7 @@ import httpx
 
 from server.clients._http import get_model_client as _http_client
 from server.clients._http_errors import raise_for_status_with_detail as _raise_for_status
+from server.clients._retry import unavailable_after_retries
 from server.core.provider_keys import provider_key
 from server.llm import customer, gateway, traits
 from server.llm._retry import retrying
@@ -275,7 +276,10 @@ class AnthropicLLMClient:
         with generation_span(provider=self.provider, model=self.model) as _gen:
             # Retries exhausted or non-retryable: health reports a
             # configured-but-failing provider. Cancellation is not recorded.
-            with recording("anthropic:messages"):
+            with (
+                unavailable_after_retries(self.provider, self.model),
+                recording("anthropic:messages"),
+            ):
                 root = settings.anthropic_base_url.rstrip("/")
                 key = await gateway.bearer(self._api_key, root)  # an outage is the provider's
                 async for attempt in retrying():

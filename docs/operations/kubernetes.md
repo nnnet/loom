@@ -769,8 +769,8 @@ a label, so two releases that feed one Prometheus keep their series and their al
 apart. Spans, logs and metric rows carry the same `ServiceName`.
 
 The thresholds are starting values. The ones taken from `alerts.prometheusRule` state their
-formula beside them in `values.yaml`: `deliveryOldestPendingSeconds` (twice
-`LOOM_PG_REQUEST_LEASE_SECONDS` plus `LOOM_PG_DELIVERY_IDLE_INTERVAL_SECONDS`),
+formula beside them in `values.yaml`: `deliveryOldestPendingSeconds` (2 s, held for a
+minute: a write's flush lands within `LOOM_PG_PUBLISH_INTERVAL_MS` and its insert),
 `backlogNotReadSeconds` (three `LOOM_OTEL_METRICS_EXPORT_INTERVAL_S` periods),
 `sweepRescanAlertSeconds` (twice `LOOM_PG_SWEEP_RESCAN_SECONDS`) and `sweepBehindSeconds`;
 change them with those settings. The code-index rules' ratios and floors are the

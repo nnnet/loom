@@ -36,6 +36,7 @@ from server.knowledge.domain.session_refs import (
 )
 from server.memory.api.models_context import (
     ContextBlock,
+    ContextDiscussion,
     ContextPackInput,
     ContextPackOutput,
     ContextUseGuidance,
@@ -45,7 +46,7 @@ from server.memory.api.models_context import (
 from server.memory.api.models_lifecycle import MemoryStackInput
 from server.memory.api.models_procedure import ProcedureMatchInput
 from server.memory.api.models_profile import ProfileRenderInput
-from server.memory.api.models_search import MemorySearchInput
+from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput
 from server.memory.api.models_upstream import UpstreamFlag
 from server.memory.api.models_working_memory import WorkingMemoryRenderInput
 from server.memory.app.instruction_hide import drop_stated
@@ -90,6 +91,7 @@ from server.memory.domain.context_layout import (
 )
 from server.memory.domain.cut_mark import rest_call
 from server.memory.domain.decision_statement import memory_value, states_reason
+from server.memory.domain.entity_identity import hidden_name_line
 from server.memory.domain.event_refs import EventFlag
 from server.memory.domain.evidence_pack import (
     EvidenceItem,
@@ -108,6 +110,7 @@ from server.memory.domain.use_guidance import UseGuidance
 from server.observability import degradations
 
 if TYPE_CHECKING:
+    from server.knowledge.api.models_discussion import DiscussionHit
     from server.knowledge.api.models_knowledge import _SearchHit
     from server.knowledge.app.knowledge_search import SearchRequest
     from server.knowledge.app.source_access import ReadPlan
@@ -278,6 +281,8 @@ class _PackState:
     item_receipts: dict[str, list[Item | None]] = field(default_factory=dict)
     # Beside `item_rows`, the use guidance of each item line that has one.
     item_guidance: dict[str, list[ContextUseGuidance | None]] = field(default_factory=dict)
+    # Beside `item_rows`, who said each item line cited from a meeting or chat.
+    item_discussion: dict[str, list[ContextDiscussion | None]] = field(default_factory=dict)
     # The sections the request's `deadline_ms` stopped (`ContextPackOutput.partial`).
     cut: list[str] = field(default_factory=list)
     # The read behind `taken_up_others`, started by the first section that asks.
@@ -328,11 +333,13 @@ class _PackState:
         rows: list[tuple[str, str] | None] | None = None,
         receipts: list[Item | None] | None = None,
         guidance: list[UseGuidance | None] | None = None,
+        discussion: list[DiscussionHit | None] | None = None,
     ) -> None:
         """`receipts` names what a read receipt records for each item line, in line
         order: a row of `rows` at the version its line was printed from, or the document
         passage a line holds. A section that passes none names its rows by key, for the
-        notes of its read."""
+        notes of its read. `discussion` names, in line order, who said each line cited
+        from a meeting or chat."""
         input = self.input
         default_section_tokens = self.default_section_tokens
         if not body:
@@ -357,6 +364,13 @@ class _PackState:
                 for index, (citation, item) in enumerate(
                     zip(citations or [], guidance, strict=True)
                 )
+            ]
+        if discussion is not None:
+            self.item_discussion[name] = [
+                ContextDiscussion(section=name, citation=citation, item_index=index, discussion=d)
+                if d is not None
+                else None
+                for index, (citation, d) in enumerate(zip(citations or [], discussion, strict=True))
             ]
         if name in RECALLED_SECTIONS:
             body = escape_data(body)
@@ -1497,7 +1511,7 @@ async def _pack_memories(st: _PackState) -> None:
     with scope:
         out = await handle_memory_search(search_input)
     found = list(out.results or [])
-    taken_up_found = list(getattr(out, "taken_up_results", None) or [])
+    taken_up_found = list(out.taken_up_results)
     if input.mode == "startup":
         # An undecided memory answers queries, never the primer.
         found = _decided_only(found)
@@ -1525,64 +1539,85 @@ async def _pack_memories(st: _PackState) -> None:
     # a deadline that stops this section leaves the taken-up one out with it.
     if taken := _without_transcript_rows(taken_up_found):
         _put_taken_up(st, taken, out)
-    if hits:
-        section = _MemoryLines(input.namespace)
-        for h in hits:
-            ns = h.namespace or input.namespace
-            source = getattr(h, "source", "fact") or "fact"
-            resource = getattr(h, "source_resource_id", "") or ""
-            # A governed definition is its own group, so the per-group cap never moves one
-            # below another row.
-            group = (
-                f"governed:{h.memory_key}"
-                if getattr(h, "governed", None)
-                else resource or f"{source}:{ns}"
-            )
-            item = _hit_evidence(
-                h,
-                input.namespace,
-                group=group,
-                score=float(getattr(h, "rank_score", 0.0) or 0.0),
-                author=_hit_author(actors, input, h, label=_writer_label),
-                changed_in=session_change.changed_in(tags_of[id(h)]),
-            )
-            section.add(item, h)
-        packed = pack_evidence(
-            section.with_other_claims(),
-            char_budget=_section_budget(
-                input,
-                "memories",
-                default_section_tokens.get("memories", 300),
-            ),
-            # Keep relevance (rank) order in the packed block; the event
-            # date rides each line as a label, not as a sort key.
+    _put_memories(st, out, hits, actors, tags_of)
+
+
+def _put_memories(
+    st: _PackState,
+    out: MemorySearchOutput,
+    hits: list[Any],
+    actors: _KeyWriters,
+    tags_of: dict[int, tuple[str, ...]],
+) -> None:
+    """The `memories` section: the search's hits as evidence lines within the section's
+    budget. The search's `identity` block prints nothing but one line for each name a
+    person marked not an entity: first in the section, inside its budget, or alone when
+    no hit is printed."""
+    input = st.input
+    hidden = "\n".join(
+        hidden_name_line(entry.asked, entry.namespace, input.namespace)
+        for entry in out.identity or ()
+        if entry.hidden
+    )
+    if not hits:
+        st.put("memories", hidden)  # the lines alone: an empty body puts no section
+        return
+    section = _MemoryLines(input.namespace)
+    for h in hits:
+        ns = h.namespace or input.namespace
+        source = getattr(h, "source", "fact") or "fact"
+        resource = getattr(h, "source_resource_id", "") or ""
+        # A governed definition is its own group, so the per-group cap never moves one
+        # below another row.
+        group = (
+            f"governed:{h.memory_key}"
+            if getattr(h, "governed", None)
+            else resource or f"{source}:{ns}"
         )
-        # The citations of the hits printed: another definition's line is no hit.
-        hit_of = section.hit_of
-        cited = [c for c in packed.citations if c in hit_of]
-        st.put(
-            "memories",
-            packed.rendered,
-            citations=packed.citations,
-            # see _pack_decisions_from_hits: an abstaining search shows no answer
-            rows=None if out.abstain else [section.row_of[c] for c in packed.citations],
-            # Two rows of one key share a citation and one is printed: the receipt names
-            # that one, at its own version.
-            receipts=[section.receipt_of[id(item)] for item in packed.kept],
-            guidance=[item.use_guidance for item in packed.kept],
-            source_count=packed.source_count,
-            extra_meta={
-                "evidence_groups": packed.groups,
-                "evidence_truncated": packed.truncated,
-                "abstain": out.abstain,
-                "abstain_reason": out.abstain_reason,
-                "retrieval_confidence": out.retrieval_confidence,
-                "retrieval_risk": out.retrieval_risk,
-                "route_agreement": out.route_agreement,
-                **_session_changes([(c, hit_of[c], tags_of[id(hit_of[c])]) for c in cited]),
-                **_code_places([(c, hit_of[c]) for c in cited], input.namespace),
-            },
+        item = _hit_evidence(
+            h,
+            input.namespace,
+            group=group,
+            score=float(getattr(h, "rank_score", 0.0) or 0.0),
+            author=_hit_author(actors, input, h, label=_writer_label),
+            changed_in=session_change.changed_in(tags_of[id(h)]),
         )
+        section.add(item, h)
+    room = _section_budget(input, "memories", st.default_section_tokens.get("memories", 300))
+    if hidden:
+        room -= len(hidden) + 1  # the lines and their newline lead the section
+    packed = pack_evidence(
+        section.with_other_claims(),
+        char_budget=room,
+        # Keep relevance (rank) order in the packed block; the event
+        # date rides each line as a label, not as a sort key.
+    )
+    # The citations of the hits printed: another definition's line is no hit.
+    hit_of = section.hit_of
+    cited = [c for c in packed.citations if c in hit_of]
+    st.put(
+        "memories",
+        "\n".join(part for part in (hidden, packed.rendered) if part),
+        citations=packed.citations,
+        # see _pack_decisions_from_hits: an abstaining search shows no answer
+        rows=None if out.abstain else [section.row_of[c] for c in packed.citations],
+        # Two rows of one key share a citation and one is printed: the receipt names
+        # that one, at its own version.
+        receipts=[section.receipt_of[id(item)] for item in packed.kept],
+        guidance=[item.use_guidance for item in packed.kept],
+        source_count=packed.source_count,
+        extra_meta={
+            "evidence_groups": packed.groups,
+            "evidence_truncated": packed.truncated,
+            "abstain": out.abstain,
+            "abstain_reason": out.abstain_reason,
+            "retrieval_confidence": out.retrieval_confidence,
+            "retrieval_risk": out.retrieval_risk,
+            "route_agreement": out.route_agreement,
+            **_session_changes([(c, hit_of[c], tags_of[id(hit_of[c])]) for c in cited]),
+            **_code_places([(c, hit_of[c]) for c in cited], input.namespace),
+        },
+    )
 
 
 @dataclass
@@ -1729,29 +1764,40 @@ async def _pack_knowledge(
     return await collect(request, plan, st.input.agent, keep=not_noise())
 
 
+def _knowledge_item(
+    input: ContextPackInput, h: _SearchHit, place: int, results: int
+) -> EvidenceItem:
+    """A passage's line: cited by its section, not just its document, when the chunk knows
+    where it sits (`knowledge:ns/uri#A > B > C`); a passage of a meeting or chat dated by
+    when it was said and labelled with who said it (`discussion_hits.evidence_labels`)."""
+    from server.knowledge.app import discussion_hits
+
+    said = h.discussion
+    return EvidenceItem(
+        citation=(
+            f"knowledge:{h.namespace or input.namespace}/{h.source_uri}"
+            + (f"#{h.section}" if getattr(h, "section", "") else "")
+        ),
+        # a section an open mark ranks lower is led by the note a hit carries
+        text=f"{h.stale_note.strip()}\n{h.content}" if h._lowered_by is not None else h.content,
+        source="knowledge",
+        group=h.source_uri,
+        # The passages come in served order, a stale one already moved below its fresh
+        # peers: the pack sorts by score, so each scores by its place, not its rank score.
+        score=float(results - place),
+        temporal_anchor=discussion_hits.said_day(said) if said is not None else "",
+        use_guidance=getattr(h, "use_guidance", None),
+        discussion_labels=discussion_hits.evidence_labels(said, source_link=h.source_link)
+        if said is not None
+        else "",
+    )
+
+
 def _put_knowledge(st: _PackState, results: list[_SearchHit]) -> None:
     input, default_section_tokens = st.input, st.default_section_tokens
     if results:
-        # The passages come in served order, a stale one already moved below its fresh
-        # peers: the pack sorts by score, so each scores by its place, not its rank score.
         evidence = [
-            EvidenceItem(
-                # Cite the section, not just the document, when the chunk
-                # knows where it sits: knowledge:ns/uri#A > B > C.
-                citation=(
-                    f"knowledge:{h.namespace or input.namespace}/{h.source_uri}"
-                    + (f"#{h.section}" if getattr(h, "section", "") else "")
-                ),
-                # a section an open mark ranks lower is led by the note a hit carries
-                text=f"{h.stale_note.strip()}\n{h.content}"
-                if h._lowered_by is not None
-                else h.content,
-                source="knowledge",
-                group=h.source_uri,
-                score=float(len(results) - place),
-                use_guidance=getattr(h, "use_guidance", None),
-            )
-            for place, h in enumerate(results)
+            _knowledge_item(input, h, place, len(results)) for place, h in enumerate(results)
         ]
         packed = pack_evidence(
             evidence,
@@ -1770,6 +1816,7 @@ def _put_knowledge(st: _PackState, results: list[_SearchHit]) -> None:
             citations=packed.citations,
             receipts=[document_item(hit_behind[id(item)], input.namespace) for item in packed.kept],
             guidance=[item.use_guidance for item in packed.kept],
+            discussion=[hit_behind[id(item)].discussion for item in packed.kept],
             source_count=packed.source_count,
             extra_meta={
                 "evidence_groups": packed.groups,
@@ -2104,6 +2151,7 @@ def _clone_pack(prefix: _PackState) -> _PackState:
         item_rows={name: list(rows) for name, rows in prefix.item_rows.items()},
         item_receipts={name: list(items) for name, items in prefix.item_receipts.items()},
         item_guidance={name: list(items) for name, items in prefix.item_guidance.items()},
+        item_discussion={name: list(items) for name, items in prefix.item_discussion.items()},
         cut=list(prefix.cut),
         scoped_ended=prefix.scoped_ended,
         # the resolved value only: no render waits for the read
@@ -2179,6 +2227,12 @@ def _render_checked_pack(
             item
             for name, lines in guided.items()
             for item in st.item_guidance.get(name, [])[:lines]
+            if item is not None
+        ],
+        discussion=[
+            item
+            for name, lines in guided.items()
+            for item in st.item_discussion.get(name, [])[:lines]
             if item is not None
         ],
         section_meta=section_meta,

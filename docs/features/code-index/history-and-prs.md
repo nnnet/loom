@@ -20,15 +20,17 @@ incident records join in through a linked [tracker](../tracker/overview.md).
 | Capability                      | Needs                                                                                                                                                                                                                                                                                                                                                                                                                                    | Without it                                                                                                                                                                                                          |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Reading order of a review brief | The repository in the code index, and a brief Loom can serve (stored, or built on the read from the PR ledger or the mirror). The steps' conventions need the PR's files and diff: a merged PR's row in the PR ledger (`LOOM_CODE_PR_HISTORY_ENABLED`) and its merge commit in the repository's git mirror on the host that answers (the read starts no clone), an open PR's head in that mirror, or the files and diff the caller posts | The brief keeps its stored order, and a server that does not order it names `order` in `ignored_args`. Without the PR's files or diff, no step has conventions and `reading_causes` names `conventions_unknown:<n>` |
+| Why a line exists               | The repository in the code index, PR history on (`LOOM_CODE_PR_HISTORY_ENABLED`), and a host whose PR history Loom reads (GitHub or Forgejo)                                                                                                                                                                                                                                                                                             | [`code.why`](../../reference/operations/code.md#codewhy) answers `verdict: unknown` with cause `pr_history_off` or `repo_not_indexed`                                                                               |
 
 The runs linked to a pull request ([runs linked to a PR](#runs-linked-to-a-pr)) come from
 clients that report commits or a pull request number to `run.progress` or `run.complete`,
-such as a CI job or an SDK run, and from a `Loom-Run:` trailer in a merged pull request's
-body or in the commit that landed it
-([the Loom-Run trailer](../runs.md#the-loom-run-trailer)). No coding plugin reports
-commits or a pull request ([client coverage](../runs.md#client-coverage)). A run is
-listed only to a reader of its namespace, and only where the code namespace read has its
-repository configured.
+such as the Claude Code and Codex plugins
+([commits and pull requests](../runs.md#commits-and-pull-requests),
+[client coverage](../runs.md#client-coverage)), a CI job or an SDK run, and from a
+`Loom-Run:` trailer in a merged pull request's body or in the commit that landed it
+([the Loom-Run trailer](../runs.md#the-loom-run-trailer)). A run is listed only to a
+reader of its namespace, and only where the code namespace read has its repository
+configured.
 
 ## The PR plane
 
@@ -179,12 +181,14 @@ no merged-date search, so the branch is matched on each PR's `base.ref` and
 | Brief me on this PR, or on the change I am about to make                    | `code.context_pack` (`pr_number` or `task`; `sections` keeps only the blocks you act on) |
 | Which merged PRs touched this symbol or path, and what did reviewers say?   | `code.history`, `code.symbol_history`                                                    |
 | Which merged PRs last touched these lines, between release A and B?         | `code.blame_range`                                                                       |
+| Why do these lines exist: which PRs, runs and decisions are behind them?    | `code.why` ([why a line exists](#why-a-line-exists))                                     |
 | What did reviewers check on this merged PR? What do they usually check?     | `code.review_brief`, `code.conventions`                                                  |
 | In what order do I read this PR's changed functions, and what governs each? | `code.review_brief` with `order: "reading"` ([reading order](#reading-order))            |
 | Which runs made this PR, and what did they decide and check?                | `code.review_brief` `runs`, `code.history` ([runs linked to a PR](#runs-linked-to-a-pr)) |
 | Before I open a PR: does one like it already exist?                         | `code.pr_check`                                                                          |
 | Which merged PRs could have introduced this bug?                            | `code.bisect_candidates`                                                                 |
 | Which release branches still carry the bug a fix removed?                   | `code.backport_gap` (one fix), `code.backport_gaps` (every labelled fix)                 |
+| How do two branches differ, and which others change the same code?          | `code.branch.diff` (`overlaps` for the others)                                           |
 | Which CI build first carried this commit?                                   | `code.first_build`                                                                       |
 
 Arguments are in the [operations reference](../../reference/operations.md#code).
@@ -1060,6 +1064,85 @@ step 2 ([results page](../../benchmarks/results.md#regression-record-against-con
 Read `regression_prs` for what it lists: the earlier fixes, reverts and culprit PRs of a
 function, and the tests they changed (`test_gate`), which say where to look and what to run.
 
+## Why a line exists
+
+`code.why` answers why lines of a file exist: the merged pull requests that last changed
+them, the runs that made those changes, and the decisions linked to the file.
+
+| Field        | Meaning                                                                                                                       |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `repo`       | the repository: owner/name, host/owner/name, a remote URL or a code namespace; `''` reads the code `namespace` the call names |
+| `path`       | the file's path in the repository                                                                                             |
+| `start_line` | the first line, 1-based                                                                                                       |
+| `end_line`   | the last line, not below `start_line`; a range over 400 lines is cut to 400                                                   |
+| `at_commit`  | the commit the line numbers were read at; `''` reads them at the indexed head                                                 |
+| `limit_prs`  | at most this many pull requests, 1 to 5 (default 3)                                                                           |
+
+The op blames the range over the PR history (`code.blame_range` with the blame order),
+from the history's oldest merge to the indexed head, and names each merged pull request
+that last changed one of its lines, most lines first. A pull request the ledger lists for
+the file but that changed none of the lines is not named. Each pull request comes with
+the runs linked to it (`runs`, by their `pr_number`), then the runs that pushed one of the
+range's commits straight to the trunk (`pr_number` 0, `link_source: "direct"`): each run
+with its goal, summary, requirements and their coverage, checks and its ten newest
+decisions, at most five runs a pull request and twenty in all. `related_decisions` holds up
+to five decisions and constraints of the repository's trunk code namespace linked to the
+file, as `memory.for_file` lists them.
+
+| `verdict`         | Meaning                                                                                                                     |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `found`           | a run you can read is linked to one of the pull requests or direct pushes                                                   |
+| `no_readable_run` | no run you can read is linked: none exists, or none is one you can read, and the answer does not say which                  |
+| `unknown`         | Loom could not tell which change wrote the lines, or could not read the runs linked to the pull requests; `causes` says why |
+
+| Cause                                                                                        | Meaning                                                                                                                  |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `repo_not_indexed`                                                                           | the repository is not in the code index, or you cannot read its code namespace                                           |
+| `pr_history_off`                                                                             | `LOOM_CODE_PR_HISTORY_ENABLED` is off                                                                                    |
+| `no_ledger`                                                                                  | PR history is on, but it holds no merged pull request yet                                                                |
+| `path_not_at_head`                                                                           | the indexed head no longer holds the file `at_commit` named                                                              |
+| `line_changed_since_at`                                                                      | the indexed head rewrote or removed lines of the range since `at_commit`; the answer is for the lines that replaced them |
+| `window_unresolved`, `range_past_end`, `blame_timed_out`, `blame_failed`, `path_not_indexed` | the blame did not answer, as `code.blame_range` names it                                                                 |
+| `ledger_failed`                                                                              | the PR ledger could not be read                                                                                          |
+| `before_pr_history`                                                                          | every line that says something (blank, comment and brace lines left out) was last changed before the PR history begins   |
+| `links_unread`                                                                               | the runs linked to the pull requests could not be read: the verdict is `unknown` and the pull requests stay              |
+| `checks_unread`, `decisions_unread`, `decisions_cut`                                         | a part of the runs could not be read and is left out                                                                     |
+| `related_decisions_unread`                                                                   | the decisions linked to the file could not be read; the verdict stands                                                   |
+
+`pr_history_from` is the day of the PR history's oldest merge: the blame starts at its
+parent, so a line last changed before it names no pull request. On a release-branch
+namespace the history begins at the older of that branch's oldest backport and the trunk's
+oldest merge, the trunk's only when you can read the trunk. When your grant on the trunk
+cannot be read, the history begins at the branch's oldest backport and `degraded` names
+`identity: why_trunk_unverified`. Loom keeps the start for ten minutes.
+
+With `at_commit`, the lines are first placed at the indexed head, as `code.edit_context`
+places names: `mapped` holds `from_commit`, `to_commit`, the file's `path` at the head and
+the range's `start_line` and `end_line` there when the head moved them. The commit must be
+one the indexed head contains, and must hold the file at `path`: otherwise the call is
+refused (422), with `reason: outside_indexed_head` for a commit the indexed head does not
+contain.
+
+A repository whose code namespace you cannot read answers as one that is not indexed. A
+linked run in a namespace you cannot read is left out and not counted, so the answer
+equals the answer for a pull request no run is linked to. The surfaces then print "No run
+you can read is linked. Runs are shared through a team namespace or a grant." A token
+bounded to a user or a session is refused, since the runs carry no user to filter by.
+
+From a terminal, `loom why src/billing/rounding.py:40-60` reads the checkout's origin as
+the repository, the path from the current directory, and the lines as of the newest commit
+of HEAD that the origin's default branch holds; it warns when the file differs from that
+commit in the checkout. When the indexed head does not contain that commit yet, as right
+after a pull, the command reads the lines at the indexed head, where the checkout's line
+numbers may name other lines: it says so on standard error, and `--json` adds
+`at_commit_refused` (the commit and the refusal) to the answer. Any other refusal exits 2.
+Outside a checkout, with `--namespace` and no `--repo`, or with a `--repo` that names
+another repository than the checkout's origin, `--repo` or `--namespace` names the
+repository and the path is sent as given.
+When the runs could not be read (`links_unread`), the command still prints the pull
+requests and names the missing part on standard error. In Python,
+`await agent.code.why("src/billing/rounding.py", 40, 60)`.
+
 ## Pre-PR duplicate check: `code.pr_check`
 
 An agent about to open a pull request passes the draft and gets one of three verdicts:
@@ -1228,6 +1311,71 @@ on, effective only with `LOOM_CODE_PR_HISTORY_ENABLED`); the op reads that table
 `wanted_only: false` includes unlabelled fixes. Every branch namespace is authorized
 before it is read, failing closed.
 
+## Branch diff
+
+`code.branch.diff` takes `namespace`, `against` (another namespace, usually the trunk's) and
+an optional `path_prefix`, and answers what the two indexes hold differently: the files
+added, removed and changed (judged by blob), then the definitions added, removed or changed
+on those paths, from the tree-sitter symbol rows. A definition counts as changed when its
+signature, the length of its line span or its text differs (`reasons`: `signature`, `size`,
+`body`). The text is compared through the content hashes of the chunks that carry the
+definition's text, so a one-line fix inside a body is a change: a function or container
+chunk is the definition's by its first tag, and a chunk that packs several SQL test
+statements (with statement records on) is every one of those statements', since its text
+cannot say which of them changed. One that only moved down the file because lines were
+added above it is counted in `definitions_moved` and not listed. A definition no chunk
+carries (one nested in another's chunk, or a body-less declaration a container's skeleton
+lists) is compared by signature and span only; the enclosing definition carries its edit.
+
+It compares the two **indexed heads, tip to tip**, and pins both `git_head` values in the
+answer (`head`, `base`). A change already on `against` and absent from `namespace` shows as
+a removal, so `divergence` states how the heads relate: their `merge_base`, and `ahead` and
+`behind`, the commits each head has that the other lacks. A branch with `behind: 0` is up
+to date with `against`, and its removals are its own; otherwise some may be additions made
+on `against` after the fork. The divergence is read from the git mirror both namespaces
+share, never cloned or fetched for this: two git reads, each bounded at 2 s. Without that
+mirror on the serving process, with a head the mirror lacks, or when git fails or runs out
+of time, it is `unknown` with a `reason`, and the rest of the answer stands. If a head moves, repeated file or definition reads disagree, or
+the checks find an unfinished publish, `heads_stable` is false. This applies to both
+sides and to overlap rows. A deletion can retire all of a file's chunks before changing
+its file row. On a compared path, and for an overlap row on every path the diff names,
+a live file row that still records chunks over an entirely tombstoned cohort is evidence
+of that retirement. Live chunks without a
+definition tag also count, including those of a file that has settled on a constant.
+A repair at the published head can tombstone rows while `git_head` stays fixed. A
+finished heal, backfill batch, or path retirement records the identity and version
+of the tombstones it wrote. The branch diff settles those rows at that head. A retry
+that writes no tombstones leaves earlier unverified tombstones unsettled.
+
+The git checks compare captured commits with the pinned head and file blobs with its
+tree. After a history rewrite, a commit outside the pinned head's ancestry can supply
+unchanged definitions when the blob at every captured path matches the pinned tree.
+The file check includes tombstones within the request's prefix, and limits a sibling's
+check to the overlap paths. When the mirror holds the head, a tombstone scan that
+exceeds its file limit leaves `heads_stable` false. The tree check skips a missing
+mirror or a head it has yet to fetch. A tree listing that exceeds its budget sets
+`heads_stable` to false, as does a read of the branch's ignore file or `.gitattributes`
+that does not finish inside the same budget.
+The index reads use sequential consistency, and a provenance lookup that runs past
+the Git read budget leaves its `as_of` block empty and names
+`code_index: as_of_unread` in `degraded`. A true result reports
+agreement of the available checks. An older worker can publish without a cursor,
+and rows outside the checks or invisible to them can escape the fence.
+
+Both namespaces are authorized before any read, failing closed: one the caller cannot read
+refuses the call, as in every named fan-out. `overlaps: true` adds the other namespaces of
+the same repository that change a definition `namespace` changes against the same
+`against`; a candidate the caller cannot read, or that has no index yet, is skipped and
+named in `overlaps_skipped`. At most 16 readable candidates are compared; an unreadable one
+takes no slot. Each list is cut at `limit`
+(default 100, at most 500). Only the file lists (`files_added_total`, `files_removed_total`,
+`files_changed_total`) and the definition lists (`definitions_total`, and each overlap's own
+`definitions_total`) carry a total; `overlaps` and `overlaps_skipped` carry none, and
+`truncated` is true when any list, those two included, was cut. There is no continuation,
+so narrow a large answer with `path_prefix`. A side that holds more than 200,000 files under the prefix
+refuses and asks for a narrower one, and the definitions of at most the first 2,000
+differing paths are read (`definitions_complete` says when more differ).
+
 ## First build
 
 `code.first_build` takes a commit `sha` or a merged PR's `pr_number` and answers which CI
@@ -1262,6 +1410,7 @@ why.
 | Read a review brief in call order                   | `code.review_brief` with `order: "reading"`                                                        | `loom_op` with `op="code.review_brief"`                                      | `CodeClient.review_brief(...)` | `client.code.reviewBrief(...)` | `loom call code.review_brief pr_number=<n> order=reading --namespace <code-ns>` | None: the dashboard does not open review briefs.         | None: the plugin does not read review briefs.                                         | None: the plugin does not read review briefs.                                         |
 | List the runs linked to merged pull requests        | `code.history` (`runs` on each row), `code.review_brief` (`runs`, and `run_rows` in its rationale) | `loom_code_history` on the `all` toolset; `loom_op` with `op="code.history"` | `CodeClient.history(...)`      | `client.code.history(...)`     | `loom call code.history path=<path> --namespace <code-ns>`                      | None: the dashboard does not list a pull request's runs. | No hook reads it; the agent calls it through `loom_op`, as the `loom-code` skill says | No hook reads it; the agent calls it through `loom_op`, as the `loom-code` skill says |
 | Review an open pull request with its runs' evidence | `code.review_brief` with `open: true` (`runs` with `checks` and `requirements`)                    | `loom_op` with `op="code.review_brief"`                                      | `CodeClient.review_brief(...)` | `client.code.reviewBrief(...)` | `loom call code.review_brief pr_number=<n> open=true --namespace <code-ns>`     | None: the dashboard does not open review briefs.         | None: the plugin does not read review briefs.                                         | None: the plugin does not read review briefs.                                         |
+| Why a line exists                                   | `code.why` with `path`, `start_line`, `end_line`, `repo`, `at_commit`                              | `loom_op` with `op="code.why"`                                               | `CodeClient.why(...)`          | `client.code.why(...)`         | `loom why src/billing/rounding.py:40-60 --repo <owner/name>`                    | None: the dashboard does not show why a line exists.     | None: the plugin does not call `code.why`.                                            | None: the plugin does not call `code.why`.                                            |
 
 ## Limits and failure modes
 

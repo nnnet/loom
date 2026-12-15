@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from server.memory.api.models_context import ContextPackInput
+from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.context_pack import handle_context_pack
 from tests.unit.checked_pack_fakes import install_pack_target
 
@@ -32,7 +33,7 @@ def _stub_everything_but_memories(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _memories(n: int, width: int) -> Any:
     async def _h(*a: Any, **k: Any) -> Any:
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=[
                 NS(
                     namespace="ns",

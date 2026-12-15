@@ -13,7 +13,8 @@
 //   Stop / SessionEnd  → crystallize the finished session
 //
 // After a tool call it also reports the run's live state when a report is
-// due (run.progress: the last action, a wait cleared, the turn reopened).
+// due (run.progress: the last action, a wait cleared, the turn reopened, the
+// checks, commits and pull request the call made).
 //
 // Captures land via Loom's `observe.record` wire op (episodic plane,
 // zero-token heuristic typing). Crystallization triggers `observe.crystallize`,
@@ -424,7 +425,8 @@ async function main() {
   const payload = await readStdinJson();
   const resolvedEvent = event || payload.hook_event_name || "PostToolUse";
   const afterTool = resolvedEvent === "PostToolUse" || resolvedEvent === "PostToolUseFailure";
-  const { off } = offView(payload);
+  const view = offView(payload);
+  const { off } = view;
   // The checkout is looked up once, for the run's report and the
   // observation: a Codex hook runs alone, with no process that shares git's
   // answers between scripts.
@@ -434,7 +436,7 @@ async function main() {
   // clears or the turn it reopens is sent (lib/run-progress.mjs).
   if (afterTool && planeEnabled("ledger") && runLedgerEnabled()) {
     try {
-      await afterToolProgress(resolvedEvent, payload, { off, checkout: checkoutOf });
+      await afterToolProgress(resolvedEvent, payload, { view, checkout: checkoutOf });
     } catch {
       /* a lost report heals at the next one */
     }

@@ -122,6 +122,7 @@ WRITE_PATHS: dict[str, tuple[str, str]] = {
     "code_index_state": ("gap", "code"),
     "code_pr_history": ("gap", "code"),
     "code_pr_reviews": ("gap", "code"),
+    "code_repair_done": ("builder", "test_repository_column_sets_match_schema.py"),
     "code_repos": ("gap", "code"),
     "code_review_briefs": ("gap", "code"),
     "code_run_links": ("builder", "test_run_links_store.py"),

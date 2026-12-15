@@ -2243,6 +2243,7 @@ an exact-key leg, and fuses them by reciprocal rank:
 | `block_types`       | `[]`        | Only chunks of these block types (`sql_statement`, `toml_key`, `paragraph`, `mixed`, ...).                                                                                                                                                       |
 | `collapse_sections` | `true`      | One hit per (document, section); the survivor reports `siblings_folded`.                                                                                                                                                                         |
 | `narrow_spans`      | `false`     | Also return the two-sentence `span` nearest the query, with its offsets and similarity.                                                                                                                                                          |
+| `include_turns`     | `false`     | List every cited turn of a meeting or chat hit, up to 20, instead of the first and last ([who said a passage](#who-said-a-passage-of-a-meeting-or-chat)).                                                                                        |
 | `top_k`             | `5`         | 1–100.                                                                                                                                                                                                                                           |
 | `rerank`            | `""`        | Reranker for the fused head; `""` = the deployment default, `"none"` = off.                                                                                                                                                                      |
 | `brute_force`       | `false`     | Rank this request by brute force even where a namespace's vector index is on: slower, highest recall ([how the vector leg was ranked](#how-the-vector-leg-was-ranked)).                                                                          |
@@ -2262,6 +2263,42 @@ on the page, so a hybrid search reads stored text for the hits it can return and
 for the whole of the BM25 leg's list
 ([rank, then read rows](../architecture/clickhouse.md#rank-then-read-rows)). The page
 and every field of its hits are the same either way.
+
+### Who said a passage of a meeting or chat
+
+A hit of a meeting transcript or a chat carries `discussion`; any other hit carries
+`null`. It names the document's kind, title and item time, the precision of its times,
+the recording link and the number of recording files, and the turns the chunk covers:
+the first and last, or every one up to 20 with `include_turns` (`turns_truncated` says
+when there were more). `turn_count` counts them, `speakers` lists each speaker among them
+in the order they first speak, and `offset_text` says where the first starts ("12:34
+into the recording", "0:05 into recording 2 of 2"). Each turn's `char_start` and
+`char_end` count code points of the hit's `content`. With `narrow_spans` a hit lists the
+turns of its sentence window. A chunk that records no place in its document (one without
+a section) names no turn.
+
+The link a hit carries depends on its document: a meeting hit with no link of its own
+takes its recording's, which opens at the recording's start (`offset_text` says where to
+go); a chat hit's first cited turn has its message's `permalink`; a Meet export keeps its
+Drive file's link. The item time is the meeting's start (a Meet export's last change in
+Drive) or the time of the chat's last message, and it is the date the date filters and
+`order: "recent"` read.
+
+`knowledge.synthesize`'s `cited_chunks` and `knowledge.citations.check`'s `found`
+answers carry the same field (with `include_turns` on both); their ranges count the
+document's text. `context.pack` lists it per line in `discussion`, and agent text prints
+it in each line's bracket after `date=`:
+
+```text
+- [knowledge:team/https://api.zoom.us/v2/meetings/abc/recordings#00:00–05:12 source=knowledge date=2026-11-03 speaker=Ben,Ana at=14:12Z offset=12:34 link=https://zoom.us/rec/share/xyz] Ben: Drop the Redis session cache…
+```
+
+`speaker=` names the cited speakers, three at most; `at=` the UTC time the first cited
+turn starts; `offset=` where it starts in the recording (`2/0:05` for a turn in the
+second file of a meeting stopped and started); `link=` the recording, the chat message
+or the document. Each is left out when unknown, and the line's legend explains only the
+labels its lines carry. The Library's passage search shows the same speakers and times
+under each hit, with the recording's link beside the row.
 
 ### How the vector leg was ranked
 

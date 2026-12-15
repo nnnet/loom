@@ -500,6 +500,34 @@ def test_a_failed_provider_call_is_an_error_span_without_its_message(
     assert "gen_ai.latency_ms" in span.attributes
 
 
+@pytest.mark.parametrize("which", ["generation", "embedding"])
+def test_a_call_its_client_gave_up_on_names_the_last_failure(
+    monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """A provider call its client's retries could not clear is raised as
+    ProviderUnavailableError; the span keeps the type the last try failed with."""
+    import httpx
+
+    from server.clients._retry import unavailable_after_retries
+    from server.core.errors import ProviderUnavailableError
+
+    exporter = _recording_tracer(monkeypatch)
+    cm = (
+        genai.generation_span(provider="openai", model="gpt-4o-mini")
+        if which == "generation"
+        else genai.embedding_span(provider="openai", model="text-embedding-3-small")
+    )
+    with (
+        pytest.raises(ProviderUnavailableError),
+        cm,
+        unavailable_after_retries("openai", "gpt-4o-mini"),
+    ):
+        raise httpx.ReadTimeout("read timed out")
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == "ReadTimeout"
+    assert span.status.description == "ReadTimeout"
+
+
 def test_a_cancelled_provider_call_is_not_an_error_span(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 

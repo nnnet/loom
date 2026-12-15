@@ -19,7 +19,8 @@ moves memory from the ClickHouse authority to Postgres.
 - **ClickHouse Managed Postgres**: a service with **two HA standbys**, a database and a role
   that owns it, and the **direct** endpoint on port 5432
   ([Postgres, ClickHouse Managed Postgres](postgres.md#clickhouse-managed-postgres)). Grant
-  the role `pg_read_all_stats`, so Loom can see which standbys are attached:
+  the role `pg_read_all_stats`, so Loom can see which standbys are attached and time another
+  role's open transaction ([long transactions](postgres.md#long-transactions)):
 
   ```sql
   GRANT pg_read_all_stats TO loom;
@@ -114,10 +115,11 @@ service's `max_connections` leaves for Loom. Raising `webWorkers` needs
   `GET /v1/health?include=postgres` adds a `postgres` block with `standby: synchronous`;
   the block is missing whenever `pg_ok` is false, when the check's `SELECT 1` fails for
   any reason or takes longer than 2 s.
-- A role without `pg_read_all_stats` still starts, with the boot WARNING
-  `Postgres durability: cannot see pg_stat_replication; standbys are unverified`, and
-  `standby` reads `null`. The WARNING is the reliable sign; `standby` is also `null` when
-  its read fails or takes longer than 2 s.
+- A role without `pg_read_all_stats` still starts, with two boot WARNINGs. With the first,
+  `Postgres durability: cannot see pg_stat_replication; standbys are unverified`, `standby`
+  reads `null`. With the second, `Postgres: this role lacks pg_read_all_stats, ...`,
+  `LoomSnapshotHeld` misses a long transaction of any other role. The WARNINGs are the
+  reliable sign; `standby` is also `null` when its read fails or takes longer than 2 s.
 - The document vector index uses two server settings of the ClickHouse service,
   `vector_similarity_index_cache_size` and
   `max_build_vector_similarity_index_thread_pool_size`

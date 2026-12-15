@@ -31,6 +31,10 @@ class CorpusChunk:
     # The (namespace, source_uri) of the row that stores the chunk's document, when it is
     # not the address read (a mirrored copy's mirror row).
     stored_at: tuple[str, str] | None = None
+    # Where the chunk's stored text stands in its document's text (end exclusive); -1 when
+    # the chunk records no place: only a chunk with a section path records one.
+    char_start: int = -1
+    char_end: int = -1
 
 
 @dataclass

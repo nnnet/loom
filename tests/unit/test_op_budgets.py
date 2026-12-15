@@ -34,6 +34,8 @@ def test_an_op_reads_its_budget_from_the_table() -> None:
 def test_a_long_poll_budget_is_its_wait_plus_three_seconds() -> None:
     for name in ("task.pull", "task.updates"):
         assert OP_BUDGETS_P99_MS[name] == (MAX_WAIT_SECONDS + 3) * 1000
+    # A question's poll waits under its own shape.
+    assert OP_SHAPE_BUDGETS_P99_MS["question.ask"]["wait"] == (MAX_WAIT_SECONDS + 3) * 1000
 
 
 @pytest.mark.parametrize(

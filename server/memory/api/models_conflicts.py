@@ -2,7 +2,7 @@
 
 memory.set flags semantically-close-but-different rows `status='conflicted'`
 and cross-links them via `conflict_with`. `resolve` decisions:
-  - revise:   chosen memory wins; peer(s) contracted
+  - revise:   chosen memory wins; peer(s) superseded behind it
   - contract: chosen memory is wrong; tombstone it, restore peer(s)
   - allow:    both legitimate; reactivate both + allowlist the pair
 
@@ -112,13 +112,13 @@ class ConflictsResolveInput(BaseModel):
     # The conflicted memory the decision is about (an org-wide id); it must live in
     # `namespace`.
     memory_id: str
-    # `revise` keeps it and tombstones the peers flagged against it; `contract` tombstones
-    # it and reactivates them; `allow` reactivates it and them and allowlists each key pair
-    # for the two texts it read; `confirm` records that two definitions disagree. An
-    # `allow` records no pair for a peer that was superseded or is a duplicate. A later
-    # edit of either memory of an allowed pair is checked again, and a `confirm` settles no
-    # conflict: it takes the two definitions `memory_id` and `peer_id` name as they read
-    # now.
+    # `revise` keeps it and supersedes the peers flagged against it, whose `superseded_by`
+    # then names it; `contract` tombstones it and reactivates them; `allow` reactivates it
+    # and them and allowlists each key pair for the two texts it read; `confirm` records
+    # that two definitions disagree. An `allow` records no pair for a peer that was
+    # superseded or is a duplicate. A later edit of either memory of an allowed pair is
+    # checked again, and a `confirm` settles no conflict: it takes the two definitions
+    # `memory_id` and `peer_id` name as they read now.
     decision: ResolveDecision
     # Optional: scope the resolve to one specific peer (revise against just that one),
     # which must be flagged against it too: conflicted and naming it in its own
@@ -137,12 +137,13 @@ class ConflictsResolveInput(BaseModel):
     # a confirmed disagreement: the dispute reads `confirmed` until either definition is
     # edited, and no write is exempted.
     peer_id: str | None = None
-    # Why; appended to tombstoned rows' `source_trace` and stored on allowlist rows
-    # (first 512 characters). Required for an allow of two definitions and for a confirm.
+    # Why; appended to the `source_trace` of the rows it supersedes or tombstones and
+    # stored on allowlist rows (first 512 characters). Required for an allow of two
+    # definitions and for a confirm.
     reason: str = ""
-    # Who resolved it, recorded beside `reason` on a tombstoned row (first 128
-    # characters); not checked against the token. Unused by `allow` and `confirm`, which
-    # record the token's actor, and then named in `ignored_args`.
+    # Who resolved it, recorded beside `reason` on a superseded or tombstoned row (first
+    # 128 characters); not checked against the token. Unused by `allow` and `confirm`,
+    # which record the token's actor, and then named in `ignored_args`.
     resolved_by: str = ""
     # For an allow of two definitions and for a confirm: the `content_sha256` of the
     # definition `memory_id` names, as `memory.definitions.disputes` served it. When it
@@ -167,8 +168,8 @@ class ConflictsResolveOutput(BaseModel):
     resolved: bool
     # The decision, echoed.
     decision: ResolveDecision
-    # Every memory id this call tombstoned or reactivated; empty for an allow of two
-    # definitions and for a confirm, which change no memory.
+    # Every memory id this call superseded, tombstoned or reactivated; empty for an allow
+    # of two definitions and for a confirm, which change no memory.
     affected_memory_ids: list[str]
     # When the resolve ran (UTC); null when nothing was resolved.
     resolved_at: datetime | None = None

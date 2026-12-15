@@ -37,6 +37,7 @@ from server.core.errors import (
 from server.core.errors import ValidationError as LoomValidationError
 from server.core.logging_config import log_value
 from server.core.naming import named, present
+from server.core.nesting import MAX_NESTING, nests_past
 from server.identity.app.caller_home import home_namespace, search_home
 from server.observability import capture_consent, genai, invocation, otel
 from server.observability.budgets import request_time_left_s
@@ -66,6 +67,7 @@ from server.transport.arg_check import (
     asks_namespace,
     named_argument_error,
     private_argument_names_fit,
+    served_cut,
 )
 from server.transport.arg_feedback import (
     feedback,
@@ -965,6 +967,9 @@ def _pop_idempotency_key(op: Operation, arguments: dict[str, Any]) -> str:
     `idempotency_key` itself (task.create's durable dedupe) keeps it."""
     if not op.idempotent:
         return ""
+    for name in ("_idempotency_key", "idempotency_key"):
+        if nests_past(arguments.get(name), MAX_NESTING):
+            return ""  # left in the arguments: the check before validation refuses it by name
     raw_idem = arguments.pop("_idempotency_key", None)
     if raw_idem is None:
         if "idempotency_key" in op.input_model.model_fields:
@@ -1021,8 +1026,12 @@ async def _idempotency_gate(
             replay.body_hash,
         )
     if replay.hit is not None:
+        stored = replay.hit.body
+        # A cut answer is replayed as it was served, not trimmed (`_success_response`).
         cached = keep_coverage(
-            op.output_model, replay.hit.body, lean_result(replay.hit.body, arguments)
+            op.output_model,
+            stored,
+            stored if served_cut(stored) else lean_result(stored, arguments),
         )
         # Timed from the request's start, as a handler's run is.
         elapsed_ms = request_work.ms_since(request_work.request_began())

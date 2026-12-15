@@ -3,18 +3,38 @@ table, each with its own version, spread over the namespaces and repositories as
 the check rows are whole rows too, with failing streaks and requirements, inside the
 window the server clamps `ran_at` to; the intent rows are whole rows inside the table's
 TTL; the link rows are whole rows of one repository, each commit resolved with its pending
-row moved, the pending ones recent."""
+row moved, the pending ones recent; the ledger rows are whole rows, each namespace's
+merging into its own branch, some changing the shared file; and the board's seed and the
+labels it reads the query log by, on clickhouse-local."""
 
 from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
 
-from bench.run_coordination_seed import check_rows, intent_rows, link_rows, state_rows
+import pytest
+
+from bench import run_coordination_seed as seed
+from bench.run_coordination_seed import (
+    _LEDGER_SHARED,
+    check_rows,
+    intent_rows,
+    ledger_rows,
+    link_rows,
+    state_rows,
+)
 from server.code.store.run_links import RUN_LINK_COLUMNS
+from server.core.datetimes import naive_utc_now_ms
+from server.tasks.store import run_checks
+from server.tasks.store import run_intents as intent_store
+from server.tasks.store import run_state as state_store
+from server.tasks.store import runs as runs_store
 from server.tasks.store.run_checks import RUN_CHECK_COLUMNS
 from server.tasks.store.run_intents import RUN_INTENT_COLUMNS
 from server.tasks.store.run_state import RUN_STATE_COLUMNS
+from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 
 NOW = datetime(2026, 6, 1, 12, 0, 0)
 
@@ -91,3 +111,110 @@ def test_every_link_row_carries_every_column_and_each_commit_is_resolved() -> No
     assert len(pend) == 7 and all(r["pr_number"] == 0 for r in pend)
     assert all(NOW - r["recorded_at"] < timedelta(days=30) for r in pend)
     assert all(NOW - r["recorded_at"] < timedelta(days=365) for r in rows)
+
+
+def _ledger_columns() -> set[str]:
+    schema = (Path(__file__).resolve().parents[2] / "schemas/schema.sql").read_text()
+    body = re.search(
+        r"CREATE TABLE IF NOT EXISTS loom\.code_pr_history\s*\((.*?)\n\)\nENGINE", schema, re.S
+    )
+    assert body is not None
+    return set(re.findall(r"^\s+`([^`]+)` ", body.group(1), re.M))
+
+
+def test_every_ledger_row_carries_every_column_and_merges_into_its_namespaces_branch() -> None:
+    rows = ledger_rows("o", 200, 4, now=NOW, days=365)
+    assert len(rows) == 200
+    assert all(set(r) == _ledger_columns() for r in rows)
+    assert len({r["pr_number"] for r in rows}) == 200
+    assert all(len(r["merge_commit_sha"]) == 40 for r in rows)
+    assert {r["namespace"] for r in rows} == {"ns-0", "ns-1", "ns-2", "ns-3"}
+    assert all(
+        r["target_branch"]
+        == ("main" if r["namespace"] == "ns-0" else "release/" + r["namespace"][3:])
+        for r in rows
+    )
+    assert sum(_LEDGER_SHARED in r["files"] for r in rows) == 4
+    assert all(timedelta(0) < NOW - r["merged_at"] < timedelta(days=365) for r in rows)
+
+
+_LOCAL = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse not installed")
+
+
+@_LOCAL
+@pytest.mark.asyncio
+async def test_the_board_seed_writes_history_live_intents_and_run_rows(tmp_path: Path) -> None:
+    """The history spreads over the repositories and the days the TTL keeps, every
+    active run holds 25 rows of today on its repository, a few of them on files and
+    symbols many runs share, and every live-state row has its run row."""
+    ch = KeptCH(tmp_path, ddl("run_intents"), ddl("run_state"), ddl("agent_runs"))
+    now = naive_utc_now_ms()
+    states = state_rows("o", 40, 4, 2, 10, now=now)
+    await ch.insert("loom.run_state", states)
+    repo_ids = sorted({str(r["repo_id"]) for r in states})
+    history = {"org": "o", "repo_ids": repo_ids, "namespaces": 4, "rows": 2000}
+    await ch.execute(seed._HISTORY_SQL, history)
+    await ch.execute(seed._LIVE_INTENTS_SQL, {"org": "o"})
+    await ch.execute(seed._RUN_ROWS_SQL, {"org": "o"})
+    old = await ch.query_one(
+        "SELECT count() AS n, uniqExact(repo_id) AS repos, min(last_seen) AS oldest, "
+        "groupUniqArray(kind) AS kinds FROM loom.run_intents WHERE startsWith(run_id, 'done-')"
+    )
+    assert (old["n"], old["repos"], sorted(old["kinds"])) == (2000, 2, ["path", "radius", "symbol"])
+    assert timedelta(days=28) < now - old["oldest"] < timedelta(days=30)
+    live = await ch.query_all(
+        "SELECT run_id, count() AS n, countIf(startsWith(path, 'src/hot/')) AS hot, "
+        "countIf(startsWith(symbol, 'pkg.hot.')) AS hot_symbols FROM loom.run_intents "
+        "WHERE startsWith(run_id, 'run-') GROUP BY run_id"
+    )
+    assert len(live) == 10
+    assert all((r["n"], r["hot"], r["hot_symbols"]) == (25, 2, 1) for r in live)
+    heads = await ch.query_one("SELECT count() AS n FROM loom.agent_runs FINAL")
+    assert heads["n"] == 40
+
+
+class _Sent:
+    """A client that answers nothing and keeps every statement sent."""
+
+    def __init__(self) -> None:
+        self.sql: list[str] = []
+
+    async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
+        self.sql.append(sql)
+        return []
+
+
+@_LOCAL
+@pytest.mark.asyncio
+async def test_each_statement_of_a_board_call_is_labelled_by_its_kind(tmp_path: Path) -> None:
+    sent = _Sent()
+    pairs = [("n", "r1")]
+    await state_store.namespace_states(sent, "o", ["n"])
+    await state_store.repo_states(sent, "o", ["aaaaaaaaaa"], exclude_nss=["n"])
+    await state_store.states_of(sent, "o", pairs)
+    await runs_store.run_heads(sent, "o", pairs)
+    await run_checks.summaries(sent, "o", pairs)
+    await intent_store.contested(sent, "o", ["aaaaaaaaaa"], ["n"], presence_arm=True)
+    await intent_store.path_counts(sent, "o", [("n", "r1", "aaaaaaaaaa")], since=NOW)
+    ch = KeptCH(tmp_path)
+    labels = [
+        (
+            await ch.query_one(
+                f"SELECT {seed._STATEMENT_LABEL} AS label FROM (SELECT {{q:String}} AS query)",
+                {"q": sql},
+            )
+        )["label"]
+        for sql in sent.sql
+    ]
+    assert sorted(labels) == sorted(
+        [
+            "fleet",
+            "presence",
+            "states_of",
+            "run_heads",
+            "check_summaries",
+            "contested_paths",
+            "contested_symbols",
+            "path_counts",
+        ]
+    )

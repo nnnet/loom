@@ -16,8 +16,10 @@
 //                       and, where the namespace records conversations, the
 //                       first sentence of the reply as `doing`.
 //   SessionEnd        → run.complete with the transcript's last assistant
-//                       text as final_response and the checks the session
-//                       reported, again under their ids (lib/run-checks.mjs).
+//                       text as final_response, the checks the session
+//                       reported, again under their ids (lib/run-checks.mjs),
+//                       and the commits made since the run began
+//                       (lib/run-code.mjs).
 //                       outcome:"none" — the hook knows the run ended, not
 //                       whether it succeeded, and it never guesses which
 //                       memories were used.
@@ -44,6 +46,7 @@ import {
 } from "../lib/loom-client.mjs";
 import { readRecording } from "../lib/recording.mjs";
 import { endChecks, fitChecks, sessionChecks, withoutRefusedChecks } from "../lib/run-checks.mjs";
+import { GIT_MS, ownCommitsSince } from "../lib/run-code.mjs";
 import {
   SIGNAL_EVENTS,
   checkoutFacts,
@@ -210,12 +213,22 @@ async function main() {
     // Which store the session saved to, loaded here only: this script runs at every prompt.
     const { storeWritesAtEnd } = await import("../lib/store-writes.mjs");
     const counts = storeWritesAtEnd(payload, { view });
+    // The commits made since the run began, from the start its begin kept (a run
+    // begun by an older plugin has none), read before the state is rewritten
+    // below. None for a session that went off the record: the range could hold
+    // a commit made while it was off. A read inside the begin's deadline keeps
+    // room for the close, and none is made with less than 100 ms of it left.
+    const gitMs = deadline === undefined ? GIT_MS : Math.min(GIT_MS, deadline - Date.now() - 300);
+    const commits =
+      view.everOff || gitMs < 100
+        ? []
+        : ownCommitsSince(payload.cwd, state.start_head, { since: state.at, timeoutMs: gitMs });
     // Awaited, then an exit at once: a host gives its SessionEnd hooks a
     // short shared budget (Codex one second), and a process that lingers
     // past its own request is reported as cancelled even after the row
     // landed. loom-record runs this script beside others in one process,
     // where scheduleExit leaves the exit to it.
-    const extras = checks.length ? { checks } : {};
+    const extras = { ...(checks.length ? { checks } : {}), ...(commits.length ? { commits } : {}) };
     const body = fitChecks(completeBody(scope, payload, finalText, process.env, recalled, view, counts, extras));
     // No longer begun, so a resumed session's next prompt opens a new run. The
     // id stays for the other SessionEnd hooks, which run beside this one; the

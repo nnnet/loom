@@ -107,7 +107,7 @@ from typing import Any, TypeVar
 from loom.cli_apply import APPLY_HINT, add_apply_flags
 from loom.cli_declaration import agent_options
 from loom.cli_fields import FieldError, with_flags
-from loom.cli_output import notes
+from loom.cli_output import notes, option, printed_command, session_words
 from loom.errors import AuthInsufficient, NotFound
 from loom.ops import MemoryCopyRuleSetBody
 
@@ -579,10 +579,11 @@ def _names(names: Sequence[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def _rule_file(path: str) -> dict[str, Any]:
-    """The rule a file holds: one JSON object with the keys a save takes, read as
-    UTF-8; `-` is standard input. Its values are the server's to check, beyond the
-    three a dry run reads."""
+def _rule_file(args: argparse.Namespace) -> dict[str, Any]:
+    """The rule the file of `--from` holds: one JSON object with the keys a save takes,
+    read as UTF-8; `-` is standard input. Its values are the server's to check, beyond
+    the three a dry run reads."""
+    path = args.rule_file
     shown = "standard input" if path == "-" else _line(path)
     try:
         if path == "-":
@@ -602,17 +603,23 @@ def _rule_file(path: str) -> dict[str, Any]:
             f"{shown} lacks {_names(lacks)}: a rule file holds {_names(_REQUIRED)}, "
             f"and may hold {_names(_OPTIONAL)}"
         )
+    # Before any other key: a call sends the file's `org` and `namespace` over the ones
+    # its options name, so no file that holds either is pointed to `loom call`.
+    if held := [f"'{key}'" for key in ("org", "namespace") if key in body]:
+        raise _Usage(
+            f"{shown} holds {_names(held)}: the org and the namespace come from "
+            "--org and --namespace"
+        )
     for key in body:
-        if key in ("org", "namespace"):
-            raise _Usage(
-                f"{shown} holds '{key}': the org and the namespace come from --org and --namespace"
-            )
         if key not in _FILE_KEYS:
             # A key passed through would read as a field the op applies: a listed
             # rule's `revision` is no guard of the save.
+            call = ["loom", "call", "memory.copy_rule.set", "--data", "@FILE"]
+            # The run's namespace: a call that names none writes to the token's first.
+            call += option("--namespace", args.namespace)
             raise _Usage(
                 f"{shown} holds '{_line(key)}', which a save does not take; a field this SDK "
-                "does not know is sent with loom call memory.copy_rule.set --data @FILE"
+                f"does not know is sent with {printed_command(call, session_words(args))}"
             )
     named = all(
         isinstance(body[name], str) and body[name] for name in ("rule_id", "from_namespace")
@@ -690,7 +697,7 @@ def _save(args: argparse.Namespace, base_url: str | None) -> int:
     """`loom copy-rule save`. A dry run reads the stored rule and prints what a save
     would change. `--apply` sends the file as read and reads nothing first: the server
     stores its own form of the conditions and answers whether a revision was stored."""
-    body = _rule_file(args.rule_file)
+    body = _rule_file(args)
     if args.dry_run and args.json:
         return _dry_json(body)
     if args.dry_run:

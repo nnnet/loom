@@ -554,9 +554,11 @@ def _act(args: argparse.Namespace, base_url: str | None) -> int:
     if report is None:
         return _missing(args)
     if answer is None:
+        show = ["loom", "reports", "show", args.report_id]
+        show += cli_output.option("--namespace", args.namespace)
         print(
             f"loom reports {args.action}: the report changed after it was read; run "
-            f'"loom reports show {_line(args.report_id)} --namespace {_line(args.namespace)}"'
+            f'"{cli_output.printed_command(show, cli_output.session_words(args))}"'
             " and try again",
             file=sys.stderr,
         )

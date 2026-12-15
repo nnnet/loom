@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from server.clients import bedrock
+from server.core.errors import ProviderUnavailableError
 from server.llm import customer, traits
 from server.llm.bedrock import BedrockLLMClient
 from server.settings import settings
@@ -199,8 +200,10 @@ async def test_negotiation_shares_one_deadline_and_cancels_the_next_request(monk
                 with pytest.raises(asyncio.CancelledError):
                     await task
                 pytest.fail("the shared request deadline did not expire")
-            with pytest.raises(TimeoutError):
+            # The client's own deadline: the provider did not answer in time.
+            with pytest.raises(ProviderUnavailableError) as raised:
                 await task
+            assert isinstance(raised.value.__cause__, TimeoutError)
         assert len(attempts) == 2 and cancelled.is_set()
     finally:
         traits.reset_for_tests()

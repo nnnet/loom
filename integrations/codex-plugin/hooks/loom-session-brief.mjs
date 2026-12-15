@@ -7,8 +7,10 @@
 // Reads the transcript from this session's cursor on, turns it into typed
 // events (lib/session-brief.mjs — zero model tokens), and posts them to
 // `session.brief_save`, which revises the brief `auto/<project>/<branch>`
-// server-side. The next session on the branch sees a one-line pointer in its
-// SessionStart primer and loads the brief on request (the loom-session skill).
+// server-side and adds what the save added to it (done items, dead ends) to
+// the change summary of the session's run (`run_id`). The next session on the
+// branch sees a one-line pointer in its SessionStart primer and loads the
+// brief on request (the loom-session skill).
 //
 // The post goes through the detached flusher: a revision is one model call
 // per window (seconds), longer than any hook may block. The cursor moves
@@ -37,6 +39,7 @@ import {
 } from "../lib/loom-client.mjs";
 import { dispatchFlush } from "../lib/flush-job.mjs";
 import { readRecording } from "../lib/recording.mjs";
+import { runLedgerEnabled, sessionRunId } from "../lib/run-hook.mjs";
 import { readCursor, sessionStatePath, writeCursor } from "../lib/tmp-state.mjs";
 import { completeLines, fileSize, parseLines, readLinesFrom, readRange } from "../lib/transcript.mjs";
 import {
@@ -159,6 +162,8 @@ async function main() {
   const head = git(["rev-parse", "--verify", "HEAD"], cwd);
   const body = briefBody(scope, {
     sessionId,
+    // The run the session works under, unless the run ledger is off.
+    runId: planeEnabled("ledger") && runLedgerEnabled() ? sessionRunId(sessionId) : "",
     branch: git(["rev-parse", "--abbrev-ref", "HEAD"], cwd),
     head,
     checkout: briefCheckout(cwd, head),

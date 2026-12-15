@@ -22,16 +22,24 @@ row near the reach is never ruled out on the local copy. A policy generation tha
 from __future__ import annotations
 
 import asyncio
+import functools
+import logging
 import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
+from server.core import unconfirmed
+from server.core.ch import shared_context
+from server.core.error_summary import error_summary
 from server.core.errors import LoomServerError
+from server.core.single_flight import SingleFlight
 from server.core.ttl_cache import TtlCache
-from server.memory.store import embeddings, pg_memory
+from server.memory.store import embeddings, pg_memory, visibility
 from server.memory.store.rows import IdentityKey, KeyInNamespace, identity_key, key_in_namespace
 from server.settings import settings
+
+log = logging.getLogger(__name__)
 
 # A vector is read only for a commit that lands during another write's check, so one not put
 # or read for this long is not missed when the bound drops it.
@@ -48,6 +56,10 @@ _recent: TtlCache[tuple[*IdentityKey, int], list[float]] = TtlCache(
 # Stored vectors are lower precision than these: a row this close to the reach is
 # measured on ClickHouse's copy, as a fresh check would measure it.
 _LOCAL_MARGIN = 0.02
+# The confirm running for each (org, sorted namespaces or None) a search waits on.
+_confirms: SingleFlight[tuple[str, tuple[str, ...] | None], list[unconfirmed.Stored]] = (
+    SingleFlight()
+)
 
 
 class BatchEntry(NamedTuple):
@@ -141,6 +153,60 @@ async def wait_searchable(
             raise ProjectionBehindError(
                 f"earlier writes to {namespace!r} have not reached search yet"
             )
+        await asyncio.sleep(pause)
+        pause = min(pause * 2, 0.05)
+
+
+async def wait_confirmed(
+    org: str,
+    namespaces: Sequence[str] | None,
+    marked: int,
+    behind: Mapping[str, int],
+    listing: unconfirmed.Listing,
+    *,
+    deadline: float,
+) -> None:
+    """Return once every replica shows the rows of the unconfirmed markers a search's
+    barrier captured in these namespaces (all the org's when None; `unconfirmed.captured`):
+    a self-managed replica may not show yet what another acknowledged. The wait confirms
+    them itself, deleting what every replica shows (`visibility.settle`), as
+    `wait_searchable` publishes what it waits for; searches of one scope share one confirm
+    at a time, run outside the starter's best-effort block and scan slots
+    (`shared_context`). At `deadline` (monotonic) it raises ProjectionBehindError. When the
+    last confirm it saw end failed, the error names an unanswered replica and the wait logs
+    one warning: a listed replica that is down holds every search of a namespace with
+    markers until it answers or leaves the cluster."""
+    scope = (org, None if namespaces is None else tuple(sorted(namespaces)))
+    pause = 0.005
+    failed: str | None = None
+    while stored := await unconfirmed.captured(
+        org, namespaces, marked, behind, visibility.SETTLE_ROWS
+    ):
+        settle = functools.partial(visibility.settle, stored, listing)
+        try:
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())) as budget:
+                left = await _confirms.run(scope, settle, context=shared_context())
+            failed = None
+        except Exception as e:  # noqa: BLE001 — a failed or cut confirm keeps the markers
+            left = stored
+            # A deadline cut is lag: the confirm runs on for the searches that share it.
+            if not budget.expired():
+                failed = error_summary(e)
+        if not left:
+            continue
+        if time.monotonic() >= deadline:
+            if failed is not None:
+                log.warning(
+                    "pg_admission: the confirm of %d unconfirmed markers on the replicas "
+                    "LOOM_CH_CLUSTER lists failed: %s",
+                    len(stored),
+                    failed,
+                )
+                raise ProjectionBehindError(
+                    "earlier writes could not be confirmed: "
+                    "a replica the cluster lists did not answer in time"
+                )
+            raise ProjectionBehindError("earlier writes are not on every replica yet")
         await asyncio.sleep(pause)
         pause = min(pause * 2, 0.05)
 

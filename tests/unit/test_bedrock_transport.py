@@ -270,8 +270,6 @@ async def test_response_size_is_bounded(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_deadline_covers_pending_credential_resolution(monkeypatch):
-    from server.llm._retry import is_provider_outage
-
     async def sign(*args):
         await asyncio.sleep(0.1)
         return "https://bedrock.example/", b"{}", {}
@@ -279,12 +277,11 @@ async def test_deadline_covers_pending_credential_resolution(monkeypatch):
     post = AsyncMock(return_value=bedrock._Reply({"ok": True}, {}))
     monkeypatch.setattr(bedrock.asyncio, "to_thread", sign)
     monkeypatch.setattr(bedrock, "_post", post)
-    with pytest.raises(TimeoutError) as caught:
+    with pytest.raises(TimeoutError):
         await bedrock.call(
             "converse", {"modelId": "m"}, customer.Customer(), request_timeout_s=0.02, attempts=1
         )
     post.assert_not_awaited()
-    assert is_provider_outage(caught.value)
 
 
 @pytest.mark.asyncio

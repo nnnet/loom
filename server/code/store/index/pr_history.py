@@ -146,6 +146,26 @@ class PrHistoryMixin(CodeRepoBase):
             return ""
         return _hex(rows[0].get("merge_commit_sha")).strip()
 
+    async def ledger_horizon_row(self, org: str, ns: str, *, branch: str) -> dict[str, Any] | None:
+        """The ledger's oldest merge into `branch` (any branch for ''): `merge_sha` (hex)
+        and `merged_at`, the PR number breaking a tie; None when it holds none. The whole
+        ledger: its oldest merge is where its history begins, wherever the head is."""
+        row = await self._ch.query_one(
+            f"""
+            SELECT merge_commit_sha AS merge_sha, merged_at
+            FROM loom.code_pr_history FINAL
+            WHERE org = {{org:String}} AND namespace = {{ns:String}}
+              AND tombstoned_at IS NULL AND merge_commit_sha != ''
+              {_branch_predicate(branch)}
+            ORDER BY merged_at ASC, pr_number ASC
+            LIMIT 1
+            """,
+            {"org": org, "ns": ns, "branch": branch},
+        )
+        if not row:
+            return None
+        return {"merge_sha": _hex(row.get("merge_sha")), "merged_at": row["merged_at"]}
+
     async def newest_merge_among(self, org: str, ns: str, shas: list[str]) -> int:
         """The merge time (unix seconds) of the newest live ledger row whose merge commit
         is one of `shas`, 0 when the ledger names none of them: where a head whose

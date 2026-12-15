@@ -25,6 +25,7 @@ from server.tasks.app.common import (
     _conflict,
     _in_scope,
     _inbox_payload,
+    _invalid,
     _load_readable_inbox,
     _loads,
     _naive,
@@ -33,6 +34,11 @@ from server.tasks.app.common import (
 )
 from server.tasks.app.trust import (
     _poster_may_post,
+)
+from server.tasks.domain.questions import (
+    QUESTION_INBOX_PREFIX,
+    default_inbox,
+    reserved_for_questions,
 )
 from server.tasks.store import repo as repo
 from server.tasks.store.rows import InboxRow, PolicyRow
@@ -61,7 +67,8 @@ async def server_version() -> int:
 async def handle_inbox_register(input: InboxRegisterInput) -> InboxRegisterOutput:
     """Admin side: ``namespace`` is the owner namespace. Re-registering an
     existing inbox writes a new version (a settings edit); ``if_match_version``
-    guards a racing edit."""
+    guards a racing edit. A new name starting with ``questions-`` registers only
+    as the namespace's own question inbox."""
 
     existing = await repo.fetch_inbox_row(input.org, input.inbox)
     if existing is not None and existing["owner_namespace"] != input.namespace:
@@ -70,6 +77,13 @@ async def handle_inbox_register(input: InboxRegisterInput) -> InboxRegisterOutpu
         readable = await _in_scope(input.org, owner, write=False, hides_answer=False)
         where = f"namespace {owner!r}" if readable else "another namespace"
         raise _conflict("INBOX_OWNED_ELSEWHERE", f"inbox {input.inbox!r} is owned by {where}")
+    if existing is None and reserved_for_questions(input.inbox, input.namespace):
+        raise _invalid(
+            f"inbox {input.inbox!r}: a name starting with {QUESTION_INBOX_PREFIX!r} is a "
+            "namespace's question inbox; this namespace's is "
+            f"{default_inbox(input.namespace)!r}",
+            field="inbox",
+        )
     if (
         existing is not None
         and input.if_match_version is not None

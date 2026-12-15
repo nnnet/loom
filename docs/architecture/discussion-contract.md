@@ -180,6 +180,59 @@ Participant emails go to the namespace's admins only (`authz.row_reach` with the
 role); anyone else reads `null`. The Python SDK's `knowledge.get(include_turns=True)`,
 `loom docs cat --turns` and the Library's turn list read the same op.
 
+## Hits
+
+Every read that serves a chunk, a passage or a quote's place answers `discussion` on it
+for a meeting or chat, `null` for any other document: `knowledge.search` (past-time
+search too), `knowledge.synthesize`'s `cited_chunks`, `knowledge.citations.check`'s
+`found` answers, `search.query`'s knowledge hits and `context.pack`'s `discussion` list
+(`server/knowledge/app/discussion_hits.py`, `attach_discussion`). It holds the
+document's fields as `knowledge.get` serves them without participants, and the turns
+the cited text covers: the first and last, or every one up to 20 with `include_turns`
+(or the sentence window's with `narrow_spans`), `turn_count`, every speaker among them
+in the order they first speak (`speakers`) and where the first starts (`offset_text`).
+`tests/unit/test_discussion_reach.py` walks the op registry and fails when an op serves
+a chunk without the field.
+
+A cited text is placed by where it stands in its document's text:
+
+- A search hit by its chunk's recorded start (`char_start`, kept only with a section
+  path; a chunk without one names no turn), and a narrowed hit by its sentence window.
+  Its turns' ranges count code points of the hit's `content`, clipped to it.
+- A synthesized answer's cited chunk by its chunk's start and end, read from the
+  document's chunks. Its ranges count the document's text.
+- A found quote by its place in the raw text. The check compares a canonical form
+  (`compared_text`), so `discussion.raw_index` maps a place in that form back to whole
+  words of the raw text, one index per document whatever the number of quotes; a text
+  whose words do not fold to the compared form maps nowhere, and a quote checked in a
+  text with a hidden passage left out is not placed: its answer carries the meeting's or
+  chat's fields with no turn. Its ranges count the document's text.
+
+The map is read by the revision the cited text was read as, in one keyed read of every
+cited revision on the page (at most one granule of each column per revision: about 32
+MB uncompressed for 50 hour-long meetings, `test_discussion_turns_read_cost.py`). The
+read has the consistency of the search that found the hits: a replica behind a revision
+just written serves its hit at `section` precision. `synthesize`, which reads no
+document fields, reads the kind, title, link and date from the documents' rows first,
+one keyed read with no text; `context.pack` takes them from the rows its passages'
+marks are read from (`hit_marks.mark_passages`), so its passages read their documents
+once. A map read that fails fails the request, and in a pack the knowledge section,
+which the pack leaves out and notes as `knowledge_dropped`: an answer without its
+speakers would misstate who said the text. A failed document read in a pack serves its
+passages' code and sources as unknown and names no speaker; a failed marks or rules
+read keeps the rows, so its passages still name their speakers. A search hit with no
+link takes its document's recording link.
+
+Agent text carries the turns as bracket labels after `date=` (the day the first cited
+turn was said): ` speaker=` (the cited speakers, three at most), ` at=` (the UTC time the
+first cited turn starts), ` offset=` (where it starts in the recording, `N/m:ss` in file
+N of several) and ` link=` (the recording, a chat's first cited message, else the
+document's link), each left out when unknown. Names pass through `label_part`, so a
+name's own comma does not split the list. The legend explains each label in its own part
+(`served_label.LEGEND_PARTS`), printed only with a line that carries the label.
+`loom_search` prints the same labels after the hit's address, `date=` first, and leaves
+out a `link=` that is the source link the line already prints.
+
 ## People's names and speaker keys
 
 `normalize_name` is the one normalizer of a person's name: NFKC, case-folded, every run
@@ -206,4 +259,6 @@ a deleted one that can still be restored, keeps its map.
 
 Nothing is gated: a build that predates the table writes and reads no map, and its
 documents read `section` until their item changes in the store and a sync writes it
-again ([rule 301](rolling-upgrades.md)).
+again ([rule 301](rolling-upgrades.md)). A build that predates hit turns names
+`include_turns` in `ignored_args` (the SDKs raise `NotAppliedError`) and serves no
+`discussion` on hits and no turn labels.

@@ -694,9 +694,9 @@ async def test_bulk_accept_applies_a_reviewed_decision_once(ch: Any, wired) -> N
     accepted = await handle_conflicts_bulk_accept(request)
     retry = await handle_conflicts_bulk_accept(request)
     after = await _rows(ch, org)
-    tombstone = await ch.query_all(
-        "SELECT status, tombstoned_at FROM loom.memory FINAL WHERE org = {org:String}"
-        " AND namespace = {ns:String} AND memory_id = {id:UUID}"
+    retired = await ch.query_all(
+        "SELECT status, superseded_by, tombstoned_at FROM loom.memory FINAL"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND memory_id = {id:UUID}"
         " SETTINGS select_sequential_consistency = 1",
         params={"org": org, "ns": NS, "id": old["id"]},
     )
@@ -704,8 +704,12 @@ async def test_bulk_accept_applies_a_reviewed_decision_once(ch: Any, wired) -> N
     assert (accepted.resolved, accepted.stale, accepted.failed) == (1, 1, 0)
     assert accepted.results[1].reason == "A memory is no longer live"
     assert [item.status for item in retry.results] == ["stale", "stale"]
-    assert tombstone and tombstone[0]["status"] == "tombstoned"
-    assert tombstone[0]["tombstoned_at"] is not None
+    # Superseded behind the row the person kept, as the resolver itself retires.
+    assert retired and (retired[0]["status"], retired[0]["superseded_by"]) == (
+        "superseded",
+        new["id"],
+    )
+    assert retired[0]["tombstoned_at"] is None
     assert after["office_location"]["status"] == "active"
     audit_rows = await ch.query_all(
         "SELECT count() AS n FROM loom.audit_log WHERE org = {org:String} "
@@ -757,7 +761,7 @@ async def test_activation_settlement_fences_conflict_links_in_clickhouse(
         return await conflict_store.settle(
             org,
             namespace=NS,
-            tombstone=[],
+            retire=[],
             activate=ids,
             audit_note="allow",
             when=naive_utc_now_seconds(),

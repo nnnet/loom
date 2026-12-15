@@ -20,7 +20,7 @@ import pytest
 from server.auth import machines
 from server.core import pg
 from server.core.ch import get_client
-from server.erasure.store import steps_ledgers
+from server.erasure.store import steps_ledgers, steps_pg
 from server.knowledge.api.models_suites import (
     KnowledgeSuitesAddDraftInput,
     KnowledgeSuitesDismissDraftsInput,
@@ -321,7 +321,10 @@ async def test_an_erasure_leaves_no_row_in_either_store_and_no_copy_comes_back(
         await _publish(org, ns, 0, "a")
     await _boot()
     await _publish(org, ns, 1, "b")
+    # The saga's two steps, in its order: the rows the ClickHouse-only build left, then
+    # Postgres's, the copy of those rows included.
     assert await steps_ledgers.delete_knowledge_suites_by_namespace(org, ns) > 0
+    assert await steps_pg.delete_pg_suites_by_namespace(org, ns) > 0
     for ch_table, pg_table in PG_TABLES.items():
         assert await _ch_rows(ch_table, org, ns) == []
         assert await _pg_count(stores, pg_table, org, ns) == 0

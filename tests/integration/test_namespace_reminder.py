@@ -314,7 +314,7 @@ async def test_the_setting_round_trips_and_a_user_erasure_reaches_a_seeded_remin
     assert erased["residue_count"] == 0, erased
     step = {s["step"]: s["rows_affected"] for s in erased["steps"]}
     # Both versions, or the one a merge has folded them into.
-    assert step["tasks.reminder_delete"] in (1, 2), erased["steps"]
+    assert step["tasks.person_delete"] in (1, 2), erased["steps"]
     # No row version of the reminder that names the user is left; the others are.
     assert _tasks(ch_client, org, "task_id = {id:UUID}", id=names_erin) == set()
     assert _tasks(ch_client, org, REMINDER_ACCOUNTS, spellings=[ERIN]) == set()
@@ -364,7 +364,7 @@ async def test_a_user_erasure_beside_a_namespace_erasure_leaves_no_reminder(
         assert held
         monkeypatch.setattr(steps_ledgers.leases, "holding", brief_wait)
         with pytest.raises(BackendUnavailableError):
-            await steps_ledgers.delete_reminder_tasks_by_user(org, [ERIN])
+            await steps_ledgers.delete_person_tasks_by_user(org, [ERIN])
         with pytest.raises(BackendUnavailableError):
             await steps_ledgers.delete_tasks_by_namespace(org, main)
         monkeypatch.undo()

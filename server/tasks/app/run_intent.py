@@ -20,44 +20,40 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from server.auth.authz import row_reach
 from server.code.app.search.priors import is_generated_file
 from server.code.app.symbol.radius import Radius, intent_radius, trunk_changes
 from server.code.domain.extract.py_layouts import is_vendored
 from server.core.ch import get_client, own_write_reads
-from server.core.datetimes import iso_utc_ms, naive_utc_now_ms, to_naive_utc
+from server.core.datetimes import naive_utc_now_ms, to_naive_utc
 from server.core.errors import RunNotYoursError
 from server.memory.app.provenance import label_actor
 from server.memory.domain.provenance import source_class_for
 from server.observability import degradations, metrics
 from server.observability.run_context import set_ledger_run
-from server.operations.base import Role
+from server.settings import settings
 from server.tasks.api.models_run import Overlap, RunIntentInput, RunIntentOutput, TrunkChange
-from server.tasks.app import repo_ref, run_text
+from server.tasks.app import repo_ref, run_text, run_visibility
 from server.tasks.app.run import _parse_metadata
 from server.tasks.app.run_progress import RunCaller
 from server.tasks.app.run_resolve import requested_run_id, resolve_run
 from server.tasks.domain.intents import (
     INTENT_SUBAGENT_CHARS,
     INTENT_SUMMARY_CHARS,
-    OVERLAPS,
     PATH_ROWS,
     RADIUS_ROWS,
     SYMBOL_ROWS,
-    THEIR_PATHS,
     IntentHit,
     Mine,
-    OverlapPair,
     RepoPath,
     classify,
     excluded,
     from_code_index,
     normal_path,
     normal_symbol,
-    rank,
 )
 from server.tasks.domain.run_states import BRANCH_CHARS
 from server.tasks.domain.run_text import clean
+from server.tasks.domain.run_visibility import Tier
 from server.tasks.domain.session_runs import is_reserved_run_id
 from server.tasks.store import run_intents as intent_store
 from server.tasks.store import run_state as state_store
@@ -69,10 +65,12 @@ log = logging.getLogger(__name__)
 LIVE_S = 3600  # not a setting: the liveness window of an overlap
 # The deadlines of the code-index reads, and of both together: the plugins call this op
 # before an edit, inside a hook with its own cap.
-RADIUS_S = 0.25
-TRUNK_S = 0.15
-OPTIONAL_S = 0.38
+RADIUS_S = 0.25  # not a setting: the radius read's deadline inside the hook's cap
+TRUNK_S = 0.15  # not a setting: the trunk read's deadline inside the hook's cap
+OPTIONAL_S = 0.38  # not a setting: both reads' deadline inside the hook's cap
 NOT_YOURS = "only the run's own person writes its intents; pass your own run_id"
+# The tiers an overlap names the other run at.
+_NAMED = (Tier.FULL, Tier.PRESENCE)
 
 
 async def handle_run_intent(input: RunIntentInput) -> RunIntentOutput:
@@ -363,33 +361,22 @@ async def _overlaps(
         for p in pairs
         if p.other in states and not _quiet_twin(states[p.other], person, branch, started)
     ]
-    shown = await _readable(org, {p.other[0] for p in kept})
-    ranked = rank(p for p in kept if p.other[0] in shown)
-    summaries = _summaries(found)
-    their = _their_paths(ranked)
+    tiers = await run_visibility.tiers(
+        org,
+        (run_visibility.tier_input(states[o]) for o in {p.other for p in kept}),
+        scope=settings.run_presence_scope,
+    )
+    # The people of the runs an overlap names: which of them is the caller.
+    named = {str(states[o].get("actor") or "") for o, t in tiers.items() if t in _NAMED}
+    own = {actor for actor in named if await caller.owns(actor)}
     overlaps: list[Overlap] = []
-    for p in ranked[:OVERLAPS]:
-        state = states[p.other]
-        actor = str(state.get("actor") or "")
-        overlaps.append(
-            Overlap(
-                kind=p.kind,
-                direction=p.direction,
-                path=p.path,
-                symbol=p.symbol,
-                run_id=p.other[1],
-                namespace=p.other[0],
-                agent=str(state.get("agent") or ""),
-                client=str(state.get("client") or ""),
-                actor=actor,
-                branch=str(state.get("branch") or ""),
-                last_activity_at=iso_utc_ms(state.get("last_activity_at")),
-                their_paths=their.get(p.other, []),
-                summary=summaries.get(p.other, ""),
-                own=await caller.owns(actor),
-            )
-        )
-        metrics.record_run_intent_overlap(kind=p.kind, tier="full")
+    for shown in run_visibility.seen_overlaps(
+        kept, states, tiers, own=own, summaries=_summaries(found)
+    ):
+        overlap = Overlap.model_validate(shown)
+        overlaps.append(overlap)
+        tier = "hidden" if overlap.hidden else "presence" if overlap.presence_only else "full"
+        metrics.record_run_intent_overlap(kind=overlap.kind, tier=tier)
     return overlaps, cut
 
 
@@ -418,14 +405,6 @@ def _quiet_twin(state: RunStateRow, actor: str, branch: str, started: datetime |
     )
 
 
-async def _readable(org: str, namespaces: set[str]) -> set[str]:
-    """The namespaces whose runs the caller reads: an overlap with a run in any other is
-    not answered, nor counted."""
-    ordered = sorted(namespaces)
-    verdicts = await asyncio.gather(*(row_reach(org, n, Role.VIEWER) for n in ordered))
-    return {n for n, ok in zip(ordered, verdicts, strict=True) if ok}
-
-
 def _summaries(rows: Iterable[dict[str, Any]]) -> dict[tuple[str, str], str]:
     """Each other run's declared summary: that of its most recently seen key that has one.
     The rows come from two statements, each read a slice at a time, so their order is
@@ -438,14 +417,3 @@ def _summaries(rows: Iterable[dict[str, Any]]) -> dict[tuple[str, str], str]:
         if run not in newest or seen > newest[run][0]:
             newest[run] = (seen, text)
     return {run: text for run, (_, text) in newest.items()}
-
-
-def _their_paths(pairs: Iterable[OverlapPair]) -> dict[tuple[str, str], list[str]]:
-    """Each other run's files that meet the caller's, in rank order, at most
-    `THEIR_PATHS`."""
-    out: dict[tuple[str, str], list[str]] = {}
-    for p in pairs:
-        listed = out.setdefault(p.other, [])
-        if p.their_path and p.their_path not in listed and len(listed) < THEIR_PATHS:
-            listed.append(p.their_path)
-    return out

@@ -1,4 +1,6 @@
-import type { Coverage, TaxonomyResponse } from "../../api";
+import type { Coverage, IdentityEntry, TaxonomyResponse } from "../../api";
+import type { Decided } from "../../components/entityDecisions";
+import { hiddenNotice, matchedThrough } from "../../lib/entityIdentity";
 import { relativeTime } from "../../lib/format";
 import { parseChTime } from "../../lib/chTime";
 import { NODE_CAP, shorten } from "./model";
@@ -20,6 +22,13 @@ import { NODE_CAP, shorten } from "./model";
  *
  * `graphDateNotice` is what the Facets date control shows under a chosen day: the graph
  * keeps no history, so the answer is today's graph filtered by the date, never complete.
+ *
+ * `identityNotices` reads a walk's `identity` block: the seed matched through other names
+ * of its cluster ("Matched through memorycard.tsx"), or a seed a person marked not an
+ * entity, with who did it and the decision a Revoke… undoes.
+ *
+ * `afterDecision` is where the Graph lands after an identity decision: the seed it walks
+ * again from, the node it selects and where the focus goes.
  */
 
 export interface ExpandOutcome {
@@ -124,5 +133,73 @@ export function communitiesCopy(
     line: rel ? `${count} · computed ${rel}` : count,
     computed: rel || null,
     absolute: at ? absoluteUtc(at) : null,
+  };
+}
+
+export interface IdentityNotice {
+  asked: string;
+  line: string;
+  /** A person marked `asked` not an entity. */
+  hidden: boolean;
+  /** The `not_entity` that hides `asked`; null for a name matched through others. */
+  hiddenBy: string | null;
+}
+
+/** The walk's identity notices, from its `identity` block: one per asked name it widened or
+ *  hides; none for an answer without the block. */
+export function identityNotices(entries: IdentityEntry[] | null | undefined): IdentityNotice[] {
+  return (entries ?? []).flatMap<IdentityNotice>((e) => {
+    if (e.hidden) {
+      const d = e.decision?.decision === "not_entity" ? e.decision : null;
+      const line = hiddenNotice(e.asked, d?.actor ?? null, d?.decided_at ?? null);
+      return [{ asked: e.asked, line, hidden: true, hiddenBy: d?.decision_id ?? null }];
+    }
+    const line = matchedThrough(e);
+    return line ? [{ asked: e.asked, line, hidden: false, hiddenBy: null }] : [];
+  });
+}
+
+export interface AfterDecision {
+  /** The seed the canvas walks again from. */
+  from: string;
+  /** The node selected after the walk; null when the decision hid every name of it. */
+  select: string | null;
+  /** Where the focus goes after the walk: the node after a `same`, the Graph search when
+   *  nothing is left to select. */
+  focus: "node" | "search" | null;
+  /** The decision whose row the Identity section focuses: the one a `different` made. */
+  focusDecision: string | null;
+}
+
+/**
+ * Where the Graph lands after the decisions one dialog applied. Nodes are keyed by name, so
+ * the canvas walks again, from the seed, or from the node it keeps when the seed was a name
+ * of the changed cluster. A `same` keeps the joined cluster's node. A `different` or a revoke
+ * keeps the node the Inspector showed (`shown`), now without the separated name, unless the
+ * answer's cluster holds it, whose display name it then takes. A `not_entity` keeps what is
+ * left of the cluster, and nothing once every name of it is hidden. The answer's cluster is
+ * the one of the decision's first name, which for a `different` is the separated name.
+ */
+export function afterDecision(done: readonly Decided[], seed: string, shown: string | null): AfterDecision {
+  const last = done.at(-1);
+  if (!last) return { from: seed, select: shown, focus: null, focusDecision: null };
+  const { input, answer } = last;
+  const after = answer.cluster_after?.members ?? [];
+  // A batch's answers ran side by side: a name another one hid may still read as shown.
+  const gone = new Set(done.flatMap((d) => (d.input.decision === "not_entity" ? [d.input.entity ?? ""] : [])));
+  const left = after.filter((m) => !m.hidden && !gone.has(m.name)).map((m) => m.name);
+  const display = answer.cluster_after?.display_name ?? null;
+  const kept = display !== null && left.includes(display) ? display : (left[0] ?? null);
+  const keepsShown =
+    (input.decision === "different" || input.decision === "revoke") &&
+    shown !== null &&
+    !after.some((m) => m.name === shown);
+  const select = keepsShown ? shown : kept;
+  const changed = new Set([...(answer.cluster_before?.members ?? []), ...after].map((m) => m.name));
+  return {
+    from: changed.has(seed) && select ? select : seed,
+    select,
+    focus: input.decision === "same" ? "node" : select ? null : "search",
+    focusDecision: input.decision === "different" ? (answer.decision_id ?? null) : null,
   };
 }

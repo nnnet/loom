@@ -10,7 +10,7 @@ Every op is served at `POST /v1/<op>` over HTTP and, unless its line says otherw
 
 ## `run.active`
 
-WHAT: The active runs (coding sessions and SDK runs) of `namespace` and the `namespaces` you name, each with its state (working, waiting_on_person, stuck or unknown), the reason and since when…
+WHAT: The active runs (coding sessions and SDK runs) of `namespace` and the `namespaces` you name, plus, in the repositories of repos or my_repos, those of other namespaces that show presence.
 
 `POST /v1/run.active` · MCP `loom_run_active` · role `viewer` · read · not listed under the MCP `all` toolset
 
@@ -20,6 +20,8 @@ WHAT: The active runs (coding sessions and SDK runs) of `namespace` and the `nam
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `namespaces` | `list[str]` | *(computed)* | Other namespaces whose runs are listed beside `namespace`'s, at most 20 (`@me` is the end user's personal collection). |
 | `repos` | `list[str]` | *(computed)* | Only the runs in these repositories, at most 10: `host/owner/name`, a remote URL, `repo:<id>`, the 10-hex id, or an `owner/name` or code namespace the code index holds. |
+| `my_repos` | `bool` | `False` | Also list the presence of the active runs of other namespaces in the repositories of your own active runs, for each one you maintain or, under `LOOM_RUN_PRESENCE_SCOPE=readers`, whose code index you read (`repos_read` says why not). |
+| `with_intents` | `bool` | `False` | Also answer each run's `intents`: how many files it changes, ten of them, and its overlaps with other live runs. |
 | `states` | `list[Literal['working', 'waiting_on_person', 'stuck', 'unknown', 'completed', 'failed', 'cancelled']]` | *(computed)* | Only the runs in these states; empty lists every state. |
 | `mine` | `bool` | `False` | Only the caller's own runs: those whose `actor` is one of the caller's spellings. |
 | `actors` | `list[str]` | *(computed)* | Only the runs whose `actor` is one of these principals (`human:<subject>`, `process:<subject>`), compared in any case. |
@@ -33,8 +35,10 @@ WHAT: The active runs (coding sessions and SDK runs) of `namespace` and the `nam
 | Output field | Type | Meaning |
 | --- | --- | --- |
 | `runs` | `list[ActiveRun]` | The runs: the caller's own first, then waiting on a person, stuck, working, unknown and closed, each by last activity, newest first; at most `limit`. |
-| `truncated` | `bool` | True when more runs match than `runs` holds: past `limit`, or past the 5,000 runs one call reads. |
+| `truncated` | `bool` | True when more runs match than `runs` holds: past `limit`, past the 5,000 runs one call reads or the 2,000 runs of other namespaces it reads by repository, or when an intents read reached its 5,000 rows. |
 | `namespaces_read` | `list[str]` | The namespaces read: `namespace` and each of `namespaces` the caller may read. |
+| `repos_read` | `list[RepoRead]` | The repositories whose presence was asked for (`repos`, `my_repos`), each with your audience on it and why its presence was not read. |
+| `presence_scope` | `str` | `LOOM_RUN_PRESENCE_SCOPE` as this call read it: `maintainers`, `readers` or `off`. |
 | `generated_at` | `str` | When the answer was computed, ISO UTC; each run's state holds at this time. |
 
 ## `run.begin`
@@ -204,6 +208,9 @@ Replay one run: goal, status, final response, the memories it relied on, the mem
 | `intents` | `list[IntentView]` | What the run reported changing in its repository (run.intent), the most recently reported first, at most 500. |
 | `intents_expired` | `bool` | True when the run began more than 30 days ago, longer than intents are kept, and it lists none: any it reported have expired. |
 | `code` | `RunCode` | The commits and pull requests the run produced, and why each pending commit is pending; empty when they cannot be read (`run_get: code_failed` in `degraded`). |
+| `questions` | `list[QuestionSummary]` | The questions the run asked a person (question.ask), newest first, at most 50; a question waiting in a namespace you cannot read is left out. |
+| `visible_to` | `list[VisibleTo] \| None` | Who sees the run, on your own run only: you, the readers of its namespace and, while it shows its presence, its repository's maintainers or readers; null on another's. |
+| `cwd` | `str \| None` | The run's working directory, as its client recorded it, on your own run only; null on another's and when none was recorded. |
 
 ## `run.grade`
 

@@ -237,13 +237,11 @@ _MCP_CORE_OPS: frozenset[str] = frozenset(
         "memory.delete",
         # Refuse: the in-band "never remember X" consent verb.
         "blacklist.add",
-        # Read by exact key, and every version of a key; recall by meaning is
-        # loom_search.
+        # Read by exact key; recall by meaning is loom_search. A key's versions
+        # (memory.history) and a write over many rows (memory.apply) run through
+        # loom_op: their schemas are large and agents seldom call them.
         "memory.get",
-        "memory.history",
-        # The two write shapes an agent reaches for after set/delete: a wide,
-        # previewed write over a scope and a per-row lock.
-        "memory.apply",
+        # The per-row lock an agent controls, beside pin and refuse.
         "memory.lock",
         # One-call task-context loader.
         "context.pack",
@@ -331,6 +329,8 @@ _MCP_TASK_OPS: frozenset[str] = frozenset(
         "inbox.list",
         # An orchestrator polls the state of the runs it started.
         "run.active",
+        # A headless run asks a person and waits for the answer.
+        "question.ask",
     }
 )
 

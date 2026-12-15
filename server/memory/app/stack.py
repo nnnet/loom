@@ -36,7 +36,7 @@ from server.memory.domain.use_guidance import (
     document_guidance,
     guidance_for_row,
 )
-from server.memory.store.sql import FILE_LISTING_VISIBLE
+from server.memory.store.sql import FILE_LISTING_VISIBLE, PINNED_KEYS_CAP
 from server.observability import degradations
 
 log = logging.getLogger(__name__)
@@ -235,12 +235,23 @@ async def _stack_pinned(ch: Any, input: MemoryStackInput, fill: _StackFill) -> N
           AND user_id = {{uid:String}}
           AND session_id = {{sid:String}}
           AND pinned = 1
+          -- FINAL collapses only this identity's keys holding a pinned version, found
+          -- without FINAL (whose exact mode widens the pinned index to every key range a
+          -- kept granule overlaps); every head served below is one of them.
+          AND (agent, user_id, session_id, memory_key) IN (
+              SELECT agent, user_id, session_id, memory_key
+              FROM loom.memory
+              WHERE org = {{org:String}} AND namespace = {{ns:String}}
+                AND agent = {{agent:String}} AND user_id = {{uid:String}}
+                AND session_id = {{sid:String}} AND pinned = 1
+          )
           AND ({FILE_LISTING_VISIBLE})
           AND status IN ('active', 'conflicted')
           AND {fact_scope.in_line_sql()}
           {scope}
         ORDER BY version DESC
         LIMIT {{lim:UInt32}}
+        {PINNED_KEYS_CAP}
         """,
         params=params,
     )

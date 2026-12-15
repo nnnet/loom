@@ -50,3 +50,10 @@ export function onGraphLinkClick(entity: string, opts: { from?: string; focusKey
     openGraphAt(entity, opts);
   };
 }
+
+/** The address of `entity`'s Identity section in the Graph view (Open identity): its walk,
+ *  with the node selected and the section open, so a person can share it with an admin. */
+export function identityHref(entity: string, namespace?: string): string {
+  const seed = entity.trim().toLowerCase();
+  return navigationHref("graph", { seed, panel: "identity" }, namespace);
+}

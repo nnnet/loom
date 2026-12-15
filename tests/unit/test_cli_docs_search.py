@@ -279,6 +279,41 @@ def test_a_hits_place_is_read_from_its_locator(hit: dict[str, Any], place: str) 
     assert cli_docs_search._where(hit) == place
 
 
+def test_a_meeting_or_chat_hit_says_who_spoke_where_and_when(
+    wired: Wire, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when a transcript hit prints no speakers, offset or UTC time, lists more
+    than three names, or when a hit of a meeting with no turn placed prints an empty
+    line."""
+    first = {"speaker": "Ben", "said_at": "2026-11-03T14:12:05+00:00", "char_start": 0}
+    meeting = {
+        "kind": "meeting",
+        "time_precision": "turn",
+        "speakers": ["Ben", "Ana", "Cy", "Dee", "Eli"],
+        "offset_text": "12:34 into the recording",
+        "turns": [first],
+    }
+    chat = {"kind": "chat", "time_precision": "turn", "speakers": ["Ana"], "turns": [first]}
+    bare = {"kind": "meeting", "time_precision": "section", "speakers": [], "turns": []}
+    hits = [
+        _hit("zoom://m/1", "Ben: drop the cache", discussion=meeting),
+        _hit("slack://t/1", "Ana: agreed", discussion=chat),
+        _hit("zoom://m/2", "no map yet", discussion=bare),
+    ]
+    _, (code, out, _) = _search(wired, capsys, _answer(*hits), "cache")
+    assert code == 0
+    assert out.split("\n")[:8] == [
+        "zoom://m/1\t2026-01-02T03:04:05Z\t",
+        "  Ben, Ana, Cy and 2 more · 12:34 into the recording · 2026-11-03 14:12 UTC",
+        "    Ben: drop the cache",
+        "slack://t/1\t2026-01-02T03:04:05Z\t",
+        "  Ana · 2026-11-03 14:12 UTC",
+        "    Ana: agreed",
+        "zoom://m/2\t2026-01-02T03:04:05Z\t",
+        "    no map yet",
+    ]
+
+
 def test_a_hit_at_a_record_time_says_when_it_was_recorded_and_what_happened_since(
     wired: Wire, capsys: pytest.CaptureFixture[str]
 ) -> None:

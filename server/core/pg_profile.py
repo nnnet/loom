@@ -106,6 +106,19 @@ async def check_durability() -> Durability:
     return verdict
 
 
+async def check_stats_grant() -> bool:
+    """Whether this role reads another role's transaction state (`pg_read_all_stats`), with
+    a warning when it does not: Postgres then hides another role's `xact_start`, and the
+    snapshot gauge times only Loom's own transactions."""
+    seen = bool(await pg.fetchval("SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')"))
+    if not seen:
+        log.warning(
+            "Postgres: this role lacks pg_read_all_stats, so another role's open transaction "
+            "reads as no snapshot held (LoomSnapshotHeld); GRANT pg_read_all_stats TO the role"
+        )
+    return seen
+
+
 async def standby_now() -> Literal["synchronous", "primary_only", "waiting"] | None:
     """How a commit made now is acknowledged, what `/v1/health` reports: "synchronous" (the
     standbys it waits for are attached), "primary_only" (none is named: an HA manager that
@@ -378,9 +391,9 @@ async def pending_files() -> list[str]:
 
 
 async def start() -> list[str]:
-    """Open Postgres, apply its migrations and check its durability: the Postgres
-    profile's boot steps before `require_authority`. Returns the Postgres migration
-    files a process that applies none skipped."""
+    """Open Postgres, apply its migrations and check its durability and the role's stats
+    grant: the Postgres profile's boot steps before `require_authority`. Returns the
+    Postgres migration files a process that applies none skipped."""
     from server.core.schema import pg_migrate
 
     if (
@@ -400,4 +413,5 @@ async def start() -> list[str]:
     else:
         pending = await pending_files()
     await check_durability()
+    await check_stats_grant()
     return pending

@@ -14,6 +14,7 @@ import pytest
 from pydantic import BaseModel
 
 from server.code.domain.index.remote import repo_id_of, repo_tag
+from server.memory.api.models_session_brief import SessionBriefSaveInput
 from server.tasks.api.models_run import RunBeginInput, RunCompleteInput, RunProgressInput
 
 _PLUGIN = Path(__file__).resolve().parents[2] / "integrations/claude-code-plugin"
@@ -22,6 +23,7 @@ _MODELS: dict[str, type[BaseModel]] = {
     "run.begin": RunBeginInput,
     "run.progress": RunProgressInput,
     "run.complete": RunCompleteInput,
+    "session.brief_save": SessionBriefSaveInput,
 }
 
 
@@ -31,7 +33,8 @@ def _wire() -> dict[str, Any]:
 
 
 def _model(key: str) -> type[BaseModel]:
-    # `run.progress.stop` is a `run.progress` body; `run.begin` is its own op.
+    # `run.progress.stop` is a `run.progress` body; `run.begin` and `session.brief_save`
+    # are their own ops.
     return _MODELS[key.rsplit(".", 1)[0] if key.count(".") > 1 else key]
 
 
@@ -86,3 +89,24 @@ def test_the_plugin_and_server_agree_on_the_repository_id() -> None:
     assert repo_id_of(repo["canonical"]) == repo["repo_id"]
     assert repo_tag(repo["remote"]).removeprefix("repo:") == repo["repo_id"]
     assert _wire()["requests"]["run.begin"]["repo"] == repo["canonical"]
+
+
+def test_the_close_sends_again_the_commits_a_report_sent() -> None:
+    # A sha the run holds is not stored again, so the close's range adds none.
+    commit = RunProgressInput.model_validate(_wire()["requests"]["run.progress.commit"])
+    complete = RunCompleteInput.model_validate(_wire()["requests"]["run.complete"])
+    assert commit.commits and complete.commits == commit.commits
+    # The report names the branch and HEAD the commit left the checkout at.
+    assert (commit.branch, commit.head_sha) == (commit.commits[0].branch, commit.commits[0].sha)
+
+
+def test_a_pull_request_report_names_its_branch() -> None:
+    # The run's marker on the pull request takes the run's branch as the call leaves it.
+    pr = RunProgressInput.model_validate(_wire()["requests"]["run.progress.pr"])
+    assert pr.pr_number and pr.branch and not pr.commits
+
+
+def test_a_brief_save_names_the_session_run() -> None:
+    begin = _wire()["requests"]["run.begin"]
+    brief = SessionBriefSaveInput.model_validate(_wire()["requests"]["session.brief_save"])
+    assert (brief.run_id, brief.session_id) == (begin["run_id"], begin["session_id"])

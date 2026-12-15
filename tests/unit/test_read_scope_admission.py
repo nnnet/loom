@@ -202,6 +202,7 @@ def test_a_pinned_token_reaches_only_ops_that_honour_its_scope(op: Any) -> None:
         "code.agent_sessions",
         "code.session_timeline",
         "code.hook_events",  # writes the hook events those three show
+        "code.why",  # its linked runs carry no user filter
         "code.repo.remove",  # a retirement erases every user's rows in the namespace
         "code.repo.remove_all",
     ],

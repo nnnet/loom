@@ -166,6 +166,9 @@ unless the client declares [session protection](#session-protection).
 - A keyword the op does not take raises `ArgumentError` before anything is sent, with the
   nearest field name. A `nil` keyword is left out; to send an explicit `null`, pass a Hash
   body first: `client.memory.set({ "ttl_seconds" => nil }, memory_key: "k", value: "v")`.
+- An argument is sent when its Arrays and Hashes nest up to 256 inside one another. A
+  deeper one, or one that holds itself, raises `ArgumentError` before anything is sent;
+  `client.call` and the memory shorthands do the same.
 - `request_options:` takes `idempotency_key:` (your own key, for a job that may run twice),
   `retry_policy:` (fields set over the client's policy for this call) and
   `automatic_capture:` (the application sends this call on its own; see

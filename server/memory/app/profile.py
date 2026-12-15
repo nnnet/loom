@@ -376,6 +376,18 @@ async def handle_profile_render(input: ProfileRenderInput) -> ProfileRenderOutpu
               AND namespace = {{ns:String}}
               {agent_clause}
               {user_clause}
+              -- FINAL collapses only the keys holding a profile version, found without
+              -- FINAL (whose exact mode widens the memory_type index to every key range
+              -- a kept granule overlaps); every head served below is one of them.
+              AND (agent, user_id, session_id, memory_key) IN (
+                  SELECT agent, user_id, session_id, memory_key
+                  FROM loom.memory
+                  WHERE org = {{org:String}}
+                    AND namespace = {{ns:String}}
+                    {agent_clause}
+                    {user_clause}
+                    AND memory_type = 'profile'
+              )
               AND memory_type = 'profile'
               AND tombstoned_at IS NULL
               -- a head scrubbed by memory.redact reads as no section, not as its marker

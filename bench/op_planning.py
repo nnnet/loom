@@ -33,7 +33,11 @@ bench/fixtures/op_planning_tasks_retired.jsonl holds seven memory.apply
 tasks outside the main set; with `--tasks` it re-scores them, and with the
 main file's `legacy` cohort they make up the 37-task set earlier scores used,
 so a new score can be read against those. Both files
-are hand written; their unit test keeps the ids disjoint.
+are hand written; their unit test keeps the ids disjoint. No toolset this
+bench scores lists memory.apply or memory.history: `--with-tool memory.apply
+--with-tool memory.history` appends them in the compact shape `--with-tool`
+builds, so those tasks' scores do not compare with runs whose listing carried
+them.
 
 Usage:
   # planning (needs ANTHROPIC_API_KEY); toolset = all | core | coding | atomic,

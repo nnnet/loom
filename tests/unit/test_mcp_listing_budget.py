@@ -117,9 +117,9 @@ def test_input_schema_keeps_every_argument_and_field_description():
     """Full inputSchema: the argument tree and its prose are what the compact
     profile cuts and the standard profile keeps."""
     by = {t["name"]: t for t in _listing("core", True)}
-    apply = by["loom_memory_apply"]["inputSchema"]
-    assert {"target", "action", "reason", "limit", "dry_run"} <= set(apply["properties"])
-    assert "$defs" in apply and "ApplyTarget" in apply["$defs"]
+    save = by["loom_memory_set"]["inputSchema"]
+    assert {"memory_key", "value", "citations", "ttl_seconds"} <= set(save["properties"])
+    assert "$defs" in save and "Citation" in save["$defs"]
     assert by["loom_search"]["inputSchema"]["properties"]["page"].get("description")
     full = {t["name"]: t for t in _listing("core", True, "full")}
     n_field_desc = lambda t: json.dumps(t["inputSchema"]).count('"description"')  # noqa: E731
@@ -700,8 +700,6 @@ def test_listing_budget_chars_over_four():
     long description pays for itself here."""
     # Every listing here has the write tool, whose `citations` field and the two models
     # it names cost 514 tokens (515 on `core` without code tools).
-    # Both `core` listings carry memory.apply's `target.rows` and the row reference it
-    # names (82 tokens of schema): an enforcing call takes no other target.
     # The write tool's text ends with the sentence on a namespace's review rule
     # (36 tokens), on every listing here: an agent whose write waits as a proposal
     # must know its next recall does not return it.
@@ -716,16 +714,17 @@ def test_listing_budget_chars_over_four():
     # on every listing here: no curated listing carries the op a string or a regex in
     # documents needs, or the one that filters documents by date, folder, format, block
     # type or every tag.
-    # `blacklist.add`'s WHEN NOT sentence on keeping a name out of the entity graph (38
-    # tokens, 39 on the next listing): an agent asked to forget a name must not refuse
-    # every write that contains it when an admin can mark it not an entity.
-    assert _tok({"tools": _listing("core", True)}) <= 10_239
+    # `blacklist.add`'s WHEN NOT sentence on keeping a name out of the entity graph, with
+    # the dashboard place an admin marks it in (45 tokens, 46 on the next listing): an
+    # agent asked to forget a name must not refuse every write that contains it when an
+    # admin can mark it not an entity.
+    assert _tok({"tools": _listing("core", True)}) <= 9_010
     # The next two listings carry the `known_as_of` and `as_of` field descriptions of
     # memory.get (47 tokens).
     # The update tool's `entities` field (13 tokens) is on every listing that has the tool.
     # `loom_op` and `loom_code_read` carry `anthropic/maxResultSizeChars` (about 12
     # tokens each where listed): a capped reply with its note must reach the model inline.
-    assert _tok({"tools": _listing("core", False)}) <= 6_772
+    assert _tok({"tools": _listing("core", False)}) <= 5_542
     # `repo_group` on code.search, code.grep and code.symbol, with the clause in each
     # coding text that says which mode takes it and the op its names come from
     # (82 tokens).

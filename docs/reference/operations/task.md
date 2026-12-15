@@ -122,10 +122,13 @@ Count tasks by status for one inbox or every inbox of a namespace.
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `agent` | `str` | `'-'` | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
 | `inbox` | `str \| None` | `None` | Count one inbox; None counts every inbox owned by `namespace`. |
+| `question_namespaces` | `list[str]` | *(computed)* | Also count the open questions of these namespaces, at most 20, in one read; a namespace you cannot read is left out. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |
-| `counts` | `list[InboxCount]` | One row per (inbox, status, blocked_on) with its count and oldest `created_at`. |
+| `counts` | `list[InboxCount]` | One row per (inbox, status, blocked_on, for_me) with its count and oldest `created_at`. |
+| `questions` | `list[QuestionCount]` | With `question_namespaces`: open questions per namespace, inbox and `for_me`. |
+| `question_namespaces_read` | `list[str]` | The `question_namespaces` read; one you cannot read is missing. |
 
 ## `task.create`
 
@@ -277,6 +280,7 @@ Tasks in ``inbox`` (owner side) or, with ``posted_by_me``, the tasks the caller 
 | `limit` | `int` | `100` | At most this many rows, 1-500; `truncated` says more matched. |
 | `fields` | `list[str]` | *(computed)* | Columns to return per row (identity columns always ride along, unknown names are dropped); empty returns full task payloads. |
 | `newest_first` | `bool` | `False` | Newest first instead of the work-queue order. |
+| `for_me` | `bool` | `False` | Only tasks for you: questions addressed to you or to nobody, and every task of another kind. |
 
 | Output field | Type | Meaning |
 | --- | --- | --- |

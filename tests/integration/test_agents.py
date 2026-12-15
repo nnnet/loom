@@ -458,7 +458,7 @@ async def test_an_agent_settles_conflicts_in_its_own_namespace_only(ch: Any) -> 
             # The id as a client may spell it: the row kept is the one the store holds.
             done = await settle(kept.upper(), "revise")
             assert (done.resolved, done.affected_memory_ids) == (True, [dropped, kept])
-            assert await statuses(kept, dropped, plain) == ["active", None, "active"]
+            assert await statuses(kept, dropped, plain) == ["active", "superseded", "active"]
 
         # A namespace keeps one admin, so another takes over before the agent's goes.
         set_current_auth(None)

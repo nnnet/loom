@@ -1,7 +1,8 @@
-"""The coding plugins report a run's repository, branch, live state and checks. One coding
-session of each plugin (`integrations/claude-code-plugin/tests/e2e/run-ledger-session.mjs`)
-prompts, meets a permission prompt, runs the tests three times (failing twice, then passing)
-and replies; after each step `run.get` reads the run.
+"""The coding plugins report a run's repository, branch, live state, checks, commits and pull
+request. One coding session of each plugin
+(`integrations/claude-code-plugin/tests/e2e/run-ledger-session.mjs`) prompts, meets a
+permission prompt, runs the tests three times (failing twice, then passing), commits, opens a
+pull request and replies; after each step `run.get` reads the run.
 
 Runs against a real Control Plane + ClickHouse (LOOM_BASE_URL, LOOM_CH_*), with node and
 git on PATH.
@@ -131,3 +132,36 @@ def test_no_report_carries_the_reply_and_no_ledger_row_stores_it(session: dict[s
     finally:
         ch.close()
     assert rows == [(0,)]
+
+
+def test_a_commit_and_a_pull_request_link_to_the_run(session: dict[str, Any]) -> None:
+    plugin, codes = session["plugin"], session["codes"]
+    assert codes["checks"]["commits"] == [], plugin
+    made = codes["commit"]["commits"]
+    assert [(c["branch"], c["subject"], c["state"]) for c in made] == [
+        ("fix/f1", "Return two from f1", "pending")
+    ], plugin
+    sha = made[0]["sha"]
+    assert len(sha) == 40 and made[0]["repo_id"] == repo_id_of(ORIGIN)
+    assert [p["sha"] for p in codes["commit"]["pending"]] == [sha]
+    assert session["states"]["commit"]["head_sha"] == sha
+    # The pull request the call printed, in the run's repository, takes the pending commit
+    # on its branch.
+    pr = codes["pr"]
+    assert [(p["pr_number"], p["source"]) for p in pr["prs"]] == [(7, "explicit")], plugin
+    assert [(c["sha"], c["pr_number"], c["state"], c["source"]) for c in pr["commits"]] == [
+        (sha, 7, "linked", "explicit")
+    ]
+    assert session["states"]["pr"]["last_action"] == "ran gh pr"
+    # The close sends the commit again, which adds no row.
+    closes = [json.loads(r["body"]) for r in session["requests"] if r["path"] == "/v1/run.complete"]
+    assert [c["sha"] for c in closes[0]["commits"]] == [sha], plugin
+    assert [c["sha"] for c in codes["end"]["commits"]] == [sha]
+
+
+def test_run_active_finds_the_closed_run_by_its_pull_request(session: dict[str, Any]) -> None:
+    active = session["active"]
+    if "pr_number" in (active.get("ignored_args") or []):
+        pytest.skip("this server's run.active does not take pr_number")
+    assert [r["run_id"] for r in active["runs"]] == [session["run_id"]], session["plugin"]
+    assert active["runs"][0]["closed_at"]

@@ -144,6 +144,8 @@ class _CH:
         self.queries: list[str] = []
         # keys whose writer's live row is tagged decision:proposed
         self.proposed: set[str] = set()
+        # keys whose writer's row a conflict resolution superseded behind another row
+        self.superseded: set[str] = set()
 
     async def query_all(self, sql, params=None):
         self.queries.append(sql)
@@ -268,6 +270,7 @@ def env(monkeypatch):
         )
         return SimpleNamespace(
             value=last.value,
+            status="superseded" if memory_key in ch.superseded else "active",
             pinned=False,
             files=list(last.files or []),
             source_class=last.source_class or "asserted",
@@ -521,6 +524,26 @@ def test_outcome_on_unknown_decision_is_not_found(env) -> None:
                 )
             )
         )
+
+
+def test_outcome_on_a_superseded_decision_is_not_found_and_writes_nothing(env) -> None:
+    # A revise that kept another row leaves this one superseded with its record active.
+    from server.core.errors import NotFoundError
+    from server.memory.api.models_decision import DecisionOutcomeInput
+
+    ch, calls, h = env
+    d = asyncio.run(h.handle_decision_record(record_input()))
+    ch.superseded.add(d.memory_key)
+    sets, records = len(calls["set"]), len(calls["record"])
+    with pytest.raises(NotFoundError):
+        asyncio.run(
+            h.handle_decision_outcome(
+                DecisionOutcomeInput(
+                    org="o", namespace="n", memory_key=d.memory_key, realized_outcome="x"
+                )
+            )
+        )
+    assert (len(calls["set"]), len(calls["record"])) == (sets, records)
 
 
 @pytest.fixture
@@ -865,6 +888,7 @@ def test_outcome_keeps_an_empty_files_list_from_the_live_row(env, monkeypatch) -
     async def row_without_files(identity, memory_key, **kw):
         return SimpleNamespace(
             value="",
+            status="active",
             pinned=False,
             files=[],
             source_class="asserted",

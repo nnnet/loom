@@ -13,6 +13,7 @@ import httpx
 
 from server.clients._http import get_model_client
 from server.clients._http_errors import raise_for_status_with_detail
+from server.clients._retry import unavailable_after_retries
 from server.core.errors import GatewayRequiredError
 from server.core.llm_provider import vertex_route
 from server.llm import customer, traits, vertex_auth
@@ -239,7 +240,7 @@ class VertexLLMClient:
         response_options = _response_options(call.response_format)
         timeout_s = settings.llm_request_timeout_s
         deadline = time.monotonic() + timeout_s
-        with recording(_SOURCE):
+        with unavailable_after_retries(self.provider, self.model), recording(_SOURCE):
             async with asyncio.timeout(timeout_s):
                 cap = traits.output_cap(self.model, call.max_tokens)
                 reply = await self._send(call, cap, response_options, deadline)

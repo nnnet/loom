@@ -20,7 +20,12 @@ from server.memory.store.rows import (
     identity_key,
     next_version,
 )
-from server.memory.store.sql import _MEMORY_FINAL_PROJECTION, _SEQUENTIAL, attested_sql
+from server.memory.store.sql import (
+    _INDEX_SET_MAX_KEYS,
+    _MEMORY_FINAL_PROJECTION,
+    _SEQUENTIAL,
+    attested_sql,
+)
 
 _NOT_TTL_MANAGED = (
     " AND (org, namespace) NOT IN"
@@ -41,12 +46,6 @@ _NOT_LOCKED_AGAINST_EXPIRY = (
 # loom.memory's sort key: what FINAL collapses on, and what a keyed read names
 # so the primary index prunes it.
 _MEMORY_KEY = ", ".join(IDENTITY_COLUMNS)
-
-# The keys a subquery may hand the primary index. ClickHouse prepares such a set
-# for the index at a cost that grows faster than the set (9.3 s and 859 MiB for
-# 200,000 keys); past this many it filters by the set unpruned.
-# not a setting: follows the cost of ClickHouse's index set, not a deployment's load
-_INDEX_SET_MAX_KEYS = 10_000
 
 
 async def find_expired_candidates(

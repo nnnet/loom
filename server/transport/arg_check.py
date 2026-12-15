@@ -24,6 +24,9 @@ MCP's `loom_search` answer names one more: the `namespace` the screen dropped fr
 call (`search_ignored_block`).
 
 An identity field UTF-8 cannot encode is refused by name (`unencodable_identity`).
+
+An argument nested deeper than `MAX_NESTING` is refused by name (`nesting_refusal`), and
+an answer nested deeper than the encoder writes is served cut and noted (`served`).
 """
 
 from __future__ import annotations
@@ -34,10 +37,11 @@ from contextvars import ContextVar
 from typing import Any
 from urllib.parse import quote
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from server.core.errors import ValidationError
 from server.core.hashing import valid_unicode
+from server.core.nesting import ANSWER_CUT, ANSWER_WRAP, MAX_NESTING, cut_copy, nests_past
 from server.operations.arguments import IDENTITY_KEYS, TRANSPORT_KEYS, known_fields
 
 
@@ -252,7 +256,8 @@ def _merged(own: list[Any], unknown: list[str]) -> list[str]:
 
 
 class ArgumentRefused:
-    """A write's close-match unknown key, raised by the transports as a 422."""
+    """A refusal made before validation (an argument nested too deep, a time field the op
+    cannot honour, a write's close-match unknown key), raised by the transports as a 422."""
 
     def __init__(self, detail: dict[str, Any]) -> None:
         self._detail = detail
@@ -289,10 +294,32 @@ def past_time_refusal(op: Any, args: Any) -> dict[str, Any] | None:
     }
 
 
+def nesting_refusal(op: Any, args: Any) -> dict[str, Any] | None:
+    """The 422 detail for a call with an argument that nests arrays and objects more than
+    `MAX_NESTING` deep, each dot in an object's key counted as a level (`nests_past`),
+    else None. Every op, read or write, and an argument the op has no field for alike. It
+    names the first such argument in sorted order and never its value. A name that cannot
+    be echoed (`names_fit`) is not named."""
+    if not isinstance(args, dict):
+        return None
+    for name in sorted(args):
+        if not nests_past(args[name], MAX_NESTING):
+            continue
+        told = f"nests arrays and objects more than {MAX_NESTING} deep"
+        if not names_fit([name]):
+            return ValidationError(f"{op.name}: an argument {told}").to_detail()
+        return ValidationError(f"{op.name}: argument {name!r} {told}", field=name).to_detail()
+    return None
+
+
 def named_argument_error(op: Any, args: Any) -> Any:
-    """The 422 a call must answer before validation, or None: a time field the op
-    cannot honour, or a write's misspelled argument."""
-    refused = past_time_refusal(op, args) or refusal(op, ignored_block(op, args))
+    """The 422 a call must answer before validation, or None: an argument nested too
+    deep, a time field the op cannot honour, or a write's misspelled argument."""
+    refused = (
+        nesting_refusal(op, args)
+        or past_time_refusal(op, args)
+        or refusal(op, ignored_block(op, args))
+    )
     return ArgumentRefused(refused) if refused is not None else None
 
 
@@ -317,6 +344,52 @@ def _note(op: Any, keys: list[str]) -> None:
     )
 
 
+_ANY = TypeAdapter[Any](Any)
+# The note of an answer served cut, as `degraded` lists it.
+_NESTING_CUT = "answer: nesting_cut"
+
+
+def _json_dump(result: Any) -> Any:
+    """`result` in JSON mode, by the encoder the route itself uses, dumped inside
+    `ANSWER_WRAP` arrays: an answer the route's own encode would refuse for its depth
+    is refused here."""
+    wrapped = result
+    for _ in range(ANSWER_WRAP):
+        wrapped = [wrapped]
+    body = _ANY.dump_python(wrapped, mode="json")
+    for _ in range(ANSWER_WRAP):
+        body = body[0]
+    return body
+
+
+def served(result: Any) -> tuple[Any, Any]:
+    """The result an answer is built from and its JSON-mode dump. An answer nested deeper
+    than the encoder writes is served from a copy in which every array and object below
+    level `ANSWER_CUT` is null (the answer object is level 1), noted
+    `answer: nesting_cut`: an argument nests at most `MAX_NESTING`, so only a value stored
+    without that bound is cut, and what is left of it is deeper than a write accepts. The
+    handler's result is not changed. Any other encode error is raised as it is. A result
+    that is no model is returned as it is."""
+    from server.observability import degradations
+
+    if not hasattr(result, "model_dump"):
+        return result, result
+    try:
+        return result, _json_dump(result)
+    except ValueError:
+        kept, cut = cut_copy(result, ANSWER_CUT)
+        if not cut:
+            raise
+        degradations.partial("answer", "nesting_cut")
+        return kept, _json_dump(kept)
+
+
+def served_cut(body: Any) -> bool:
+    """Whether `body` is the dump of an answer `served` cut, by its note: a replay knows
+    the answer by its stored body alone."""
+    return isinstance(body, dict) and _NESTING_CUT in (body.get("degraded") or ())
+
+
 def response_body(op: Any, args: Any, result: Any) -> Any:
     """The dumped result a transport returns, with `ignored_args` /
     `did_you_mean` when the call carried keys the op does not read, and `degraded`
@@ -325,7 +398,7 @@ def response_body(op: Any, args: Any, result: Any) -> Any:
     from server.observability.degradations import on_response
     from server.transport.epoch_nulls import scrub
 
-    body = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    _, body = served(result)
     body = scrub(op.output_model, body)  # a zero date is "never"
     block = ignored_block(op, args)
     if block:

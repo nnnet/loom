@@ -6,6 +6,7 @@ the plugin's `tests/code-check.test.mjs`."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -18,7 +19,7 @@ import pytest
 import server.cli.doctor_client as dc
 import server.cli.install_hooks as hooks
 from server.cli._install_common import RecordSessions
-from server.code.domain.clients import ALLOW_UNVERIFIED
+from server.code.domain.clients import ALLOW_UNVERIFIED, HOOK_CLIENTS
 from server.code.domain.units import LARGE_REPLY_TOOLS
 
 pytestmark = pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX sh")
@@ -171,11 +172,27 @@ def test_an_mcp_entry_install_wrote_without_its_hook_warns_and_no_entry_says_not
         "Fix: `loom install --client copilot`.",
     )
     assert lines["client:code-hook:cursor"] == (
+        "WARN",
+        "not installed; Cursor (Grok Build) agents are not steered to the index. "
+        "Fix: `loom install --client cursor`.",
+    )
+    assert "client:code-hook:gemini" not in lines, "an entry without the header is not ours"
+
+
+def test_an_mcp_entry_without_the_hook_of_a_client_whose_allow_output_waits_passes(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`loom install` puts no hook in a client whose allow output no recorded session
+    confirms: its fix would change nothing."""
+    table = dict(HOOK_CLIENTS)
+    table["cursor"] = dataclasses.replace(table["cursor"], allow_verified=False)
+    monkeypatch.setattr(dc, "HOOK_CLIENTS", table)
+    _mcp(home / ".cursor" / "mcp.json", {"X-Loom-Client": "cursor"})
+    assert _checks(home)["client:code-hook:cursor"] == (
         "PASS",
         "not installed; Cursor (Grok Build) agents are not steered to the index "
         f"({ALLOW_UNVERIFIED}).",
-    ), "loom install puts no Cursor hook yet: nothing to fix"
-    assert "client:code-hook:gemini" not in lines, "an entry without the header is not ours"
+    )
 
 
 def test_on_windows_an_mcp_entry_without_its_hook_passes(

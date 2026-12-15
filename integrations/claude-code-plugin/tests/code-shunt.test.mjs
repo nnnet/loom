@@ -809,6 +809,7 @@ test("readsOnly: a command that reads as having written no file, and nothing it 
     "git --no-pager log --oneline -5 2>&1 | tail -3",
     "git -C /repo status --short",
     "git -c core.pager=cat show HEAD --stat",
+    "git --namespace=x --config-env user.name=NAME log -1",
     // Quoted text is the program's own: a comparison, a pattern with a bracket or an escape.
     'grep -n "a > b" f.py 2>/dev/null',
     'grep -c "f(x)" f.py >/dev/null 2>&1',
@@ -892,6 +893,9 @@ test("readsOnly: a command that reads as having written no file, and nothing it 
     "git stash -q",
     "git checkout -- f.py",
     "git -C /repo apply fix.patch",
+    // git that names its repository by an option, which is not followed.
+    "git --git-dir=/elsewhere/.git status",
+    "git --work-tree /elsewhere diff",
     // find that removes or runs.
     "find . -name '*.pyc' -delete",
     "find . -name x -exec rm {} +",

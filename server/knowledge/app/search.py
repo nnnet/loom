@@ -148,6 +148,9 @@ class ChunkHit:
     unread: bool = False
     # Why the original hid the chunk's text (`hidden_text.REASONS`); '' for none.
     hidden: str = ""
+    # Where the chunk's text starts in its document's text; -1 when the chunk records no
+    # place (only a chunk with a section path records one).
+    char_start: int = -1
 
     @property
     def section(self) -> str:
@@ -221,9 +224,12 @@ def fuse_rrf(
 
 def _structure(row: dict[str, Any]) -> dict[str, Any]:
     """The ChunkHit fields of a chunk row beyond its key and provenance: what its
-    metadata records (`read_structure`) and why the original hid its text."""
+    metadata records (`read_structure`) and why the original hid its text. A chunk
+    records its place in the document only with a section path; without one the 0
+    `read_structure` answers is no place."""
     meta = read_structure(row.get("chunk_metadata"))
     return {
+        "char_start": meta.char_start if meta.section_path else -1,
         "section_path": meta.section_path,
         "revision": meta.revision,
         "format": meta.format,

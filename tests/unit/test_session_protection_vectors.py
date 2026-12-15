@@ -1,6 +1,7 @@
 """The shared session protection vectors: the Python client's walk gives each vector with
-an envelope its outcome, a bound transport gives each vector with a body its outcome, and
-the file has the form every client's reader expects."""
+an envelope its outcome, a bound transport gives each vector with a body its outcome, the
+file has the form every client's reader expects, and the rows of an escape and of nested
+objects hold the bytes they name."""
 
 from __future__ import annotations
 
@@ -94,6 +95,20 @@ async def test_a_bound_transport_gives_each_body_its_outcome(
         assert family.protected is (vector["expect"] == "mirrored")
     finally:
         await transport.close()
+
+
+def test_the_rows_of_an_escape_and_of_nested_objects_hold_the_bytes_they_name() -> None:
+    """Fails when one of these rows is absent or joins into other bytes: an escape the
+    file's own parser reads sends a client the plain name, a count off by one sends
+    another depth, and the row then pins nothing."""
+    bodies = {vector["name"]: _body(vector) for vector in _BODIES}
+    assert bodies["body-escaped-mark-key"] == b'{"\\u006dirrored":true}'
+    assert bodies["body-text-escaped-block-type-marked"] == (
+        b'{"content":[{"type":"\\u0074ext","text":"{\\"mirrored\\":true}"}]}'
+    )
+    for levels in (512, 513):
+        nested = b'{"a":' * (levels - 1) + b"{}" + b"}" * (levels - 1)
+        assert bodies[f"body-objects-nested-{levels}"] == nested
 
 
 def test_every_vector_is_well_formed() -> None:

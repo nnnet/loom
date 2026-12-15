@@ -235,6 +235,21 @@ describe("Inspector sources", () => {
     expect(line).not.toHaveTextContent("deleted");
     vi.mocked(listFacts).mockImplementation(async () => facts as never);
   });
+
+  it("marks a fact another name of its entity states newer as not current, with the reason", async () => {
+    serve([
+      {
+        ...fact([{ memory_key: "notes/acme", status: "active" }], false),
+        current: false,
+        not_current_reason: "globex is newer for works_at",
+      },
+    ]);
+    mount();
+    expect(await screen.findByText(/not current — globex is newer for works_at/)).toBeInTheDocument();
+    // Its sources stay listed.
+    expect(screen.getByRole("button", { name: "Open notes/acme (active)" })).toBeInTheDocument();
+    vi.mocked(listFacts).mockImplementation(async () => facts as never);
+  });
 });
 
 describe("Inspector hints", () => {

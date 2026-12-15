@@ -14,9 +14,9 @@
 //
 // After a tool call the launcher (or the Codex hook) decides once whether a
 // report is due (`progressDue`): at once when it clears a wait, follows a
-// Stop or ran a check (lib/run-checks.mjs), else at most once a minute. That
-// decision is on every tool call's host path, so it reads one file and
-// nothing else.
+// Stop, ran a check (lib/run-checks.mjs) or made a commit, a push or a pull
+// request (lib/run-code.mjs), else at most once a minute. That decision is on
+// every tool call's host path, so it reads one file and nothing else.
 
 import os from "node:os";
 import path from "node:path";
@@ -37,6 +37,7 @@ import {
 } from "./loom-client.mjs";
 import { isLoomTool } from "./mentor-hint.mjs";
 import { appendChecks, checksOf, ranCheck, withoutRefusedChecks } from "./run-checks.mjs";
+import { BRANCH_MAX, GIT_MS, codeFields, codeSignalOf, onRecordSince } from "./run-code.mjs";
 import { COMMIT_ID, readRunState, runLedgerEnabled, sessionRunId } from "./run-hook.mjs";
 import { offView } from "./session-switches.mjs";
 import { commandText, listParts, normalizeToolName, programWords } from "./shell-command.mjs";
@@ -45,8 +46,6 @@ import { readJsonFile, removeFile, sessionStatePath, writeJsonFile } from "./tmp
 export const THROTTLE_MS = 60_000;
 export const DOING_MAX = 300;
 export const LAST_ACTION_MAX = 200;
-export const BRANCH_MAX = 200;
-export const GIT_MS = 200;
 
 /** The host events that change the session's turn or wait (`signalPatch`). */
 export const SIGNAL_EVENTS = new Set([
@@ -183,10 +182,13 @@ export function jobSignal(payload) {
 
 /** What of a tool call is due a report at once, outside the throttle, or
  *  null for nothing: a check it ran, as its report will carry it
- *  (`ranCheck`; `statusByEvent` as there). Read on every tool call's host
- *  path, from the payload alone. */
+ *  (`ranCheck`; `statusByEvent` as there), and a commit, push or pull request
+ *  it made (`codeSignalOf`). Read on every tool call's host path, from the
+ *  payload alone. */
 export function signalOf(event, payload, { env = process.env, statusByEvent = false } = {}) {
-  return ranCheck(event, payload, { env, statusByEvent }) ? { check: true } : null;
+  const check = ranCheck(event, payload, { env, statusByEvent });
+  const code = codeSignalOf(event, payload);
+  return check || code ? { check, code } : null;
 }
 
 /** Whether a tool call is due a run.progress: one file read, no git and no
@@ -334,17 +336,21 @@ export function lookupCheckout(cwd) {
  *  report was due); a Codex hook decides and stamps here, reading the run's
  *  state only for a report that is due. Nothing before the run's begin
  *  answered. The checks the call ran go with the report and into the
- *  session's log, which the close sends again. `off`: whether the session is
- *  off the record, as the caller read it, which sends no check and logs none;
- *  `checkout`: the checkout's lookupCheckout, asked only for a report that is
- *  sent, which the caller reuses. */
+ *  session's log, which the close sends again, and so do the commits and the
+ *  pull request it made (lib/run-code.mjs). `view`: the session's offView, as
+ *  the caller read it: while the session is off it sends no check, commit or
+ *  pull request and logs none, and once it went off it sends no range of
+ *  commits, which could hold one made while it was off, and reads back only a
+ *  commit made after it was last back on (onRecordSince). `checkout`: the
+ *  checkout's lookupCheckout, asked only for a report that is sent, which the
+ *  caller reuses. */
 export async function afterToolProgress(
   event,
   payload,
   {
     env = process.env,
     now = Date.now(),
-    off = offView(payload, { env }).off,
+    view = offView(payload, { env }),
     checkout = () => lookupCheckout(payload.cwd),
   } = {},
 ) {
@@ -354,8 +360,10 @@ export async function afterToolProgress(
   // In the hook: Codex or the generic wiring, whose PostToolUse may follow a
   // failed command. Claude Code's copy: its host runs PostToolUseFailure for one.
   const inHook = !process.argv[4];
+  const { off } = view;
   if (inHook && !progressDue(event, payload, { env, now, off, turns })) return;
-  if (!readRunState(sid).begun) return;
+  const run = readRunState(sid);
+  if (!run.begun) return;
   const marker = inHook ? claimSend(sid, { turns, now }) : jobSignal(payload);
   if (!marker) return;
   const token = resolveToken();
@@ -369,6 +377,9 @@ export async function afterToolProgress(
       appendChecks(sid, checks);
       fields.checks = checks;
     }
+    const since = onRecordSince(view, run.at);
+    const code = { root, scope, startHead: run.start_head, since, ranges: !view.everOff };
+    Object.assign(fields, codeFields(event, payload, code));
   }
   // Claude Code's copy, which nothing waits on, holds for the answer: its
   // process exits a grace after its scripts return (runHooksTogether), which

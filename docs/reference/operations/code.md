@@ -285,11 +285,53 @@ Which merged PRs last touched these lines, between release A and B?
 | `symbol` | `dict[str, Any]` | the enclosing function of the range when the index has one: {qualified_name, start_line, end_line} |
 | `latest_pr` | `int` | the newest PR among those blame named (0 when none) |
 | `lines` | `dict[str, Any]` | {total, attributed, noise, outside_window, unmapped} |
+| `unmapped_commits` | `list[str]` | In-window commits whose lines no PR claims (direct pushes), in blame order; at most 20. |
 | `legs` | `dict[str, Any]` | {blame{status, warm, ms, window_commits, graph_truncated}, ledger{status, skipped: [{namespace, reason: not_readable}] when the trunk is unreadable}, introduced{status ok\|skipped, ms, git_calls, demoted, promoted, blameless}} |
 | `first_release_basis` | `str` | How `first_release` was derived; "" when the mirror has no branch-cut tags. |
 | `tracker_namespace` | `str` | The tracker namespace bound to this code namespace; "" when none is bound. |
 | `tracker_unavailable` | `bool` | True when a tracker is bound but its read failed; the candidates stand without `has_test` / `caused_by` / `fixes`. |
 | `trace_run_id` | `str` | Id of this call's trace row; pass it to `code.outcome`. |
+
+## `code.branch.diff`
+
+The files, then the definitions, that `namespace` has and `against` lacks or holds differently: both branches' indexed heads compared tip to tip, files by blob.
+
+`POST /v1/code.branch.diff` · MCP `loom_code_branch_diff` · role `viewer` · read · not listed under the MCP `all` toolset
+
+| Input field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `org` | `str` | `''` | The tenant (first element of the identity tuple). |
+| `namespace` | `str` | `''` | The namespace the op reads or writes. |
+| `agent` | `str` | `'-'` | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
+| `user_id` | `str` | `'-'` | The end user the row belongs to; `'-'` for none. |
+| `consumer` | `str` | `''` | trace attribution: which integration is calling (clickgap\|claude-code\|…) |
+| `against` | `str` | required | The namespace to compare `namespace` against, usually the trunk's. |
+| `path_prefix` | `str` | `''` | Compare only the paths under this prefix; '' compares every indexed path. |
+| `overlaps` | `bool` | `False` | Also name the other readable namespaces of this repository that change the same definitions against the same base. |
+| `limit` | `int` | `100` | At most this many rows in each list of the answer (1..500). |
+
+| Output field | Type | Meaning |
+| --- | --- | --- |
+| `compares` | `str` | What the answer compares, in words: the two indexed heads, tip to tip. |
+| `head` | `BranchDiffSide \| None` | `namespace`'s side, then `against`'s: each head is the commit pinned for every row below. |
+| `base` | `BranchDiffSide \| None` |  |
+| `divergence` | `BranchDiffDivergence \| None` | The two heads' merge-base and how far each is from it, so a removal can be read as this branch removing a path or the trunk adding it after the fork. |
+| `heads_stable` | `bool` | False when a head moves, the reads disagree, or a checked row shows an unfinished publish. |
+| `files_added` | `list[str]` | Paths `namespace` has and `against` lacks, removed paths the other way round, and paths both have with a different blob; each list is sorted and cut at `limit`. |
+| `files_removed` | `list[str]` |  |
+| `files_changed` | `list[str]` |  |
+| `files_added_total` | `int` |  |
+| `files_removed_total` | `int` |  |
+| `files_changed_total` | `int` |  |
+| `definitions` | `list[BranchDiffDefinition]` | The definitions (tree-sitter tier) on the added, removed and changed paths that one side has and the other lacks or holds with another signature, span length or text, by path, start line, then name and kind, cut at `limit`. |
+| `definitions_total` | `int` |  |
+| `definitions_moved` | `int` | Definitions whose only difference is their start line. |
+| `definitions_complete` | `bool` | False when more paths differ than the definition read covers; the definitions listed are those of the first paths in order. |
+| `truncated` | `bool` | True when any list above was cut at `limit`. |
+| `overlaps` | `list[BranchDiffOverlap]` | With `overlaps`: the other readable namespaces of the repository that change a definition `namespace` changes, against the same `against`. |
+| `overlaps_skipped` | `list[dict[str, str]]` | Namespaces the overlap read left out, each {namespace, reason}: `not_readable`, `not_indexed` or `over_cap`. |
+| `as_of` | `dict[str, Any]` | Provenance and freshness of `namespace`'s index (branch, commit, lag_commits, stale). |
+| `against_as_of` | `dict[str, Any]` | The same for `against`'s index. |
 
 ## `code.calibrate`
 
@@ -2299,6 +2341,41 @@ Every citation a draft carries, resolved against the index before the draft is p
 | `took_ms` | `int` | Server-side wall time of the call, in milliseconds. |
 | `as_of` | `dict[str, Any]` | Provenance + freshness: branch, commit, indexed_at, lag_commits (int, -1 unknown), stale (bool: lag > LOOM_CODE_STALE_AFTER_COMMITS). |
 | `note` | `str` | How far the checks can be trusted, plus why a leg was cut (unknown commit, capped mirror leg, PR not found, truncated citations). |
+| `trace_run_id` | `str` | Id of this call's trace row; pass it to `code.outcome`. |
+
+## `code.why`
+
+Why these lines exist: the merged pull requests that last changed them, the runs that made each one, with their goal, summary, decisions, checks and requirement coverage, and the decisions linked to…
+
+`POST /v1/code.why` · MCP `loom_code_why` · role `viewer` · read · not listed under the MCP `all` toolset
+
+| Input field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `org` | `str` | `''` | The tenant (first element of the identity tuple). |
+| `namespace` | `str` | `''` | The namespace the op reads or writes. |
+| `agent` | `str` | `'-'` | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
+| `user_id` | `str` | `'-'` | The end user the row belongs to; `'-'` for none. |
+| `consumer` | `str` | `''` | trace attribution: which integration is calling (clickgap\|claude-code\|…) |
+| `repo` | `str` | `''` | owner/name, host/owner/name, a remote URL or a code namespace; '' reads `namespace` |
+| `path` | `str` | required | The repository-relative file (a leading `/` is stripped). |
+| `start_line` | `int` | required | First line of the range, 1-based, as read at `at_commit`. |
+| `end_line` | `int` | required | inclusive; a range over 400 lines is cut to 400 |
+| `at_commit` | `str` | `''` | the commit the line numbers were read at; '' = the indexed head |
+| `limit_prs` | `int` | `3` | At most this many pull requests (1-5), those that last changed the most lines first. |
+
+| Output field | Type | Meaning |
+| --- | --- | --- |
+| `verdict` | `Literal['found', 'no_readable_run', 'unknown']` | `found` (a run the caller reads is linked), `no_readable_run` (no run the caller reads is linked: none exists, or none is readable; the answer does not say which) or `unknown` (`causes` says why). |
+| `causes` | `list[str]` | repo_not_indexed \| pr_history_off \| no_ledger \| path_not_at_head \| line_changed_since_at \| window_unresolved \| range_past_end \| blame_timed_out \| blame_failed \| ledger_failed \| path_not_indexed \| before_pr_history \| links_unread \|… |
+| `repo` | `str` | The repository's owner/name; '' with `repo_not_indexed`. |
+| `namespace` | `str` | The code namespace read; '' with `repo_not_indexed`. |
+| `path` | `str` | The path as asked. |
+| `range` | `dict[str, Any]` | The lines read at the indexed head: {start, end, truncated}. |
+| `mapped` | `dict[str, Any]` | Where `at_commit`'s lines are at the indexed head when the head moved them: {from_commit, to_commit, path, start_line, end_line}; {} otherwise. |
+| `prs` | `list[WhyPr]` | The merged pull requests that last changed lines of the range, most lines first. |
+| `runs` | `list[LinkedRun]` | The runs the caller reads linked to those pull requests (by their `pr_number`), then those that pushed a range's commit straight to the trunk (`pr_number` 0), each with its goal, summary, requirements, checks and decisions. |
+| `related_decisions` | `list[CodeDecisionRef]` | Up to 5 decisions and constraints of the repository linked to the file. |
+| `pr_history_from` | `str` | The day of the PR history's oldest merge (ISO-8601); lines last changed before it name no pull request. |
 | `trace_run_id` | `str` | Id of this call's trace row; pass it to `code.outcome`. |
 
 <!-- prettier-ignore-end -->

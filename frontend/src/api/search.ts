@@ -96,6 +96,9 @@ export interface SearchHit {
   /** Signed ranking terms (key_match, date_proximity_boost, entity, ...)
    *  beside the base `rank_score`; same gating as `explanation`. */
   score_components?: Record<string, number>;
+  /** The stored name the hit matched an asked entity through, when it is another name of
+   *  that entity's cluster; absent otherwise. */
+  entity_via?: string | null;
   // Only a hit of a search at another time carries the fields below.
   /** What matched the hit: its stored vector (a text unchanged since) or its words. */
   matched_on?: "vector" | "words" | null;

@@ -37,7 +37,7 @@ SUBJECT_CHARS = 200
 # not a setting: the column is UInt32, and a client's JSON integer stays signed.
 PR_NUMBER_MAX = 2_147_483_647
 # How far back the resolver reads pending commits: older ones stay pending.
-# not a setting: the scan of 30 days reads the last two or three monthly partitions
+# not a setting: `COMMITTED_BEFORE` derives from it, and the runs docs give the window
 PENDING_DAYS = 30
 # How far from its report a commit's own time may lie: one outside reads as unknown, so a
 # client's zero or skewed clock cannot widen the resolver's reads to the whole history.

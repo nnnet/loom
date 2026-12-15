@@ -259,6 +259,7 @@ APPLIES = frozenset(
         "knowledge.app.document_reads.served_chunks",
         "knowledge.app.document_state.head_states",
         "knowledge.app.download_routes._download",
+        "knowledge.app.drafts._replaced",
         "knowledge.app.grep.run_grep",
         "knowledge.app.hit_documents._withheld",
         "knowledge.app.hit_documents.fill",
@@ -274,8 +275,11 @@ APPLIES = frozenset(
         "knowledge.app.inspect._Inspect.one",
         "knowledge.app.inspect._Inspect.withheld",
         "knowledge.app.link_targets._not_withheld",
+        "knowledge.app.link_targets._usable_targets",
+        "knowledge.app.link_targets.newly_replaced",
         "knowledge.app.link_targets.readable",
         "knowledge.app.links_read._dependants",
+        "knowledge.app.links_read.named_sources",
         "knowledge.app.links_read.serve",
         "knowledge.app.list_directory.list_directory",
         "knowledge.app.past_time._get_at",
@@ -371,9 +375,11 @@ EXEMPT: dict[str, str | tuple[str, ...]] = {
     # the heads a write or the links leg observes a page's sources against, and the live
     # documents an erasure's focus names
     "knowledge.app.link_targets.document_heads": "writer",
-    "knowledge.app.links_read._titles": (
+    "knowledge.app.links_read.titles": (
         "inner",
+        "knowledge.app.drafts._replaced",
         "knowledge.app.links_read._dependants",
+        "knowledge.app.links_read.named_sources",
         "knowledge.app.links_read.serve",
     ),
     "knowledge.app.move._arrived_s": "writer",

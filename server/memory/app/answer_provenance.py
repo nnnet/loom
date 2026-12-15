@@ -13,7 +13,13 @@ from server.memory.app.provenance import label_actor, writer_actor
 from server.memory.domain.decision_provenance import DecisionProvenance
 from server.memory.domain.trust import HUMAN_PREFIX
 from server.observability import invocation
-from server.observability.consumer import CLI_AGENT_CONSUMER, current_consumer
+from server.observability.consumer import (
+    CLI_AGENT_CONSUMER,
+    CLI_CONSUMER,
+    UI_CONSUMER,
+    current_consumer,
+)
+from server.observability.run_context import current_ledger_run
 from server.tasks.app.run_resolve import run_person
 
 # The value a body sends for a question its person answered in the session.
@@ -28,6 +34,20 @@ def transport_override() -> str:
     if invocation.call_transport() == "mcp":
         return "mcp"
     return "agent_http" if current_consumer() == CLI_AGENT_CONSUMER else ""
+
+
+def answer_via() -> str:
+    """How a `question.answer` call reached Loom. Signals that disagree resolve toward the
+    value that settles no later question: `mcp`, then `agent_http` (the agent CLI consumer,
+    or an HTTP call that names its run), then `dashboard`, `cli` and plain `http`."""
+    if invocation.call_transport() == "mcp":
+        return "mcp"
+    consumer = current_consumer()
+    if consumer == CLI_AGENT_CONSUMER or current_ledger_run():
+        return "agent_http"
+    if consumer == UI_CONSUMER:
+        return "dashboard"
+    return "cli" if consumer == CLI_CONSUMER else "http"
 
 
 async def record_provenance(

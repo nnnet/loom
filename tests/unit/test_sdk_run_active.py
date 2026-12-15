@@ -49,6 +49,8 @@ def test_each_filter_set_reaches_the_request() -> None:
         closed_within_seconds=3600,
         stuck_idle_seconds=900,
         limit=20,
+        my_repos=True,
+        with_intents=True,
     )
     assert payload == {
         "org": "o",
@@ -64,6 +66,8 @@ def test_each_filter_set_reaches_the_request() -> None:
         "pr_number": 851,
         "closed_within_seconds": 3600,
         "stuck_idle_seconds": 900,
+        "my_repos": True,
+        "with_intents": True,
     }
 
 

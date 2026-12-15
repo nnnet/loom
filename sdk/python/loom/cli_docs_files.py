@@ -267,10 +267,8 @@ async def run_cat(args: argparse.Namespace, agent: Agent) -> int:
         return await _cat_turns(args, agent, source_uri)
     if args.lines is None and not args.numbered:
         doc = await agent.knowledge.get(source_uri, include_hidden=args.include_hidden)
-        if doc is None:
-            return _no_such_document(args.address)
-        if not doc.get("found"):
-            return _replaced(args, doc, namespace=agent.namespace)
+        if doc is None or not doc.get("found"):
+            return _not_found(args, doc, namespace=agent.namespace)
         content = str(doc.get("content") or "")
         if args.json:
             print(json.dumps(doc, indent=2, default=str))
@@ -294,11 +292,8 @@ async def _cat_lines(args: argparse.Namespace, agent: Agent, source_uri: str) ->
         doc = await agent.knowledge.get(
             source_uri, lines=(at, last), include_hidden=args.include_hidden
         )
-        if doc is None:
-            print_note_lines(said)
-            return _no_such_document(args.address)
-        if not doc.get("found"):
-            return _replaced(args, doc, namespace=agent.namespace, said=said)
+        if doc is None or not doc.get("found"):
+            return _not_found(args, doc, namespace=agent.namespace, said=said)
         count = int(doc.get("line_count") or 0)
         lines = _range_lines(str(doc.get("content") or ""), at, min(last, count))
         if args.json:
@@ -325,10 +320,8 @@ async def _cat_turns(args: argparse.Namespace, agent: Agent, source_uri: str) ->
             include_turns=True,
             turns_cursor=cursor,
         )
-        if doc is None:
-            return _no_such_document(args.address)
-        if not doc.get("found"):
-            return _replaced(args, doc, namespace=agent.namespace)
+        if doc is None or not doc.get("found"):
+            return _not_found(args, doc, namespace=agent.namespace)
         found = doc.get("discussion")
         if not found:
             warn("cli.files.not_discussion", address=args.address)
@@ -370,6 +363,11 @@ def offset_text(ms: int, precision: str, *, file: int = 1, files: int = 1) -> st
     return f"{_clock_text(ms)} into the recording"
 
 
+def said_time(said_at: object) -> str:
+    """A turn's `said_at` as `2026-11-03 14:12 UTC`; '' for none."""
+    return datetime.fromisoformat(str(said_at)).strftime("%Y-%m-%d %H:%M UTC") if said_at else ""
+
+
 def _turn_header(turn: Mapping[str, Any], found: Mapping[str, Any], *, first: bool) -> str:
     """A turn's header: its speaker, where it starts in the recording, its UTC time and
     its link (a chat message's own, or the meeting's recording link on the first turn)."""
@@ -384,9 +382,8 @@ def _turn_header(turn: Mapping[str, Any], found: Mapping[str, Any], *, first: bo
                 files=int(found.get("recording_files") or 0),
             )
         )
-    said_at = turn.get("said_at")
-    if said_at:
-        parts.append(datetime.fromisoformat(str(said_at)).strftime("%Y-%m-%d %H:%M UTC"))
+    if said := said_time(turn.get("said_at")):
+        parts.append(said)
     if turn.get("permalink"):
         parts.append(str(turn["permalink"]))
     elif first and found.get("recording_link"):
@@ -412,12 +409,21 @@ def _no_such_document(target: str) -> int:
     return EXIT_FAILED
 
 
-def _replaced(
-    args: argparse.Namespace, doc: Mapping[str, Any], *, namespace: str, said: Sequence[str] = ()
+def _not_found(
+    args: argparse.Namespace,
+    doc: Mapping[str, Any] | None,
+    *,
+    namespace: str,
+    said: Sequence[str] = (),
 ) -> int:
-    """A deleted address a live document replaces exits as no such document: with --json
-    the answer, else that document, as an address `cat` reads, when the reader may know
-    of it, after what the pages before it (`said`) and this answer say they are missing."""
+    """An address that holds no document exits as no such document, after what the pages
+    before it (`said`) say they are missing. One a live document replaces says so: with
+    --json the answer, else that document, as an address `cat` reads, when the reader may
+    know of it, after what this answer says it is missing too. An address where only the
+    caller's open draft is (`your_draft`) holds no document."""
+    if doc is None or not doc.get("replaced_by"):
+        print_note_lines(said)
+        return _no_such_document(args.address)
     if args.json:
         print(json.dumps(doc, indent=2, default=str))
         return EXIT_FAILED

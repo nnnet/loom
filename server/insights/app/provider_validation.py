@@ -7,13 +7,15 @@ they may contain credentials or request headers.
 
 import asyncio
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Literal
 
 import httpx
 
 from server.clients._http_errors import REFUSED_KEY_CODE, provider_error_code, refused_credentials
-from server.core.errors import GatewayRequiredError
+from server.clients._retry import last_failure
+from server.core.errors import GatewayRequiredError, ProviderUnavailableError
 from server.core.llm_provider import provider_of
 from server.core.schema.vector_codec_ddl import codable
 from server.core.vectors import codes_state
@@ -42,6 +44,15 @@ LOCAL_EXTRA_MISSING = (
 )
 
 
+@contextmanager
+def _raise_last_failure() -> Iterator[None]:
+    """The check names what the provider answered on the client's last try."""
+    try:
+        yield
+    except ProviderUnavailableError as e:
+        raise last_failure(e) from None
+
+
 async def _probe_llm(provider: str, model: str, key: str) -> None:
     client = (
         BedrockLLMClient(model)
@@ -52,7 +63,7 @@ async def _probe_llm(provider: str, model: str, key: str) -> None:
             else OpenAILLMClient(model, api_key=key)
         )
     )
-    with llm_stage("provider_validation"), customer.system():
+    with llm_stage("provider_validation"), customer.system(), _raise_last_failure():
         result = await client.complete(
             "This is a connection check. Reply with OK.",
             "Connection check.",
@@ -89,7 +100,7 @@ async def _probe_embedding(
         embed = GeminiEmbedder(model=model, dim=dimensions, api_key=key)._embed_one_raw
     # Bypass the vector cache: a cache hit would falsely validate an invalid key.
     # Also do not insert a validation-only vector into any data-plane table.
-    with customer.system():
+    with customer.system(), _raise_last_failure():
         vector = await embed("Loom provider connection check.")
     if len(vector) != dimensions or not all(math.isfinite(v) for v in vector):
         raise ValueError("invalid embedding dimensions or values")

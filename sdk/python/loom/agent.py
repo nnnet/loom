@@ -52,6 +52,7 @@ from loom.namespace import NamespaceClient
 from loom.policy import PolicyClient
 from loom.procedure import ProcedureClient
 from loom.profile import ProfileClient
+from loom.questions import QuestionsClient
 from loom.retry import RetryPolicy
 from loom.run import AmbientRun, RunClient, current_run_id, stamp_write
 from loom.session import Session
@@ -240,6 +241,8 @@ class Agent:
         self.run: RunClient = RunClient(self)
         # The task inbox plane: a.tasks.pull / create / complete …
         self.tasks: TasksClient = TasksClient(self)
+        # Questions a run asks a person: a.questions.ask / wait / answer …
+        self.questions: QuestionsClient = QuestionsClient(self)
         self.policy: PolicyClient = PolicyClient(self)
         self.decision: DecisionClient = DecisionClient(self)
         self.calibration: CalibrationClient = CalibrationClient(self)

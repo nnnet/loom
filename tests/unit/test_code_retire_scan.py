@@ -79,7 +79,7 @@ def _wired(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scope(cfg: Any, head: str) -> Any:
         return lambda path: "refused" not in path
 
-    async def tombstone(repo: _Repo, cfg: Any, paths: list[str]) -> list[Any]:
+    async def tombstone(repo: _Repo, cfg: Any, head: str, paths: list[str]) -> list[Any]:
         ok = [p for p in paths if p not in repo.refuses]  # a failure is logged, not returned
         repo.live -= set(ok)
         repo.tombstoned += ok

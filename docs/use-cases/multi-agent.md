@@ -187,8 +187,9 @@ handy so the reviewer can verify the value against the source.
    [keep the supported row](../features/memory/conflicts-and-refusal.md#resolving-conflicts)
    with `conflicts.resolve`, `decision="revise"` and the source revision in `reason`.
    Check the resolution in `audit.list`. Have a fresh authorized reader use `memory.get`
-   on both keys. The supported value should be active, the other key should return
-   `found=false`, and the pair should be gone from `conflicts.list`.
+   on both keys. The supported value should be active, the other key should read
+   `status: superseded` with the supported row's id in `superseded_by`, and the pair
+   should be gone from `conflicts.list`.
 
 ## Start
 

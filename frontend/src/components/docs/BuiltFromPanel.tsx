@@ -13,7 +13,7 @@ type Chip = { text: string; tone: "warning" | "neutral" };
 
 /** A source's state as its chip says it; an unreadable source says only that, and a source
  *  no longer available names nothing either. */
-function sourceChip(s: DerivedFromOut): Chip {
+export function sourceChip(s: DerivedFromOut): Chip {
   if (s.state === "gone") return { text: docsText("ui.links.state.gone"), tone: "warning" };
   if (!s.readable) return { text: docsText("ui.links.state.unreadable"), tone: "neutral" };
   if (s.state === "revised")
@@ -24,7 +24,7 @@ function sourceChip(s: DerivedFromOut): Chip {
 
 /** A readable source as Built from names it: "<title or address> · revision 3", the
  *  revision the page was built from. */
-const sourceName = (s: DerivedFromOut, pageNs: string) =>
+export const sourceName = (s: DerivedFromOut, pageNs: string) =>
   docsText("ui.links.row", { name: linkedName(s, pageNs), revision: String(s.revision ?? 0) });
 
 const INTO_CHIP: Record<DerivedIntoOut["state"], Chip> = {

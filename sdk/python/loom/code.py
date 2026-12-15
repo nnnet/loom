@@ -848,6 +848,35 @@ class CodeClient:
                 body[key] = value
         return await self._agent.transport.post("/v1/code.blame_range", body)
 
+    async def why(
+        self,
+        path: str,
+        start_line: int,
+        end_line: int | None = None,
+        *,
+        repo: str = "",
+        at_commit: str = "",
+        limit_prs: int = 3,
+        namespace: str = "",
+    ) -> dict[str, Any]:
+        """Why lines `start_line`-`end_line` of `path` exist (`end_line` defaults to
+        `start_line`): the merged PRs that last changed them, the runs you can read
+        linked to each, with their goal, summary, decisions and checks, and the
+        decisions linked to the file. `repo` names the repository (owner/name, a remote
+        URL or a code namespace; '' = `namespace`, else the deployment's code
+        namespace); `at_commit` the commit the line numbers were read at. `verdict` is
+        `found`, `no_readable_run` or `unknown` with `causes`; PR history must be on."""
+        body: dict[str, Any] = {
+            "path": path,
+            "start_line": start_line,
+            "end_line": start_line if end_line is None else end_line,
+            "limit_prs": limit_prs,
+        }
+        for key, value in (("repo", repo), ("at_commit", at_commit), ("namespace", namespace)):
+            if value:
+                body[key] = value
+        return await self._agent.transport.post("/v1/code.why", body)
+
     async def first_build(
         self,
         *,

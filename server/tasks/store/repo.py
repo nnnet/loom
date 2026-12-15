@@ -31,7 +31,7 @@ from typing import Any, cast
 
 from server.core import org_registry
 from server.core.grant_sql import LIVE_GRANT
-from server.core.repo_base import _CHClient, _default_client
+from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import ReadFilters, scope_where
 from server.tasks.domain.cursors import BACKFILLED
 from server.tasks.store.rows import (
@@ -46,6 +46,7 @@ from server.tasks.store.rows import (
     SweepCandidates,
     TaskEventRow,
     TaskRow,
+    TaskWaitRow,
     WebhookCursorRow,
     WebhookInboxRow,
 )
@@ -82,6 +83,15 @@ EVENT_COLS = (
 
 TASK_FIELDS: tuple[str, ...] = tuple(c.strip() for c in TASK_COLS.split(","))
 
+# The rows a `task_waits` slice answers, one a pair: a slice holds at most about 1,400
+# pairs of an inbox name and a UUID, so a slice is never cut short.
+TASK_WAIT_ROWS = 10_000  # not a setting: derived from FIELD_BYTES, one row a pair
+
+# What a list may project: every persisted column plus the question columns ClickHouse
+# computes on insert (migration 248). Never part of TASK_FIELDS: every task version insert
+# writes TASK_FIELDS, and an insert naming a MATERIALIZED column fails.
+TASK_READ_FIELDS: tuple[str, ...] = (*TASK_FIELDS, "q_run_namespace", "q_run_id", "q_addressed_to")
+
 _SAFE_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
@@ -89,11 +99,16 @@ def is_uuid(value: Any) -> bool:
     """A task id the statements can bind as ``{tid:UUID}``; anything else is
     "no such task", never a parse error out of ClickHouse (a well-formed body
     with a made-up id must read as not found, never as a 5xx)."""
+    return bool(canonical_task_id(value))
+
+
+def canonical_task_id(value: Any) -> str:
+    """A task id as `toString(task_id)` answers it (lower case, hyphenated); '' for one
+    that is no UUID."""
     try:
-        uuid.UUID(str(value))
+        return str(uuid.UUID(str(value)))
     except (ValueError, TypeError, AttributeError):
-        return False
-    return True
+        return ""
 
 
 def next_version() -> UInt64:
@@ -315,20 +330,61 @@ async def insert_policy_version(row: PolicyRow, *, ch: _CHClient | None = None) 
 # ---------------------------------------------------------------- tasks
 
 
-async def fetch_task(org: str, task_id: str, *, ch: _CHClient | None = None) -> TaskRow | None:
+async def fetch_task(
+    org: str, task_id: str, *, inbox: str = "", ch: _CHClient | None = None
+) -> TaskRow | None:
     """Id-addressed read. The row is the authority for authorization: the
     handler compares the caller with ``namespace`` / ``from_subject`` after
-    this returns and answers ``found = false`` on refusal."""
+    this returns and answers ``found = false`` on refusal. With ``inbox`` the
+    read is by the full sort key ``(org, inbox, task_id)``, the key's granule in
+    each part where the id alone reads every task of the org; a task of another
+    inbox is not found."""
     if not is_uuid(task_id):
         return None
     ch = ch or _default_client()
+    params = {"org": org, "tid": task_id}
+    in_inbox = ""
+    if inbox:
+        in_inbox = "AND inbox = {inbox:String} "
+        params["inbox"] = inbox
     return cast(
         "TaskRow | None",
         await ch.query_one(
             f"SELECT {TASK_COLS} FROM loom.tasks FINAL "
-            "WHERE org = {org:String} AND task_id = {tid:UUID} AND is_deleted = 0 "
+            f"WHERE org = {{org:String}} {in_inbox}AND task_id = {{tid:UUID}} AND is_deleted = 0 "
             "LIMIT 1 SETTINGS select_sequential_consistency = 1",
-            params={"org": org, "tid": task_id},
+            params=params,
+        ),
+    )
+
+
+async def task_waits(
+    org: str,
+    pairs: Sequence[tuple[str, str]],
+    *,
+    concurrency: int = 1,
+    ch: _CHClient | None = None,
+) -> list[TaskWaitRow]:
+    """The tasks of the `(inbox, task_id)` pairs that are blocked on a person, each with
+    its id as `canonical_task_id` spells it and when it last changed. A read by the whole
+    sort key, a slice of pairs at a time; a pair with no inbox, or whose id is no UUID, is
+    not sent. Never by `task_id` alone: the id sits past `inbox` in the key and has no skip
+    index, so that read would scan every task of the org."""
+    keyed = sorted(
+        {(inbox, tid) for inbox, raw in pairs if inbox and (tid := canonical_task_id(raw))}
+    )
+    return cast(
+        "list[TaskWaitRow]",
+        await query_all_sliced(
+            ch or _default_client(),
+            "SELECT inbox, toString(task_id) AS tid, updated_at FROM loom.tasks FINAL "
+            "PREWHERE org = {org:String} "
+            "AND (inbox, task_id) IN {pairs:Array(Tuple(String, UUID))} "
+            "WHERE status = 'blocked' AND blocked_on = 'human' AND is_deleted = 0 "
+            f"LIMIT {TASK_WAIT_ROWS}",
+            {"org": org, "pairs": keyed},
+            "pairs",
+            concurrency=concurrency,
         ),
     )
 
@@ -405,11 +461,13 @@ async def list_tasks(
     limit: int = 100,
     fields: list[str] | None = None,
     newest_first: bool = False,
+    for_me: Sequence[str] | None = None,
     ch: _CHClient | None = None,
 ) -> list[TaskRow]:
     """`posted_by` matches a task's poster subject or its agent label, for a caller that may
     read `inbox`; `from_subject` matches the poster subject alone, as a token answers for it.
-    `exclude_kinds` leaves out the tasks of those kinds."""
+    `exclude_kinds` leaves out the tasks of those kinds. `for_me` (the caller's principal
+    spellings) leaves out the questions addressed to another person."""
     ch = ch or _default_client()
     where = ["org = {org:String}", "is_deleted = 0"]
     params: dict[str, Any] = {"org": org, "limit": int(limit)}
@@ -437,7 +495,13 @@ async def list_tasks(
     if owner:
         where.append("owner = {owner:String}")
         params["owner"] = owner
-    cols = _projection(fields, TASK_COLS, TASK_FIELDS)
+    if for_me is not None:
+        # has(), not IN: the array is empty for a request without auth.
+        where.append(
+            "(kind != 'question' OR q_addressed_to = '' OR has({me:Array(String)}, q_addressed_to))"
+        )
+        params["me"] = list(for_me)
+    cols = _projection(fields, TASK_COLS, TASK_READ_FIELDS)
     # The work-queue order (priority, oldest first) hides the
     # task just posted behind a LIMIT once old ones pile up; a reader asks
     # for newest first.
@@ -615,12 +679,14 @@ async def inbox_counts(
     *,
     namespace: str | None = None,
     inbox: str | None = None,
+    me: Sequence[str] = (),
     ch: _CHClient | None = None,
 ) -> list[InboxCountRow]:
-    """Depth per inbox and status — the bell and the board header."""
+    """Depth per inbox and status — the bell and the board header. `for_me` splits off the
+    questions addressed to a person other than `me` (the caller's principal spellings)."""
     ch = ch or _default_client()
     where = ["org = {org:String}", "is_deleted = 0"]
-    params: dict[str, Any] = {"org": org}
+    params: dict[str, Any] = {"org": org, "me": list(me)}
     if namespace:
         where.append("namespace = {ns:String}")
         params["ns"] = namespace
@@ -630,8 +696,11 @@ async def inbox_counts(
     return cast(
         "list[InboxCountRow]",
         await ch.query_all(
-            "SELECT inbox, status, blocked_on, count() AS n, min(created_at) AS oldest "
-            f"FROM loom.tasks FINAL WHERE {' AND '.join(where)} GROUP BY inbox, status, blocked_on",
+            "SELECT inbox, status, blocked_on, "
+            "(kind != 'question' OR q_addressed_to = '' OR has({me:Array(String)}, q_addressed_to))"
+            " AS for_me, count() AS n, min(created_at) AS oldest "
+            f"FROM loom.tasks FINAL WHERE {' AND '.join(where)} "
+            "GROUP BY inbox, status, blocked_on, for_me",
             params=params,
         ),
     )

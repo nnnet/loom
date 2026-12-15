@@ -42,6 +42,7 @@ from loom.errors import (
     ValidationError,
     WrongCell,
 )
+from loom.questions import Question
 from loom.retry import DEFAULT_RETRY_POLICY, RetryPolicy
 from loom.session import Resumed, Session
 from loom.sync import SyncAgent
@@ -76,6 +77,7 @@ __all__ = [
     "OpsClient",
     "PastTimeNotAnswered",
     "PreconditionFailed",
+    "Question",
     "DEFAULT_RETRY_POLICY",
     "RateLimit",
     "RateLimited",

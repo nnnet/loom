@@ -153,6 +153,7 @@ async def handle_search(input: SearchInput) -> SearchOutput:
             tracker_plan=tracker_plan,
             reviewed_only=input.reviewed_only,
             include_scoped=input.include_scoped,
+            include_turns=input.include_turns,
         )
         result = await live_task if live_task is not None else None
         with private_work() if mirror_marked() else nullcontext():

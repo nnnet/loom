@@ -596,6 +596,9 @@ test("briefBody leaves the key to the server unless one is named", () => {
     env: { LOOM_SESSION_BRIEF_KEY: "handoff/x" },
   });
   assert.equal(named.brief_key, "handoff/x");
+  // The session's run, whose change summary takes what the save adds.
+  const run = briefBody(scope, { sessionId: "s1", runId: "cc-s1", events: [], cursor: 1, env: {} });
+  assert.equal(run.run_id, "cc-s1");
 });
 
 test("autoBriefKey matches the server's auto_brief_key", () => {

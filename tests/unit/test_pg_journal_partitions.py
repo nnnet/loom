@@ -1,6 +1,7 @@
 """The memory journal's partition worker (server/memory/workers/pg_journal_partitions.py)
 and its DDL (server/memory/store/pg_journal.py): the partitions 48 hours ahead, a refused
-DDL left to the next pass, and the past partitions that hold no row dropped."""
+DDL left to the next pass, the past partitions that hold no row dropped, and the reading
+each pass reports for the gauges."""
 
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ import pytest
 from server.core import pg
 from server.memory.store import pg_journal
 from server.memory.workers import pg_journal_partitions
+from server.observability import pg_pipeline
+from server.settings import settings
 
 NOW = datetime(2030, 3, 4, 5, 6, 7, tzinfo=UTC)
 
@@ -52,6 +55,21 @@ def test_a_partition_is_behind_once_its_hour_ended_an_hour_ago() -> None:
     assert pg_journal.behind(datetime(2030, 3, 4, 4, 59, tzinfo=UTC), names) == [
         "memory_journal_2030030402"
     ]
+
+
+def test_the_partitions_run_ahead_to_the_first_hour_missing() -> None:
+    hours = pg_journal.hours_ahead(NOW)
+    names = set(map(pg_journal.partition_name, hours))
+    to_hour = timedelta(minutes=53, seconds=53)  # from NOW to the next hour
+    assert pg_journal.ahead(NOW, names) == timedelta(hours=48) + to_hour
+    names.discard(pg_journal.partition_name(hours[25]))
+    assert pg_journal.ahead(NOW, names) == timedelta(hours=24) + to_hour
+    # The current hour has none: commits fail now.
+    assert pg_journal.ahead(NOW, names - {pg_journal.partition_name(hours[0])}) < timedelta(0)
+    assert pg_journal.oldest_end(set()) is None
+    assert pg_journal.oldest_end(names | {"memory_journal_2030030102"}) == datetime(
+        2030, 3, 1, 3, tzinfo=UTC
+    )
 
 
 class _Journal:
@@ -158,6 +176,87 @@ async def test_a_refused_drop_is_tried_again_by_the_next_pass(
     assert await pg_journal_partitions.run_pass() == {"added": 0, "dropped": 2, "refused": 0}
     assert journal.dropping == [old, old[1:]]
     assert journal.names == ahead
+
+
+@pytest.fixture
+def reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker's reading, kept apart from the module's own; the horizon at its default,
+    49 hours."""
+    monkeypatch.setattr(pg_pipeline, "_journal", {})
+    monkeypatch.setattr(settings, "ch_backup_interval_minutes", 1440)
+    monkeypatch.setattr(settings, "pg_payload_restore_horizon_minutes", 0)
+
+
+def _journal_reading() -> pg_pipeline.Journal:
+    ((found, _),) = pg_pipeline._journal.values()
+    return found
+
+
+# From NOW to the hour after the 48 ahead of the current one: how far ahead a caught-up
+# journal runs.
+CAUGHT_UP_S = timedelta(hours=48, minutes=53, seconds=53).total_seconds()
+
+
+@pytest.mark.usefixtures("reading")
+async def test_each_pass_reports_how_far_ahead_and_past_the_horizon_the_partitions_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ahead = set(map(pg_journal.partition_name, pg_journal.hours_ahead(NOW)))
+    # Held by a row 52 h after its hour ended: 3 h past the 49 h horizon.
+    kept = "memory_journal_2030030200"
+    _store(monkeypatch, _Journal({*ahead, kept}, rows=frozenset({kept})))
+    await pg_journal_partitions.run_pass()
+    found = _journal_reading()
+    assert found.ahead_s == CAUGHT_UP_S
+    assert found.past_horizon_s == timedelta(hours=3, minutes=6, seconds=7).total_seconds()
+
+
+@pytest.mark.usefixtures("reading")
+async def test_a_fresh_journal_reads_as_the_pass_s_adds_left_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pass read no partition, then added all 49: the reading counts them, so a new
+    deployment does not read as short."""
+    _store(monkeypatch, _Journal(set()))
+    assert (await pg_journal_partitions.run_pass())["added"] == 49
+    found = _journal_reading()
+    assert found.ahead_s == CAUGHT_UP_S
+    assert found.past_horizon_s is not None and found.past_horizon_s < 0
+
+
+@pytest.mark.usefixtures("reading")
+async def test_a_refused_add_reads_as_how_far_ahead_the_partitions_still_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No timer: with no partition added, the reading falls a second each second."""
+    hours = pg_journal.hours_ahead(NOW)
+    journal = _Journal(
+        set(map(pg_journal.partition_name, hours[:40])), refuse=frozenset({hours[42]})
+    )
+    _store(monkeypatch, journal)
+    assert (await pg_journal_partitions.run_pass())["refused"] == 1
+    to_hour = timedelta(minutes=53, seconds=53)  # from NOW to the next hour
+    assert _journal_reading().ahead_s == (timedelta(hours=41) + to_hour).total_seconds()
+
+
+@pytest.mark.usefixtures("reading")
+async def test_a_pass_that_fails_still_reports_what_it_read_and_added(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hours = pg_journal.hours_ahead(NOW)
+    journal = _Journal(set(map(pg_journal.partition_name, hours[:40])))
+
+    async def add_partition(hour: datetime) -> bool:
+        if hour == hours[41]:
+            raise PermissionError("must be owner of table memory_journal")
+        return await journal.add_partition(hour)
+
+    _store(monkeypatch, journal)
+    monkeypatch.setattr(pg_journal, "add_partition", add_partition)
+    with pytest.raises(PermissionError):
+        await pg_journal_partitions.run_pass()
+    to_hour = timedelta(minutes=53, seconds=53)
+    assert _journal_reading().ahead_s == (timedelta(hours=40) + to_hour).total_seconds()
 
 
 class _Conn:

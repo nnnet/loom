@@ -292,6 +292,58 @@ class OneRepoRequiredError(LoomServerError):
     status_code = 422
 
 
+class RunNotActiveError(LoomServerError):
+    """409 — `question.ask` named a run that is closed (`status` says how): only an active
+    run asks a person. Begin a run, or ask on the run that is still working."""
+
+    code = "RUN_NOT_ACTIVE"
+    status_code = 409
+
+
+class QuestionLimitError(LoomServerError):
+    """409 — the run already holds five open questions (`open_questions` lists their ids
+    and titles). Nothing was asked: wait for an answer, or dismiss one with task.cancel,
+    before asking another."""
+
+    code = "QUESTION_LIMIT"
+    status_code = 409
+
+
+class QuestionInboxTakenError(LoomServerError):
+    """409 — the run namespace's default question inbox (`inbox`) is registered to another
+    namespace. Nothing was asked: pass `to`, an inbox starting with `questions-` that your
+    namespace's people answer."""
+
+    code = "QUESTION_INBOX_TAKEN"
+    status_code = 409
+
+
+class NotAQuestionInboxError(LoomServerError):
+    """422 — `question.ask`'s `to` names an inbox (`inbox`) whose name does not start with
+    `questions-`. A question waits only in a question inbox: pass one, or leave `to` out
+    to ask in the run namespace's default inbox."""
+
+    code = "NOT_A_QUESTION_INBOX"
+    status_code = 422
+
+
+class QuestionAnsweredError(LoomServerError):
+    """409 — the question was already answered, or an earlier decision settled it; the
+    answer is the decision `decision_key` in `decision_namespace`. A second answer is not
+    recorded: revise that decision instead."""
+
+    code = "QUESTION_ANSWERED"
+    status_code = 409
+
+
+class QuestionDismissedError(LoomServerError):
+    """409 — the question was dismissed (its task cancelled, marked won't do or failed),
+    so nothing waits for an answer and none is recorded."""
+
+    code = "QUESTION_DISMISSED"
+    status_code = 409
+
+
 class DocumentLockedError(LoomServerError):
     """423 — nothing was stored because what the call changes is locked: a memory under a
     lock (only its user unlocks it), a document mirrored from a repository file (edit that
@@ -1214,6 +1266,21 @@ class EmbedTimeoutError(LoomServerError):
     status_code = 503
 
 
+class ProviderUnavailableError(LoomServerError):
+    """503 — a model or embedding provider did not answer after the client's own retries.
+    No connection, a timeout, or a status the client retries (`RETRYABLE_STATUS`) on its
+    last try (`LOOM_LLM_RETRY_ATTEMPTS`, `LOOM_EMBEDDING_RETRY_ATTEMPTS`). The op that
+    needed the answer stops there: `memory.set` and `memory.bulk_set` embed before they
+    write, so they have stored nothing, and `memory.ask` has no answer without its
+    synthesis. `provider` and `model` name the call; the message names the last failure's
+    status and any error code the body adds to it, never the provider's answer body. A
+    request the provider refused (another 4xx) keeps its own error, and a leg that can do
+    without the call drops and is named in `degraded` instead."""
+
+    code = "PROVIDER_UNAVAILABLE"
+    status_code = 503
+
+
 class CodedWidthMismatchError(LoomServerError):
     """503 — a vector in the write is not the width its `Quantized` column was
     created at, so ClickHouse would refuse the insert. `memory.set`, `bulk_set`,
@@ -1408,6 +1475,8 @@ CLASS_BY_CODE: dict[str, tuple[ErrorCategory, bool]] = {
     "REPO_QUOTA": ("capacity", False),
     # The run holds its limit of checks: a resend with new ids never fits.
     "RUN_CHECKS_LIMIT": ("capacity", False),
+    # The run holds its limit of open questions: an answer or a dismissal ends it.
+    "QUESTION_LIMIT": ("capacity", False),
     "ASSISTANT_UNAVAILABLE": ("configuration", False),
     "ASSISTANT_UPSTREAM_FAILED": ("dependency", True),
     "GATEWAY_REQUIRED": ("configuration", False),

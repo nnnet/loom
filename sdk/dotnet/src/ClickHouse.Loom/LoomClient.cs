@@ -178,8 +178,15 @@ public sealed class LoomClient : IDisposable
 
     /// <summary>Save a fact under <paramref name="memoryKey"/>; a key that holds a row gains a new version.</summary>
     /// <param name="memoryKey">The key.</param>
-    /// <param name="value">Text, or anything System.Text.Json serializes.</param>
-    /// <param name="extra">The op's other input fields (<c>tags</c>, <c>memory_type</c>, <c>user_id</c>, ...), named as docs/reference/operations/memory.md names them.</param>
+    /// <param name="value">
+    /// Text, or anything System.Text.Json serializes whose arrays and objects nest at most 256 inside
+    /// one another. A deeper value, or one that holds itself, throws <see cref="ArgumentException"/>
+    /// and nothing is sent.
+    /// </param>
+    /// <param name="extra">
+    /// The op's other input fields (<c>tags</c>, <c>memory_type</c>, <c>user_id</c>, ...), named as
+    /// docs/reference/operations/memory.md names them. Each field is bounded as <paramref name="value"/> is.
+    /// </param>
     /// <param name="cancellationToken">Cancels the call.</param>
     public async Task<SetResult> SetAsync(
         string memoryKey,
@@ -191,7 +198,7 @@ public sealed class LoomClient : IDisposable
         ArgumentNullException.ThrowIfNull(value);
         var body = Body(extra);
         body["memory_key"] = memoryKey;
-        body["value"] = JsonSerializer.SerializeToNode(value);
+        body["value"] = Argument(value, nameof(value));
         return SetResult.From(await PostAsync("memory.set", body, cancellationToken).ConfigureAwait(false));
     }
 
@@ -243,7 +250,11 @@ public sealed class LoomClient : IDisposable
     /// reach an op this client has no typed method for.
     /// </summary>
     /// <param name="op">The op's name, for example <c>memory.list</c>.</param>
-    /// <param name="input">The op's input fields, named as its page under docs/reference/operations/ names them.</param>
+    /// <param name="input">
+    /// The op's input fields, named as its page under docs/reference/operations/ names them. The arrays
+    /// and objects of each nest at most 256 inside one another: a deeper field, or one that holds itself,
+    /// throws <see cref="ArgumentException"/> from this call and nothing is sent.
+    /// </param>
     /// <param name="cancellationToken">Cancels the call.</param>
     public Task<JsonElement> CallAsync(
         string op,
@@ -294,9 +305,26 @@ public sealed class LoomClient : IDisposable
         var body = new JsonObject { ["org"] = _org, ["namespace"] = _namespace, ["agent"] = _agent };
         foreach (var (name, value) in extra ?? new Dictionary<string, object?>())
         {
-            body[name] = JsonSerializer.SerializeToNode(value);
+            body[name] = Argument(value, name);
         }
         return body;
+    }
+
+    // One input field as the JSON it is sent as. The serializer writes it and the parse counts its
+    // arrays and objects, so one bound holds for every kind of value. A field past the bound, or one
+    // that holds itself, is the caller's argument error, thrown before a request exists; its message
+    // quotes neither the value nor the serializer's path through it.
+    private static JsonNode? Argument(object? value, string field)
+    {
+        try
+        {
+            return JsonNode.Parse(JsonSerializer.SerializeToUtf8Bytes(value, Json.Serializer), documentOptions: Json.WriteDocument);
+        }
+        catch (JsonException e)
+        {
+            throw new ArgumentException(
+                $"The argument is not serializable as JSON (arrays and objects nest at most {Json.WriteDepthLimit} deep)", field, e);
+        }
     }
 
     private async Task<JsonElement> PostAsync(string op, JsonObject body, CancellationToken cancellationToken)

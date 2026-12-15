@@ -260,7 +260,7 @@ rows is settled as before.
 
 | Decision   | Effect                                                                                                                                                                    |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `revise`   | The chosen row wins: it returns to `active` and its peers are tombstoned.                                                                                                 |
+| `revise`   | The chosen row wins: it returns to `active` and its peers are superseded behind it (`superseded_by`), as the conflict resolver retires a row.                             |
 | `contract` | The chosen row is wrong: it is tombstoned and its peers return to `active`.                                                                                               |
 | `allow`    | Both are distinct: every row returns to `active` and each key pair goes on the allowlist (`loom.conflict_allowlist`).                                                     |
 | `confirm`  | Two definitions of one name disagree: the pair `memory_id` and `peer_id` name is recorded so, and no row changes ([a confirmed disagreement](#a-confirmed-disagreement)). |
@@ -268,10 +268,18 @@ rows is settled as before.
 `reason` goes to the audit trail, with `resolved_by` on a `revise` and a `contract`. An
 `allow` and a `confirm` are recorded under the caller's token: the pair's `allowed_by` is
 the token's actor, and a `resolved_by` in the request is ignored and named in
-`ignored_args`. A
-resolve's tombstones are ordinary tombstones: `memory.restore` revives them within 14
-days. A locked memory is never tombstoned: a `revise` or `contract` that would tombstone
-one answers 423 `LOCKED` and changes nothing, and `allow` still settles the pair.
+`ignored_args`.
+
+A peer a `revise` supersedes is retired as the conflict resolver retires a row: it is no
+longer served or found by search, `memory.get` of its key answers it with `status:
+superseded` and the kept row's id in `superseded_by`, and `memory.history` keeps it. A
+memory that [rests on it](../../concepts/memory.md#when-what-a-fact-rests-on-changes)
+reads `superseded`, naming the kept row as its successor. `memory.restore` serves the peer
+again at any time, recorded as an [Undo](#undo) that the conflict resolver honours while
+the row holds that value. The row a `contract` tombstones is an ordinary tombstone, which
+`memory.restore` revives within 14 days. A locked memory is never retired: a `revise` or
+`contract` that would supersede or tombstone one answers 423 `LOCKED` and changes
+nothing, and `allow` still settles the pair.
 
 A resolve decides a row that `conflicts.list` shows. On a row that is not flagged, or on
 a proposal awaiting review, it answers `resolved: false` and changes nothing. A resolve
@@ -289,7 +297,7 @@ list in `conflict_with`, described below.
 The rows a resolve changes go in one insert, committed over the rows as the resolve read
 them. A change another call makes in between refuses it, and no row is written: the
 answer is `resolved: false` when a row no longer awaits a decision, 423 `LOCKED` when a
-row it would tombstone was locked, and 503 `ADMISSION_CONTENDED` when the change lands
+row it would retire was locked, and 503 `ADMISSION_CONTENDED` when the change lands
 as the insert is committed. A refused resolve changes no memory and allowlists no pair,
 and a 503 can be retried as it is.
 

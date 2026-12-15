@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
+from server.memory.api.models_search import MemorySearchOutput
 from server.memory.domain import memory_stage, served_label
 from server.memory.store.rows import Identity, MemoryRow
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
@@ -262,7 +263,7 @@ async def _task_pack(monkeypatch: pytest.MonkeyPatch) -> Any:
     ]
 
     async def _search(*a: Any, **k: Any) -> Any:
-        return SimpleNamespace(
+        return MemorySearchOutput.model_construct(
             results=hits,
             abstain=False,
             abstain_reason="",

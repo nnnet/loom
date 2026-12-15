@@ -230,6 +230,12 @@ GENERIC_SQL_EXCLUSIONS = {
     },
     # Each namespace's Postgres write stamp, only ever raised.
     "server/core/write_stamps.py": {("", "INSERT INTO", "{TABLE}"): 1},
+    # The unconfirmed markers of a clear or a direct write, and the sweep's delete.
+    "server/core/unconfirmed.py": {
+        ("", "INSERT INTO", "{TABLE}"): 1,
+        ("delete", "DELETE FROM", "{TABLE}"): 1,
+    },
+    "server/memory/store/pg_memory.py": {("_mark_sql", "INSERT INTO", "{unconfirmed.TABLE}"): 1},
     # The secret reseal over its fixed list of sealed Postgres columns.
     "server/cli/secrets.py": {("reseal_postgres", "UPDATE", "{table}"): 1},
     # Each index table, emptied when a re-embedding publishes.
@@ -258,10 +264,6 @@ GENERIC_SQL_EXCLUSIONS = {
         ("backfill_step", "UPDATE", "{set_clause}"): 1
     },
     "server/erasure/workers/retention_restamp.py": {("_submit", "UPDATE", "{set_clause}"): 1},
-    # The Postgres regression-suite tables, a fixed list (`suites.PG_TABLES`, knowledge domain).
-    "server/erasure/store/steps_ledgers.py": {
-        ("_erase_suites_locked", "DELETE FROM", "{pg_table}"): 1
-    },
     "server/knowledge/store/pg_suites.py": {
         ("_insert_sql", "INSERT INTO", "{table}"): 1,
     },
@@ -281,10 +283,12 @@ GENERIC_SQL_EXCLUSIONS = {
         ("unmark", "DELETE FROM", "{MARKER}"): 1,
     },
     # Worker metadata erasure binds the scope and iterates a fixed list of worker metadata
-    # tables; an erasure page deletes its memories' rows of a fixed list of memory tables.
+    # tables; an erasure page deletes its memories' rows of a fixed list of memory tables;
+    # the suites step, the Postgres regression-suite tables (`suites.PG_TABLES`).
     "server/erasure/store/steps_pg.py": {
         ("_delete_worker_metadata", "DELETE FROM", "{table}"): 1,
         ("_delete_followers", "DELETE FROM", "loom.{t}"): 1,
+        ("delete_pg_suites_by_namespace", "DELETE FROM", "{table}"): 1,
     },
     # A user erasure's alias map rows: a mention whose canonical name the erasure removes
     # is mapped as itself first (`_KEEP_MEMBERS`, a module constant).
@@ -300,10 +304,12 @@ GENERIC_SQL_EXCLUSIONS = {
     "server/erasure/store/steps_principals.py": {
         ("rewrite_live_rows", "INSERT INTO", "{table}"): 1
     },
-    # A transfer's stored bundle bytes, and a deleted transfer's older versions, by its id.
+    # A transfer's stored bundle bytes, a deleted transfer's older versions, and every
+    # version of one a boot carried into a job, by its id.
     "server/identity/store/instance_transfers.py": {
         ("drop_parts", "DELETE FROM", "{PARTS}"): 1,
         ("drop_older_versions", "DELETE FROM", "{LEDGER}"): 1,
+        ("drop_transfers", "DELETE FROM", "{LEDGER}"): 1,
     },
     "server/insights/domain/analysis.py": {("entity_sql", "INSERT INTO", "{db}"): 1},
     "server/insights/domain/provider_prepared_ddl.py": {

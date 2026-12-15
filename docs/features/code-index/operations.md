@@ -1256,12 +1256,15 @@ entry's (`LOOM_CODE_*`) included. A namespace with no indexed head, a commit the
 lacks or places outside the indexed head, an abbreviation that matches more than one
 object on the mirror and no single commit, or hex that git reads as a branch or tag name
 whose commit's sha does not start with it, is refused with a validation error that names
-why: the last one asks for the full sha, which git always reads as the commit. An
-entry's mirror that is still cloning, retrying a failed clone or has not fetched the
-indexed head yet answers 503 `BACKEND_UNAVAILABLE` with a retry hint when this host
-clones or fetches it (the entry names a remote this host may reach): the read starts
-that clone or fetch. Otherwise what the mirror lacks is refused. A git call that fails
-or times out answers 503 too. No refusal falls back to an answer at the head.
+why: the last one asks for the full sha, which git always reads as the commit. The refusal
+of a commit the mirror lacks or places outside the indexed head carries
+`reason: outside_indexed_head`, so a client can tell a commit the index has not reached yet,
+as right after a pull, from the other refusals. An entry's mirror that is still cloning,
+retrying a failed clone or has not fetched the indexed head yet answers 503
+`BACKEND_UNAVAILABLE` with a retry hint when this host clones or fetches it (the entry
+names a remote this host may reach): the read starts that clone or fetch. Otherwise what
+the mirror lacks is refused. A git call that fails or times out answers 503 too. No
+refusal falls back to an answer at the head.
 
 ## History, PRs and releases
 
@@ -1276,6 +1279,7 @@ on [history-and-prs.md](history-and-prs.md).
 | `code.history`           | merged PRs that touched a symbol or a path                                                                                                        |
 | `code.symbol_history`    | merged PRs that changed one symbol, between two releases                                                                                          |
 | `code.blame_range`       | merged PRs behind a line range                                                                                                                    |
+| `code.why`               | why lines exist: the merged PRs that last changed them, the runs you can read behind each, and the decisions linked to the file                   |
 | `code.review_brief`      | what reviewers checked on a merged PR                                                                                                             |
 | `code.conventions`       | the repository's recurring review checks, over one PR                                                                                             |
 | `code.pr_check`          | before opening a PR: does a PR like this already exist (merged, open or closed)?                                                                  |

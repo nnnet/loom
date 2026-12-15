@@ -1550,6 +1550,19 @@ textarea[aria-invalid="true"]:focus-visible {
   }
 }
 
+/* RunStateChip: a run's state Badge with the words and the time that follow it, spaced as
+   Click UI's small Badge spaces its own icon and label, since the words are not part of the
+   Badge (it takes one line of text) and wrap after it in a narrow pane. */
+@layer components {
+  .run-state {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--click-badge-space-sm-gap);
+    min-width: 0;
+  }
+}
+
 /* ui/ListPager: Click UI's Pagination stacks into a column under 768 px (its containers are
    responsive and it offers no way to say otherwise); a pager stays one row, the range
    wrapping above the arrows, and keeps the widths it sets (a 50 px page field). Click UI's

@@ -14,7 +14,7 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -569,7 +569,7 @@ def _proposed(
     )
 
 
-def _settle_text(
+def settle_text(
     body: KnowledgeAddInput | _KnowledgeBulkEntry,
     head: DocumentRow | None,
     stamp: dict[str, str],
@@ -579,8 +579,9 @@ def _settle_text(
     for a guarded write or one that sends `derived_from` or `replaces` (its list still
     applies), since an unguarded one that sends the text the document holds means to store
     it again (a reindex, a rechunk, a new embedding)."""
-    sends_links = body.derived_from is not None or body.replaces is not None
-    decides = body.expected_revision is not None or sends_links
+    # `replaces: []` counts: it ends the links the document's field declares.
+    sends_link_fields = body.derived_from is not None or body.replaces is not None
+    decides = body.expected_revision is not None or sends_link_fields
     unchanged = decides and write_outcome.is_unchanged(head, _proposed(body, stamp, fresh_sha))
     return write_outcome.settle(
         body.expected_revision, write_outcome.live_of(head), unchanged=unchanged
@@ -707,7 +708,8 @@ class DraftPublish:
 class PreparedText:
     """A text write as `prepare_text` leaves it for `commit_text`: everything it computes
     before its source's claim. A write judged a draft there is neither admitted nor
-    embedded (`admission` and `text` None): a draft stores text only."""
+    embedded (`admission` and `text` None): a draft stores the text and the links the
+    write sent, nothing embedded."""
 
     route: TextRoute
     # The route the review judges the write as (`document_rules.judge`): `route`, or the
@@ -791,10 +793,10 @@ async def prepare_text(
     await legal_holds.assert_tags_kept(
         body.org, body.namespace, {body.source_uri: (prior, body.tags)}
     )
-    if settled := _settle_text(body, prior, stamp, fresh_sha):
+    if settled := settle_text(body, prior, stamp, fresh_sha):
         return settled
     if verdict == "draft":
-        return _prepared_draft(body, route, review_route, stamp, prior, plan, embedder)
+        return _prepared_draft(body, route, review_route, stamp, prior, plan, embedder, links)
     # Refused or held before anything is written, the original's bytes included.
     admission = await _storable_and_admitted(body, plan.author)
     await org_quota.refuse(body.org, org_quota.DOCUMENTS, documents_repo.new_source(prior))
@@ -838,11 +840,11 @@ async def _verdict(
     links: LinkPlan | None,
 ) -> str:
     """The review's decision on `stamp`'s text write of `body` over `head` through
-    `review_route`: its own document, then the documents its `replaces` names
-    (`document_rules.judge` raises the refusals): `publish` or `draft`. A draft holds text
-    only, so a write judged one that sends an original, `derived_from` or `replaces` is
-    refused 403 `review_required`. A person's publish of a draft (`publish`) is not
-    judged."""
+    `review_route`: its own document, then the documents its `replaces` and its text's
+    frontmatter name (`document_rules.judge` raises the refusals): `publish` or `draft`. A
+    write judged a draft that sends an original, or a `replaces` no draft holds
+    (`drafts.holds_replaces`), is refused 403 `review_required`. A person's publish of a
+    draft (`publish`) is not judged."""
     if publish is not None:
         return "publish"
     verdict = await document_rules.judge(
@@ -854,8 +856,12 @@ async def _verdict(
         prior=head,
         write_tags=body.tags,
         links=links,
+        text=body.content,
     )
-    if verdict.decision == "draft" and (body.original_bytes_b64 or links is not None):
+    if verdict.decision == "draft" and (
+        body.original_bytes_b64
+        or not (await drafts.holds_replaces(body.org, [(body.replaces, head)]))[0]
+    ):
         raise document_rules.review_required(review_route, body.namespace)
     return verdict.decision
 
@@ -868,9 +874,10 @@ def _prepared_draft(
     prior: DocumentRow | None,
     plan: _Plan,
     embedder: Embedder,
+    links: LinkPlan | None,
 ) -> PreparedText:
     """A write judged a draft before its claim: storable, and neither admitted, chunked
-    nor embedded."""
+    nor embedded; its `links` judged again under the claim."""
     documents_repo.check_storable(
         [
             {
@@ -895,11 +902,13 @@ def _prepared_draft(
         embedder=embedder,
         access_json="",
         now=datetime.now(UTC).replace(tzinfo=None),
+        links=links,
     )
 
 
 def proposal_of(body: KnowledgeAddInput | _KnowledgeBulkEntry) -> drafts.Proposal:
-    """What a write held as a draft proposes."""
+    """What a write held as a draft proposes, its link fields as sent."""
+    sources = body.derived_from
     return drafts.Proposal(
         title=body.title,
         description=body.description,
@@ -908,7 +917,52 @@ def proposal_of(body: KnowledgeAddInput | _KnowledgeBulkEntry) -> drafts.Proposa
         metadata=json.dumps(body.metadata, sort_keys=True),
         change_note=body.change_note,
         expected_draft_sha256=body.expected_draft_sha256,
+        replaces=tuple(body.replaces) if body.replaces is not None else None,
+        derived_from=(
+            json.dumps([s.model_dump() for s in sources], sort_keys=True)
+            if sources is not None
+            else ""
+        ),
     )
+
+
+async def _draft_links(
+    org: str,
+    namespace: str,
+    stamp: Mapping[str, str],
+    bodies: Sequence[KnowledgeAddInput | _KnowledgeBulkEntry],
+) -> dict[str, dict[str, Any]]:
+    """By source_uri, the link fields each of `bodies` that builds on its author's open
+    draft (`expected_draft_sha256`) leaves out, as the draft holds them
+    (`drafts.sent_links`): a write that builds on a draft keeps the draft's links, as one
+    over a document keeps the document's, so it is judged, stored and published with
+    them."""
+    named = {
+        b.source_uri: b.expected_draft_sha256
+        for b in bodies
+        if b.expected_draft_sha256 and (b.replaces is None or b.derived_from is None)
+    }
+    sent = await drafts.sent_links(org, namespace, named, stamp=stamp) if named else {}
+    return {b.source_uri: _left_out(b, sent[b.source_uri]) for b in bodies if b.source_uri in sent}
+
+
+def _left_out(
+    body: KnowledgeAddInput | _KnowledgeBulkEntry, draft: drafts.SentLinks
+) -> dict[str, Any]:
+    """The link fields `body` leaves out that its `draft` holds."""
+    out: dict[str, Any] = {}
+    if body.replaces is None and draft.replaces is not None:
+        out["replaces"] = draft.replaces
+    if body.derived_from is None and draft.derived_from is not None:
+        out["derived_from"] = draft.derived_from
+    return out
+
+
+async def _building_on_draft[B: KnowledgeAddInput](body: B, stamp: Mapping[str, str]) -> B:
+    """`body` with the link fields it leaves out taken from the draft it builds on
+    (`_draft_links`)."""
+    kept = await _draft_links(body.org, body.namespace, stamp, [body])
+    return body.model_copy(update=kept.get(body.source_uri, {}))
 
 
 def _rules_changed(namespace: str) -> OverloadedError:
@@ -955,7 +1009,7 @@ async def commit_text(
     plan, original = p.plan, p.original
     if uri in heads.moved:
         plan = _plan(head, body, p.stamp, p.fresh_sha)
-        if settled := _settle_text(body, head, p.stamp, p.fresh_sha):  # its embedding goes unused
+        if settled := settle_text(body, head, p.stamp, p.fresh_sha):  # its embedding goes unused
             return settled
         if not body.original_bytes_b64:  # the columns carried from the head, no I/O
             original = await _resolve_blob(
@@ -1030,10 +1084,32 @@ def _stored_context(
         actor=pub.published_by,
         prior=head,
         client_channel=pub.channel,
+        links=p.links,
         published_draft_id=pub.draft_id,
         anchor_at=pub.anchor_at,
         draft_clears=pub.draft_clears,
     )
+
+
+async def publish_links(head: DocumentRow, links: LinkPlan, pub: DraftPublish) -> AnchorOutcome:
+    """A person's publish of a draft whose text the live `head` holds, under the source's
+    claim, which the caller holds: the draft's `links` applied to `head` as a rebuild
+    applies them, as the person's act (`_stored_context`)."""
+    ctx = WriteContext(
+        head.org,
+        head.namespace,
+        head.source_uri,
+        "knowledge.draft_decide",
+        pub.published_by,
+        head,
+        head,
+        pub.channel,
+        links,
+        published_draft_id=pub.draft_id,
+        anchor_at=pub.anchor_at,
+        draft_clears=pub.draft_clears,
+    )
+    return await document_effects.after_publish(ctx)
 
 
 async def _store_text(
@@ -1103,25 +1179,36 @@ async def _rebuild(
     route: TextRoute,
     review_route: str,
     stamp: dict[str, str],
-) -> write_outcome.Settled | _Rebuilt:
+) -> write_outcome.Settled | _Rebuilt | drafts.DraftStored:
     """Under the source's claim: the head read again and judged as `review_route` with
     the documents the write's `replaces` names, first, as `commit_text` judges, since a
-    rebuild changes the page's links (a draft holds no links: an agent's rebuild under
-    Agent drafts is refused 403 `review_required`). While the head still holds the text
-    sent, the write's links apply to it as the live row (a rebuild); a guarded write over
-    a head that moved settles again (`conflict`). An unguarded write over a head that now
-    holds other text is HeadMoved (409, retried): its text was never embedded, so there
-    is nothing to store."""
+    rebuild changes the page's links. While the head still holds the text sent, the
+    write's links apply to it as the live row (a rebuild), or for a write judged a draft
+    are held with that text as the author's draft (`drafts.store_draft`, `unchanged` for
+    links no draft carries, a bare `replaces: []`); a guarded write over a head that
+    moved settles again (`conflict`). An unguarded write over a head that now holds other
+    text is HeadMoved (409, retried): its text was never embedded, so there is nothing to
+    store."""
     # not served: a write's prior row; the write serves no text
     org, ns, uri = body.org, body.namespace, body.source_uri
     with own_write_reads():
         head = await documents_repo.get_one(org, ns, uri, include_superseded=True)
-    await _verdict(review_route, body, stamp, head, None, links)
-    settled = _settle_text(body, head, stamp, _fresh_sha(body))
+    verdict = await _verdict(review_route, body, stamp, head, None, links)
+    settled = settle_text(body, head, stamp, _fresh_sha(body))
     if settled is None or head is None:
         raise HeadMoved(uri)
     if settled.outcome != "unchanged":
         return settled
+    if verdict == "draft":
+        return await drafts.store_draft(
+            org=org,
+            namespace=ns,
+            source_uri=uri,
+            prior=head,
+            stamp=stamp,
+            proposal=proposal_of(body),
+            at=naive_utc_now_ms(),
+        )
     ctx = WriteContext(org, ns, uri, route, stamp["actor"], head, head, None, links)
     return _Rebuilt(settled, await document_effects.after_publish(ctx))
 
@@ -1296,6 +1383,7 @@ async def handle_knowledge_upsert(
         input = input.model_copy(
             update={"metadata": {**input.metadata, "source_worker_subject": author}}
         )
+    input = await _building_on_draft(input, stamp)
     org, ns, uri = input.org, input.namespace, input.source_uri
     links = await link_targets.resolve(
         org, ns, uri, derived_from=input.derived_from, replaces=input.replaces, tags=input.tags
@@ -1366,11 +1454,12 @@ async def handle_knowledge_add(input: KnowledgeAddInput) -> KnowledgeAddOutput:
     `expected_revision`, only over that live revision. An earlier version at the
     address is retired, as an upsert retires it."""
     input = input.model_copy(update={"metadata": folded_metadata(input)})
+    stamp = authorship(input)
+    input = await _building_on_draft(input, stamp)
     org, ns, uri = input.org, input.namespace, input.source_uri
     links = await link_targets.resolve(
         org, ns, uri, derived_from=input.derived_from, replaces=input.replaces, tags=input.tags
     )
-    stamp = authorship(input)
     p = await prepare_text(input, route="knowledge.add", stamp=stamp, links=links)
     r = await _commit_or_rebuild(p, input, links, route="knowledge.add", stamp=stamp)
     if isinstance(r, drafts.DraftStored):
@@ -2304,10 +2393,10 @@ def _settle_entry(
     same: Collection[str],
     stamp: dict[str, str],
 ) -> write_outcome.Settled | None:
-    """`_settle_text` for a bulk entry over `head`, written as `stamp`; with `replace`,
+    """`settle_text` for a bulk entry over `head`, written as `stamp`; with `replace`,
     `unchanged` is a source of `same` (`_unchanged`), guarded or not."""
     if not replace:
-        return _settle_text(entry, head, stamp)
+        return settle_text(entry, head, stamp)
     return write_outcome.settle(
         entry.expected_revision,
         write_outcome.live_of(head),
@@ -2389,22 +2478,28 @@ async def _judged(
 ) -> _Judged:
     """The entries of `entries` the review refuses over their heads (`document_rules.judge`:
     new text on a repository's document, an agent's on a protected one) or for a protected
-    document their `replaces` names (`document_rules.replaced_refusals`), each `refused`
-    with the refusal's code, reason, refused action and named entry, and those it holds as
-    drafts (an agent's under Agent drafts); a draft holds text only, so an entry judged a
-    draft that sends `derived_from` or `replaces` is refused `review_required`. The others
-    are written. The rules are read once, for an agent."""
+    document their `replaces` or their text's frontmatter names
+    (`document_rules.replaced_refusals`), each `refused` with the refusal's code, reason,
+    refused action and named entry, and those it holds as drafts (an agent's under Agent
+    drafts); an entry judged a draft that sends a `replaces` no draft holds
+    (`drafts.holds_replaces`) is refused `review_required`. The others are written. The
+    rules are read once, for an agent, and so are the fields `replaces: []` would end."""
     refused: dict[str, _KnowledgeBulkEntryOutcome] = {}
-    held: set[str] = set()
+    drafted: list[tuple[_KnowledgeBulkEntry, DocumentRow | None]] = []
     org, ns, route = input.org, input.namespace, "knowledge.bulk_add"
     plans = [links[e.source_uri] for e in entries]
+    if document_review.rules_decide(route, actor=actor):
+        declared = await asyncio.gather(
+            *(link_targets.declared_of((ns, e.source_uri), e.tags, e.content) for e in entries)
+        )
+        plans = await link_targets.judged(org, declared, plans)
     rules = await document_rules.rules_of_writes(
         route, org=org, namespace=ns, plans=plans, actor=actor
     )
     replaced = await document_rules.replaced_refusals(
         org, plans, route_name=route, actor=actor, rules=rules
     )
-    for e, by_replaced in zip(entries, replaced, strict=True):
+    for e, plan, by_replaced in zip(entries, plans, replaced, strict=True):
         uri, head = e.source_uri, heads.get(e.source_uri)
         no: DocumentLockedError | AuthInsufficientError | None = by_replaced
         try:
@@ -2417,24 +2512,37 @@ async def _judged(
                 prior=head,
                 write_tags=e.tags,
                 rules=rules.get(ns, document_review.NO_RULES),
-                replaces_existing=document_rules.replaces_live(links[uri]),
+                replaces_existing=document_rules.replaces_live(plan),
             )
         except DocumentLockedError as own:
             no = own  # the entry's own document answers first, as for a single write
         else:
-            if verdict.decision == "draft" and no is None and links[uri] is not None:
-                no = document_rules.review_required(route, ns)
-            elif verdict.decision == "draft" and no is None:
-                held.add(uri)
+            if verdict.decision == "draft" and no is None:
+                drafted.append((e, head))
         if no is not None:
-            why = _KnowledgeEntryRefusal(
-                code=no.code,
-                reason=str(no.extra.get("reason") or ""),
-                refused_action=str(no.extra.get("refused_action") or ""),
-                declared=str(no.extra.get("declared") or ""),
-            )
-            refused[uri] = _entry_outcome(uri, "refused", write_outcome.live_of(head).revision, why)
+            refused[uri] = _entry_refused(uri, head, no)
+    holds = await drafts.holds_replaces(org, [(e.replaces, head) for e, head in drafted])
+    held: set[str] = set()
+    for (e, head), ok in zip(drafted, holds, strict=True):
+        if ok:
+            held.add(e.source_uri)
+        else:
+            no = document_rules.review_required(route, ns)
+            refused[e.source_uri] = _entry_refused(e.source_uri, head, no)
     return _Judged(refused, frozenset(held))
+
+
+def _entry_refused(
+    uri: str, head: DocumentRow | None, no: DocumentLockedError | AuthInsufficientError
+) -> _KnowledgeBulkEntryOutcome:
+    """The outcome of an entry the review refuses with `no`."""
+    why = _KnowledgeEntryRefusal(
+        code=no.code,
+        reason=str(no.extra.get("reason") or ""),
+        refused_action=str(no.extra.get("refused_action") or ""),
+        declared=str(no.extra.get("declared") or ""),
+    )
+    return _entry_outcome(uri, "refused", write_outcome.live_of(head).revision, why)
 
 
 def _entry_drafted(uri: str, d: drafts.DraftStored) -> _KnowledgeBulkEntryOutcome:
@@ -2458,9 +2566,9 @@ async def _hold_drafts(
     b: _Bulk, entries: list[_KnowledgeBulkEntry], heads: Mapping[str, DocumentRow | None]
 ) -> None:
     """Under the claims: each of `entries` held as its author's draft over its head (or
-    `unchanged`, when the head holds it), the drafts limits counted over the batch, and
-    every draft version written by one insert; an entry past the limits is `refused`
-    DRAFT_LIMIT."""
+    `unchanged`, when the head holds it and it sends no links a draft carries), the drafts
+    limits counted over the batch, and every draft version written by one insert; an entry
+    past the limits is `refused` DRAFT_LIMIT."""
     batch = drafts.DraftBatch(
         b.input.org,
         b.input.namespace,
@@ -2564,12 +2672,13 @@ async def _store_bulk_under_claim(
     of one that moved made again over it, and the entry settled again over it
     (`_settle_entry`), a rebuild that no longer settles `unchanged` there refusing the
     batch (HeadMoved: its text was not embedded); the entries judged drafts stored as
-    drafts (`_hold_drafts`), and one held before the claims that would now publish
-    refused `OVERLOADED` `rules_changed`, having no embedding; then one insert of every
+    drafts (`_hold_drafts`), a rebuild among them with the live text and its links, and
+    one held before the claims that would now publish refused `OVERLOADED`
+    `rules_changed`, having no embedding; then one insert of every
     chunk and one of every document row, each over its head (`_insert_bulk`), and the
-    effects of the committed entries and of every entry that settles `unchanged` with
-    `derived_from` or `replaces`, which their `published` and `unchanged` outcomes answer.
-    Answers the entries committed."""
+    effects of the committed entries and of every entry not judged a draft that settles
+    `unchanged` with `derived_from` or `replaces`, which their `published` and `unchanged`
+    outcomes answer. Answers the entries committed."""
     org, ns = b.input.org, b.input.namespace
     every = [e for e, _ in writing] + rebuilding + held
     heads = await source_claims.heads_under_claim(
@@ -2597,7 +2706,12 @@ async def _store_bulk_under_claim(
             raise HeadMoved(uri)
     await _hold_drafts(
         b,
-        [e for e in every if e.source_uri in judged.drafts and e.source_uri not in b.outcomes],
+        [
+            e
+            for e in every
+            if e.source_uri in judged.drafts
+            and (e.source_uri not in b.outcomes or _rebuilds_entry(b, e.source_uri))
+        ],
         heads.rows,
     )
     for e in held:
@@ -2625,10 +2739,10 @@ async def _store_bulk_under_claim(
         )
         for s in committed
     ]
-    rebuilt = [
+    rebuilt = [  # a draft's links apply only at its publish
         _rebuilt(b, e.source_uri, heads.rows[e.source_uri])
         for e in every
-        if _rebuilds_entry(b, e.source_uri)
+        if e.source_uri not in judged.drafts and _rebuilds_entry(b, e.source_uri)
     ]
     anchors = await document_effects.after_publish_many(published + rebuilt)
     for i, (c, a) in enumerate(zip(published + rebuilt, anchors, strict=True)):
@@ -2724,11 +2838,15 @@ async def handle_knowledge_bulk_add(
     together (`_store_bulk_under_claim`); every entry answers its outcome."""
     # not served: a write's prior row; the write serves no text
     stamp = authorship(input)
-    folded = [e.model_copy(update={"metadata": folded_metadata(e)}) for e in input.entries]
-    input = input.model_copy(update={"entries": folded})
     uris = [e.source_uri for e in input.entries]
     _refuse_repeated(uris)
     org, ns = input.org, input.namespace
+    drafted = await _draft_links(org, ns, stamp, input.entries)
+    folded = [
+        e.model_copy(update={"metadata": folded_metadata(e), **drafted.get(e.source_uri, {})})
+        for e in input.entries
+    ]
+    input = input.model_copy(update={"entries": folded})
     sent = [
         link_targets.LinkEntry(e.source_uri, e.derived_from, e.replaces, e.tags)
         for e in input.entries

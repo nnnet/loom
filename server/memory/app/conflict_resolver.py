@@ -18,7 +18,7 @@ import httpx
 
 import server.memory.store as memory_repo
 from server.core.datetimes import naive_utc_now, to_naive_utc
-from server.core.errors import ModelCallRefused, PreconditionFailedError
+from server.core.errors import ModelCallRefused, PreconditionFailedError, ProviderUnavailableError
 from server.core.leases import LeaseUnavailable
 from server.core.naming import is_anonymous_user, same_session
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
@@ -156,7 +156,7 @@ async def judge(new: cr.Note, peers: list[cr.Note]) -> tuple[dict[str, cr.PeerVe
                 # Cut at the cap, malformed, or a peer left out: once more, with room.
                 try:
                     again, more = await ask(2 * cap)
-                except (httpx.HTTPError, TimeoutError, ModelCallRefused):
+                except (ProviderUnavailableError, httpx.HTTPError, TimeoutError, ModelCallRefused):
                     if not verdicts:
                         raise
                     again, more = res, {}  # the first answer stands; what it left out waits
@@ -166,9 +166,11 @@ async def judge(new: cr.Note, peers: list[cr.Note]) -> tuple[dict[str, cr.PeerVe
         status, reason = e.response.status_code, str(e).splitlines()[0]
         if status in (401, 403, 404):
             raise ModelUnavailable(reason) from e
-        if 400 <= status < 500 and status not in (408, 409, 429):
+        if 400 <= status < 500:
             raise Unjudgeable(reason) from e
-        raise  # 408, 409, 429, 5xx: transient, the row stays owed
+        # A status the client does not retry (501, 505, a 3xx): the row stays owed. What its
+        # retries could not clear arrives as ProviderUnavailableError, past this handler.
+        raise
     if not verdicts:
         raise Unanswered(f"nothing usable in two answers (output cap {2 * cap} tokens)")
     return verdicts, str(getattr(res, "model", "") or settings.conflict_resolver_model)

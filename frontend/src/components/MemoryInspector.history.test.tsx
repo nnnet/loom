@@ -77,6 +77,11 @@ vi.mock("../api", async (importOriginal) => {
     listMine: vi.fn(async () => []),
   };
 });
+// 12 memories rest on the key.
+vi.mock("../api/upstream", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/upstream")>()),
+  countDependents: vi.fn(async () => 12),
+}));
 import { getMemory, memoryHistory, pinMemory, setMemory } from "../api";
 import { toast, toastWithId } from "./Toast";
 
@@ -258,6 +263,14 @@ describe("MemoryInspector history restore", () => {
     // The drawer shows what the write left: the row and its history are read again.
     await waitFor(() => expect(getMemory).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(memoryHistory).toHaveBeenCalledTimes(2));
+  });
+
+  it("the restore dialog says how many memories rest on the key", async () => {
+    await openVersion(/"team"/);
+    await userEvent.click(await restoreButton());
+    expect(await screen.findByRole("dialog", { name: RESTORE })).toHaveTextContent(
+      "12 memories rest on this key; restoring text other than what they stood behind flags them.",
+    );
   });
 
   it("a restore keeps the head's tags, pin and expiry", async () => {

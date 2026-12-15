@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, get_args
 import pydantic
 
 from server.core import request_tail
-from server.core.ch import set_query_tag
+from server.core.ch import query_tag, set_query_tag
 from server.core.diagnostics import private_work
 from server.core.error_summary import error_summary
 from server.core.errors import NotFoundError, ValidationError
@@ -27,6 +27,7 @@ from server.knowledge.api.models_knowledge import (
 )
 from server.knowledge.api.models_query import KnowledgeQueryInput
 from server.knowledge.app import (
+    discussion_hits,
     document_rules,
     hit_documents,
     marks_read,
@@ -39,6 +40,7 @@ from server.knowledge.app.query import handle_knowledge_query
 from server.knowledge.domain import answer_plan as ap
 from server.knowledge.domain import datasets as ds
 from server.knowledge.domain import mark_notes
+from server.knowledge.domain.discussion import CitedSpan
 from server.observability import degradations
 from server.observability.genai import llm_stage
 from server.settings.budgets import llm_max_tokens
@@ -144,8 +146,14 @@ async def _synthesize(
     # Punctuation or list markers left by the removed citations are no answer either.
     if not any(ch.isalnum() for ch in answer):
         answer = ""
-    located = _located(
-        by_key, [k for k in cs.cited_chunks(cited, read) if k in by_key], code_states
+    located = await _discussed(
+        input,
+        _located(
+            input.namespace,
+            by_key,
+            [k for k in cs.cited_chunks(cited, read) if k in by_key],
+            code_states,
+        ),
     )
     from server.knowledge.app import source_publication
 
@@ -387,22 +395,55 @@ def _evidence(
 
 
 def _located(
+    namespace: str,
     by_key: dict[tuple[str, int], CorpusChunk],
     chunks: list[tuple[str, int]],
     code_states: Mapping[tuple[str, int], SectionCodeState],
 ) -> list[_CitedChunk]:
     """Each cited chunk with the revision it was written as, its locator, as read, and
-    the state of the code its section describes."""
-    return [
-        _CitedChunk(
+    the state of the code its section describes; and, off the wire, its place in the
+    document stored in `namespace` (a mirrored copy's in its mirror), which places its
+    `discussion`."""
+    located = []
+    for uri, idx in chunks:
+        chunk = by_key[(uri, idx)]
+        out = _CitedChunk(
             source_uri=uri,
             chunk_idx=idx,
-            revision=by_key[(uri, idx)].revision,
-            locator=by_key[(uri, idx)].locator,
+            revision=chunk.revision,
+            locator=chunk.locator,
             code_state=code_states.get((uri, idx), ""),
         )
-        for uri, idx in chunks
-    ]
+        stored_ns, stored_uri = chunk.stored_at or (namespace, uri)
+        out._cited = CitedSpan(
+            namespace=stored_ns,
+            source_uri=stored_uri,
+            revision=chunk.revision,
+            doc_start=chunk.char_start,
+            doc_end=chunk.char_end,
+            narrow=None,
+            base=0,
+            limit=None,
+            kind=None,
+            title="",
+            source_link=None,
+            item_time=None,
+        )
+        located.append(out)
+    return located
+
+
+async def _discussed(
+    input: KnowledgeSynthesizeInput, located: list[_CitedChunk]
+) -> list[_CitedChunk]:
+    """`located` with the `discussion` of each cited chunk of a meeting or chat
+    (`discussion_hits.attach_discussion`), its reads tagged as their own stage: the map
+    stage's tag is still the task's."""
+    with query_tag("knowledge.synthesize.discussion"):
+        await discussion_hits.attach_discussion(
+            input.org, located, include_turns=input.include_turns
+        )
+    return located
 
 
 async def _marked(

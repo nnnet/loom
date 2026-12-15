@@ -14,7 +14,6 @@ bytes back. CH-free.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -396,37 +395,112 @@ def test_a_restore_refuses_a_value_nested_deeper_than_a_read_parses(
 
 
 def test_a_restore_refuses_a_value_within_the_headroom_of_the_parser_s_depth() -> None:
-    """Fails when the check parses the text as it is: the deepest text the parser accepts
-    here raises at a read made further down the stack, and from the sorted dump of its
-    object. That text and one 60 levels shallower are refused; one 80 levels shallower is
-    stored as given, read, compared and hashed."""
+    """Fails when a text that is not JSON is parsed only as it is: one nested within the
+    headroom of the parser's depth raises at a read made further down the stack, before
+    the parser finds that it is not JSON. Unterminated texts 10 and 60 levels below that
+    depth are refused; one 80 levels below is stored as given and read as the text. A
+    closed text at any of those depths is JSON nested past the bound, and is refused."""
     from server.core.errors import ValidationError
-    from server.core.hashing import sha256_value
     from server.memory.store import rows
 
     accepted = _deepest_parsed()
-    for depth in (accepted, accepted - 60):
+    for depth in (accepted - 10, accepted - 60):
+        with pytest.raises(ValidationError):
+            snapshot_rows.checked_rows([_restored(value="[" * depth)])
+    text = "[" * (accepted - 80)
+    (row,) = snapshot_rows.checked_rows([_restored(value=text)])
+    assert row["value"] == text
+    assert rows._hydrate(row).value == text
+    for depth in (accepted, accepted - 60, accepted - 80):
         with pytest.raises(ValidationError):
             snapshot_rows.checked_rows([_restored(value=_nested(depth), value_json='{"a":1}')])
-    text = _nested(accepted - 80)
-    (row,) = snapshot_rows.checked_rows([_restored(value=text, value_json='{"a":1}')])
-    assert row["value"] == text
-    read = rows._hydrate(row)
-    assert rows.compared_value(read) == text
-    # The sorted compact dump of the object is the text.
-    assert sha256_value(read.value) == hashlib.sha256(text.encode()).hexdigest()
 
 
 @pytest.mark.parametrize(
     "value",
-    ["Alice likes coffee", '"v"', "[" * 200 + "]" * 200, "[" * 200],
-    ids=["raw-text", "json-string", "200-arrays", "200-unterminated"],
+    ["Alice likes coffee", '"v"', "[" * 100 + "]" * 100, "[" * 200],
+    ids=["raw-text", "json-string", "100-arrays", "200-unterminated"],
 )
 def test_a_restore_keeps_a_value_a_read_parses(value: str) -> None:
     """Fails when the depth check refuses or rewrites a text the reads serve: one that is
-    not JSON, a JSON string, a text nested far below the parser's depth."""
+    not JSON, a JSON string, a text nested as deep as a write accepts."""
     (row,) = snapshot_rows.checked_rows([_restored(value=value)])
     assert row["value"] == value
+
+
+def _objects(depth: int) -> str:
+    return '{"a":' * (depth - 1) + "{}" + "}" * (depth - 1)
+
+
+def _dotted(parts: int) -> str:
+    """The text of an object with one key of `parts` parts."""
+    return json.dumps({".".join("a" for _ in range(parts)): 1})
+
+
+# Row columns nested one level past what an argument of a write may nest.
+_PAST_THE_BOUND: dict[str, tuple[dict[str, str], str]] = {
+    "value-arrays": (
+        {"value": "[" * 101 + "]" * 101},
+        "memory 33333333-3333-3333-3333-333333333333 ('k'): its value is nested deeper "
+        "than Loom reads",
+    ),
+    "value-objects": (
+        {"value": _objects(101), "value_json": '{"a":1}'},
+        "memory 33333333-3333-3333-3333-333333333333 ('k'): its value is nested deeper "
+        "than Loom reads",
+    ),
+    # An object value as a snapshot holds it, the JSON column being the same text: the
+    # value is judged first.
+    "value-objects-in-both-columns": (
+        {"value": _objects(101), "value_json": _objects(101)},
+        "memory 33333333-3333-3333-3333-333333333333 ('k'): its value is nested deeper "
+        "than Loom reads",
+    ),
+    # A dot in an object key is a level: the JSON column holds the key as a path.
+    "value-dotted-key": (
+        {"value": _dotted(101), "value_json": _dotted(101)},
+        "memory 33333333-3333-3333-3333-333333333333 ('k'): its value is nested deeper "
+        "than Loom reads",
+    ),
+    "value_json": (
+        {"value_json": _objects(101)},
+        "memory 33333333-3333-3333-3333-333333333333 ('k'): its value_json is nested "
+        "deeper than Loom reads",
+    ),
+    "value_json-dotted-key": (
+        {"value_json": _dotted(101)},
+        "memory 33333333-3333-3333-3333-333333333333 ('k'): its value_json is nested "
+        "deeper than Loom reads",
+    ),
+    # Past what the parser reads: the same refusal, by the same name.
+    "value_json-past-the-parser": (
+        {"value_json": '{"a":' * 20_000},
+        "memory 33333333-3333-3333-3333-333333333333 ('k'): its value_json is nested "
+        "deeper than Loom reads",
+    ),
+}
+
+
+@pytest.mark.parametrize("postgres", [False, True], ids=["clickhouse", "postgres"])
+@pytest.mark.parametrize("column", sorted(_PAST_THE_BOUND))
+def test_a_restore_refuses_a_value_nested_deeper_than_a_write_accepts(
+    monkeypatch: pytest.MonkeyPatch, column: str, postgres: bool
+) -> None:
+    """Fails when a restore stores a `value` text, or a JSON column, nested deeper than
+    `memory.set` accepts, under either authority: the same row nested to the bound is
+    kept as given."""
+    from server.core import pg
+    from server.core.errors import ValidationError
+
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    over, message = _PAST_THE_BOUND[column]
+    with pytest.raises(ValidationError) as refused:
+        snapshot_rows.checked_rows([_restored(**over)])
+    assert str(refused.value) == message
+    for text in (_objects(100), _dotted(100)):
+        at_the_bound = {"value": text, "value_json": text}
+        (row,) = snapshot_rows.checked_rows([_restored(**at_the_bound)])
+        assert {name: row[name] for name in at_the_bound} == at_the_bound
 
 
 def test_the_depth_check_passes_an_empty_text() -> None:
@@ -479,6 +553,39 @@ async def test_a_restore_holding_a_value_nested_too_deep_writes_nothing(
         await ns.handle_namespace_restore(restore)
     assert refused.value.status_code == 422
     assert "00000000-0000-0000-0000-000000000002 ('k2')" in str(refused.value)
+    assert ch.inserts == [] and audited == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", sorted(_PAST_THE_BOUND))
+async def test_a_restore_holding_a_value_nested_past_the_bound_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, column: str
+) -> None:
+    """Fails when the bound is checked after a write: a restore refused for one memory's
+    value or JSON column leaves no namespace row, grant, memory or audit row."""
+    from server.core.errors import ValidationError
+    from server.observability import audit
+
+    rows = [_ch_row(name, raw_json_column=False) for name in sorted(_CASES)]
+    ch = _wire(monkeypatch, rows)
+    audited: list[str] = []
+
+    async def emit_strict(**event: Any) -> str:
+        audited.append(event["event_type"])
+        return ""
+
+    monkeypatch.setattr(audit, "emit_strict", emit_strict)
+    payload = await ns.handle_namespace_snapshot(_snapshot_input())
+    payload.memories[1] = payload.memories[1].model_copy(update=_PAST_THE_BOUND[column][0])
+    ch.inserts.clear()
+    with pytest.raises(ValidationError) as refused:
+        await ns.handle_namespace_restore(
+            NamespaceRestoreInput(
+                org="clickhouse", target_namespace="ops-alerts-copy", payload=payload
+            )
+        )
+    assert refused.value.status_code == 422
+    assert "nested deeper than Loom reads" in str(refused.value)
     assert ch.inserts == [] and audited == []
 
 

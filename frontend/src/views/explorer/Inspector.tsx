@@ -4,12 +4,15 @@ import { Button } from "@clickhouse/click-ui/Button";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { Link } from "@clickhouse/click-ui/Link";
 import { listFacts, searchMemory, type FactRow, type Identity, type SearchHit, type TaxonomyResponse } from "../../api";
+import type { Decided } from "../../components/entityDecisions";
 import { IconButton } from "../../components/IconButton";
 import { Chip, Loading, MetaList, MetaRow, Panel, SectionHeading, TextClamp, Tip } from "../../components/ui";
 import { ListState } from "../../components/ui/ListState";
 import { ListTime } from "../../components/ui/ListTime";
+import { NOT_CURRENT } from "../../lib/entityIdentity";
 import { useAbortableEffect } from "../../lib/hooks";
 import { colorFor, HOP_COLORS, HOP_EMPHASIS } from "./Canvas";
+import { IdentitySection } from "./IdentitySection";
 import {
   asOfInstant,
   edgeSource,
@@ -30,8 +33,10 @@ import type { ExpandNotice } from "./notices";
  * about it (`facts.list` with `entity=`, sources, provenance tier, the stale mark, each
  * other end's accepted type), the memories naming it with the seed (one clamped line
  * each: excerpt, type, namespace chip when foreign), "why it is here" (the chain from the
- * seed), and the actions: walk from here, path to here, open in Memories,
- * copy, pin, expand, collapse. An edge: relation, direction, co-mentions, validity,
+ * seed), its Identity section (`./IdentitySection`: the other names of its cluster and the
+ * decisions people made about them), and the actions: walk from here, path to here, open in
+ * Memories, copy, pin, expand, collapse. A fact the identity makes no longer current (another
+ * name of its subject's cluster states a newer value) is marked "not current" with why. An edge: relation, direction, co-mentions, validity,
  * provenance, and the rows behind it (`facts.list` with `subject` + `object`, both
  * directions), each with its stale flag and both ends' accepted types.
  *
@@ -75,6 +80,16 @@ export interface InspectorProps {
   onPin: (entity: string) => void;
   onCollapse: (entity: string, collapsed: boolean) => void;
   onOpenMemory: (key: string) => void;
+  /** Moves after each identity decision, so the Identity section reads its node again. */
+  identityVersion?: number;
+  /** The decision whose row the Identity section focuses once listed. */
+  focusDecision?: string | null;
+  /** The Identity section focused that row: later reads leave the focus where it is. */
+  onDecisionFocused?: () => void;
+  /** The Identity section's heading, which Open identity focuses. */
+  identityHeadingRef?: React.Ref<HTMLDivElement>;
+  /** The decisions a dialog applied, and the batch's line when it was a batch. */
+  onDecided?: (done: Decided[], line?: string) => void;
 }
 
 /** The live region for an expand's result. Always rendered, so a screen
@@ -273,6 +288,12 @@ function FactList({
                     {f.sources.length > 2 && <span>+{f.sources.length - 2}</span>}
                   </span>
                 ) : null}
+                {f.current === false && (
+                  <span className="inline-flex items-center gap-1 text-warn break-words">
+                    <Icon name="warning" size="xs" color="var(--color-warn)" aria-hidden="true" /> {NOT_CURRENT}
+                    {f.not_current_reason ? ` — ${f.not_current_reason}` : ""}
+                  </span>
+                )}
               </div>
             </li>
           );
@@ -308,6 +329,11 @@ export function Inspector({
   onPin,
   onCollapse,
   onOpenMemory,
+  identityVersion = 0,
+  focusDecision = null,
+  onDecisionFocused,
+  identityHeadingRef,
+  onDecided = () => undefined,
 }: InspectorProps) {
   const [facts, setFacts] = useState<FactRow[] | null>(null);
   const [hits, setHits] = useState<SearchHit[] | null>(null);
@@ -755,6 +781,17 @@ export function Inspector({
           )}
         </div>
       )}
+
+      <IdentitySection
+        scope={{ org: identity.org, namespace: identity.namespace }}
+        entity={n.entity}
+        asOf={asOf}
+        version={identityVersion}
+        focusDecision={focusDecision}
+        onFocused={onDecisionFocused}
+        headingRef={identityHeadingRef}
+        onDecided={onDecided}
+      />
 
       <div className="mt-4">
         <SectionHeading

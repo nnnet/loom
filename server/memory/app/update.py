@@ -52,6 +52,7 @@ from server.memory.app.set_entities import (
     stored_entities,
 )
 from server.memory.app.triple_projections import project_stated_relations
+from server.memory.app.write import nested_value_refusal
 from server.memory.domain import fact_scope, memory_stage
 from server.memory.domain import lock as _lock
 from server.memory.domain.delete_marks import copied_trace
@@ -66,7 +67,7 @@ from server.memory.store import key_write_lock, pg_memory
 from server.memory.store.inserts import insert_memory_versions
 from server.memory.store.lifecycle import finish_followups
 from server.memory.store.pg_memory import AdmissionContendedError, ContendedBeforeCommitError
-from server.memory.store.rows import identity_key, version_over
+from server.memory.store.rows import identity_key, serves_unread_text, version_over
 from server.observability.budget_shape import note_budget_shape
 
 if TYPE_CHECKING:
@@ -645,9 +646,12 @@ def _revised_tags(input: Any, existing: MemoryRow) -> list[str]:
 
 def _revised_fields(input: Any, existing: MemoryRow) -> tuple[Any, str, str, list[str], list[str]]:
     """The revision's value (serialized and hashed), tags and concepts; a field
-    the input leaves None keeps the row's own."""
+    the input leaves None keeps the row's own. Raises the 422 of a write where the value
+    to keep is a string the row does not hold (`serves_unread_text`)."""
     # A tags/concepts-only rewrite keeps the value; the row is still
     # re-emitted whole (never an in-place ALTER).
+    if input.value is None and serves_unread_text(existing):
+        raise nested_value_refusal()
     new_value = existing.value if input.value is None else input.value
     serialized_value = json.dumps(new_value)
     new_sha = _content_sha256(new_value)

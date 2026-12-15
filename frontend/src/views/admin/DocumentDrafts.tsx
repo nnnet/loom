@@ -112,7 +112,8 @@ const placeQuery = (p: DraftsWaiting): Record<string, string> => ({
 /**
  * Document drafts: agents' edits of the namespace's documents held for a person under
  * Agent drafts, grouped by document, each with its author, change note, age and size
- * change, and opened in the Library, where it is published or rejected. Below them, the
+ * change, and opened in the Library, where it is published or rejected. A new document
+ * held as drafts says what publishing it marks replaced. Below them, the
  * collections where drafts wait, whatever namespace is open.
  *
  * It reads when the tab opens, for a writer; any other role sees the role it needs.
@@ -167,6 +168,11 @@ export function DocumentDraftsPanel() {
           <li key={`${doc.namespace}\n${doc.source_uri}`} className="rounded-lg border border-border p-3">
             <span className="block text-sm font-semibold">{doc.title || doc.source_uri}</span>
             {doc.title && <code className="block text-xs text-text-muted break-all">{doc.source_uri}</code>}
+            {doc.replaces && (
+              <span className="block text-xs text-text-muted break-words">
+                {docsText("ui.review.queue_new", { uris: doc.replaces.join(", ") })}
+              </span>
+            )}
             <ul className="m-0 list-none p-0">
               {doc.open_drafts.map((d) => (
                 <DraftLine key={d.draft_id} doc={doc} draft={d} />

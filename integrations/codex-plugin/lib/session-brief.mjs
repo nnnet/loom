@@ -360,10 +360,12 @@ export function briefCheckout(cwd, head) {
 }
 
 /** The session.brief_save body. brief_key is left to the server
- *  (auto/<project>/<branch>) unless LOOM_SESSION_BRIEF_KEY names one. */
+ *  (auto/<project>/<branch>) unless LOOM_SESSION_BRIEF_KEY names one.
+ *  `runId`: the session's run, whose change summary takes what the save adds
+ *  to the brief; "" names none. */
 export function briefBody(
   scope,
-  { sessionId, branch, head, checkout, trigger, events, cursor, repo, env = process.env },
+  { sessionId, runId = "", branch, head, checkout, trigger, events, cursor, repo, env = process.env },
 ) {
   const key = String(env.LOOM_SESSION_BRIEF_KEY || "").trim();
   const body = {
@@ -371,6 +373,7 @@ export function briefBody(
     namespace: scope.namespace,
     agent: scope.agent,
     session_id: sessionId,
+    ...(runId ? { run_id: runId } : {}),
     project: String(scope.project || "").slice(0, 120),
     repo: String(repo || (scope.repo && scope.repo.slug) || "").slice(0, 300),
     branch: String(branch || "").slice(0, 200),

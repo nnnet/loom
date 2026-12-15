@@ -935,6 +935,62 @@ describe("LibraryPassages", () => {
     expect(onOpen).toHaveBeenCalledWith(HIT.source_uri, undefined);
   });
 
+  // Fails when a meeting's passage does not say who spoke and where it plays, when its
+  // recording link sits inside the open button or loses the time to go to, or when the row
+  // shows the same recording twice (a search gives the hit its recording as its link).
+  it("a meeting's passage names its speakers and opens its recording beside the row", async () => {
+    const recording = "https://zoom.us/rec/share/xyz";
+    const turn = {
+      turn_id: 1,
+      speaker: "Ben",
+      offset_start_ms: 754_000,
+      offset_end_ms: 771_000,
+      recording_file: 1,
+      said_at: "2026-11-03T14:12:00Z",
+      permalink: "",
+      char_start: 0,
+      char_end: 20,
+    };
+    vi.mocked(searchKnowledge).mockResolvedValue({
+      results: [
+        {
+          ...HIT,
+          title: "Weekly sync",
+          section: "00:00–05:12",
+          source_link: recording,
+          discussion: {
+            kind: "meeting",
+            title: "Weekly sync",
+            topic: "",
+            item_time: "2026-11-03T14:00:00Z",
+            recording_link: recording,
+            recording_files: 1,
+            time_precision: "turn",
+            confidence_available: false,
+            low_confidence_spans: [],
+            offset_text: "12:34 into the recording",
+            turns: [turn],
+            turn_count: 2,
+            speakers: ["Ben", "Ana"],
+            turns_truncated: false,
+          },
+        },
+      ],
+    });
+    await openAndFind("cache");
+    const [row] = within(await screen.findByRole("list", { name: "Passages found" })).getAllByRole("listitem");
+    const open = within(row).getByRole("button", { name: OPENS });
+    expect(open).toHaveTextContent("Ben, Ana · 12:34–12:51 into the recording");
+    expect(open.getAttribute("aria-label")).toContain("Ben, Ana · 12:34–12:51 into the recording");
+    const [link] = within(row).getAllByRole("link");
+    expect(link).toHaveAccessibleName("Open recording: Weekly sync (opens in a new tab)");
+    expect(link).toHaveAttribute("href", recording);
+    expect(link).toHaveAccessibleDescription("then go to 12:34");
+    expect(open.contains(link)).toBe(false);
+    expect(within(row).queryByRole("link", { name: /^Source link/ })).toBeNull();
+    expect(await axeViolations(document.body)).toEqual([]);
+  });
+
   // Fails when a stored link reaches an `href` without the check: a script or data scheme,
   // plain http, a user name, a space, or a date that is no time shown as one.
   it("a script scheme is never rendered as a link", async () => {

@@ -61,7 +61,11 @@ $ loom token revoke --name ci
   line with its code on stderr and exits 1; when the error's detail holds a
   `reason`, a `reason:` line repeats it (a code on a refused resolve). A
   mistake in the command itself (an unknown operation, a malformed field)
-  exits 2.
+  exits 2. Where the refusal names a command to run (`loom call --list`, an
+  operation's route), that command carries the `--server` and `--profile` you
+  gave, the address
+  [as a printed command shows it](tokens-and-grants.md#sign-in-from-a-terminal-or-a-notebook),
+  and no `--org`, which neither reads.
 
 The fields of each operation are listed in the
 [operations reference](../reference/operations.md).
@@ -112,6 +116,7 @@ are on `agent.account` and `agent.deployment`.
 | Activity, audit log               | `profile.activity`, `audit.list`, `agents.connected`, `mentor.brief`, `memory.exposure_summary`, `memory.owner_report`                                                                                                                           | `agent.audit.list(...)`, `agent.profile.*`                                                                                                               |
 | Cost and budgets                  | `cost.summary`, `cost.budget_status`                                                                                                                                                                                                             | `agent.cost.summary(...)`                                                                                                                                |
 | Runs                              | `run.list`, `run.get`, `loom call run.reliance run_id=<id> namespaces:='["<other>"]'`, `loom call run.revision_runs key=<key> run_namespaces:='["<other>"]'`                                                                                     | `agent.run.*`                                                                                                                                            |
+| Runs: one run's detail            | `loom runs show <id> --namespace <ns>`; `loom call run.get namespace=<ns> run_id=<id>` answers its state, summary, checks, code, intents, decisions and questions ([a link to a run](../features/runs.md#a-link-to-a-run))                       | `agent.run.get(run_id)`                                                                                                                                  |
 | Runs: from a problem report       | `loom call run.revision_runs namespace=<ns> report_id=<report>` ([problem reports on a revision](../features/runs.md#problem-reports-on-a-revision))                                                                                             | `agent.run.revision_runs(report_id=...)`                                                                                                                 |
 | Runs: compare two revisions       | `loom call run.compare_revisions namespace=<ns> key=<key> baseline=<baseline> compared=<compared> task_set:='{"model":["<model>"]}'` ([comparing two revisions](../features/runs.md#comparing-two-revisions))                                    | `agent.run.compare_revisions(key, baseline, compared, task_set={"model": [...]})`, each version copied from `run.revision_runs`                          |
 | Skills: list, read, check         | `loom skill list`, `loom skill show <name> --builtin`, `loom skill check <dir>` ([skills](../features/skills.md))                                                                                                                                | `agent.client.skill.list(...)`, `.get(...)`, `.check(...)`                                                                                               |

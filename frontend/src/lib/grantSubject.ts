@@ -24,6 +24,13 @@ export function displaySubject(subject: string | null | undefined): string {
   return words.length ? `${words.join(" ")} bot` : "Service account";
 }
 
+/** The name an actor label shows (`human:<subject>`, `process:<name>`, or `agent` when the
+ *  label is empty): its subject, as `displaySubject` shows it. */
+export function actorName(actor: string, agent = ""): string {
+  const a = actor || agent;
+  return displaySubject(a.replace(/^(human|process):/, ""));
+}
+
 /** A grant's spellings, lowered: its subject and the others folded onto it (`also`). */
 export function grantSpellings(r: Pick<GrantEntry, "subject" | "also">): string[] {
   return [r.subject, ...(r.also ?? [])].map((s) => s.toLowerCase());

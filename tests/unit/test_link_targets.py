@@ -480,3 +480,63 @@ async def test_frontmatter_needs_the_write_grant_where_another_document_names_it
     assert [r.target_uri for r in got.resolved[neighbour.key]] == ["kb/a.md"]
     assert got.resolved[doc.key] == []
     assert [(w.code, w.detail) for w in got.warnings[doc.key]] == [("replaces_unknown", "")]
+
+
+@pytest.mark.asyncio
+async def test_the_review_judges_what_the_frontmatter_replaces_beside_the_field(
+    world: _World,
+) -> None:
+    """A declaration in the text cannot pass review: `judged` adds to a write's `replaces`
+    the documents its frontmatter would link, each `linked` when the page replaces it
+    already, and leaves out what the field names, what its parse would not link, and a
+    write whose frontmatter names nothing. A grant it cannot verify is a retry."""
+    world.writes["team"] = True
+    world.heads[("team", "kb/old.md")] = DocumentHead(45, "h2", "-", 2)
+    world.edges = [_link("replaces", "team", "kb/old.md")]
+    field = await link_targets.resolve(ORG, NS, PAGE, derived_from=None, replaces=["kb/a.md"])
+    doc = _declared(
+        ("replaces", "kb/a.md"),
+        ("supersedes", "knowledge:team/kb/old.md"),
+        ("replaces", "kb/missing.md"),
+        ("replaces", f"knowledge:{HIDDEN}/kb/a.md"),
+    )
+    plain = _declared(key=(NS, "kb/plain.md"))
+    plan, none = await link_targets.judged(ORG, [doc, plain], [field, None])
+    assert none is None and plan is not None and plan.replaces is not None
+    assert [(t.namespace, t.source_uri, t.declared, t.linked) for t in plan.replaces] == [
+        (NS, "kb/a.md", "kb/a.md", False),
+        ("team", "kb/old.md", "knowledge:team/kb/old.md", True),
+    ]
+    world.writes["team"] = None
+    with pytest.raises(BackendUnavailableError):
+        await link_targets.judged(ORG, [doc], [None])
+
+
+@pytest.mark.asyncio
+async def test_a_drafts_review_lists_only_what_publishing_newly_replaces(world: _World) -> None:
+    """`newly_replaced` names each document the field or the frontmatter names once, and
+    leaves out one the page replaces already, a deleted one its parse would not link and
+    one in a namespace the reader cannot write: a typo fix of a page that replaces others
+    marks nothing replaced. It names the field's entries the write could not link, which
+    refuse it, and none of the frontmatter's."""
+    world.writes["team"] = True
+    world.heads[("team", "kb/old.md")] = DocumentHead(45, "h2", "-", 2)
+    world.heads[("team", "kb/gone.md")] = DocumentHead(46, "h1", "-", 1, deleted=True)
+    world.edges = [_link("replaces", "team", "kb/old.md")]
+    doc = _declared(
+        ("replaces", "kb/a.md"),
+        ("supersedes", "knowledge:team/kb/old.md"),
+        ("replaces", "knowledge:team/kb/gone.md"),
+        ("replaces", "kb/gone.md"),
+    )
+    field = ["kb/a.md", f"knowledge:{HIDDEN}/kb/a.md", "knowledge:team/kb/old.md"]
+    newly, refused = await link_targets.newly_replaced(ORG, doc, field)
+    assert [(t.namespace, t.source_uri, t.linked) for t in newly] == [
+        (NS, "kb/a.md", False),
+        (NS, "kb/gone.md", False),
+    ]
+    assert refused == [(HIDDEN, "kb/a.md")]
+    gone = await link_targets.newly_replaced(ORG, doc, ["knowledge:team/kb/gone.md"])
+    assert gone[1] == [("team", "kb/gone.md")]
+    typo_fix = _declared(("supersedes", "knowledge:team/kb/old.md"))
+    assert await link_targets.newly_replaced(ORG, typo_fix, []) == ([], [])

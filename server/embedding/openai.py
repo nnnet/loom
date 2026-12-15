@@ -6,6 +6,7 @@ from typing import Any, ClassVar
 
 from server.clients._http import get_model_client as _http_client
 from server.clients._http_errors import raise_for_status_with_detail as _raise_for_status
+from server.clients._retry import unavailable_after_retries
 from server.core.provider_keys import provider_key
 from server.embedding._cache import cached_embed, last_tier
 from server.embedding._provider import (
@@ -133,7 +134,7 @@ class OpenAIEmbedder:
         # is the caller's to fix, not a provider failure for /v1/health to report.
         who = await customer.require()
         check_size(text, _MAX_INPUT_TOKENS, "OpenAI text-embedding-3")
-        with recording(_HEALTH):
+        with unavailable_after_retries("openai", self.model_name), recording(_HEALTH):
             return await self._embed_one_raw_inner(text, who)
 
     async def _embed_one_raw_inner(self, text: str, who: customer.Customer) -> list[float]:
@@ -183,7 +184,7 @@ class OpenAIEmbedder:
         results, misses, hits = split_cached(self.model_name, texts)
         billed = 0
         for batch in _requests(misses):
-            with recording(_HEALTH):
+            with unavailable_after_retries("openai", self.model_name), recording(_HEALTH):
                 async for attempt in retrying():
                     with attempt:
                         data = await self._post(self._payload([t for _, t in batch]), who)

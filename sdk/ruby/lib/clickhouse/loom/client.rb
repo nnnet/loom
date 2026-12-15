@@ -74,7 +74,12 @@ module ClickHouse
       UNCHECKED = Object.new.freeze
       # The three bytes of a UTF-8 byte order mark, compared as bytes whatever a body is tagged.
       BYTE_ORDER_MARK = "\xEF\xBB\xBF".b.freeze
-      private_constant :UNCHECKED, :BYTE_ORDER_MARK
+      # The Arrays and Hashes an argument nests inside one another. Lower than
+      # SessionProtection::DEPTH_LIMIT, which bounds an answer: the generator recurses once
+      # for each level, and a value that holds itself recurses to the bound before it is
+      # refused.
+      WRITE_DEPTH_LIMIT = 256
+      private_constant :UNCHECKED, :BYTE_ORDER_MARK, :WRITE_DEPTH_LIMIT
 
       # The bound identity sent with every call ("org", "namespace", "agent"; blank ones left out).
       attr_reader :identity
@@ -150,6 +155,10 @@ module ClickHouse
       # A request that asks the op for another time and gets an answer with no coverage
       # block raises PastTimeNotAnswered: that server served today's state.
       #
+      # Each argument of +input+ is sent when its Arrays and Hashes nest at most 256 inside
+      # one another. A deeper one, or one that holds itself, raises ArgumentError before
+      # anything is sent and before the store is read.
+      #
       # +automatic_capture+ (any truthy value) says the application sends this call on its
       # own, from a callback, a background job or a hook, and no agent chose it. Before
       # each attempt of such a call of a session-content op (Generated::SESSION_CONTENT_OPS),
@@ -161,7 +170,7 @@ module ClickHouse
         sent = @identity.merge((input || {}).transform_keys(&:to_s))
         policy = RetryPolicy.resolve(@retry_policy, retry_policy, "call #{op}")
         headers = request_headers(spec, idempotency_key)
-        answer = send_with_retries(op, spec, JSON.generate(sent), headers, policy, automatic_capture)
+        answer = send_with_retries(op, spec, request_body(op, sent), headers, policy, automatic_capture)
         require_coverage(op, sent, answer, headers["X-Request-Id"])
         answer
       end
@@ -238,6 +247,14 @@ module ClickHouse
 
         @protection = store.nil? ? nil : SessionProtection::Latch.new(store)
         @declare_protection = declare == true && !@protection.nil?
+      end
+
+      # The JSON of one request. The request object is the level above its arguments, so
+      # the generator's bound is one more than an argument's.
+      def request_body(op, sent)
+        JSON.generate(sent, max_nesting: WRITE_DEPTH_LIMIT + 1)
+      rescue JSON::NestingError
+        raise ArgumentError, "#{op}: an argument nests arrays and objects more than #{WRITE_DEPTH_LIMIT} deep"
       end
 
       def request_headers(spec, idempotency_key)

@@ -68,6 +68,8 @@ _CLIENT_ATTRS: tuple[str, ...] = (
     # block like every other client; `a.run_scope(...)` is the `with` form.
     "run",
     "tasks",
+    # Questions a run asks a person: `sa.questions.wait(question_id)` blocks.
+    "questions",
     "code",
     "policy",
     "decision",
@@ -249,6 +251,7 @@ class SyncAgent:
     context: _SyncClientProxy
     run: _SyncClientProxy
     tasks: _SyncClientProxy
+    questions: _SyncClientProxy
     code: _SyncClientProxy
     policy: _SyncClientProxy
     decision: _SyncClientProxy
@@ -431,8 +434,9 @@ class SyncRunScope(RunScope):
     `memory.set` / `memory.search` / `memory.ask` from that thread stamp the
     run_id and `ask` credits its cited keys. Yields itself, the run's RunScope
     (`used()`, `final_response`, `confidence`, `outcome`, `status`, `completed`),
-    whose `progress()`, `check()`, `intent()`, `note()`, `append_note()` and `trace()`
-    block."""
+    whose `progress()`, `check()`, `intent()`, `note()`, `append_note()`, `trace()` and
+    `ask()` block. A question `ask()` returns is waited for with
+    `sa.questions.wait(q.question_id, inbox=q.inbox)`."""
 
     # RunScope's own signatures and docstrings, blocking. Each runs on the loop, so
     # `progress` takes the scope's next signal and waits for the entry report as the
@@ -444,12 +448,14 @@ class SyncRunScope(RunScope):
     _note = _blocking_scope(RunScope.note)
     _append_note = _blocking_scope(RunScope.append_note)
     _trace = _blocking_scope(RunScope.trace)
+    _ask = _blocking_scope(RunScope.ask)
     progress = _progress  # type: ignore[assignment]
     check = _check  # type: ignore[assignment]
     intent = _intent  # type: ignore[assignment]
     note = _note  # type: ignore[assignment]
     append_note = _append_note  # type: ignore[assignment]
     trace = _trace  # returns Any, which the override check accepts
+    ask = _ask  # type: ignore[assignment]
 
     def __init__(self, owner: SyncAgent, **begin_kwargs: Any) -> None:
         super().__init__(owner._agent.run, **begin_kwargs)

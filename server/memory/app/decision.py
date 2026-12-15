@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from server.core import scan_slots
-from server.core.ch import get_client, own_write_reads
+from server.core.ch import get_client, own_write_reads, sequential_reads
 from server.core.ch_errors import is_connection_failure
 from server.core.datetimes import naive_utc_now as _now
 from server.core.errors import (
@@ -84,6 +84,7 @@ from server.memory.store import (
     active_decision_records,
     active_record,
     decision_keys_for_runs,
+    decision_record_versions,
     get_by_key,
     live_writer_record,
     next_version,
@@ -218,6 +219,33 @@ async def decisions_for_runs(
     for rows in found.values():
         rows.sort(key=lambda row: row.made_at, reverse=True)
     return found
+
+
+async def decision_versions(
+    org: str, namespace: str, refs: Sequence[tuple[str, str]]
+) -> dict[str, DecisionRow]:
+    """The decision record versions `refs` name as `(memory_key, record_id)` pairs, by
+    record id as `refs` spell it: active or superseded, never tombstoned. Each is the
+    version one answer wrote, which a later answer to the same question text supersedes
+    but leaves readable. A plain read first; the ids it missed are read once more with
+    sequential consistency, for a version written a moment ago on another replica."""
+    wanted = {(k, r) for k, r in refs if k and r}
+    if not wanted:
+        return {}
+    found = await decision_record_versions(org, namespace, sorted(wanted))
+    found_ids = {v.record_id for v in found}
+    missed = sorted((k, r) for k, r in wanted if r not in found_ids)
+    if missed:
+        with sequential_reads():
+            found += await decision_record_versions(org, namespace, missed)
+    out: dict[str, DecisionRow] = {}
+    for v in found:
+        rec = svc.parse_record_json(v.record_json)
+        rec["made_at"] = v.created_at.isoformat()
+        rec["stage"] = "decided"
+        rec["record_id"] = v.record_id
+        out[v.record_id] = _row(v.memory_key, rec, namespace=namespace)
+    return out
 
 
 # ------------------------------------------------------------------ tags
@@ -778,9 +806,12 @@ async def handle_decision_outcome(input: DecisionOutcomeInput) -> DecisionOutcom
     )
 
     async def read_row() -> Any:
-        return await get_by_key(
+        row = await get_by_key(
             identity, input.memory_key, fresh=True, strong=True, scope=request_scope()
         )
+        # A superseded row keeps its record but is out of service: a write over it would
+        # serve it again and undo the resolution that kept another row.
+        return None if row is None or row.status == "superseded" else row
 
     row = await read_row()
     if row is None:

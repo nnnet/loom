@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from server.auth.context import current_auth_var
 from server.auth.jwt import AuthInfo
 from server.clients import _http
-from server.core.errors import ModelCallDeferred, ModelCallRefused
+from server.core.errors import ModelCallDeferred, ModelCallRefused, ProviderUnavailableError
 from server.llm import client as llm_client
 from server.llm import customer, gateway, identity
 from server.observability import genai, provider_health
@@ -257,16 +257,20 @@ def test_an_answer_the_table_leaves_out_is_the_providers_failure(
     wire, agent, status, asked
 ) -> None:
     _as(agent)
-    with pytest.raises(httpx.HTTPStatusError) as failed:
+    with pytest.raises((httpx.HTTPStatusError, ProviderUnavailableError)) as failed:
         _complete()
-    assert failed.value.response.status_code == status
+    # A retried status that stays is the provider down; any other is raised as it came.
+    retried = isinstance(failed.value, ProviderUnavailableError)
+    failure = failed.value.__cause__ if retried else failed.value
+    assert isinstance(failure, httpx.HTTPStatusError) and retried == (asked > 1)
+    assert failure.response.status_code == status
     assert wire.agents == [agent] * asked  # retried only as that status always was
     assert provider_health.status()["degraded"]
 
 
 def test_an_answer_is_matched_exactly_never_by_a_word_in_it(wire) -> None:
     _as("agent-x")  # 429 budget_exceeded_soon: not budget_exceeded
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderUnavailableError):
         _complete()
     assert wire.agents == ["agent-x"] * settings.llm_retry_attempts  # a rate limit: retried
     assert provider_health.status()["degraded"]
@@ -392,7 +396,7 @@ def test_a_failed_email_lookup_prevents_the_model_call(wire, monkeypatch) -> Non
 
 def test_a_rate_limit_is_still_retried_and_still_the_providers(wire) -> None:
     _as("agent-r")
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderUnavailableError):
         _complete()
     assert wire.agents == ["agent-r"] * settings.llm_retry_attempts
     assert provider_health.status()["degraded"]
@@ -405,7 +409,7 @@ def test_without_identity_headers_a_budget_429_is_what_it_always_was(wire, monke
     )
     monkeypatch.setattr(_http.get_model_client(), "_transport", httpx.MockTransport(wire.answer))
     _as("agent-a")
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderUnavailableError):
         _complete()
     assert provider_health.status()["degraded"]
 

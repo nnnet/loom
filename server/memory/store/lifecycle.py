@@ -503,8 +503,13 @@ async def _settle_documents(
         held = await pg_publish.held_document_keys(
             [pg_publish.document_key(r) for r, _ in owed], ch=ch or _default_client()
         )
-        settled = [q for r, q in owed if pg_publish.document_key(r) in held]
-        await pg_memory.complete(settled, pg_memory.SEARCH_DOC)
+        await pg_memory.complete_each(
+            [
+                pg_memory.Clear(q, pg_memory.SEARCH_DOC, model=held[key])
+                for r, q in owed
+                if (key := pg_publish.document_key(r)) in held
+            ]
+        )
     except Exception as e:  # noqa: BLE001 — the commit stands; the worker settles or builds them
         _log.warning("documents left owed for the delivery worker: %s", error_summary(e))
 
@@ -538,6 +543,13 @@ async def _head_versions(
 
 def _key_in_org(row: Mapping[str, Any]) -> tuple[str, ...]:
     return (str(row["namespace"]), *key_in_namespace(row))
+
+
+def superseded_behind(successor_id: str, retired_at: datetime) -> dict[str, Any]:
+    """The columns that retire a row behind `successor_id`, the row that replaced it.
+    `invalid_at` is the record-axis retirement stamp: a knowledge-time replay before it
+    still sees the row, after it does not."""
+    return {"status": "superseded", "superseded_by": successor_id, "invalid_at": retired_at}
 
 
 async def supersede_duplicates(
@@ -586,11 +598,7 @@ async def supersede_duplicates(
         org,
         list(by_id),
         lambda row: {
-            "status": "superseded",
-            "superseded_by": by_id.get(str(row.memory_id), ""),
-            # record-axis retirement stamp: knowledge_time replay before this
-            # instant still sees the row, after it does not
-            "invalid_at": retired_at,
+            **superseded_behind(by_id.get(str(row.memory_id), ""), retired_at),
             "version": int(row.version) + 1 if judged else version,
         },
         namespace=namespace,

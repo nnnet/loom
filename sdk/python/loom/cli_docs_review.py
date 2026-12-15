@@ -164,13 +164,14 @@ async def run_drafts(args: argparse.Namespace, agent: Agent) -> int:
         )
         if not args.json:
             say(
-                "cli.review.draft_row",
+                "cli.review.draft_row_new" if creates(d) else "cli.review.draft_row",
                 n=n,
                 uri=d["source_uri"],
                 id=d["draft_id"][:ID_CHARS],
                 author=actor_label(d["author"], d.get("author_kind", "")),
                 age=age(d["created_at"]),
                 base=d.get("base_revision", 0),
+                replaces=", ".join(d.get("replaces") or []),
                 size=_size(deltas.get(d["draft_id"]), d.get("bytes", 0)),
                 note=_invisible.escape(d.get("change_note") or ""),
             )
@@ -199,6 +200,11 @@ async def run_drafts(args: argparse.Namespace, agent: Agent) -> int:
             )
         print_notes(answer)
     return EXIT_OK
+
+
+def creates(draft: Mapping[str, Any]) -> bool:
+    """Whether the draft is a new document: base revision 0 with documents it replaces."""
+    return not draft.get("base_revision") and bool(draft.get("replaces"))
 
 
 def _size(delta: int | None, size: int) -> str:
@@ -242,10 +248,16 @@ async def run_publish(args: argparse.Namespace, agent: Agent) -> int:
     plus, minus = read.stat()
     say_text(args, "cli.review.stat", plus=_plural(plus, "line"), minus=_plural(minus, "line"))
     read.header(args)
-    revision = int((read.review or {}).get("live_revision") or 0) + 1
-    prompt = CLI_TEXT["cli.review.publish_prompt"].format(
-        id=read.short_id, uri=read.source_uri, revision=revision
-    )
+    review = read.review or {}
+    live = int(review.get("live_revision") or 0)
+    links_only = review.get("writes_revision") is False
+    if creates(read.draft):
+        prompt_key, revision = "cli.review.publish_prompt_new", 0
+    elif links_only:
+        prompt_key, revision = "cli.review.publish_prompt_links", live
+    else:
+        prompt_key, revision = "cli.review.publish_prompt", live + 1
+    prompt = CLI_TEXT[prompt_key].format(id=read.short_id, uri=read.source_uri, revision=revision)
     if not cli_docs.confirm_on_terminal(prompt):
         say_text(args, "cli.declined")
         return EXIT_NEGATIVE
@@ -253,7 +265,9 @@ async def run_publish(args: argparse.Namespace, agent: Agent) -> int:
     _done(
         args,
         answer,
-        "cli.review.published",
+        "cli.review.published"
+        if _wrote_revision(answer["draft"])
+        else "cli.review.published_links",
         shown=read.answer,
         id=read.short_id,
         uri=read.source_uri,
@@ -281,6 +295,12 @@ async def run_reject(args: argparse.Namespace, agent: Agent) -> int:
         uri=read.source_uri,
     )
     return EXIT_OK
+
+
+def _wrote_revision(draft: Mapping[str, Any]) -> bool:
+    """Whether the publish of `draft` wrote a revision: one of the live text that applied
+    only its links records its base revision as the one it published."""
+    return int(draft.get("published_revision") or 0) > int(draft.get("base_revision") or 0)
 
 
 def _done(
@@ -340,8 +360,10 @@ class _DraftRead:
         revision = review.get("live_revision") or answer.get("revision") or 0
         by = review.get("published_author") or ""
         kind = review.get("published_author_kind") or ""
-        self.published_label = f"revision {revision}" + (
-            f" ({actor_label(by, kind)})" if by else ""
+        self.published_label = (
+            f"revision {revision}" + (f" ({actor_label(by, kind)})" if by else "")
+            if answer.get("found")
+            else "no published document"
         )
 
     def stat(self) -> tuple[int, int]:
@@ -364,7 +386,8 @@ class _DraftRead:
         if d.get("change_note"):
             say_text(args, "cli.review.change_note", note=_invisible.escape(d["change_note"]))
         say_text(args, "cli.review.authors", draft=self.draft_label, published=self.published_label)
-        say_text(args, "cli.review.base", base=d.get("base_revision", 0), age=age(d["created_at"]))
+        base_key = "cli.review.base_new" if creates(d) else "cli.review.base"
+        say_text(args, base_key, base=d.get("base_revision", 0), age=age(d["created_at"]))
         if self.state == "open":
             self._publishing(args)
         else:
@@ -373,9 +396,25 @@ class _DraftRead:
             print_text(args, warning)
 
     def _publishing(self, args: argparse.Namespace) -> None:
-        """The marks publishing clears and those it leaves, the drafts it outdates and the
-        source whose next sync replaces it."""
+        """The document publishing creates, those it marks replaced and the sources it
+        records, those it no longer marks replaced and the sources it no longer records,
+        the marks it clears and those it leaves, the drafts it outdates and the source
+        whose next sync replaces it."""
         review = self.review or {}
+        if creates(self.draft):
+            say_text(args, "cli.review.creates", uri=self.source_uri)
+        if replaced := review.get("replaces") or []:
+            say_text(args, "cli.review.replaces")
+            for r in replaced:
+                key = "cli.review.replaced" if r.get("readable") else "cli.review.replaced_refused"
+                say_text(args, key, name=self._name(r))
+        self._sources(args, "cli.review.sources", review.get("derived_from"), refused=True)
+        if unreplaced := review.get("ends_replaces") or []:
+            say_text(args, "cli.review.unreplaces")
+            for r in unreplaced:
+                key = "cli.review.replaced" if r.get("readable") else "cli.review.unread"
+                say_text(args, key, name=self._name(r))
+        self._sources(args, "cli.review.unrecords", review.get("ends_derived_from"), refused=False)
         for key, marks in (
             ("cli.review.clears", review.get("clears_marks") or []),
             ("cli.review.after_draft", review.get("after_draft_marks") or []),
@@ -394,6 +433,32 @@ class _DraftRead:
             say_text(args, "cli.review.outdates", drafts=names)
         if source := review.get("synced_from"):
             say_text(args, "cli.review.synced", source=source)
+
+    def _sources(
+        self, args: argparse.Namespace, heading: str, sources: list[Any] | None, *, refused: bool
+    ) -> None:
+        """`heading` over each source of `sources` at the revision it names; one the
+        reviewer cannot read is one their publish would refuse to record (`refused`), or
+        one it stops recording."""
+        if not sources:
+            return
+        say_text(args, heading)
+        for s in sources:
+            if not s.get("readable"):
+                say_text(args, "cli.review.source_refused" if refused else "cli.review.unread")
+                continue
+            say_text(
+                args,
+                f"cli.review.source.{s['state']}",
+                name=self._name(s),
+                revision=s.get("revision", 0),
+                now=s.get("revision_now", 0),
+            )
+
+    def _name(self, doc: Mapping[str, Any]) -> str:
+        """A linked document's address, with its namespace when not the draft's."""
+        ns, uri = doc.get("namespace") or self.namespace, doc.get("source_uri") or ""
+        return uri if ns == self.namespace else f"{KNOWLEDGE_ADDRESS}{ns}/{uri}"
 
 
 async def _read_draft(args: argparse.Namespace, agent: Agent, cmd: str) -> _DraftRead:

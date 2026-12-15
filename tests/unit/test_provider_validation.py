@@ -3,11 +3,13 @@
 import asyncio
 import os
 from collections.abc import Callable
+from typing import Literal
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
+from server.core.errors import ProviderUnavailableError
 from server.insights.api.models_provider_setup import ProviderSetupInput
 from server.insights.app import provider_validation as validation
 from tests.unit.test_code_embed_credentials import _gemini_bad_key, _gemini_compatible_bad_key
@@ -261,6 +263,38 @@ async def test_timeout_is_actionable(monkeypatch: pytest.MonkeyPatch, error: Exc
     monkeypatch.setattr(validation, "_probe_llm", AsyncMock(side_effect=error))
     result = await validation._check("llm", "openai", "gpt-test", "secret-key", 0)
     assert result.code == "timeout"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cause", "code"),
+    [
+        (
+            httpx.HTTPStatusError(
+                "secret-key in upstream error",
+                request=httpx.Request("POST", "https://example.test"),
+                response=httpx.Response(429, request=httpx.Request("POST", "https://example.test")),
+            ),
+            "quota_or_rate_limit",
+        ),
+        (httpx.ReadTimeout("secret-key"), "timeout"),
+    ],
+)
+@pytest.mark.parametrize("role", ["llm", "embedding"])
+async def test_a_provider_the_client_gave_up_on_is_checked_by_its_last_answer(
+    monkeypatch: pytest.MonkeyPatch, cause: Exception, code: str, role: Literal["llm", "embedding"]
+) -> None:
+    down = ProviderUnavailableError("did not answer", provider="openai", model="gpt-test")
+    down.__cause__ = cause
+    if role == "llm":
+        monkeypatch.setattr(validation.OpenAILLMClient, "complete", AsyncMock(side_effect=down))
+    else:
+        monkeypatch.setattr(
+            validation.OpenAIEmbedder, "_embed_one_raw", AsyncMock(side_effect=down)
+        )
+    result = await validation._check(role, "openai", "gpt-test", "secret-key", 4)
+    assert result.code == code
+    assert "secret-key" not in result.model_dump_json()
 
 
 @pytest.mark.asyncio

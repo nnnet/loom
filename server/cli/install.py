@@ -590,11 +590,10 @@ _INSTALL_HELP = (
     "into the client's config file (Claude Desktop, Cursor (Grok Build), VS Code, Gemini CLI, "
     "GitHub Copilot CLI, OpenCode and others), atomically, merging with anything already "
     "there; for Claude Code it runs (or prints) `claude mcp add` and for Codex `codex mcp "
-    "add`. For GitHub Copilot CLI, Gemini CLI and OpenCode it also installs the code hook "
-    "(macOS and Linux; Node 18 or newer for GitHub Copilot CLI and Gemini CLI), which answers "
-    "whole-file reads and one-file symbol searches from the code index; for Cursor (Grok "
-    "Build) it installs none until a recorded session confirms the output the hook prints for "
-    "a call it lets run. `--remove` takes out what it added. Restart the client afterwards."
+    "add`. For Cursor (Grok Build), GitHub Copilot CLI, Gemini CLI and OpenCode it also "
+    "installs the code hook (macOS and Linux; Node 18 or newer, except for OpenCode), which "
+    "answers whole-file reads and one-file symbol searches from the code index. `--remove` "
+    "takes out what it added. Restart the client afterwards."
 )
 
 # How to remove Loom from a client `loom install --remove` does not cover.
@@ -620,9 +619,7 @@ def _add_install_flags(p_install: argparse.ArgumentParser) -> None:
         "--hook",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="The code hook of copilot, gemini and opencode; cursor gets none until a "
-        "recorded session confirms the output the hook prints for a call it lets run, so "
-        "--hook --client cursor exits 2. A client named with "
+        help="The code hook of cursor, copilot, gemini and opencode. A client named with "
         "--client gets it unless --no-hook; auto-detect asks on a terminal, and --hook "
         "installs it for every detected client without asking.",
     )
@@ -680,8 +677,9 @@ def _add_install_flags(p_install: argparse.ArgumentParser) -> None:
         default=None,
         help="Keep full session transcripts in a namespace that is yours alone "
         "(record_sessions). claude-code: set in the plugin's option and its settings env; "
-        "codex: set in ~/.loom/config.json; cursor, named with --client and without "
-        "--no-hook: installs the transcript capture hook. "
+        "codex: set in ~/.loom/config.json; cursor: installs the transcript capture hook "
+        "when this run installs Cursor's code hook (named with --client, or chosen with "
+        "--hook or a yes on auto-detect). "
         "Unset, Codex and Cursor ask on a terminal and Claude Code asks at `claude plugin "
         "install`.",
     )
@@ -769,11 +767,11 @@ def _cmd_install(args: argparse.Namespace) -> int:
         and record_sessions != install_hooks.cursor_capture_installed()
     ):
         print(
-            "cursor: transcript capture installs with "
+            "cursor: transcript capture installs with Cursor's code hook: "
             "loom install --client cursor --record-sessions"
             if record_sessions
-            else "cursor: transcript capture stays on; "
-            "loom install --client cursor --no-record-sessions takes it out"
+            else "cursor: transcript capture stays on; a run that installs Cursor's code hook "
+            "takes it out: loom install --client cursor --no-record-sessions"
         )
     # Codex's capture, and Cursor's when its hooks are installed, take one answer a run.
     sessions = RecordSessions(record_sessions, [c for c in clients if c != "cursor" or c in chosen])

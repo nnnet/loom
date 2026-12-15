@@ -16,9 +16,11 @@ first, with the stored session.
 A hit is a block of lines. The first is the document's address, its date (the source's
 date, else the time Loom wrote it) and its title, joined by tabs. The second, when the
 hit has any of them, is the section, the revision and the lines, pages, rows or key the
-passage sits at, the source the copy came from and the source's link. Then, indented,
-the first lines of the passage. `--explain` adds a line of the hit's scores. An address
-of another namespace is `knowledge:<namespace>/<source_uri>`, which `loom docs cat` reads.
+passage sits at, the source the copy came from and the source's link. A passage of a
+meeting or chat adds a line of who speaks in it, where its first cited turn starts in the
+recording and when, in UTC. Then, indented, the first lines of the passage. `--explain`
+adds a line of the hit's scores. An address of another namespace is
+`knowledge:<namespace>/<source_uri>`, which `loom docs cat` reads.
 
 After the hits, `ranked by:` names what ranked them: a namespace's vector index or the
 exact scan (brute force) with why an indexed namespace was scanned, what ranked the
@@ -60,6 +62,7 @@ from loom.cli_docs import (
     refuse_not_applied,
     warn,
 )
+from loom.cli_docs_files import said_time
 from loom.cli_fields import FieldError, with_flags
 from loom.cli_history import _document_marks, _gap_lines
 from loom.cli_output import notes
@@ -71,6 +74,7 @@ SEARCH_OP = "knowledge.search"
 EXCERPT_LINES = 3  # lines of a passage one hit prints
 EXCERPT_CHARS = 160  # characters of one of those lines
 SKIPPED_NAMED = 20  # namespaces the line of those not searched names
+SPEAKERS_SHOWN = 3  # the names a hit's speaker line prints, as the agent's speaker= label
 # The `source` of a hit of a search ordered by date: it carries no score.
 _BY_DATE = "knowledge_recent"
 _CUT = "…"
@@ -180,18 +184,21 @@ async def run_search(args: argparse.Namespace, agent: Agent) -> int:
 
 def hit_lines(hit: Mapping[str, Any], home: str, explain: bool) -> list[str]:
     """One hit's block: its address, date and title; where the passage sits, when the hit
-    says; with `explain` its scores; the first lines of the passage. `home` is the
-    namespace the command acts in: a hit of another one is named by its knowledge
-    address. A field the hit lacks or holds as null reads as empty."""
+    says; who said a meeting's or chat's passage and when; with `explain` its scores; the
+    first lines of the passage. `home` is the namespace the command acts in: a hit of
+    another one is named by its knowledge address. A field the hit lacks or holds as null
+    reads as empty."""
     namespace = str(hit.get("namespace") or "")
     named = address(
         namespace, str(hit.get("source_uri") or ""), qualified=namespace not in ("", home)
     )
     date = hit.get("source_modified_at") or hit.get("ingested_at") or ""
     place = "  ".join(part for part in _where_parts(hit) if part)
+    said = _said(hit)
     return [
         "\t".join((named, str(date), str(hit.get("title") or ""))),
         *([f"  {place}"] if place else []),
+        *([f"  {said}"] if said else []),
         *([f"  {_scores(hit)}"] if explain else []),
         *(f"    {text}" for text in _excerpt(hit)),
     ]
@@ -220,6 +227,24 @@ def _where_parts(hit: Mapping[str, Any]) -> list[str]:
         *recorded,
         str(hit.get("source_link") or ""),
     ]
+
+
+def _said(hit: Mapping[str, Any]) -> str:
+    """Who speaks in a meeting's or chat's passage, where its first cited turn starts in
+    the recording and when, in UTC: `Ben, Ana · 12:34 into the recording · 2026-11-03
+    14:12 UTC`; '' for any other hit."""
+    said = hit.get("discussion")
+    if not isinstance(said, Mapping):
+        return ""
+    speakers = [str(name) for name in said.get("speakers") or []]
+    names = ", ".join(speakers[:SPEAKERS_SHOWN])
+    if len(speakers) > SPEAKERS_SHOWN:
+        names = CLI_TEXT["cli.search.speakers_more"].format(
+            names=names, n=len(speakers) - SPEAKERS_SHOWN
+        )
+    turns = said.get("turns") or [{}]
+    parts = (names, str(said.get("offset_text") or ""), said_time(turns[0].get("said_at")))
+    return " · ".join(part for part in parts if part)
 
 
 def _span(unit: str, start: object, end: object) -> str:

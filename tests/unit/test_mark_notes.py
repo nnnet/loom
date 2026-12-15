@@ -603,6 +603,8 @@ _CATALOGUE = frozenset(
         "draft_outdated",
         "draft_person_only",
         "draft_stored",
+        "draft_stored_new",
+        "draft_stored_replaces",
         "draft_stored_source",
         "namespace_drafts_max",
         "download_hidden",

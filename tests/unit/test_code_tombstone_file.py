@@ -147,3 +147,23 @@ def test_the_cached_header_text_of_a_deleted_file_is_forgotten() -> None:
     ingest_headers._header_cache.put(("o", "n", PATH), "struct Gone {};")
     _tombstone(_Repo())
     assert ("o", "n", PATH) not in ingest_headers._header_cache
+
+
+def test_a_tombstone_names_the_commit_of_the_row_it_retires() -> None:
+    """code.branch.diff counts tombstones after `git_head` whatever commit they name: a
+    deletion's rows say where the file was last written, not the commit being ingested."""
+
+    class Repo(_Repo):
+        async def live_files_for_path(self, org: str, ns: str, path: str) -> list[dict[str, Any]]:
+            return [_live(lang="py", indexed_commit="h" * 40)]
+
+        async def live_symbols_for_path(
+            self, org: str, ns: str, path: str, tier: str
+        ) -> list[dict[str, Any]]:
+            return [_live(symbol_id="s1", name="f", indexed_commit="h" * 40)]
+
+    repo = Repo()
+    _tombstone(repo)
+    for table in ("code_files", "code_symbols"):
+        (row,) = repo.inserted[table]
+        assert row["tombstoned_at"] is not None and row["indexed_commit"] == "h" * 40

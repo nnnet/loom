@@ -1163,3 +1163,168 @@ def test_teammate_marked_hit_names_writer_and_clause(monkeypatch: pytest.MonkeyP
     # a reply holding only the caller's own marked hit has no clause
     shown, _ = lines(_marked_hits(teammate=False))
     assert shown[0] == f"{served_label.OUT_OF_DATE_PART}."
+
+
+def test_a_meeting_hit_names_its_turns_under_one_legend() -> None:
+    """Fails when a knowledge hit of a meeting prints no speaker, time or offset in its
+    bracket, prints its link twice, or when the legend under the hits header explains a
+    label no line prints."""
+    from datetime import UTC, datetime
+
+    from server.knowledge.api.models_discussion import DiscussionHit, Turn
+    from server.knowledge.api.models_knowledge import _SearchHit
+    from server.knowledge.domain.synced_from import HITS_HEADER
+    from server.memory.domain import served_label
+    from server.transport.mcp_tools import search_answer
+
+    link = "https://zoom.us/rec/share/xyz"
+    said = DiscussionHit(
+        kind="meeting",
+        title="Weekly sync",
+        time_precision="turn",
+        recording_link=link,
+        turns=[
+            Turn(
+                turn_id=1,
+                speaker="Ben",
+                offset_start_ms=754_000,
+                said_at=datetime(2026, 11, 3, 14, 12, tzinfo=UTC),
+                char_start=0,
+                char_end=20,
+            )
+        ],
+        turn_count=2,
+        speakers=["Ben", "Ana"],
+    )
+
+    def hit(uri: str, discussion: DiscussionHit | None) -> dict[str, Any]:
+        h = _SearchHit(
+            source_uri=uri,
+            chunk_idx=0,
+            content="Ben: drop the cache",
+            tags=[],
+            distance=0.4,
+            similarity=0.6,
+            title="Weekly sync" if discussion else "",
+            source_link=link if discussion else None,
+        )
+        h.discussion = discussion
+        return h.model_dump()
+
+    payload = {
+        "memory": {"results": []},
+        "knowledge": {"results": [hit("zoom://abc", said), hit("docs/a.md", None)]},
+        "profile": {"results": []},
+        "conversations": {"results": []},
+    }
+    text = search_answer(payload, {"query": "q"}, "team", "")["content"][0]["text"]
+    lines = text.splitlines()
+    header = lines.index(HITS_HEADER.strip())
+    assert lines[header + 1] == served_label.legend([" speaker=Ben at=14:12Z offset=12:34"])
+    assert lines[header + 2] == (
+        f"  - [zoom://abc date=2026-11-03 speaker=Ben,Ana at=14:12Z offset=12:34] Weekly sync "
+        f"({link}) Ben: drop the cache"
+    )
+    assert lines[header + 3] == "  - [docs/a.md] Ben: drop the cache"
+    # a page with no meeting or chat hit prints no legend
+    plain = {**payload, "knowledge": {"results": [hit("docs/a.md", None)]}}
+    text = search_answer(plain, {"query": "q"}, "team", "")["content"][0]["text"]
+    assert served_label.SPEAKER_PART not in text
+    # A turn said after midnight UTC of a meeting dated the day before prints its own
+    # day: `at=` is read on `date=`, never on the meeting's date the title part prints.
+    late = said.model_copy(
+        update={
+            "turns": [
+                said.turns[0].model_copy(
+                    update={"said_at": datetime(2026, 11, 4, 0, 20, tzinfo=UTC)}
+                )
+            ]
+        }
+    )
+    dated = hit("zoom://abc", late) | {"source_modified_at": "2026-11-03T23:30:00+00:00"}
+    text = search_answer(
+        {**payload, "knowledge": {"results": [dated]}}, {"query": "q"}, "team", ""
+    )["content"][0]["text"]
+    assert (
+        f"  - [zoom://abc date=2026-11-04 speaker=Ben,Ana at=00:20Z offset=12:34] Weekly sync "
+        f"({link}, 2026-11-03) Ben: drop the cache"
+    ) in text.splitlines()
+
+
+def _identity_text(block: list[Any], hits: list[Any] | None = None) -> str:
+    """The loom_search text of a memory section with the identity block `block`."""
+    from server.memory.api.models_search import MemorySearchOutput
+    from server.transport.mcp_tools import search_answer
+
+    memory = MemorySearchOutput(
+        results=hits or [], embedding_model="test", identity=block or None
+    ).model_dump()
+    payload = {"memory": memory, "knowledge": {}, "profile": {}, "conversations": {}}
+    return search_answer(payload, {"query": "todo"}, "team", "")["content"][0]["text"]
+
+
+def _entry(asked: str, *, namespace: str | None = None, hidden: bool = False) -> Any:
+    from server.memory.api.models_identity import IdentityDecisionRef, IdentityEntry
+
+    if hidden:
+        ref = IdentityDecisionRef(
+            decision_id="d1",
+            decision="not_entity",
+            actor="human:ana",
+            decided_at=datetime(2026, 12, 1, tzinfo=UTC),
+        )
+        return IdentityEntry(
+            asked=asked,
+            namespace=namespace,
+            display_name=asked,
+            members_used=[asked],
+            members_total=1,
+            hidden=True,
+            decision=ref,
+        )
+    return IdentityEntry(
+        asked=asked,
+        namespace=namespace,
+        display_name="thomas",
+        members_used=[asked, "thomas"],
+        members_total=2,
+    )
+
+
+def test_a_hidden_name_prints_one_line_and_a_widened_name_none() -> None:
+    """The `identity` block prints nothing but one line for each name a person marked not
+    an entity, after the counts, whether or not a memory hit is printed."""
+    from server.memory.api.models_search import _MemorySearchHit
+
+    count = "loom_search 'todo': 0 memory, 0 profile, 0 knowledge, 0 conversation hits."
+    hidden = "('todo' is marked not an entity in this namespace)"
+    text = _identity_text([_entry("todo", hidden=True), _entry("tom")])
+    assert text.splitlines() == [count, hidden]
+    hit = _MemorySearchHit(
+        memory_key="list",
+        memory_type="semantic",
+        content_excerpt="Ship the list.",
+        distance=0.2,
+        similarity=0.8,
+    )
+    lines = _identity_text([_entry("tom"), _entry("todo", hidden=True)], [hit]).splitlines()
+    assert lines[1] == hidden and lines.count(hidden) == 1
+    assert "  - [list] (ns=-) Ship the list." in lines
+    # a widened name alone prints nothing: the text is the one of no block
+    assert _identity_text([_entry("tom")], [hit]) == _identity_text([], [hit])
+
+
+def test_a_hidden_name_of_another_namespace_names_it() -> None:
+    """Over several namespaces each entry names its own: the addressed one is "this
+    namespace", another is named."""
+    lines = _identity_text(
+        [
+            _entry("todo", namespace="team", hidden=True),
+            _entry("tom", namespace="team"),
+            _entry("todo", namespace="alice", hidden=True),
+        ]
+    ).splitlines()
+    assert lines[1:] == [
+        "('todo' is marked not an entity in this namespace)",
+        "('todo' is marked not an entity in namespace alice)",
+    ]

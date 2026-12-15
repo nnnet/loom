@@ -349,6 +349,15 @@ One code namespace indexes one repository. No repository is configured by defaul
 | `LOOM_CODE_CONVENTIONS_DIFF_MAX_BYTES` | `int` | `1500000` |  | Max bytes of a PR patch code.conventions reads from the mirror; a longer patch is cut at a file boundary and flagged `diff_truncated`. |
 | `LOOM_CODE_CONVENTIONS_WIDE_CALLER_DIRS` | `int` | `5` |  | A touched function is "widely called" when its hop-1 callers span more than this many `src/<dir>` directories (rule wide_callers_untested). |
 
+### code.branch.diff
+
+| Variable | Type | Default | Live | Meaning |
+| --- | --- | --- | --- | --- |
+| `LOOM_CODE_BRANCH_DIFF_MAX_MANIFEST_FILES` | `int` | `200000` |  | Files one side's manifest may hold under the path prefix before the call asks for a narrower `path_prefix` (the largest indexed repository holds about 40 thousand). |
+| `LOOM_CODE_BRANCH_DIFF_MAX_DEFINITION_PATHS` | `int` | `2000` |  | Differing paths whose definitions are read; the rest are counted and the answer says `definitions_complete: false`. |
+| `LOOM_CODE_BRANCH_DIFF_MAX_OVERLAP_NAMESPACES` | `int` | `16` |  | Readable sibling namespaces `overlaps` compares; the rest are named `over_cap`. |
+| `LOOM_CODE_BRANCH_DIFF_DIVERGENCE_TIMEOUT_S` | `float` | `2.0` |  | Seconds each git read of `divergence` (the merge-base and the ahead/behind count) may take before the answer is `unknown`. |
+
 ### Multi-repo and self-service
 
 | Variable | Type | Default | Live | Meaning |
@@ -1648,9 +1657,9 @@ memory.search: legs, fusion, ranking and gates.
 | `LOOM_MEMORY_SEARCH_FANOUT_MAX_NAMESPACES` | `int` | `32` | live | Upper bound on how many of the caller's namespaces an all_mine fan-out reads besides the addressed one; a search names the rest in `namespaces_skipped`. Every memory leg issues at least one statement per namespace. A guard, not a tuning knob: set well above what one person holds, so it bounds a runaway sweep rather than trimming normal ones. |
 | `LOOM_MEMORY_SEARCH_RERANK_TIMEOUT_S` | `float` | `8.0` | live | Seconds memory.search's reranker (a named endpoint of rerank_endpoints_json, builtin:cohere or builtin:openai) may take to answer, connect included; past it the search keeps its input order and says so in `degraded`. |
 | `LOOM_MEMORY_SEARCH_CODE_CHANGED_PLACES` | `int` | `3` | live | Places a memory or knowledge search hit moves down within the served results when its linked code (or a knowledge hit's section's described code) changed, was not found again or is gone, and a memory hit when a memory it rests on changed after it was written or last confirmed (0 moves nothing). |
-| `LOOM_MEMORY_SEARCH_KEY_AXIS` | `'auto' \| 'on' \| 'off'` | `'auto'` | live | Key-embedding axis on the fact leg: "on" scores least(value_dist, key_dist) and reads both vector columns (measured 399 vs 203 MB/query on a 30k-row namespace); "off" reads the value vector only; "auto" turns it on per namespace when its key-reuse share is at or above memory_search_key_axis_auto_reuse_share (cached for memory_search_key_axis_auto_ttl_seconds; a failed probe reads as off). A per-request `key_axis` wins. |
+| `LOOM_MEMORY_SEARCH_KEY_AXIS` | `'auto' \| 'on' \| 'off'` | `'auto'` | live | Key-embedding axis on the fact leg: "on" scores least(value_dist, key_dist) and reads both vector columns (measured 399 vs 203 MB/query on a 30k-row namespace); "off" reads the value vector only; "auto" turns it on per namespace when its key-reuse share is at or above memory_search_key_axis_auto_reuse_share (re-read in the background once memory_search_key_axis_auto_ttl_seconds old; a failed first probe reads as off). A per-request `key_axis` wins. |
 | `LOOM_MEMORY_SEARCH_KEY_AXIS_AUTO_REUSE_SHARE` | `float` | `0.05` | live | "auto" key-axis threshold: share of a namespace's keys written more than once. 0.05 sits between product namespaces and chat namespaces. |
-| `LOOM_MEMORY_SEARCH_KEY_AXIS_AUTO_TTL_SECONDS` | `int` | `600` | live | Seconds a namespace's "auto" key-axis probe result is cached before it is re-read. |
+| `LOOM_MEMORY_SEARCH_KEY_AXIS_AUTO_TTL_SECONDS` | `int` | `600` | live | Seconds after which a namespace's "auto" key-axis probe is re-read in the background; the cached result decides searches until the new one lands. |
 | `LOOM_MEMORY_SEARCH_QUERY_REWRITE_THRESHOLD` | `float` | `0.38` |  | No-probe fallback for the query-rewrite gate the calibration reports (calibration.get's scalar row): ≈ question→fact P10 for text-embedding-3-small. |
 | `LOOM_MEMORY_SEARCH_FALLBACK_MAX_ROUNDS` | `int` | `1` | live | Recursive rounds the fallback cascade (iterative-judge retry) may run; it stops at this or `memory_search_fallback_max_wall_ms`, whichever trips first. The first-pass retrieve always runs. |
 | `LOOM_MEMORY_SEARCH_FALLBACK_MAX_WALL_MS` | `int` | `4000` | live | Wall-clock ms the fallback cascade may spend across all rounds before it stops. |
@@ -2169,6 +2178,7 @@ Opt-in tiering, applied as idempotent ALTER TABLE MODIFY TTL by server/storage/r
 | `LOOM_PG_REQUEST_LEASE_SECONDS` | `int` | `5` |  | Seconds the writing request holds its revisions' delivery; past it, a publication lane or a waiting admission in the namespace publishes them instead. |
 | `LOOM_PG_PUBLISH_INTERVAL_MS` | `int` | `250` | live | Average ms between a process's publication flushes (one insert per table each), capped at half `LOOM_PG_PROJECTION_WAIT_MS`; bursts up to a second's worth; 0: none. Also the ms between the starts of a publication lane's passes, at least 50. |
 | `LOOM_PG_PUBLISH_LANES` | `int` | `2` |  | Publication lanes a cell runs, which publish the revisions a request did not; a process holds at most this many divided by the live processes, rounded up. |
+| `LOOM_PG_PUBLISH_CONFIRM_BUDGET_MS` | `int` | `1000` | live | On a replicated ClickHouse, ms a publication lane waits for every replica to show its send before it clears the deliveries with unconfirmed markers, which a read in their namespace waits on (self-managed replicas) or reads sequentially past (shared). |
 | `LOOM_PG_DELIVERY_LEASE_SECONDS` | `int` | `30` |  | Seconds the delivery workers hold a memory revision's or a knowledge document's delivery before another may take it; also how long the conflict resolver sets aside a row whose flagged peer is not yet in ClickHouse. |
 | `LOOM_PG_DELIVERY_ENABLED` | `bool` | `True` |  | Background delivery of committed memory revisions and knowledge documents a request did not publish (the publication lanes, the pg_delivery and knowledge_pg_delivery workers). The retention sweep workers run whatever it says. |
 | `LOOM_PG_DELIVERY_INTERVAL_SECONDS` | `int` | `2` |  | Seconds between delivery and retention sweep passes while there is work. |
@@ -2224,6 +2234,14 @@ The task inbox workers and what run.complete does to a run's rows.
 | `LOOM_RUN_STUCK_IDLE_SECONDS` | `int` | `1800` | live | Seconds with an open turn and no activity after which a run reads as stuck (reason idle); 0 turns the rule off. |
 | `LOOM_RUN_STUCK_FAIL_STREAK` | `int` | `3` | live | Failing results (fail or error) of one check name in a row, over its 50 newest, that make a run read stuck (reason repeated_failure; 0 = off). |
 | `LOOM_RUN_INTENT_HOOK_ENABLED` | `bool` | `True` | live | Advertised in GET /v1/health as run_intent_hook, for a coding plugin to call run.intent before the first edit of a file only while it is on. No plugin calls run.intent, and the op answers either way. |
+| `LOOM_RUN_PRESENCE_SCOPE` | `'maintainers' \| 'readers' \| 'off'` | `'maintainers'` | live | Who sees the presence of runs in namespaces they cannot read, which shows at most the person, agent, client, namespace, branch, files and symbols, state, check results, open questions and PR numbers of an active run, and the start, outcome and requirement ids of a run linked to a PR; never goals, summaries, replies or commands. "maintainers" (admins of the repository's code namespace; its other readers get anonymous overlaps), "readers" (every reader of its code index, who then sees unpushed branch names and paths) or "off". No one outside a restricted namespace sees its runs. Advertised in GET /v1/health as run_presence_scope. |
+
+### Questions
+
+| Variable | Type | Default | Live | Meaning |
+| --- | --- | --- | --- | --- |
+| `LOOM_QUESTION_PRECEDENT_MIN_SIMILARITY` | `float` | `0.85` | live | Similarity at or above which a person's decided precedent settles a new question without asking anyone. The search scores a precedent's whole decision statement against the question; a precedent recorded for the same question text counts as 1. |
+| `LOOM_QUESTION_PRECEDENT_FROM_AGENTS` | `bool` | `False` | live | Whether a precedent an agent answered (over MCP or an agent's shell) also settles questions: for a factory whose orchestrator answers its workers. |
 
 ## Tracker
 

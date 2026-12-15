@@ -894,6 +894,30 @@
           "type": "string",
           "description": "Comma-separated GitHub logins of autonomous agents that author pull requests or issues in the indexed repositories, beyond the generic bots (dependabot, github-actions, …). They are never suggested as owners, their names are not tracker entities, and bisect ignores the lines they sign."
         },
+        "code_branch_diff_divergence_timeout_s": {
+          "default": 2.0,
+          "exclusiveMinimum": 0,
+          "type": "number",
+          "description": "Seconds each git read of `divergence` (the merge-base and the ahead/behind count) may take before the answer is `unknown`."
+        },
+        "code_branch_diff_max_definition_paths": {
+          "default": 2000,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Differing paths whose definitions are read; the rest are counted and the answer says `definitions_complete: false`."
+        },
+        "code_branch_diff_max_manifest_files": {
+          "default": 200000,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Files one side's manifest may hold under the path prefix before the call asks for a narrower `path_prefix` (the largest indexed repository holds about 40 thousand)."
+        },
+        "code_branch_diff_max_overlap_namespaces": {
+          "default": 16,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Readable sibling namespaces `overlaps` compares; the rest are named `over_cap`."
+        },
         "code_calibrate_probes": {
           "default": 200,
           "maximum": 1000,
@@ -5875,7 +5899,7 @@
             "off"
           ],
           "type": "string",
-          "description": "Key-embedding axis on the fact leg: \"on\" scores least(value_dist, key_dist) and reads both vector columns (measured 399 vs 203 MB/query on a 30k-row namespace); \"off\" reads the value vector only; \"auto\" turns it on per namespace when its key-reuse share is at or above memory_search_key_axis_auto_reuse_share (cached for memory_search_key_axis_auto_ttl_seconds; a failed probe reads as off). A per-request `key_axis` wins."
+          "description": "Key-embedding axis on the fact leg: \"on\" scores least(value_dist, key_dist) and reads both vector columns (measured 399 vs 203 MB/query on a 30k-row namespace); \"off\" reads the value vector only; \"auto\" turns it on per namespace when its key-reuse share is at or above memory_search_key_axis_auto_reuse_share (re-read in the background once memory_search_key_axis_auto_ttl_seconds old; a failed first probe reads as off). A per-request `key_axis` wins."
         },
         "memory_search_key_axis_auto_reuse_share": {
           "default": 0.05,
@@ -5888,7 +5912,7 @@
           "default": 600,
           "minimum": 1,
           "type": "integer",
-          "description": "Seconds a namespace's \"auto\" key-axis probe result is cached before it is re-read."
+          "description": "Seconds after which a namespace's \"auto\" key-axis probe is re-read in the background; the cached result decides searches until the new one lands."
         },
         "memory_search_key_match_boost_scale": {
           "default": 0.03,
@@ -7046,6 +7070,12 @@
           "type": "integer",
           "description": "Milliseconds a read or a check waits for earlier commits in its scope to reach search before answering 503 PROJECTION_BEHIND; a diagnostic report waits as long, then reads on and names `projection` in `skipped`. A write's wait to measure its gap on ClickHouse's copy ends at LOOM_PG_ADMISSION_DEADLINE_MS instead."
         },
+        "pg_publish_confirm_budget_ms": {
+          "default": 1000,
+          "minimum": 0,
+          "type": "integer",
+          "description": "On a replicated ClickHouse, ms a publication lane waits for every replica to show its send before it clears the deliveries with unconfirmed markers, which a read in their namespace waits on (self-managed replicas) or reads sequentially past (shared)."
+        },
         "pg_publish_interval_ms": {
           "default": 250,
           "maximum": 2000,
@@ -7195,6 +7225,18 @@
           "default": "",
           "type": "string",
           "description": "The address the server hands to clients — the client setups a new token comes with, `claude mcp add`, a bot's claim_url, OAuth metadata. Empty = the request's own Host and scheme, which only a loopback bind may rely on: a non-loopback bind_host refuses to start without it."
+        },
+        "question_precedent_from_agents": {
+          "default": false,
+          "type": "boolean",
+          "description": "Whether a precedent an agent answered (over MCP or an agent's shell) also settles questions: for a factory whose orchestrator answers its workers."
+        },
+        "question_precedent_min_similarity": {
+          "default": 0.85,
+          "maximum": 1.0,
+          "minimum": 0.5,
+          "type": "number",
+          "description": "Similarity at or above which a person's decided precedent settles a new question without asking anyone. The search scores a precedent's whole decision statement against the question; a precedent recorded for the same question text counts as 1."
         },
         "ratelimit_actor_fraction": {
           "default": 1.0,
@@ -7503,6 +7545,16 @@
           "default": true,
           "type": "boolean",
           "description": "Advertised in GET /v1/health as run_intent_hook, for a coding plugin to call run.intent before the first edit of a file only while it is on. No plugin calls run.intent, and the op answers either way."
+        },
+        "run_presence_scope": {
+          "default": "maintainers",
+          "enum": [
+            "maintainers",
+            "readers",
+            "off"
+          ],
+          "type": "string",
+          "description": "Who sees the presence of runs in namespaces they cannot read, which shows at most the person, agent, client, namespace, branch, files and symbols, state, check results, open questions and PR numbers of an active run, and the start, outcome and requirement ids of a run linked to a PR; never goals, summaries, replies or commands. \"maintainers\" (admins of the repository's code namespace; its other readers get anonymous overlaps), \"readers\" (every reader of its code index, who then sees unpushed branch names and paths) or \"off\". No one outside a restricted namespace sees its runs. Advertised in GET /v1/health as run_presence_scope."
         },
         "run_stuck_fail_streak": {
           "default": 3,

@@ -2,7 +2,7 @@
 
 The transport admits the ADMIN of the body's `namespace`, or the agent that owns
 it, and a conflict is
-surfaced within one namespace, so every row the resolve reads, tombstones,
+surfaced within one namespace, so every row the resolve reads, retires,
 re-activates or pairs in the allowlist is read and written there. A target
 elsewhere reads like an unknown id: resolved=False, nothing written; a peer
 elsewhere is left as it is.
@@ -78,7 +78,10 @@ def _definition(
 @dataclass
 class _Table:
     rows: dict[str, dict[str, Any]] = field(default_factory=dict)
-    tombstoned: list[str] = field(default_factory=list)
+    retired: list[str] = field(default_factory=list)
+    # Per write that retired rows, the row a revise superseded them behind ("" for the
+    # tombstone of a contract).
+    behind: list[str] = field(default_factory=list)
     activated: list[str] = field(default_factory=list)
     allowlisted: list[dict[str, Any]] = field(default_factory=list)
     count_reads_consistent: list[bool] = field(default_factory=list)
@@ -124,15 +127,23 @@ def table(monkeypatch: pytest.MonkeyPatch) -> _Table:
         return [i for i in ids if i in t.rows and t.rows[i]["namespace"] == namespace]
 
     async def _settle(
-        org: str, *, namespace: str, tombstone: list[str], activate: list[str], **_: Any
+        org: str,
+        *,
+        namespace: str,
+        retire: list[str],
+        activate: list[str],
+        superseded_by: str = "",
+        **_: Any,
     ) -> list[dict[str, Any]]:
-        t.tombstoned.extend(_in(namespace, tombstone))
+        t.retired.extend(_in(namespace, retire))
         t.activated.extend(_in(namespace, activate))
-        return [{"memory_id": i} for i in _in(namespace, tombstone)]
+        if retire:
+            t.behind.append(superseded_by)
+        return [{"memory_id": i} for i in _in(namespace, retire)]
 
     async def _count(org: str, namespace: str, **_: Any) -> tuple[int, int]:
         t.count_reads_consistent.append(sequential_reads_active())
-        decided = {*t.tombstoned, *t.activated}
+        decided = {*t.retired, *t.activated}
         n = sum(
             1
             for i, r in t.rows.items()
@@ -231,24 +242,25 @@ def _allow_both(memory_id: str = D_EARLY, peer_id: str = D_LATE, **more: Any) ->
     return _resolve(memory_id, "allow", peer_id, **{**hashes, **more})
 
 
-async def test_revise_tombstones_the_peers_and_reactivates_the_winner(
+async def test_revise_supersedes_the_peers_behind_the_winner_and_reactivates_it(
     table: _Table, admin_of_a: None
 ) -> None:
     out = await _resolve(T_OWN, "revise")
     assert out.resolved is True
-    assert table.tombstoned == [P_OWN, P_OWN2] and table.activated == [T_OWN]
+    assert table.retired == [P_OWN, P_OWN2] and table.activated == [T_OWN]
+    assert table.behind == [T_OWN]
     assert out.affected_memory_ids == [P_OWN, P_OWN2, T_OWN]
 
 
 @pytest.mark.parametrize(
-    ("decision", "tombstoned"), [("revise", [P_OWN, P_OWN2]), ("contract", [T_OWN])]
+    ("decision", "retired"), [("revise", [P_OWN, P_OWN2]), ("contract", [T_OWN])]
 )
 async def test_a_resolve_is_a_persons_decision_and_never_asks_the_rows_standing(
     table: _Table,
     admin_of_a: None,
     monkeypatch: pytest.MonkeyPatch,
     decision: str,
-    tombstoned: list[str],
+    retired: list[str],
 ) -> None:
     # Standing narrows what Loom retires on its own; a resolve names the row to keep.
     from server.memory.app import standing as row_standing
@@ -260,14 +272,15 @@ async def test_a_resolve_is_a_persons_decision_and_never_asks_the_rows_standing(
     for module, name in ((standing, "outranks"), (standing, "of_row"), (row_standing, "behind")):
         monkeypatch.setattr(module, name, asked)
     out = await _resolve(T_OWN, decision)
-    assert out.resolved is True and table.tombstoned == tombstoned
+    assert out.resolved is True and table.retired == retired
 
 
 async def test_contract_tombstones_the_target_and_restores_its_peers(
     table: _Table, admin_of_a: None
 ) -> None:
     out = await _resolve(T_OWN, "contract")
-    assert table.tombstoned == [T_OWN] and table.activated == [P_OWN, P_OWN2]
+    assert table.retired == [T_OWN] and table.activated == [P_OWN, P_OWN2]
+    assert table.behind == [""]
     assert out.affected_memory_ids == [T_OWN, P_OWN, P_OWN2]
 
 
@@ -275,7 +288,7 @@ async def test_allow_reactivates_all_and_records_each_pair_in_key_order(
     table: _Table, admin_of_a: None
 ) -> None:
     await _resolve(T_OWN, "allow")
-    assert table.tombstoned == [] and table.activated == [T_OWN, P_OWN, P_OWN2]
+    assert table.retired == [] and table.activated == [T_OWN, P_OWN, P_OWN2]
     pairs = [(r["memory_key_a"], r["memory_key_b"]) for r in table.allowlisted]
     assert pairs == [("deploy_day", "deploy_day_2"), ("deploy_day", "deploy_day_3")]
     assert all(r["namespace"] == "a" for r in table.allowlisted)
@@ -285,13 +298,13 @@ async def test_a_named_peer_narrows_the_resolve_to_that_peer(
     table: _Table, admin_of_a: None
 ) -> None:
     await _resolve(T_OWN, "revise", peer_id=P_OWN2)
-    assert table.tombstoned == [P_OWN2] and table.activated == [T_OWN]
+    assert table.retired == [P_OWN2] and table.activated == [T_OWN]
 
 
 async def test_an_unknown_target_resolves_nothing(table: _Table, admin_of_a: None) -> None:
     out = await _resolve("33333333-3333-3333-3333-333333333333", "contract")
     assert out.resolved is False and out.affected_memory_ids == []
-    assert table.tombstoned == table.activated == []
+    assert table.retired == table.activated == []
 
 
 @pytest.mark.parametrize("decision", ["revise", "contract", "allow"])
@@ -300,7 +313,7 @@ async def test_a_row_outside_the_callers_namespace_reads_like_an_unknown_id(
 ) -> None:
     out = await _resolve(T_FOREIGN, decision)
     assert out.resolved is False and out.affected_memory_ids == []
-    assert table.tombstoned == table.activated == [] and table.allowlisted == []
+    assert table.retired == table.activated == [] and table.allowlisted == []
 
 
 async def test_a_peer_id_outside_the_conflict_set_resolves_nothing(
@@ -308,7 +321,7 @@ async def test_a_peer_id_outside_the_conflict_set_resolves_nothing(
 ) -> None:
     out = await _resolve(T_OWN, "revise", peer_id="44444444-4444-4444-4444-444444444444")
     assert out.resolved is False and out.affected_memory_ids == []
-    assert table.tombstoned == table.activated == []
+    assert table.retired == table.activated == []
 
 
 @pytest.mark.parametrize("decision", ["revise", "contract", "allow"])
@@ -319,7 +332,7 @@ async def test_a_peer_outside_the_body_namespace_is_never_written(
     (a restored copy keeps the ids) is not the resolve's to write."""
     out = await _resolve(T_MIXED, decision)
     assert out.resolved is True and P_FOREIGN not in out.affected_memory_ids
-    assert P_FOREIGN not in {*table.tombstoned, *table.activated}
+    assert P_FOREIGN not in {*table.retired, *table.activated}
 
 
 async def test_a_target_outside_the_body_namespace_resolves_nothing(
@@ -327,14 +340,14 @@ async def test_a_target_outside_the_body_namespace_resolves_nothing(
 ) -> None:
     # The body names namespace a and the row lives in b.
     out = await _resolve(T_FOREIGN, "contract")
-    assert out.resolved is False and table.tombstoned == []
+    assert out.resolved is False and table.retired == []
 
 
 async def test_a_mixed_conflict_writes_only_the_body_namespace(
     table: _Table, admin_of_a: None
 ) -> None:
     out = await _resolve(T_MIXED, "revise")
-    assert out.resolved is True and table.tombstoned == [P_OWN]
+    assert out.resolved is True and table.retired == [P_OWN]
 
 
 async def test_a_resolve_answers_the_namespaces_conflicted_count_after_its_writes(
@@ -342,7 +355,7 @@ async def test_a_resolve_answers_the_namespaces_conflicted_count_after_its_write
 ) -> None:
     out = await _resolve(T_OWN, "revise")
     assert out.resolved is True
-    # T_OWN is active and its two peers tombstoned: T_MIXED is the one left in a.
+    # T_OWN is active and its two peers superseded: T_MIXED is the one left in a.
     assert out.total == 1
 
 
@@ -366,7 +379,7 @@ async def test_a_count_that_fails_after_the_writes_still_answers_the_applied_res
     monkeypatch.setattr(repo, "count_review", _count_fails)
     out = await _resolve(T_OWN, "revise")
     assert out.resolved is True and out.total is None
-    assert table.tombstoned == [P_OWN, P_OWN2] and table.activated == [T_OWN]
+    assert table.retired == [P_OWN, P_OWN2] and table.activated == [T_OWN]
 
 
 async def test_a_target_the_authority_deleted_resolves_nothing(
@@ -375,7 +388,7 @@ async def test_a_target_the_authority_deleted_resolves_nothing(
     """The authority's head decides, whatever a copy that trails it still holds."""
     table.deleted.add(T_OWN)
     out = await _resolve(T_OWN, "revise")
-    assert out.resolved is False and table.tombstoned == [] and table.activated == []
+    assert out.resolved is False and table.retired == [] and table.activated == []
 
 
 async def test_allow_records_both_hashes_for_two_definitions_of_one_name(
@@ -386,7 +399,7 @@ async def test_allow_records_both_hashes_for_two_definitions_of_one_name(
     out = await _allow_both(reason="  finance counts a longer window  ")
     assert out.resolved is True and out.decision == "allow"
     assert out.affected_memory_ids == [] and out.total is None and out.resolved_at is not None
-    assert table.tombstoned == table.activated == []
+    assert table.retired == table.activated == []
     [row] = table.allowlisted
     assert (row["org"], row["namespace"], row["tombstoned_at"]) == ("acme", "a", None)
     assert (row["memory_key_a"], row["memory_key_b"]) == (
@@ -437,7 +450,7 @@ async def test_the_actor_comes_from_the_token(table: _Table, admin_of_a: None) -
     assert len(table.allowlisted) == 3
     assert {r["allowed_by"] for r in table.allowlisted} == {"process:sa:bot"}
     assert all("somebody else" not in r["reason"] for r in table.allowlisted)
-    # A resolve that tombstones still records the body's name beside its reason.
+    # A resolve that retires still records the body's name beside its reason.
     assert (await _resolve(T_MIXED, "revise")).ignored_args == []
 
 
@@ -499,7 +512,7 @@ async def test_a_revise_or_a_contract_decides_nothing_on_two_unmarked_definition
     """Fails when a revise or a contract of two unmarked definitions writes anything."""
     out = await _resolve(D_EARLY, decision, D_LATE)
     assert out.resolved is False
-    assert table.tombstoned == table.activated == [] and table.allowlisted == []
+    assert table.retired == table.activated == [] and table.allowlisted == []
 
 
 async def test_an_unknown_definition_resolves_nothing(table: _Table, admin_of_a: None) -> None:

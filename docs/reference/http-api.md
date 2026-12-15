@@ -218,6 +218,16 @@ curl -sX POST "$LOOM/v1/memory.set" \
   several times its length; one that needs more than the whole pool is refused with the
   same 413, and one the pool cannot take now gets 429 `SERVER_BUSY`
   ([process admission](../architecture/failure-and-recovery.md#process-admission)).
+- **Nesting.** Each argument of a call nests at most 100 arrays and objects inside one
+  another: an argument that is an array or an object is level 1, and each dot in an
+  object's key is one more level for what the key holds, since the store holds a dotted
+  key as a path (a key of 101 dot-separated parts is past the bound). A call with a
+  deeper argument is refused before validation with 422 `VALIDATION_FAILED`, on every op,
+  read or write, and for an argument the op has no field for too. The `message` and
+  `field` name the first such argument in sorted order, never its value; a name that
+  cannot be echoed is left out. Nothing is written and nothing runs. A write that builds
+  a memory value around its arguments, as `procedure.add` does around `metadata`, answers
+  422 `VALIDATION_FAILED` when the value it would store nests deeper, and stores nothing.
 
 Discover field names from `/v1/api/openapi.json`, or once at start-up from
 `ops.capabilities` (`request_fields[op]`), rather than hard-coding them.
@@ -356,6 +366,16 @@ error's kind only; the full text is in the server log.
 - A code enrichment cut by `LOOM_CODE_ENRICH_TIMEOUT_S` is listed: the store answered
   slowly. One cut by what is left of the request's own deadline is the budget working,
   not a fallback, and is not listed.
+- `answer: nesting_cut` marks an answer nested deeper than the encoder writes: every array
+  and object below level 116 of the answer (the answer object is level 1) is served as
+  `null`. Only a value stored without the [nesting bound](#request) is that deep. The
+  stored row is unchanged, and what the answer keeps of the value nests deeper than a
+  write accepts, so writing back what was read is refused. That holds over MCP too: a cut
+  answer, and its replay, is not trimmed, so each `null` stays where its array or object
+  was. A memory whose stored text nests deeper than the parser reads is served as that
+  text, with no note. A `memory.update`, a `memory.update_by_id` or a `memory.move` that
+  sends no value would store the served string in place of the value, so each answers
+  422 `VALIDATION_FAILED` and the memory is unchanged.
 - Over MCP the trimmed result keeps `degraded` at the top and drops the copies inside its
   sections; `loom_search` also ends its text with a `Degraded:` line. An idempotent
   replay answers the `degraded` its first answer carried, on either transport.

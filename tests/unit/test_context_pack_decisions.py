@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from server.memory.api.models_context import ContextPackInput
+from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.context_pack import handle_context_pack
 from server.memory.domain import code_change, served_label
 from tests.unit.checked_pack_fakes import install_pack_target
@@ -48,7 +49,7 @@ _INDEXED = code_change.compared(["changed"])
 
 def _search_stub(hits: list[Any]) -> Any:
     async def _h(*a: Any, **k: Any) -> Any:
-        return NS(
+        return MemorySearchOutput.model_construct(
             results=hits,
             abstain=False,
             abstain_reason="",

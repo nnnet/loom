@@ -34,10 +34,12 @@ import { NOT_ANSWERED, SINCE } from "../lib/pastTimeWords";
 import { Alert } from "../components/ui/Alert";
 import { BusyButton } from "../components/ui/BusyButton";
 import { DegradedNotes } from "../components/ui/DegradedNotes";
+import { DiscussionCitation, DiscussionCitationLink, discussionLabel } from "../components/DiscussionCitation";
 import { ExternalLink } from "../components/ui/ExternalLink";
 import { ListRow } from "../components/ui/ListRow";
 import { ListTime } from "../components/ui/ListTime";
 import { ReportMissingButton, ReportProblemButton } from "../flows/ReportProblemButton";
+import { citedLink } from "../lib/discussion";
 import { displayLink } from "../lib/displayLink";
 import { andList, relativeTime, truncate } from "../lib/format";
 import { parseChTime } from "../lib/chTime";
@@ -521,7 +523,12 @@ export function LibraryPassages({
             const address = !synced && name !== h.source_uri ? h.source_uri : "";
             const from = synced ? fromText(synced, h.use_guidance?.freshness?.source === "not_syncing") : "";
             // Only a link that passed the check becomes an `href`.
+            const said = h.discussion ?? null;
+            // A meeting's or chat's passage opens where it was said; the row's link is not
+            // shown again when it is that one (a recording a search gave the hit as its link).
+            const turnHref = said ? citedLink(said, h.source_link)?.href : undefined;
             const link = displayLink(h.source_link);
+            const sourceShown = link && link !== turnHref ? link : null;
             const dated = parseChTime(h.source_modified_at) ? h.source_modified_at : null;
             // A key the citation already names is not named again.
             const matched = (h.keys_matched ?? []).filter((k) => k !== h.locator?.key_path);
@@ -539,6 +546,7 @@ export function LibraryPassages({
                       h.title && address,
                       from,
                       h.section,
+                      said ? discussionLabel(said) : "",
                       cited,
                       matched.length ? `matched ${matched.join(", ")}` : "",
                       h.since === "changed" ? SINCE.changed.text : "",
@@ -555,6 +563,7 @@ export function LibraryPassages({
                       {address && <span className="min-w-0 truncate font-mono text-xs text-text-muted">{address}</span>}
                       {from && <span className="text-text-muted">{from}</span>}
                       {h.section && <span className="text-text-muted">{h.section}</span>}
+                      {said && <DiscussionCitation discussion={said} />}
                       {placeLabel && h.namespace && (
                         <span className="text-text-muted">in {placeLabel(h.namespace)}</span>
                       )}
@@ -579,8 +588,16 @@ export function LibraryPassages({
                         Source date <ListTime time={dated} quiet />
                       </span>
                     )}
-                    {link && (
-                      <ExternalLink href={link} size="sm" className="list-row-control">
+                    {said && (
+                      <DiscussionCitationLink
+                        discussion={said}
+                        sourceLink={h.source_link}
+                        name={name}
+                        id={`${PASSAGES_PANEL_ID}-turn-${i}`}
+                      />
+                    )}
+                    {sourceShown && (
+                      <ExternalLink href={sourceShown} size="sm" className="list-row-control">
                         Source link<span className="sr-only">{`: ${name}`}</span>
                       </ExternalLink>
                     )}

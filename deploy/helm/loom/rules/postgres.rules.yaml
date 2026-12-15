@@ -1,9 +1,12 @@
-# The Postgres authority: connections, the retention sweeps and vacuum
-# (docs/operations/monitoring.md, Retention sweeps). The pool gauges are per process.
-# The sweep, table and database gauges are dropped two export periods after their
-# reading, so the rules read them through max_over_time over 5 minutes, and every
-# process that holds them exports the same reading, so they take the max. A process that
-# lost the workers lease exports a growing reading age, so those take the min.
+# The Postgres authority: connections, the retention sweeps, vacuum, held snapshots, the
+# standbys and the memory journal's partitions (docs/operations/monitoring.md, Retention
+# sweeps). The pool gauges are per process. The sweep, table and database gauges are
+# dropped two export periods after their reading, so the rules read them through
+# max_over_time over 5 minutes, and every process that holds them exports the same
+# reading, so they take the max. A process that lost the workers lease exports a growing
+# reading age, so those take the min. The lanes check the standbys every second and the
+# journal worker reads its partitions every 10 seconds, so those rules read the last
+# reading.
 groups:
   - name: loom-postgres
     rules:
@@ -122,3 +125,60 @@ groups:
           summary: "A {{ $labels.holder }} holds the Postgres vacuum horizon"
           description: "While it does, vacuum removes no dead row in any table of the database."
           runbook_url: __RUNBOOK_URL__#loomxminhorizonheld
+      - alert: LoomSnapshotHeld
+        expr: max by (holder) (max_over_time(loom_pg_database_oldest_snapshot_age_s_seconds{job="__JOB__"}[5m])) > 60
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "A {{ $labels.holder }} has held a Postgres snapshot for more than 60 seconds"
+          description: "While it does, vacuum leaves the delivery queues' dead rows and the publication lanes' claims slow down."
+          runbook_url: __RUNBOOK_URL__#loomsnapshotheld
+      - alert: LoomSyncStandbysDropped
+        expr: max(loom_pg_sync_standbys_dropped_ratio{job="__JOB__"}) > 0
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "synchronous_standby_names is empty: the primary alone acknowledges commits"
+          description: "A failover now can lose acknowledged writes; the HA manager dropped the synchronous requirement."
+          runbook_url: __RUNBOOK_URL__#loomsyncstandbysdropped
+      # A worker that stops or cannot read its partitions exports no reading. The absence
+      # branch waits like LoomSweepReadingsStopped's, over the 6 hours of the first branch.
+      - alert: LoomJournalPartitionRefused
+        expr: |
+          max(loom_pg_journal_ahead_s_seconds{job="__JOB__"}) < 151200
+          or
+          (
+            absent_over_time(loom_pg_journal_ahead_s_seconds{job="__JOB__"}[6h])
+            and on () count(present_over_time(loom_process_open_fds_ratio{job="__JOB__"}[6h]))
+            and on () count(loom_process_open_fds_ratio{job="__JOB__"} offset __STARTUP_SECONDS__s)
+          )
+        for: 5m
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "No memory journal partition has been added for at least 6 hours"
+          description: "The partitions run less than 42 of their 48 hours ahead, or no process has read them in the last 6 hours: the partition worker's DDL is refused pass after pass, its reads fail, or it does not run."
+          runbook_url: __RUNBOOK_URL__#loomjournalpartitionrefused
+      - alert: LoomJournalPartitionsShort
+        expr: max(loom_pg_journal_ahead_s_seconds{job="__JOB__"}) < 86400
+        for: 5m
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "The memory journal's partitions run less than 24 hours ahead"
+          description: "A commit whose hour has no partition fails; the partition worker is not adding them."
+          runbook_url: __RUNBOOK_URL__#loomjournalpartitionsshort
+      - alert: LoomJournalPastHorizon
+        expr: max(loom_pg_journal_past_horizon_s_seconds{job="__JOB__"}) > 7200
+        for: 5m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "A memory journal partition is more than 2 hours past the horizon"
+          description: "The partition worker has not dropped a partition whose hour ended before the horizon."
+          runbook_url: __RUNBOOK_URL__#loomjournalpasthorizon

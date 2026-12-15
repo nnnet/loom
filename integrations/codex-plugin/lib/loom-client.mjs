@@ -751,12 +751,13 @@ export function pathUnder(root, p) {
 const gitSpelling = new Map();
 
 /** The checkout root for `cwd`, as realPath names it; "" outside a
- *  repository. */
-export function gitToplevel(cwd) {
+ *  repository. `timeoutMs` bounds the git read (`git`'s default when
+ *  unset). */
+export function gitToplevel(cwd, { timeoutMs } = {}) {
   // Scripts sharing a process ask about one directory: one git call for all.
   const key = String(cwd ?? "");
   if (shared && shared.tops.has(key)) return shared.tops.get(key);
-  const top = git(["rev-parse", "--show-toplevel"], cwd);
+  const top = git(["rev-parse", "--show-toplevel"], cwd, { timeoutMs });
   const real = top ? realPath(top) : "";
   if (real) gitSpelling.set(real, top);
   if (shared) shared.tops.set(key, real);
@@ -799,43 +800,48 @@ export function shuntCachePath(root, tmp = tmpdir(), asked = {}) {
  *  (`fork_of`); `origin` for an origin or override match, or when the entry names
  *  none. "" when
  *  the cache holds no indexed entry. */
-function indexedRemoteUrl(dir, tmp, root) {
+function indexedRemoteUrl(dir, tmp, root, timeoutMs) {
   if (!root) return "";
   const c = readJsonFile(shuntCachePath(root, tmp), null);
   if (!c || c.indexed !== true || !c.repo) return "";
   const via = String(c.matchedVia || "origin");
   if (via === "fork_of") return `https://github.com/${c.repo}`;
   const name = via === "upstream" ? "upstream" : via.startsWith("remote:") ? via.slice(7) : "origin";
-  return git(["config", "--get", `remote.${name}.url`], dir);
+  return git(["config", "--get", `remote.${name}.url`], dir, { timeoutMs });
 }
 
 /** The URL of the first remote in `git remote` order that has one, the order
  *  the index lookup tries the remotes other than `origin` and `upstream` in
  *  (lib/repo-scope.mjs); "" with none. */
-function firstRemoteUrl(dir) {
-  for (const name of git(["remote"], dir).split("\n").filter(Boolean)) {
-    const url = git(["config", "--get", `remote.${name}.url`], dir);
+function firstRemoteUrl(dir, timeoutMs) {
+  for (const name of git(["remote"], dir, { timeoutMs }).split("\n").filter(Boolean)) {
+    const url = git(["config", "--get", `remote.${name}.url`], dir, { timeoutMs });
     if (url) return url;
   }
   return "";
 }
 
 /** The URL the checkout's repository identity comes from ("" when not a repo
- *  / no remote); bounded. `LOOM_REPO_REMOTE` wins; then the remote the
- *  shared index resolution matched (a fork's upstream); else
- *  the `upstream` remote over `origin`, so a fork and an upstream checkout
- *  tag their memories with one `repo:<id>`; else the first remote, so a
- *  checkout that names its remotes otherwise has an identity whether or not
- *  an index match is cached. */
-export function resolveRemote(cwd, { tmp = tmpdir(), top } = {}) {
-  const override = (process.env.LOOM_REPO_REMOTE || "").trim();
-  if (override) return override;
+ *  / no remote); bounded. `LOOM_REPO_REMOTE` wins; else checkoutRemote. */
+export function resolveRemote(cwd, opts = {}) {
+  return (process.env.LOOM_REPO_REMOTE || "").trim() || checkoutRemote(cwd, opts);
+}
+
+/** The URL of the checkout's own remote that resolveRemote takes when no
+ *  `LOOM_REPO_REMOTE` is set ("" when not a repo / no remote): the remote the
+ *  shared index resolution matched (a fork's upstream); else the `upstream`
+ *  remote over `origin`, so a fork and an upstream checkout tag their
+ *  memories with one `repo:<id>`; else the first remote, so a checkout that
+ *  names its remotes otherwise has an identity whether or not an index match
+ *  is cached. `timeoutMs` bounds each git read (`git`'s default when
+ *  unset). */
+export function checkoutRemote(cwd, { tmp = tmpdir(), top, timeoutMs } = {}) {
   const dir = dirOf(cwd);
   return (
-    indexedRemoteUrl(dir, tmp, top === undefined ? gitToplevel(dir) : top) ||
-    git(["config", "--get", "remote.upstream.url"], dir) ||
-    git(["config", "--get", "remote.origin.url"], dir) ||
-    firstRemoteUrl(dir)
+    indexedRemoteUrl(dir, tmp, top === undefined ? gitToplevel(dir, { timeoutMs }) : top, timeoutMs) ||
+    git(["config", "--get", "remote.upstream.url"], dir, { timeoutMs }) ||
+    git(["config", "--get", "remote.origin.url"], dir, { timeoutMs }) ||
+    firstRemoteUrl(dir, timeoutMs)
   );
 }
 

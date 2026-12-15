@@ -1,5 +1,5 @@
 """Change history: code.bisect_candidates, code.backport_gap(s),
-code.blame_range, code.symbol_history, code.first_build and code.history.
+code.blame_range, code.why, code.symbol_history, code.first_build and code.history.
 """
 
 from __future__ import annotations
@@ -15,9 +15,16 @@ from pydantic import (
     model_validator,
 )
 
-from server.code.api.models_common import _CodeIdentity, _git_sha, _trim_namespaces
+from server.code.api.models_common import (
+    CodeDecisionRef,
+    _CodeIdentity,
+    _git_sha,
+    _NamedNamespace,
+    _trim_namespaces,
+)
 from server.code.domain import pr_reviews
 from server.code.domain.index.symbol_history import PR_WINDOW
+from server.tasks.api.models_run import LinkedRun
 
 # What may bound a frameless bisect scan
 _WIDENERS = frozenset({"patterns", "component", "fix_candidate"})
@@ -559,6 +566,9 @@ class CodeBlameRangeOutput(BaseModel):
     latest_pr: int = 0
     # {total, attributed, noise, outside_window, unmapped}
     lines: dict[str, Any] = Field(default_factory=dict)
+    # In-window commits whose lines no PR claims (direct pushes), in blame order; at
+    # most 20.
+    unmapped_commits: list[str] = Field(default_factory=list)
     # {blame{status, warm, ms, window_commits, graph_truncated},
     #  ledger{status, skipped: [{namespace, reason: not_readable}] when the trunk is unreadable},
     #  introduced{status ok|skipped, ms, git_calls, demoted, promoted, blameless}}
@@ -570,6 +580,96 @@ class CodeBlameRangeOutput(BaseModel):
     # True when a tracker is bound but its read failed; the candidates stand without
     # `has_test` / `caused_by` / `fixes`.
     tracker_unavailable: bool = False
+    # Id of this call's trace row; pass it to `code.outcome`.
+    trace_run_id: str = ""
+
+
+class CodeWhyInput(_NamedNamespace):
+    """Why these lines exist: the merged pull requests that last changed them, the runs that
+    made each one, with their goal, summary, decisions, checks and requirement coverage,
+    and the decisions linked to the file. Needs PR history; `verdict` says what is missing.
+
+    The repository is `repo`, or the code `namespace` the identity names. A caller who
+    cannot read its code namespace gets the answer an unknown repository gets. A linked run
+    in a namespace the caller cannot read is left out and not counted: with no run left the
+    verdict is `no_readable_run`, the same as for a pull request no run is linked to."""
+
+    # The repository: owner/name, host/owner/name, a remote URL or a code namespace;
+    # '' reads the code `namespace` the identity names.
+    repo: str = Field(
+        default="",
+        max_length=300,
+        description="owner/name, host/owner/name, a remote URL or a code namespace; "
+        "'' reads `namespace`",
+    )
+    # The repository-relative file (a leading `/` is stripped).
+    path: str = Field(min_length=1, max_length=512)
+    # First line of the range, 1-based, as read at `at_commit`.
+    start_line: int = Field(ge=1)
+    # Last line, inclusive, not below `start_line`; a range over 400 lines is cut to 400
+    # from `start_line`.
+    end_line: int = Field(ge=1, description="inclusive; a range over 400 lines is cut to 400")
+    # The commit the line numbers were read at, which the indexed head must contain; the
+    # lines are placed at the indexed head first. '' reads them at the indexed head.
+    at_commit: str = Field(
+        default="",
+        max_length=40,
+        pattern=r"^[0-9a-fA-F]{0,40}$",
+        description="the commit the line numbers were read at; '' = the indexed head",
+    )
+    # At most this many pull requests (1-5), those that last changed the most lines first.
+    limit_prs: int = Field(default=3, ge=1, le=5)
+
+
+class WhyPr(BaseModel):
+    """A merged pull request that last changed lines of the range."""
+
+    pr_number: int
+    title: str = ""
+    author: str = ""
+    # When it merged, ISO-8601 UTC.
+    merged_at: str = ""
+    # Its page on the forge; '' when the remote names none.
+    url: str = ""
+    # How many of the range's lines it last changed, blank, comment and brace lines left
+    # out.
+    lines_blamed: int = 0
+    # Its merge commit; '' when neither the ledger nor the mirror names one.
+    merge_sha: str = ""
+
+
+class CodeWhyOutput(BaseModel):
+    # `found` (a run the caller reads is linked), `no_readable_run` (no run the caller
+    # reads is linked: none exists, or none is readable; the answer does not say which)
+    # or `unknown` (`causes` says why).
+    verdict: Literal["found", "no_readable_run", "unknown"] = "unknown"
+    # repo_not_indexed | pr_history_off | no_ledger | path_not_at_head |
+    # line_changed_since_at | window_unresolved | range_past_end | blame_timed_out |
+    # blame_failed | ledger_failed | path_not_indexed | before_pr_history | links_unread |
+    # checks_unread | decisions_unread | decisions_cut | related_decisions_unread
+    causes: list[str] = Field(default_factory=list)
+    # The repository's owner/name; '' with `repo_not_indexed`.
+    repo: str = ""
+    # The code namespace read; '' with `repo_not_indexed`.
+    namespace: str = ""
+    # The path as asked.
+    path: str = ""
+    # The lines read at the indexed head: {start, end, truncated}.
+    range: dict[str, Any] = Field(default_factory=dict)
+    # Where `at_commit`'s lines are at the indexed head when the head moved them:
+    # {from_commit, to_commit, path, start_line, end_line}; {} otherwise.
+    mapped: dict[str, Any] = Field(default_factory=dict)
+    # The merged pull requests that last changed lines of the range, most lines first.
+    prs: list[WhyPr] = Field(default_factory=list)
+    # The runs the caller reads linked to those pull requests (by their `pr_number`), then
+    # those that pushed a range's commit straight to the trunk (`pr_number` 0), each with
+    # its goal, summary, requirements, checks and decisions.
+    runs: list[LinkedRun] = Field(default_factory=list)
+    # Up to 5 decisions and constraints of the repository linked to the file.
+    related_decisions: list[CodeDecisionRef] = Field(default_factory=list)
+    # The day of the PR history's oldest merge (ISO-8601); lines last changed before it
+    # name no pull request.
+    pr_history_from: str = ""
     # Id of this call's trace row; pass it to `code.outcome`.
     trace_run_id: str = ""
 

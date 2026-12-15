@@ -3,6 +3,7 @@ tombstone copies."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, NamedTuple
@@ -118,6 +119,23 @@ SELECT memory_key, toString(record_id) AS rid, record_json, created_at,
 FROM loom.memory_records FINAL
 WHERE {_ACTIVE}
   AND memory_key IN {{keys:Array(String)}}"""
+
+
+# Decision record versions by (memory_key, record_id), active or superseded: a version a
+# later write superseded is still the one an earlier answer wrote. A tombstoned version is
+# gone. A key read on the sort key (org, namespace, schema_name, memory_key, record_id).
+# `AS rid`, never `AS record_id`: the alias would shadow the column.
+_DECISION_RECORD_VERSIONS = """
+SELECT toString(record_id) AS rid, memory_key, record_json, created_at
+FROM loom.memory_records FINAL
+WHERE org = {org:String}
+  AND namespace = {ns:String}
+  AND schema_name = {schema:String}
+  AND memory_key IN {keys:Array(String)}
+  AND record_id IN {ids:Array(UUID)}
+  AND status IN ('active', 'superseded')
+  AND tombstoned_at IS NULL
+LIMIT 1000"""
 
 
 # The keys of the active decision records each run of `{rids}` recorded, its newest
@@ -287,6 +305,47 @@ async def active_decision_records(
         )
         for r in rows
     ]
+
+
+async def decision_record_versions(
+    org: str,
+    namespace: str,
+    refs: Sequence[tuple[str, str]],
+    *,
+    ch: _CHClient | None = None,
+) -> list[DecisionRecord]:
+    """The decision record versions `refs` name, as `(memory_key, record_id)` pairs, active
+    or superseded and never tombstoned, each under the id as its pair spells it. A pair
+    whose id is no record of its key answers nothing. `proposed` is False: a version read
+    by id is not staged."""
+    # (key, the id as ClickHouse spells it) -> the id as given.
+    pairs = {(k, rid): r for k, r in refs if k and (rid := _canonical_uuid(r))}
+    if not pairs:
+        return []
+    ch = ch or _default_client()
+    rows = await ch.query_all(
+        _DECISION_RECORD_VERSIONS,
+        params={
+            "org": org,
+            "ns": namespace,
+            "schema": SCHEMA_NAME,
+            "keys": sorted({k for k, _ in pairs}),
+            "ids": sorted({r for _, r in pairs}),
+        },
+    )
+    return [
+        DecisionRecord(r["memory_key"], r["record_json"], r["created_at"], False, given)
+        for r in rows
+        if (given := pairs.get((r["memory_key"], r["rid"]))) is not None
+    ]
+
+
+def _canonical_uuid(value: str) -> str:
+    """`value` spelled as ClickHouse's toString spells a UUID, or '' when it is none."""
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return ""
 
 
 async def decision_keys_for_runs(

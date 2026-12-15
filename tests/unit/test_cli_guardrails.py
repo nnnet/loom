@@ -45,6 +45,7 @@ from server.memory.api.models_extraction_policy import (
     NamespacePolicy,
 )
 from server.memory.domain import extraction_policy
+from tests.unit.cli_commands import parsed
 from tests.unit.test_cli_curator import _wired
 
 BEARER = "private-admin-bearer"
@@ -269,6 +270,29 @@ def test_rules_show_with_a_namespace_reads_its_scope_and_prints_three_blocks(
     assert "  Never\\x1b[2Jstore keys." in out.split("\n") and "\x1b" not in out
 
 
+def test_the_command_that_reads_one_namespaces_rules_carries_the_session_options(
+    server: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom guardrails rules show` the org's rules name leaves out the
+    `--org` and `--server` the run was given: copied, it reads a namespace of the default
+    org on the default server. Fails too when a run given neither prints one."""
+    server.rules = {"policy": ORG_RULES, "namespace_policies": [NamespacePolicy(namespace="team")]}
+    code, out, _ = _run(capsys, "rules", "show", "--server", "https://loom.example")
+    line = out.split("\n")[-2].removeprefix("read one: ")
+    assert code == 0
+    assert line == (
+        "loom guardrails rules show --namespace NAME --org acme --server https://loom.example"
+    )
+    read = parsed(line)
+    assert (read.cmd, read.namespace) == ("guardrails", "NAME")
+    assert (read.org, read.server, read.profile) == ("acme", "https://loom.example", None)
+    # A run given no session option.
+    assert cli.main(["guardrails", "rules", "show"]) == 0
+    assert capsys.readouterr().out.split("\n")[-2] == (
+        "read one: loom guardrails rules show --namespace NAME"
+    )
+
+
 def test_rules_show_without_a_namespace_reads_the_org_scope(
     server: _Server, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -295,7 +319,7 @@ def test_rules_show_without_a_namespace_reads_the_org_scope(
         "namespaces that add rules: 2",
         f"  team, set by human:ann at {SET_AT}",
         "  ops",
-        "read one: loom guardrails rules show --namespace NAME",
+        "read one: loom guardrails rules show --namespace NAME --org acme",
         "",
     ]
     server.rules = {}

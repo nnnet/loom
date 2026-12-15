@@ -47,6 +47,7 @@ COMPUTED_TARGETS = {
     ("server/core/schema/table_rebuild.py", "copy_sql"): (
         "a table rebuild's copy into its twin and back: every row keeps its scope and stamps"
     ),
+    ("server/core/unconfirmed.py", "<module>"): "the Postgres unconfirmed markers",
     ("server/core/vectors/index/state.py", "sql"): "a vector index's state table",
     ("server/core/vectors/index/state.py", "write_layered_sql"): "a vector index's state table",
     ("server/core/write_stamps.py", "<module>"): "the Postgres write stamps",
@@ -75,6 +76,7 @@ COMPUTED_TARGETS = {
         "its row's sort key in its own (org, namespace)"
     ),
     ("server/memory/store/graph_projections.py", "<module>"): "graph projections",
+    ("server/memory/store/pg_memory.py", "_mark_sql"): "the Postgres unconfirmed markers",
     ("server/memory/store/webhooks.py", "mark_dead"): "webhook attempts",
 }
 

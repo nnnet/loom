@@ -20,10 +20,13 @@ from server.identity.domain.read_scope import honours_read_scope
 from server.memory.app import blacklist_guard
 from server.observability import degradations
 from server.observability.run_context import claimed_run_var, set_claimed_run
+from server.operations.base import Role
+from server.settings import settings
 from server.tasks.api.models_run import RunIntentInput
-from server.tasks.app import repo_ref, run_intent, run_progress
+from server.tasks.app import repo_ref, run_intent, run_progress, run_visibility
 from server.tasks.domain import intents
 from server.tasks.domain.repo_ref import RepoRef
+from server.tasks.domain.run_visibility import PRESENCE_OVERLAP_KEYS
 from tests.unit.ch_fake import RecordingCH
 
 ANA, BEN = "human:ana@x.io", "human:ben@x.io"
@@ -91,6 +94,10 @@ class _World:
         self.hits: list[dict[str, Any]] = []
         self.others: list[dict[str, Any]] = []
         self.readable = {"n"}
+        # The namespaces the caller is admin on: a repository's maintainers.
+        self.admin: set[str] = set()
+        # The namespaces classified restricted.
+        self.restricted: set[str] = set()
         self.code_ns = CODE_NS
         self.actor = ANA
         # None: the declared names, placed in no file, and no caller.
@@ -170,7 +177,10 @@ class _World:
             return self.code_ns
 
         async def reach(org: str, ns: str, role: Any) -> bool:
-            return ns in self.readable
+            return ns in (self.admin if role is Role.ADMIN else self.readable)
+
+        async def restricted(org: str, ns: str) -> bool:
+            return ns in self.restricted
 
         async def radius(*args: Any, caller_limit: int, **kw: Any) -> Radius:
             self.seen.append(("radius", sequential_reads_active()))
@@ -192,14 +202,16 @@ class _World:
         async def no_match(**kw: Any) -> None:
             return None
 
-        repos = {REPO: SimpleNamespace(repo_id=REPO, code_namespace=CODE_NS)}
+        repos = {REPO: SimpleNamespace(repo_id=REPO, code_namespace=CODE_NS, name="acme/app")}
         monkeypatch.setattr(run_intent, "label_actor", lambda: self.actor)
         monkeypatch.setattr(run_progress, "label_actor", lambda: self.actor)
         monkeypatch.setattr(run_intent, "source_class_for", lambda **kw: kw["default"])
         monkeypatch.setattr(run_progress, "own_actor_spellings", spellings)
         monkeypatch.setattr(repo_ref, "repositories_by_id", lambda org: repos)
         monkeypatch.setattr(repo_ref, "readable_repo_namespace", readable_code)
-        monkeypatch.setattr(run_intent, "row_reach", reach)
+        monkeypatch.setattr(run_visibility, "row_reach", reach)
+        monkeypatch.setattr(run_visibility, "may_be_restricted", restricted)
+        monkeypatch.setattr(run_visibility, "repositories_by_id", lambda org: repos)
         monkeypatch.setattr(run_intent, "intent_radius", radius)
         monkeypatch.setattr(run_intent, "trunk_changes", trunk)
         monkeypatch.setattr(run_intent, "set_ledger_run", self.ledger_runs.append)
@@ -663,6 +675,70 @@ async def test_a_run_in_a_namespace_the_caller_cannot_read_is_dropped_uncounted(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "admin", "viewer", "restricted", "shown"),
+    [
+        ("maintainers", True, True, False, "presence"),
+        ("maintainers", False, True, False, "hidden"),
+        ("readers", False, True, False, "presence"),
+        ("maintainers", False, False, False, None),
+        ("off", True, True, False, None),
+        ("maintainers", True, True, True, None),
+        ("maintainers", False, True, True, None),
+    ],
+)
+async def test_a_run_of_another_namespace_is_answered_at_its_tier(
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    admin: bool,
+    viewer: bool,
+    restricted: bool,
+    shown: str | None,
+) -> None:
+    """Ben's run in `secret`, which Ana does not read, chose presence and changes her
+    file: a maintainer of the repository sees its presence without its summary, a reader
+    of its code index an overlap naming only her file, anyone else nothing, and no one
+    anything while `secret` is restricted."""
+    monkeypatch.setattr(settings, "run_presence_scope", scope)
+    world.admin = {CODE_NS} if admin else set()
+    world.readable = {"n", CODE_NS} if viewer else {"n"}
+    world.restricted = {"secret"} if restricted else set()
+    hit = _hit("r2", "src/a.py", namespace="secret", o_summary="rewrite billing")
+    world.other("r2", hit, ns="secret", presence="on")
+    out = await _call(paths=["src/a.py"])
+    if shown is None:
+        assert out.overlaps == [] and "secret" not in out.model_dump_json()
+        return
+    (overlap,) = out.overlaps
+    dumped = overlap.model_dump()
+    if shown == "hidden":
+        assert dumped == {
+            "kind": "same_path",
+            "direction": "",
+            "path": "src/a.py",
+            "symbol": "",
+            "hidden": True,
+            "presence_only": False,
+        }
+    else:
+        assert (overlap.presence_only, overlap.run_id, overlap.namespace) == (True, "r2", "secret")
+        assert set(dumped) <= PRESENCE_OVERLAP_KEYS and "summary" not in dumped
+    assert "rewrite billing" not in out.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_hidden_overlaps_with_two_runs_on_one_file_are_answered_once(
+    world: _World,
+) -> None:
+    world.readable = {"n", CODE_NS}
+    for rid, ns in (("r2", "x"), ("r3", "y")):
+        world.other(rid, _hit(rid, "src/a.py", namespace=ns), ns=ns, presence="on")
+    (overlap,) = (await _call(paths=["src/a.py"])).overlaps
+    assert overlap.hidden and overlap.run_id is None
+
+
+@pytest.mark.asyncio
 async def test_radius_overlaps_name_both_directions(world: _World) -> None:
     world.radius = Radius(
         touched=[("pkg.Invoice", "billing/models.py")],
@@ -736,7 +812,7 @@ async def test_overlaps_rank_the_most_specific_first_and_stop_at_twenty(world: _
         world.other(f"p{i:02d}", _hit(f"p{i:02d}", path))
     world.other("s", _hit("s", "", "pkg.f", "symbol"))
     out = await _call(paths=paths, symbols=["pkg.f"])
-    assert len(out.overlaps) == run_intent.OVERLAPS
+    assert len(out.overlaps) == intents.OVERLAPS
     assert out.overlaps[0].kind == "same_symbol"
 
 

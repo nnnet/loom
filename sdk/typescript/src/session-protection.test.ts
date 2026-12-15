@@ -325,16 +325,6 @@ describe("bound transport observation", () => {
     return { state, call: client.call("knowledge.get", { org: "o", namespace: "n", source_uri: "doc" }) };
   };
 
-  it("reads objects nested 512 deep and withholds 513", async () => {
-    const objects = (levels: number) => `${'{"a":'.repeat(levels - 1)}{}${"}".repeat(levels - 1)}`;
-    const read = answered(objects(512));
-    expect(await read.call).toHaveProperty("a");
-    expect(read.state.marks).toBe(0);
-    const deeper = answered(objects(513));
-    await expect(deeper.call).rejects.toBeInstanceOf(SessionProtectionUnavailable);
-    expect(deeper.state).toEqual({ value: "protected", marks: 1 });
-  });
-
   it("reads a key written twice by its last value, whatever its first value nests", async () => {
     const { state, call } = answered(`{"a":${"[".repeat(512)}${"]".repeat(512)},"a":0}`);
     expect(await call).toEqual({ a: 0 });

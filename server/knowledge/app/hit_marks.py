@@ -14,7 +14,13 @@ from typing import cast
 from server.core import request_work
 from server.core.error_summary import error_summary
 from server.knowledge.api.models_knowledge import _SearchHit
-from server.knowledge.app import document_rules, links_read, marks_read, synced_from
+from server.knowledge.app import (
+    discussion_hits,
+    document_rules,
+    links_read,
+    marks_read,
+    synced_from,
+)
 from server.knowledge.app.code_readers import repo_display_names
 from server.knowledge.app.document_rules import ReaderDoc
 from server.knowledge.app.hit_documents import page_rows, stored_at
@@ -229,19 +235,32 @@ def apply(
     return _demoted(hits, demoted) if order == "relevance" else hits
 
 
+async def _marks_and_rules(
+    org: str, hits: list[_SearchHit], *, op: str
+) -> tuple[ServedPage, dict[str, ReviewRules] | None]:
+    """The marks (`read`) and review rules (`reader_rules`) of `hits`' documents; the
+    page served as unread, after a degradation note in `op`'s name, when the rules read
+    fails (the marks read degrades on its own)."""
+    try:
+        return await asyncio.gather(read(org, hits, op=op), reader_rules(org, hits, op=op))
+    except Exception as e:  # noqa: BLE001 — a failed rules read serves the hits' code as unknown, never drops them
+        degradations.partial(op, "marks_unread", error_summary(e))
+        return ServedPage.unread(org), None
+
+
 async def mark_passages(org: str, hits: list[_SearchHit], *, op: str) -> list[_SearchHit]:
     """`apply` for hits a surface serves as text, whose documents no pass read (`op`, as
     `context.pack`): their documents, marks and review rules read here, and from the same
-    rows whether a worker copy's source is syncing (`synced_from.source_states`); the
-    hits in relevance order. A failed document read serves every hit's code and every
-    copy's source as unknown."""
+    rows whether a worker copy's source is syncing (`synced_from.source_states`) and who
+    said a passage of a meeting or chat (`discussion_hits`); the hits in relevance order.
+    A failed document read serves every hit's code and every copy's source as unknown,
+    and names no speaker; a failed marks or rules read serves the code as unknown and
+    keeps the rows that were read."""
     if not hits:
         return hits
     try:
-        rows, page, rules = await asyncio.gather(
-            page_rows(org, [stored_at(h) for h in hits]),
-            read(org, hits, op=op),
-            reader_rules(org, hits, op=op),
+        rows, (page, rules) = await asyncio.gather(
+            page_rows(org, [stored_at(h) for h in hits]), _marks_and_rules(org, hits, op=op)
         )
     except Exception as e:  # noqa: BLE001 — a failed document read serves the hits as unknown, never drops them
         degradations.partial(op, "marks_unread", error_summary(e))
@@ -250,6 +269,7 @@ async def mark_passages(org: str, hits: list[_SearchHit], *, op: str) -> list[_S
     states = await synced_from.source_states(org, hits, found)
     for hit in hits:
         hit._source_state = states.get(stored_at(hit), "")
+    await discussion_hits.attach_discussion(org, hits, include_turns=False, rows=found)
     return apply(hits, found, page, order="relevance", rules=rules)
 
 

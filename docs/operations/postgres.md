@@ -19,6 +19,9 @@ ClickHouse.
   otherwise and names the `GRANT`).
 - The role may create temporary tables (`TEMP` on the database; an owner can by default):
   each boot checks a partial index's predicate on an empty temporary copy of its table.
+- The role has the privileges of `pg_read_all_stats` (`GRANT pg_read_all_stats TO <role>`),
+  so Loom sees which standbys are attached and another role's open transaction ([long
+  transactions](#long-transactions)); without it Loom starts, and the boot warns.
 - For `LOOM_PG_DURABILITY=synchronous` (the default): at least one synchronous standby
   in another failure domain, so an acknowledged write survives the loss of the primary.
 - `wal_level = logical` if the database will also feed a replication tool; Loom itself
@@ -316,17 +319,19 @@ has no cells and no Postgres budget; its limits are in
 1. Create the service with **two HA standbys**. With one standby the service
    replicates asynchronously, and an acknowledged write can be lost with the primary.
 2. Create the database and the role, grant the role `pg_read_all_stats` so Loom can
-   see which standbys are attached, and take the **direct** connection string, on port
-   5432, from the service's connection details, not the pooler's: the service's pooler
-   runs in transaction mode.
+   see which standbys are attached and time another role's open transaction, and take the
+   **direct** connection string, on port 5432, from the service's connection details, not
+   the pooler's: the service's pooler runs in transaction mode.
 3. Set the [settings](#settings) and start Loom. Check that
    `GET /v1/health?include=postgres` reports `postgres.standby` `synchronous`: the boot
    refuses an empty `synchronous_standby_names` and warns when fewer standbys are
    attached than it names ([what the boot checks](#what-the-boot-checks)).
 
-Failover, standby placement and the old primary's fencing are the service's. On
-Kubernetes, the chart's `postgres` values set the [settings](#settings) ([ClickHouse Cloud
-and Managed Postgres](clickhouse-cloud.md)).
+Failover, standby placement and the old primary's fencing are the service's; what Loom needs
+after a failover is in [after a Postgres
+failover](backup-and-recovery.md#after-a-postgres-failover). On Kubernetes, the chart's
+`postgres` values set the [settings](#settings) ([ClickHouse Cloud and Managed
+Postgres](clickhouse-cloud.md)).
 
 ## Self-hosted Postgres
 
@@ -365,13 +370,14 @@ synchronous_standby_names = 'FIRST 1 (loom_standby)'
 
 ## What the boot checks
 
-| Check      | Refuses to start when                                                                                                                                                                                                                                                                           |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connection | `LOOM_PG_DSN` is empty or Postgres does not answer                                                                                                                                                                                                                                              |
-| Migrations | an applied file of `schemas/pg_migrations/` was edited, or one this build lacks is older than its last; the role may not create temporary tables (the boot names the `GRANT`)                                                                                                                   |
-| Durability | with `LOOM_PG_DURABILITY=synchronous`, `synchronous_standby_names` is empty; under any value, the role may not run `pg_logical_emit_message`                                                                                                                                                    |
-| Authority  | the deployment recorded the ClickHouse authority, this ClickHouse holds memory under it, or this Postgres belongs to another deployment                                                                                                                                                         |
-| Cell state | the first read of the cell state rows (`loom.cell_first`, `loom.tenancy_mode`, `loom.cell_self`, `loom.tenancy`) fails; with Postgres migrations pending the process boots gated and unready until a read lands ([troubleshooting](troubleshooting.md#a-process-with-loom_cell-unset-is-gated)) |
+| Check      | Refuses to start when                                                                                                                                                                                                                                                                                                                                   |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connection | `LOOM_PG_DSN` is empty or Postgres does not answer                                                                                                                                                                                                                                                                                                      |
+| Migrations | an applied file of `schemas/pg_migrations/` was edited, or one this build lacks is older than its last; the role may not create temporary tables (the boot names the `GRANT`)                                                                                                                                                                           |
+| Durability | with `LOOM_PG_DURABILITY=synchronous`, `synchronous_standby_names` is empty; under any value, the role may not run `pg_logical_emit_message`                                                                                                                                                                                                            |
+| Authority  | the deployment recorded the ClickHouse authority, this ClickHouse holds memory under it, or this Postgres belongs to another deployment                                                                                                                                                                                                                 |
+| Replicas   | `loom.memory` is Replicated or Shared and `LOOM_CH_CLUSTER` is unset, lists no host in `system.clusters`, lists fewer hosts than a Replicated `loom.memory` has replicas, or holds more than one shard: a write is published once every replica it lists shows it ([confirmed publication](../architecture/storage-authority.md#confirmed-publication)) |
+| Cell state | the first read of the cell state rows (`loom.cell_first`, `loom.tenancy_mode`, `loom.cell_self`, `loom.tenancy`) fails; with Postgres migrations pending the process boots gated and unready until a read lands ([troubleshooting](troubleshooting.md#a-process-with-loom_cell-unset-is-gated))                                                         |
 
 A migration file and the key and predicate check of an online index with a jsonb field key
 or a predicate each wait at most 5 s for a lock and are tried five times; the check waits
@@ -390,9 +396,11 @@ the [upgrade procedure](upgrades.md#upgrade-procedure) checks for them, and for 
 without a limit, and starts once its migrations are done.
 
 Every Loom connection sets `synchronous_commit = on` itself, whatever the server's
-default. The boot warns when fewer standbys are attached than a commit waits for, and
-when its role cannot see `pg_stat_replication`. While they are not attached a commit
-waits for them, up to `LOOM_PG_STATEMENT_TIMEOUT_MS` plus one second, and then answers 503
+default. The boot warns when fewer standbys are attached than a commit waits for, when its
+role cannot see `pg_stat_replication`, and when the role lacks `pg_read_all_stats`, without
+which another role's open transaction escapes the [snapshot alert](#long-transactions).
+While the standbys are not attached a commit waits for them, up to
+`LOOM_PG_STATEMENT_TIMEOUT_MS` plus one second, and then answers 503
 `POSTGRES_UNAVAILABLE` with `outcome_unknown`: the cancelled wait leaves the commit on
 the primary alone. The delivery worker publishes it to ClickHouse only once the standbys
 hold it, so a failover in between leaves nothing of it in ClickHouse
@@ -515,6 +523,37 @@ keeps the time of its first commit, in a window the audit verifier may have pass
 publisher queues that window to be verified again
 ([verifier](../features/observability/audit.md#the-verifier-worker)).
 
+## A ClickHouse replica that does not answer
+
+On a replicated ClickHouse a write is published once every replica of the cluster
+`LOOM_CH_CLUSTER` names shows it
+([confirmed publication](../architecture/storage-authority.md#confirmed-publication)). A
+listed replica that is down or unreachable fails every confirm: the publication lanes clear
+their sends with unconfirmed markers, their sweeps delete none, and
+`loom.pg.unconfirmed_oldest_age_s` grows. On self-managed replicas a search of a namespace
+that holds markers waits `LOOM_PG_PROJECTION_WAIT_MS`, then answers 503 `PROJECTION_BEHIND`
+with `a replica the cluster lists did not answer in time`, or with
+`not on every replica yet` when a replica hangs and the wait ends before the confirm fails.
+A search that answers 503 after a failed confirm logs one warning with its ClickHouse error
+code; the lanes log `unconfirmed markers not swept`. A rolling restart of the ClickHouse
+servers does the same while each one is down. On SharedMergeTree a search with markers reads
+sequentially instead, and waits on no replica.
+
+To serve searches while a replica is out:
+
+1. Take it out of the load balancer, so no read reaches it.
+2. Remove it from the cluster's `remote_servers` entry on every ClickHouse server, which
+   reloads the file without a restart. A confirm reads the cluster's list each time, so
+   searches and sweeps confirm on the other replicas from then on.
+3. Once it is back and has caught up (`system.replicas`: `queue_size` and `absolute_delay` 0
+   for the `loom` tables), list it again, then return it to the load balancer.
+
+While the list holds fewer hosts than `loom.memory` has replicas, a Loom process that starts
+refuses to boot ([what the boot checks](#what-the-boot-checks)); drop a replica gone for
+good from Keeper (`SYSTEM DROP REPLICA`) instead. A Replicated database's own cluster always
+lists every replica of the database, so taking one out this way needs `LOOM_CH_CLUSTER` to
+name a `remote_servers` cluster of the same replicas.
+
 ## Vacuum and wraparound
 
 Loom sets no autovacuum cost parameters on any table: every table stays in the shared
@@ -539,7 +578,32 @@ what holds the xmin horizon (`loom.pg.database.oldest_xmin_age` by `holder`), an
 slot or a forgotten prepared transaction stops vacuum from removing dead rows in every table
 and, held long enough, from freezing. End the transaction, drop or advance the slot, or
 commit or roll back the prepared transaction. A running VACUUM and a logical walsender are
-not counted. The reads need no grant beyond the server's role.
+not counted. These transaction id reads need no grant beyond the server's role.
+
+## Long transactions
+
+A snapshot held on the primary (an open transaction, a prepared one, or the `xmin` of a
+replication slot or of a standby's feedback) keeps vacuum from removing the dead rows of the
+delivery queues, and the publication lanes' claims read past them and slow down as it ages.
+The retention workers read the oldest one's age in seconds
+(`loom.pg.database.oldest_snapshot_age_s` by `holder`), and `LoomSnapshotHeld` fires past 60
+seconds ([alerts](alerts.md#loomsnapshotheld)). A session is timed from its `xact_start`,
+which Postgres shows for another role's session only to a role with `pg_read_all_stats`:
+grant it to Loom's role (`GRANT pg_read_all_stats TO <role>`), or another role's open
+transaction reads as no snapshot held. The boot warns when the role lacks it. Keep these
+guards on the cell's primary:
+
+- Every role that connects to the database has a transaction bound, on Postgres 17 and newer
+  `ALTER ROLE <role> SET transaction_timeout = '60s'`, on Postgres 16
+  `ALTER ROLE <role> SET idle_in_transaction_session_timeout = '60s'`, which bounds only the
+  time a session sits idle in a transaction. Each applies to the role's new sessions. The
+  roles Loom's servers, workers and commands connect as (`LOOM_PG_DSN`, for `loom migrate`
+  and `loom cell attach` too) are left out: an erasure page or a migration's index build
+  runs past 60 seconds. `LoomSnapshotHeld` reports such a transaction; nothing ends it.
+- Analytics, `pg_dump` and a replication tool's initial snapshot run against a replica or a
+  restored copy, never the primary: ClickHouse already holds the copies analytics read.
+- Standbys and read replicas run with `hot_standby_feedback = off`, so a query on one holds
+  no snapshot on the primary.
 
 ## Rolling upgrades and rollback
 

@@ -30,9 +30,7 @@ holds when each of its requests:
   made the leg's call and names no such entry; or answers the row's error code; or (a
   refused op) answers a 5xx of category `dependency` and wrote nothing.
 
-`run` exits 1 when a row does not hold. A row that names a known server gap reports `gap`
-while each of its problems is the one the gap leaves; any other problem fails the run, and
-so does the row once it holds, so the change that closes the gap drops the mark.
+`run` exits 1 when a row does not hold.
 
 The bounds are the catalog defaults. The server runs the scalar similarity gates and no ask
 recency rerank (docs/benchmarks/running.md says why). `compare` exits 1 when two runs of
@@ -276,22 +274,6 @@ ASK = "memory.ask"
 SET = "memory.set"
 
 
-@dataclass(frozen=True)
-class Gap:
-    """A known server gap a row fails on."""
-
-    reason: str  # why the row fails, printed as "known gap: ..."
-    problem: str  # text every problem the gap leaves contains, as answer_problems words it
-
-
-# A provider failure on a set or on an ask's synthesis reaches the transport as an unhandled
-# exception.
-CRASH = Gap(
-    "a provider failure answers 500 INTERNAL_ERROR, not a dependency error",
-    "answered 500 'INTERNAL_ERROR' (internal), written: False",
-)
-
-
 @dataclass
 class Row:
     """One contract row: a provider call that stalls past its bound or fails, and what the
@@ -309,7 +291,6 @@ class Row:
     degraded: str = ""  # the entry the answer names in `degraded`
     error_code: str = ""  # the code the op answers instead of a list
     refused: bool = False  # the op cannot answer at all: a dependency's 5xx, nothing written
-    gap: Gap | None = None  # the server change the row waits on: `gap`, not `FAIL`
 
     @property
     def compared(self) -> bool:
@@ -512,7 +493,6 @@ def contract() -> list[Row]:
             queries=["Which club does Ilan Reyes play chess at?"],
             stall={"other": "fail"},
             refused=True,
-            gap=CRASH,
         ),
         Row(
             "set_embed_fail",
@@ -521,7 +501,6 @@ def contract() -> list[Row]:
             queries=["Edda Brandt sails a small boat called Tern."],
             stall={"embed": "fail"},
             refused=True,
-            gap=CRASH,
         ),
         # Three tries; a stalled one waits http_client_timeout_s.
         Row(
@@ -532,7 +511,6 @@ def contract() -> list[Row]:
             stall={"embed": "stall"},
             bound_s=20.0,
             refused=True,
-            gap=CRASH,
         ),
     ]
 
@@ -610,23 +588,10 @@ def answer_problems(row: Row, a: Answer, ref: Answer | None, slack_s: float) -> 
     return problems
 
 
-def verdict(row: Row, problems: list[str]) -> str:
-    """`ok`, `FAIL`, or `gap` for a row whose every problem is the one its known gap leaves.
-    A gap row that holds is a `FAIL`: the gap is closed and its mark must go."""
-    if row.gap and problems and all(row.gap.problem in p for p in problems):
-        return "gap"
-    return "FAIL" if problems or row.gap else "ok"
-
-
 def summary(results: list[tuple[Row, list[str]]]) -> str:
     """The run's last line, from each row and its problems."""
     held = sum(not problems for _, problems in results)
-    gaps = sum(verdict(row, problems) == "gap" for row, problems in results)
-    closed = sum(bool(row.gap) and not problems for row, problems in results)
-    return (
-        f"{held} of {len(results)} rows hold, {gaps} on a known gap, "
-        f"{closed} with a gap mark to drop"
-    )
+    return f"{held} of {len(results)} rows hold"
 
 
 def error_detail(payload: Any) -> dict[str, Any]:
@@ -801,7 +766,7 @@ def run(args: argparse.Namespace) -> int:
         for row in rows:
             stalled, reference = driver.run_row(row)
             problems = check_row(row, stalled, reference, args.slack_s)
-            result = verdict(row, problems)
+            result = "FAIL" if problems else "ok"
             results.append((row, problems))
             held = max((s for a in stalled for s in a.held_s), default=0.0)
             slowest = max(a.elapsed_s for a in stalled)
@@ -811,10 +776,6 @@ def run(args: argparse.Namespace) -> int:
                 f"slowest answer {slowest:.2f}s",
                 flush=True,
             )
-            if row.gap and result == "gap":
-                print(f"    known gap: {row.gap.reason}", flush=True)
-            elif row.gap and not problems:
-                print("    holds: drop the row's gap", flush=True)
             for p in problems:
                 print(f"    {p}", flush=True)
             report["rows"][row.name] = {
@@ -831,7 +792,7 @@ def run(args: argparse.Namespace) -> int:
         with open(args.out, "w") as f:
             json.dump(report, f, indent=1)
     print(f"{summary(results)} (org {org})")
-    return 1 if any(verdict(row, problems) == "FAIL" for row, problems in results) else 0
+    return 1 if any(problems for _, problems in results) else 0
 
 
 def compare(args: argparse.Namespace) -> int:

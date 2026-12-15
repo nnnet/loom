@@ -26,7 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
 from server.auth import claims
@@ -136,9 +136,11 @@ class OAuthStore(Protocol):
     credential: None when it is unknown, expired or another client's (left
     unspent), CodeReplayed when it was spent; take_refresh raises
     SessionRetired for a token a refusal retired, and SessionEnded for the
-    current token of an ended session. A save that finds the record changed
-    since this request read it raises claims.Changed, and save_refresh raises
-    SessionEnded when the session ended meanwhile."""
+    current token of an ended session. take_code's `accept` and take_refresh's
+    `admit` are checked before the spend, so a credential they refuse is left
+    unspent. A save that finds the record changed since this request read it
+    raises claims.Changed, and save_refresh raises SessionEnded when the
+    session ended meanwhile."""
 
     async def save_client(self, client_id: str, redirect_uris: list[str], name: str) -> None: ...
     async def get_client(self, client_id: str) -> dict[str, Any] | None: ...
@@ -147,7 +149,9 @@ class OAuthStore(Protocol):
         self, code: str, client_id: str, accept: Callable[[Grant], bool]
     ) -> Grant | None: ...
     async def save_refresh(self, token: str, g: Grant) -> None: ...
-    async def take_refresh(self, token: str, client_id: str) -> Grant | None: ...
+    async def take_refresh(
+        self, token: str, client_id: str, admit: Callable[[Grant], Awaitable[None]] | None = None
+    ) -> Grant | None: ...
     async def refresh_grant(self, rid: str) -> Grant | None: ...
     async def retire_refresh(self, g: Grant) -> None: ...
     async def end_family(
@@ -480,11 +484,17 @@ class ClickHouseStore:
             "connection_issuer": row.get("connection_issuer", ""),
         }
 
-    async def take_refresh(self, token: str, client_id: str) -> Grant | None:
+    async def take_refresh(
+        self, token: str, client_id: str, admit: Callable[[Grant], Awaitable[None]] | None = None
+    ) -> Grant | None:
+        """`admit` is awaited after the grant read and its exp and client checks and before
+        the spend; what it raises goes on and the session key is left as it was."""
         rid = token_id(token)
         grant = await self.refresh_grant(rid)
         if grant is None or grant["exp"] < int(time.time()) or grant["client_id"] != client_id:
             return None
+        if admit is not None:
+            await admit(grant)
         key = f"family:{grant['family']}"
         generation = grant.get("generation", 0)
         spending = f"{generation}:spending:{int(time.time())}:{claims.nonce()}"

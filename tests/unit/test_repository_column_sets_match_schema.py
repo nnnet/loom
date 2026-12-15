@@ -88,6 +88,8 @@ CASES: list[tuple[str, str, str, frozenset[str]]] = [
     ("server.tasks.store.repo", "INBOX_COLS", "loom.task_inboxes", frozenset()),
     ("server.tasks.store.repo", "POLICY_COLS", "loom.task_poster_policies", frozenset()),
     ("server.tasks.store.repo", "TASK_COLS", "loom.tasks", frozenset()),
+    # Every task version insert writes TASK_FIELDS: a computed column there fails it.
+    ("server.tasks.store.repo", "TASK_FIELDS", "loom.tasks", frozenset()),
     ("server.tasks.store.repo", "EVENT_COLS", "loom.task_events", frozenset()),
     ("server.tasks.store.repo", "WEBHOOK_CURSOR_COLS", "loom.task_webhook_cursor", frozenset()),
     (
@@ -132,6 +134,12 @@ CASES: list[tuple[str, str, str, frozenset[str]]] = [
         "COMMIT_CACHE_COLUMNS",
         "loom.code_commit_cache",
         frozenset({"created_at"}),
+    ),
+    (
+        "server.code.store.index.files",
+        "REPAIR_DONE_COLUMNS",
+        "loom.code_repair_done",
+        frozenset(),
     ),
     # `version` is stamped by the DDL (now64 nanoseconds), never by a writer.
     (

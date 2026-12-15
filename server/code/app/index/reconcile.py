@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from server.code.domain.extract.extractor_stamp import STAGES
 from server.code.domain.index.state import NAME_TABLE_KEY
+from server.code.store.index.repair_evidence import capture_repair
 from server.core.background import gather_or_cancel
 from server.core.errors import caller_text
 from server.llm import customer
@@ -66,6 +67,9 @@ class ReconcileResult:
     # The head tree as measured and the scope predicate the measure used, so a
     # consumer can answer presence and scope questions without re-reading git.
     tree: dict[str, str] = field(default_factory=dict)
+    # True only when `ls-tree` of head succeeded: `gone` and `missing` are measures of that
+    # tree, so a failed read leaves them empty without saying the head holds nothing owed.
+    tree_ok: bool = False
     in_scope: Any = None
     # Paths that already have a row at head, as the missing measure saw them.
     indexed: set[str] = field(default_factory=set)
@@ -110,6 +114,7 @@ async def _judge_by_tree(
         return stale, False, {}
     finally:
         res.tree_ms = int((time.monotonic() - t_tree) * 1000)
+    res.tree_ok = True
     gone: list[str] = []
     for path, blob in with_blob:
         at_head = tree.get(path)
@@ -437,6 +442,9 @@ class HealResult:
     # Paths no ingest call ran for because show_file had no bytes at head: the other
     # `skipped_paths` producer, counted in neither `files` nor `errors`.
     no_source: int = 0
+    # The paths behind `no_source`: names a tracked path whose blob read answered missing
+    # (the reconcile owes it and counts it as `blob_missing`, whatever its tree listing said).
+    no_source_paths: list[str] = field(default_factory=list)
     # Each ingested file's stats: what the heal changed in the name table, which the
     # caller re-resolves the untouched files against (`dependents.CommitDelta`).
     file_stats: list[FileIngestStats] = field(default_factory=list)
@@ -499,7 +507,8 @@ async def heal(
     Once a file's rows may have been written, the heal records `name_table` on its way
     out, when it raises too, so every caller (the server's reconcile and re-chunk, and
     `loom code reconcile --heal`) moves the state generation. A heal that wrote nothing
-    records nothing."""
+    records nothing. When no file failed, it records only the durable tombstones captured
+    from its own writes."""
     if ingest_file is None:
         from server.code.app.index.ingest import ingest_file as _if
 
@@ -513,27 +522,30 @@ async def heal(
 
     out = HealResult()
     try:
-        await _heal_rounds(
-            out,
-            repo,
-            cfg,
-            head,
-            paths,
-            embedder=embedder,
-            ingest_file=_ingest,
-            show_file=show_file,
-            concurrency=concurrency,
-            stages=stages,
-            live_hashes=live_hashes,
-            stop_after=stop_after,
-            round_files=round_files,
-        )
+        with capture_repair(cfg.org, cfg.namespace) as retired:
+            await _heal_rounds(
+                out,
+                repo,
+                cfg,
+                head,
+                paths,
+                embedder=embedder,
+                ingest_file=_ingest,
+                show_file=show_file,
+                concurrency=concurrency,
+                stages=stages,
+                live_hashes=live_hashes,
+                stop_after=stop_after,
+                round_files=round_files,
+            )
     except BaseException:
         if started or out.files or out.errors:
             await _record_heal(repo, cfg, head, out, raising=True)
         raise
     if started or out.files or out.errors:
         await _record_heal(repo, cfg, head, out, raising=False)
+        if retired and not out.errors:
+            await repo.set_repair_done(cfg.org, cfg.namespace, head, retired)
     return out
 
 
@@ -652,13 +664,23 @@ async def _heal_rounds(
         no_source = [p for p in batch if p not in sources and p not in oversize]
         out.skipped_paths.extend(no_source)
         out.no_source += len(no_source)
+        out.no_source_paths.extend(no_source)
         async with RoundReads(repo, cfg.org, cfg.namespace) as reads:
             if size > 0:
                 await reads.prefetch(sources, denylist, embedding_model=embedder.model_name)
             # A held file ends the heal, its peers cancelled before the reads close.
             await gather_or_cancel(*(_one(reads, p, sources[p]) for p in batch if p in sources))
-        out.read_hits += reads.hits
-        out.read_misses += reads.misses
+        _count_round_reads(out, head, reads)
+
+
+def _count_round_reads(out: HealResult, head: str, reads: Any) -> None:
+    if reads.unwritten:
+        out.errors += 1
+        logger.warning(
+            "reconcile heal: writes left unwritten at %s: %s", head[:12], reads.unwritten
+        )
+    out.read_hits += reads.hits
+    out.read_misses += reads.misses
 
 
 async def backfill_missing(
@@ -683,5 +705,8 @@ async def backfill_missing(
         repo, cfg, head, paths, embedder=embedder, stop_after=stop_after
     )
     tried = set(paths[: healed.attempted])
-    refused = {p: missing[p] for p in healed.skipped_paths if p in tried}
+    # A path whose blob read answered missing is not a refusal: git lists it and its bytes
+    # are not there, so it stays owed (`blob_missing`) and the cache never records it.
+    unread = set(healed.no_source_paths)
+    refused = {p: missing[p] for p in healed.skipped_paths if p in tried and p not in unread}
     return healed, refused

@@ -358,10 +358,31 @@ def test_disputes_of_one_name_sends_the_term_and_prints_each_text(
         *US_LINES[:5],
         "    applies to  scope not valid",
         "    text        none: it has no text field and is compared by its whole value"
-        f" (loom call memory.get_by_id memory_id={US_ID})",
+        f" (loom call memory.get_by_id memory_id={US_ID} --org acme)",
         "names with definitions that differ: 1; definitions compared: 4",
         "",
     ]
+
+
+def test_the_call_that_reads_a_value_with_no_text_carries_the_session_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the `loom call memory.get_by_id` printed for a definition compared by
+    its whole value leaves out the `--org` and `--server` the run was given, in the
+    listing of a name or in the plan of a decision: copied, it reads in the default org
+    on the default server. Fails too when a run given neither prints one."""
+    _wired(monkeypatch, tmp_path, _Server([_dispute(_eu(), _us(body=None))]))
+    for argv in (("disputes", "--term", "refund window"), _decide()):
+        code, out, _ = _run(capsys, *argv, "--server", "https://loom.example")
+        (line,) = (row for row in out.split("\n") if "memory.get_by_id" in row)
+        read = parsed(line.rpartition("(")[2].removesuffix(")"))
+        assert code == 0, argv
+        assert (read.target, read.body) == ("memory.get_by_id", {"memory_id": US_ID})
+        assert (read.org, read.server, read.profile) == ("acme", "https://loom.example", None)
+    # A run given no session option.
+    listing = ["definitions", "disputes", "--term", "refund window", "--namespace", "team"]
+    assert cli.main(listing) == 0
+    assert f" (loom call memory.get_by_id memory_id={US_ID})\n" in capsys.readouterr().out
 
 
 def test_disputes_says_what_was_not_compared(

@@ -41,6 +41,9 @@ MAX_LINES = 400
 # ClickHouse files needed.
 MAX_MERGE_WALK = 20_000
 MAX_COMMITS_SHOWN = 8
+# The in-window commits no PR claims that an answer names (`unmapped_commits`).
+# not a setting: the `code.blame_range` reference tells clients it names at most 20
+MAX_UNMAPPED_COMMITS = 20
 
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _MINOR_RE = re.compile(r"^v?(\d{2})\.(\d{1,2})$")
@@ -391,6 +394,9 @@ class Attribution:
     noise: int = 0
     outside_window: int = 0
     unmapped: int = 0
+    # The in-window commits whose substantive lines no PR claims (direct pushes), in
+    # blame order, each once, at most MAX_UNMAPPED_COMMITS
+    unmapped_commits: list[str] = field(default_factory=list)
     # every line in the window was noise: the attribution below counts them
     noise_only: bool = False
 
@@ -449,6 +455,9 @@ def _attribute(
         pr, merge = _pr_of(bl, graph, children, ledger, merge_cache)
         if not pr:
             att.unmapped += 0 if noise else 1
+            shown = att.unmapped_commits
+            if not noise and bl.sha not in shown and len(shown) < MAX_UNMAPPED_COMMITS:
+                shown.append(bl.sha)
             continue
         _credit(att, pr, bl, graph, merge, substantive=not noise)
     return att
@@ -720,6 +729,7 @@ def _iso_from_unix(ts: int) -> str:
 __all__ = [
     "CANDIDATES",
     "MAX_LINES",
+    "MAX_UNMAPPED_COMMITS",
     "NOTE",
     "NO_CANDIDATES",
     "UNKNOWN",

@@ -65,7 +65,7 @@ export function SearchWhy(props: SearchWhyProps) {
 }
 
 function Ranked({ hit, rank }: { hit: SearchHit; rank: number }) {
-  const terms = whyTerms(hit.score_components);
+  const terms = whyTerms(hit.score_components, hit.entity_via);
   const { similarity, score } = scoresOf(hit);
   const explanation = String(hit.explanation ?? "")
     .replace(/\n/g, " ")

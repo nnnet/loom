@@ -236,9 +236,11 @@ alerts:
     labels: {}
     # The page each rule's runbook_url links into, at the alert's own section.
     runbookUrl: https://loom.clickhouse.com/docs/operations/alerts
-    # Seconds the oldest memory delivery may wait (LoomDeliveryBehind): twice
-    # LOOM_PG_REQUEST_LEASE_SECONDS plus LOOM_PG_DELIVERY_IDLE_INTERVAL_SECONDS, 2 x 5 + 10.
-    deliveryOldestPendingSeconds: 20
+    # Seconds the oldest memory delivery may wait, held for a minute (LoomDeliveryBehind): a
+    # write's own flush lands within LOOM_PG_PUBLISH_INTERVAL_MS and its insert, and the
+    # publication lanes take what a stopped writer left once its lease ends, so only a
+    # ClickHouse that refuses or does not answer keeps one owed this long for a minute.
+    deliveryOldestPendingSeconds: 2
     # Seconds with no delivery backlog reading from any process (LoomBacklogNotRead):
     # three LOOM_OTEL_METRICS_EXPORT_INTERVAL_S periods, 3 x 60.
     backlogNotReadSeconds: 180

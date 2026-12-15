@@ -29,8 +29,10 @@ from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import ReadFilters, scope_and, scope_where
 from server.memory.domain.capture_review import CAPTURE_SQL
 from server.memory.domain.delete_marks import carried_trace
+from server.memory.domain.webhook_events import memory_change
 from server.memory.store import pg_memory
-from server.memory.store.rows import CAPTURE_ORIGIN_SQL
+from server.memory.store.lifecycle import superseded_behind
+from server.memory.store.rows import CAPTURE_ORIGIN_SQL, version_over
 
 if TYPE_CHECKING:
     from server.memory.store.rows import MemoryRow
@@ -315,7 +317,7 @@ async def lookup_target(
     namespace restored from another's snapshot keeps its memory ids).
 
     Used by `conflicts.propose_revision`. A resolve reads the authority's head
-    instead (`conflicts_ops._sides`): its answer decides a tombstone.
+    instead (`conflicts_ops._sides`): its answer decides a retirement.
     """
     ch = ch or _default_client()
     r = await ch.query_one(
@@ -335,34 +337,37 @@ async def settle(
     org: str,
     *,
     namespace: str,
-    tombstone: list[str],
+    retire: list[str],
     activate: list[str],
     audit_note: str,
     when: datetime,
+    superseded_by: str = "",
     skip: Callable[[MemoryRow], bool] | None = None,
     expected_sha256: dict[str, str] | None = None,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]] | None:
-    """A resolve's one write to `namespace`: the `tombstone` rows are tombstoned, with
+    """A resolve's one write to `namespace`: the `retire` rows leave service, with
     `audit_note` appended to source_trace so the resolution-audit trail is queryable, and
-    the `activate` rows are set status='active'. Every head is read current and judged
-    before a row is written, and the rows go in one insert, committed only over the
-    heads read: a head that moves in between answers 503. `skip(head)` raises to refuse
-    the write, or leaves a head, which leaves them all: the write is whole or not made.
-    Any `expected_sha256` guards apply to both activation and retirement.
-    The ids are the rows' own, as stored.
+    the `activate` rows are set status='active'. With `superseded_by` (a `revise`, which
+    names the row that wins) each retired row is superseded behind that row, as the
+    conflict resolver retires one; without it (a `contract`) each is tombstoned. Every
+    head is read current and judged before a row is written, and the rows go in one
+    insert, committed only over the heads read: a head that moves in between answers
+    503. `skip(head)` raises to refuse the write, or leaves a head, which leaves them
+    all: the write is whole or not made. Any `expected_sha256` guards apply to both
+    activation and retirement. The ids are the rows' own, as stored.
 
-    Returns each tombstoned row's identity tuple, memory_key, memory_id and tombstone
-    version, for the handler's webhook events; None when nothing was written."""
+    Returns each retired row's identity tuple, memory_key, memory_id and the version that
+    retired it, for the handler's webhook events; None when nothing was written."""
     import server.memory.store as memory_repo
 
-    if set(tombstone) & set(activate):
+    if set(retire) & set(activate):
         raise ValueError("a row is on both sides of the write")
 
     def keep(row: MemoryRow) -> dict[str, Any]:
         return {"status": "active"}
 
-    if not tombstone:
+    if not retire:
         if not activate:
             return None
         written = await memory_repo.write_versions_by_ids(
@@ -383,6 +388,38 @@ async def settle(
         trace = carried_trace(row.source_trace)  # the delete_version marker is not carried
         return {"source_trace": f"{trace} | {audit_note}" if trace else audit_note}
 
+    if superseded_by:
+        retiring, keeping = set(retire), set(activate)
+        superseded: list[dict[str, Any]] = []
+
+        def _supersede(row: MemoryRow) -> dict[str, Any]:
+            mid = str(row.memory_id)
+            if mid in keeping:
+                return keep(row)
+            if mid not in retiring:
+                # Asked for under another spelling of its id: a row to keep must not be
+                # retired.
+                raise ValueError(f"memory {mid} is on neither side of the write")
+            version = version_over(row)
+            superseded.append(memory_change(row, version))
+            return {**superseded_behind(superseded_by, when), **_note(row), "version": version}
+
+        # `write_versions_by_ids` mirrors the status onto memory_embeddings, so the losing
+        # side leaves search; the guards refuse the write when a reviewed head moved.
+        written = await memory_repo.write_versions_by_ids(
+            org,
+            [*retire, *activate],
+            _supersede,
+            ch=ch,
+            namespace=namespace,
+            skip=skip,
+            strong=True,
+            exact=True,
+            whole=True,
+            guard_sha256=expected_sha256,
+        )
+        return superseded if written else None
+
     def _unchanged(row: memory_repo.MemoryRow) -> bool:
         expected = (expected_sha256 or {}).get(str(row.memory_id))
         return expected is not None and str(row.content_sha256 or "") != expected
@@ -391,7 +428,7 @@ async def settle(
     # conflict keeps surfacing in search.
     tombstoned = await memory_repo.tombstone_cascade_by_ids(
         org,
-        tombstone,
+        retire,
         when=when,
         update=_note,
         skip=(

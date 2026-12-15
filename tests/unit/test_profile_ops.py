@@ -323,10 +323,27 @@ async def test_profile_render_serves_only_live_sections(monkeypatch) -> None:
             return []
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: _CH())
-    await handle_profile_render(ProfileRenderInput(org="o", namespace="n", agent="a"))
+    await handle_profile_render(
+        ProfileRenderInput(
+            org="o",
+            namespace="n",
+            agent="a",
+            scope="this_agent",
+            read_scope="own_user",
+            user_id="u",
+        )
+    )
     [sql] = [q for q in seen if "memory_type = 'profile'" in q]
     assert "(expires_at IS NULL OR expires_at > now())" in sql
     assert "status IN ('active', 'conflicted')" in sql
+    # FINAL collapses only the keys that hold a profile row, found by a pass without
+    # FINAL over the caller's own agent and user ranges.
+    outer, _, keys = sql.partition("(agent, user_id, session_id, memory_key) IN (")
+    assert "FROM loom.memory FINAL" in outer
+    subquery = keys[: keys.index("memory_type = 'profile'")]
+    assert "FROM loom.memory" in subquery and "FINAL" not in subquery
+    assert "AND agent = {agent:String}" in subquery
+    assert "AND (user_id = {uid:String} OR user_id = '-')" in subquery
 
 
 def test_profile_set_refuses_the_delete_version_marker() -> None:

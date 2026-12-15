@@ -445,7 +445,9 @@ async def test_the_save_command_plans_then_saves(
     assert await run() == 0
     out = capsys.readouterr().out
     assert "next revision: 2" in out and "replaces: revision 1 (draft)" in out
-    assert out.rstrip().endswith("--apply --expected-revision 1")
+    assert out.rstrip().endswith(
+        f"--apply --expected-revision 1 --org {space.org} --server {space.base}"
+    )
     # Without the number, the save was made from nothing: the server refuses it.
     assert await run("--apply") == 1
     assert "conflict:" in capsys.readouterr().out

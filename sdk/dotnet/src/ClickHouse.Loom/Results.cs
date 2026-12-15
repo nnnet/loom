@@ -76,16 +76,35 @@ public sealed record DeleteResult(bool Tombstoned, bool Found, long Version, Jso
 }
 
 /// <summary>
-/// How an answer is parsed, and typed reads of its fields; a missing or differently typed field
-/// reads as absent.
+/// How an answer is parsed and an argument is serialized, and typed reads of an answer's fields; a
+/// missing or differently typed field reads as absent.
 /// </summary>
 internal static class Json
 {
-    /// <summary>The arrays and objects an answer, or the object a text block holds, nests inside one another.</summary>
+    /// <summary>The arrays and objects an answer the client reads, or the object a text block of one holds, nests inside one another.</summary>
     internal const int DepthLimit = 512;
+
+    /// <summary>
+    /// The arrays and objects an argument the client sends nests inside one another. Lower than
+    /// <see cref="DepthLimit"/>: the serializer recurses once for each level of a list, a dictionary
+    /// or a type of the caller's, where the parser of an answer does not, and a value that holds
+    /// itself spends that stack down to the bound before it is refused.
+    /// </summary>
+    internal const int WriteDepthLimit = 256;
 
     /// <summary>How the client parses every answer, with or without a store: strict JSON, to <see cref="DepthLimit"/>.</summary>
     internal static readonly JsonDocumentOptions Document = new() { MaxDepth = DepthLimit };
+
+    /// <summary>
+    /// How the client serializes an argument: the defaults, one level past <see cref="WriteDepthLimit"/>.
+    /// The serializer counts a scalar inside a list, a dictionary or a type of the caller's as a level
+    /// and one inside a <see cref="JsonElement"/> as none, so this depth writes a scalar inside the
+    /// deepest array or object of either, and <see cref="WriteDocument"/> holds the bound.
+    /// </summary>
+    internal static readonly JsonSerializerOptions Serializer = new() { MaxDepth = WriteDepthLimit + 1 };
+
+    /// <summary>How the client parses an argument it serialized: its arrays and objects alone count, to <see cref="WriteDepthLimit"/>.</summary>
+    internal static readonly JsonDocumentOptions WriteDocument = new() { MaxDepth = WriteDepthLimit };
 
     internal static readonly JsonElement EmptyObject = JsonSerializer.SerializeToElement(new Dictionary<string, object>());
 

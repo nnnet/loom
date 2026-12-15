@@ -12,11 +12,16 @@ A person reviews what the dry run stored: the open marks publishing clears whole
 (`clears`), and apart the ones the draft does not address, opened or given a part after it
 was written (`after_draft`). Every list of a document's open drafts (`OpenDraft`) names the
 marks each clears.
+
+A draft stores the `derived_from` and `replaces` its write sent, which its publish
+resolves again. An agent's new document whose `replaces` (or frontmatter) names a live
+document is a draft at the new address with base revision 0, which stores what its
+frontmatter replaces too (`stored_replaces`), so that it reads as one.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
@@ -28,7 +33,7 @@ from server.knowledge.domain.sections import SectionLookup
 DRAFT_KEEP_DAYS = 30  # not a setting: decided drafts are kept, listed and purged by it
 AUTHOR_DRAFTS_MAX = 20  # not a setting: waiting drafts per author per namespace
 NAMESPACE_DRAFTS_MAX = 100  # not a setting: waiting drafts per namespace
-NOTE_CHARS_MAX = 500  # a change note and a decision note
+NOTE_CHARS_MAX = 500  # not a setting: the wire bound of a change note and a decision note
 DRAFTS_LISTED_MAX = 200  # not a setting: one answer's `drafts`
 
 DraftState = Literal["open", "outdated", "published", "rejected"]
@@ -132,10 +137,8 @@ class Live:
 def effective_state(row: DraftRow, live: Live) -> DraftState:
     """`row.state`, unless it is stored `open` and its base no longer holds: a draft of a
     numbered revision while that revision is live; a draft of a document no write numbered
-    while that document is live at revision 0. Anything else reads `outdated`. A draft at
-    a new address that replaces others (`replaces`, which no write of this build stores)
-    holds while nothing is live there, so that this build, serving beside the one that
-    stores them (FR-51) during a rolling upgrade, never stores such a draft `outdated`."""
+    while that document is live at revision 0; a draft at a new address that replaces
+    others (`replaces`) while nothing is live there. Anything else reads `outdated`."""
     if row.state != "open":
         return row.state
     if row.base_revision > 0:
@@ -199,6 +202,8 @@ def same_proposal(
     tags: Sequence[str],
     metadata: str,
     change_note: str,
+    replaces: Sequence[str],
+    derived_from: str,
 ) -> bool:
     """Whether a write proposes exactly what the draft holds (a retry stores nothing)."""
     return (
@@ -208,7 +213,64 @@ def same_proposal(
         and list(row.tags) == list(tags)
         and row.metadata == metadata
         and row.change_note == change_note
+        and list(row.replaces) == list(replaces)
+        and row.derived_from == derived_from
     )
+
+
+def carries_links(row: DraftRow) -> bool:
+    """Whether `row` stores links its publish applies."""
+    return bool(row.replaces or row.derived_from)
+
+
+def creates(row: DraftRow) -> bool:
+    """Whether publishing `row` creates its document: a draft at a new address, with base
+    revision 0 and the documents it replaces."""
+    return row.base_revision == 0 and bool(row.replaces)
+
+
+def wrote_revision(row: DraftRow) -> bool:
+    """Whether the publish of `row` wrote its `published_revision`: a publish that applied
+    the links of a draft of the live text alone records the revision it linked, its base."""
+    return row.published_revision > row.base_revision
+
+
+def holds_replaces(sent: Sequence[str] | None, live: Live, *, declares: bool) -> bool:
+    """Whether a draft over `live` can hold the `replaces` a write sent: `[]` only where
+    it ends no link the document's field declares (`declares`), since a stored list cannot
+    tell it from none sent, which keeps them; and no entry over a document no write
+    numbered, which would read as a new address's (`effective_state`)."""
+    if sent is None:
+        return True
+    if not sent:
+        return not declares
+    return not (live.exists and live.revision == 0)
+
+
+def stored_replaces(
+    sent: Sequence[str] | None, declared: Sequence[str], live: Live
+) -> tuple[str, ...]:
+    """What a draft over `live` stores as its `replaces`: the entries the write sent and,
+    at a new address, those its text's frontmatter `declared` that it did not send, so
+    that a new document replacing others only in its text reads as one."""
+    entries = list(sent or ())
+    if not live.exists:
+        entries += [d for d in declared if d not in entries]
+    return tuple(entries)
+
+
+def publish_replaces(row: DraftRow, declared: Collection[str]) -> list[str] | None:
+    """The `replaces` the publish of `row` sends: the stored entries, but at a new address
+    those its text's frontmatter `declared` (its parse links them); None for none, which
+    keeps the links the field declared."""
+    new_address = creates(row)
+    return [r for r in row.replaces if not (new_address and r in declared)] or None
+
+
+def lands_at(row: DraftRow, revision: int) -> bool:
+    """Whether the publish of `row` stores `revision`: the one after its base, or any at a
+    new address, which a deleted document there numbered past 1."""
+    return revision == row.base_revision + 1 or creates(row)
 
 
 def limit_refusal(mine: int, total: int) -> LimitRefusal:

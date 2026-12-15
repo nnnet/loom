@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from loom.errors import LoomError
+from loom.ops import ContextDiscussion
 
 if TYPE_CHECKING:
     from loom.agent import Agent
@@ -51,6 +52,9 @@ class ContextPack:
     stable_sections: list[str] = field(default_factory=list)
     stable_prefix_chars: int = 0
     stable_hash: str = ""
+    # Who said each line `rendered` cites from a meeting or chat, and when: the line's
+    # section, citation and item index, and the speakers and turns its passage covers.
+    discussion: list[ContextDiscussion] = field(default_factory=list)
 
     def __str__(self) -> str:
         return self.rendered
@@ -315,4 +319,5 @@ class ContextClient:
             stable_sections=list(result.get("stable_sections") or []),
             stable_prefix_chars=int(result.get("stable_prefix_chars") or 0),
             stable_hash=str(result.get("stable_hash") or ""),
+            discussion=list(result.get("discussion") or []),
         )

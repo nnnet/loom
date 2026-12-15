@@ -323,8 +323,9 @@ async def test_under_postgres_the_summaries_and_their_sources_are_read_on_the_au
 # What a downgrade's commit owes: its row, its audit row and its search document.
 _OWED = pg_memory.MEMORY_ROW | pg_memory.AUDIT_ROW | pg_memory.SEARCH_DOC
 
-# What ClickHouse answers a held-documents read: (committed rows, ids asked) -> ids.
-_Held = Callable[[list[dict[str, Any]], list[Any]], set[Any]]
+# What ClickHouse answers a held-documents read: (committed rows, ids asked) -> the ids
+# it holds, each with the embedding model of its copy.
+_Held = Callable[[list[dict[str, Any]], list[Any]], dict[Any, str]]
 
 
 @dataclass
@@ -373,9 +374,8 @@ def _wire_postgres(
     async def _held(keys, *, ch):
         return held(out.committed, keys)
 
-    async def _complete(seqs, done, **_):
-        assert done == pg_memory.SEARCH_DOC
-        out.settled.extend(seqs)
+    async def _complete_each(clears):
+        out.settled.extend(clears)
 
     async def _publish(*_, **__):
         out.order.append("publish")
@@ -383,7 +383,7 @@ def _wire_postgres(
     monkeypatch.setattr("server.core.pg.enabled", lambda: True)
     monkeypatch.setattr(pg_memory, "consolidated_heads", _heads)
     monkeypatch.setattr(pg_memory, "live_keys", _live)
-    monkeypatch.setattr(pg_memory, "complete", _complete)
+    monkeypatch.setattr(pg_memory, "complete_each", _complete_each)
     monkeypatch.setattr(lifecycle, "memory_rows_by_identity_keys", _by_keys)
     monkeypatch.setattr(lifecycle, "check_memory_rows", lambda rows: None)
     monkeypatch.setattr(lifecycle, "reemit_embedding_rows_for_keys", _reemit)
@@ -394,21 +394,29 @@ def _wire_postgres(
 
 
 def _holding(*keys: str) -> _Held:
-    """ClickHouse holds the document of each committed row of these keys, at its version."""
-    return lambda rows, asked: (
-        {pg_publish.document_key(r) for r in rows if r["memory_key"] in keys} & set(asked)
-    )
+    """ClickHouse holds the document of each committed row of these keys, at its version,
+    built with model 'm'."""
+    return lambda rows, asked: {
+        k: "m"
+        for r in rows
+        if r["memory_key"] in keys and (k := pg_publish.document_key(r)) in asked
+    }
 
 
-def _unanswered(rows: list[dict[str, Any]], ids: list[Any]) -> set[Any]:
+def _unanswered(rows: list[dict[str, Any]], ids: list[Any]) -> dict[Any, str]:
     raise ConnectionError("ClickHouse did not answer")
+
+
+def _cleared(seq: tuple[str, str, int]) -> pg_memory.Clear:
+    """The clear of a document ClickHouse holds, naming the model of its copy."""
+    return pg_memory.Clear(seq, pg_memory.SEARCH_DOC, model="m")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("refused", "held", "settled"),
     [
-        (False, _holding("s:x"), [("o", "ns", 0)]),
+        (False, _holding("s:x"), [_cleared(("o", "ns", 0))]),
         (False, _holding(), []),
         (True, _holding("s:x"), []),
         (False, _unanswered, []),
@@ -436,13 +444,13 @@ async def test_under_postgres_only_the_documents_clickhouse_holds_are_settled(
     settled; the other stays owed even if the held read named it at an older version."""
     copied, missed = _head("m1", "s:x", ["k1", "k2"]), _head("m2", "s:y", ["k1", "k2"])
 
-    def held(rows: list[dict[str, Any]], ids: list[Any]) -> set[Any]:
-        older = {pg_publish.document_id({**r, "version": int(r["version"]) - 1}) for r in rows}
-        return _holding("s:x")(rows, ids) | older
+    def held(rows: list[dict[str, Any]], ids: list[Any]) -> dict[Any, str]:
+        older = [pg_publish.document_key({**r, "version": int(r["version"]) - 1}) for r in rows]
+        return {**dict.fromkeys(older, "m"), **_holding("s:x")(rows, ids)}
 
     pg = _wire_postgres(monkeypatch, copied, missed, held=held)
     assert await memory_repo.downgrade_consolidated_dependents("o", "ns", "k1", ch=_CH()) == (0, 2)
-    assert pg.settled == [("o", "ns", 0)]
+    assert pg.settled == [_cleared(("o", "ns", 0))]
     assert pg.targets == [_OWED, _OWED]
 
 
