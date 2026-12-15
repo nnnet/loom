@@ -1,7 +1,7 @@
-"""The state model of `loom authority migrate` (`authority_migration_model`), with
-reduced bounds, each search a few seconds: as designed it finds no violation, and each
-rule it can see, flipped, gives one. The full bounds, and the erasure and idempotency
-scenario left out here, take about 15 minutes:
+"""The state model of `loom authority migrate` (`authority_migration_model`), with reduced
+bounds, each search a few seconds: as designed it finds no violation, and each rule it can
+see, flipped, gives one. The full bounds, and the erasure and idempotency scenario left out
+here, take about 15 minutes:
 `python3 tests/unit/authority_migration_model.py --mutation-report`."""
 
 from __future__ import annotations
@@ -106,16 +106,16 @@ def test_the_design_breaks_no_invariant(scenario: tuple[str, dict[str, int]]) ->
 
 @pytest.mark.parametrize(("rule", "expected"), _cases(CAUGHT))
 def test_a_rule_flipped_breaks_an_invariant(rule: str, expected: tuple) -> None:
-    """Fails when the model finds no violation, or another one, with a rule it is
-    meant to catch turned off: the model would not check that rule."""
+    """Fails when the model finds no violation, or another one, with a rule it is meant to
+    catch turned off: the model would not check that rule."""
     scenario, invariant = expected
     assert _search(scenario, rule) == (1, f"VIOLATION: {invariant}")
 
 
 @pytest.mark.parametrize(("rules", "expected"), _cases(COVERING))
 def test_two_covering_rules_flipped_break_an_invariant(rules: tuple, expected: tuple) -> None:
-    """Fails when two rules that cover each other are not caught together, or when
-    either alone is: a rule that needs no partner belongs in `CAUGHT`."""
+    """Fails when two rules that cover each other are not caught together, or when either
+    alone is: a rule that needs no partner belongs in `CAUGHT`."""
     scenario, invariant = expected
     assert _search(scenario, *rules) == (1, f"VIOLATION: {invariant}")
     for rule in rules:
@@ -125,9 +125,9 @@ def test_two_covering_rules_flipped_break_an_invariant(rules: tuple, expected: t
 
 @pytest.mark.parametrize("record", ["clickhouse", "migrating", "postgres"])
 def test_an_admin_creates_the_new_user_whatever_clickhouse_records(record: str) -> None:
-    """Fails when the model lets ClickHouse's record stop the second user's creation or
-    a GRANT to Loom's user: an administrator creates the user and runs `loom ch-setup
-    --print-sql`'s grants for it, and grants at any time, reading no record
+    """Fails when the model lets ClickHouse's record stop the second user's creation or a
+    GRANT to Loom's user: an administrator creates the user and runs
+    `loom ch-setup --print-sql`'s grants for it, and grants at any time, reading no record
     (`ch_setup._moving` guards only what `loom ch-setup` runs itself)."""
     s = model.rep(model.initial_states()[0], new_user=False, old_ins=False, ch_auth=record)
     steps = [label for label, _ in model.admin_steps(s)]

@@ -468,9 +468,9 @@ def _write_analyst() -> None:
 
 
 def _moving(ch: Any) -> str | None:
-    """Why ch-setup must not run: while ClickHouse records `migrating`, `loom authority
-    migrate --apply` holds Loom's user fenced and locked, and a setup would change users
-    and grants under it. None before the record's table exists."""
+    """Why ch-setup must not run: while ClickHouse records `migrating`,
+    `loom authority migrate --apply` holds Loom's user fenced and locked, and a setup would
+    change users and grants under it. None before the record's table exists."""
     try:
         rows = ch.query(
             f"SELECT authority, epoch FROM {quote(database())}.storage_authority FINAL "

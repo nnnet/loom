@@ -1109,9 +1109,9 @@ def test_a_ttl_as_clickhouse_spells_it() -> None:
 async def test_the_pre_copy_needs_a_clickhouse_record(
     monkeypatch: pytest.MonkeyPatch, record: Any, reason: str
 ) -> None:
-    """Fails when a pass starts without ClickHouse recording `clickhouse`, or when a
-    refusal of a `migrating` record sends the operator to `--abort`, which refuses that
-    record too in this build."""
+    """Fails when a pass starts without ClickHouse recording `clickhouse`, or when a refusal
+    of a `migrating` record sends the operator to `--abort`, which refuses that record too
+    in this build."""
     from server.core import pg_profile
 
     async def recorded(ch: Any, *, warn: bool = True) -> Any:
@@ -1150,8 +1150,8 @@ def test_the_settings_a_pre_copy_refuses(
 
 class _PG:
     """A Postgres with the mover's binding statements: `held` is its authority record
-    (absent when the table is), `memory` whether it holds a memory head, `copy` the id
-    of the pre-copy it holds."""
+    (absent when the table is), `memory` whether it holds a memory head, `copy` the id of
+    the pre-copy it holds."""
 
     def __init__(
         self, held: dict[str, Any] | None, *, tables: bool, memory: bool, copy: str | None = None
@@ -1215,12 +1215,12 @@ async def test_an_empty_postgres_is_bound_to_the_deployment_with_a_copy_of_its_o
 async def test_a_command_beside_another_on_the_postgres_refuses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when two commands hold one Postgres at once (two first passes would both
-    insert its record; a pass beside `--abort` could mark a copy it empties), when the
-    lock outlives the command's session, when it is taken on a pooled connection, which
-    a command that stopped would hand back still holding it, or when the command's
-    refusal is replaced by a statement on a session that went (the pass whose lock went
-    with it is told to run again)."""
+    """Fails when two commands hold one Postgres at once (two first passes would both insert
+    its record; a pass beside `--abort` could mark a copy it empties), when the lock
+    outlives the command's session, when it is taken on a pooled connection, which a command
+    that stopped would hand back still holding it, or when the command's refusal is replaced
+    by a statement on a session that went (the pass whose lock went with it is told to run
+    again)."""
     import asyncpg
 
     sent: list[str] = []
@@ -1380,10 +1380,10 @@ async def test_a_postgres_another_deployment_holds_is_refused_before_it_is_migra
 async def test_a_postgres_an_unfinished_abort_left_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a pass binds a Postgres recording `aborting`, which only an `--abort`
-    that has not finished leaves: the pass would take the copy back up, and that abort,
-    going on, would delete its marker and its id under the pass, so erasures would skip
-    what the pass copies."""
+    """Fails when a pass binds a Postgres recording `aborting`, which only an `--abort` that
+    has not finished leaves: the pass would take the copy back up, and that abort, going on,
+    would delete its marker and its id under the pass, so erasures would skip what the pass
+    copies."""
     from server.core.schema import pg_migrate
 
     store = _PG(_ABORTING, tables=True, memory=False, copy="c1")
@@ -1660,10 +1660,10 @@ async def test_only_the_fingerprint_reads_run_under_the_fingerprint_timeout(
 async def test_recording_part_sets_takes_each_org_s_lock_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when `_settle_parts` changes mover rows outside the lock of the org they
-    belong to, which an erasure's removal from the copy takes to mark the same rows, or
-    without checking first, as each of a pass's transactions does, that this Postgres
-    still holds the pass's copy."""
+    """Fails when `_settle_parts` changes mover rows outside the lock of the org they belong
+    to, which an erasure's removal from the copy takes to mark the same rows, or without
+    checking first, as each of a pass's transactions does, that this Postgres still holds
+    the pass's copy."""
 
     events: list[Any] = []
 
@@ -1730,10 +1730,10 @@ async def test_promoting_a_verified_scope_takes_the_org_lock_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when `_verified` changes a unit's mover rows before it holds the org lock a
-    removal from the copy takes to mark the same rows (the two deadlock): an erasure's
-    marks a scope's rows, the org's deletion its refusal unit's (namespace '') too; or
-    when it touches rows other than the unit's pending ones: a verified fingerprint in a
-    skipped partition, cut out of its form, would make every later pass copy it again."""
+    removal from the copy takes to mark the same rows (the two deadlock): an erasure's marks
+    a scope's rows, the org's deletion its refusal unit's (namespace '') too; or when it
+    touches rows other than the unit's pending ones: a verified fingerprint in a skipped
+    partition, cut out of its form, would make every later pass copy it again."""
 
     events: list[Any] = []
     statements: list[str] = []
@@ -2022,9 +2022,9 @@ async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
 async def test_a_pass_refuses_two_markers_before_it_binds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when `--precopy` binds its Postgres while ClickHouse marks two pre-copies:
-    the refusal, which names both, must come first, so the pass writes nothing to a
-    copy erasures, redactions and org deletions fail closed on."""
+    """Fails when `--precopy` binds its Postgres while ClickHouse marks two pre-copies: the
+    refusal, which names both, must come first, so the pass writes nothing to a copy
+    erasures, redactions and org deletions fail closed on."""
     import argparse
 
     async def nothing(*_: Any, **__: Any) -> Any:
@@ -2124,11 +2124,11 @@ class _EmptyCH:
 async def test_a_copy_locks_then_checks_mutations_before_it_touches_the_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a copy deletes or reads before it holds the lock an erasure's removal
-    from the copy takes, or before it checks that this Postgres still holds the pass's
-    copy; reads before the mutation check under that lock; holds the pool's idle timeout
-    or none instead of one covering a ClickHouse read with its retries twice over; or
-    reads the revisions before the heads."""
+    """Fails when a copy deletes or reads before it holds the lock an erasure's removal from
+    the copy takes, or before it checks that this Postgres still holds the pass's copy;
+    reads before the mutation check under that lock; holds the pool's idle timeout or none
+    instead of one covering a ClickHouse read with its retries twice over; or reads the
+    revisions before the heads."""
 
     events: list[Any] = []
 
@@ -2193,12 +2193,12 @@ async def test_a_copy_locks_then_checks_mutations_before_it_touches_the_scope(
 async def test_a_pass_whose_copy_is_gone_writes_nothing(
     monkeypatch: pytest.MonkeyPatch, step: str, held: str | None
 ) -> None:
-    """Fails when a transaction of a pass writes before it checks that this Postgres
-    still holds the pass's copy: a pass whose lock went with its connection would mark
-    in ClickHouse a copy an `--abort` emptied (a marker no Postgres holds fails every
-    erasure, redaction and org deletion), or copy into, or mark the rows of, that
-    Postgres or a copy bound after it. The check holds the record FOR SHARE, which
-    `--abort` takes FOR UPDATE."""
+    """Fails when a transaction of a pass writes before it checks that this Postgres still
+    holds the pass's copy: a pass whose lock went with its connection would mark in
+    ClickHouse a copy an `--abort` emptied (a marker no Postgres holds fails every erasure,
+    redaction and org deletion), or copy into, or mark the rows of, that Postgres or a copy
+    bound after it. The check holds the record FOR SHARE, which `--abort` takes FOR UPDATE.
+    """
     events: list[Any] = []
 
     class _Gone(_CopyConn):
@@ -2245,11 +2245,11 @@ async def test_a_pass_marks_its_copy_while_postgres_holds_the_record_for_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when the marker is written once the transaction that checked the record has
-    ended, or with the session's default idle bound or one that leaves out the insert's
-    two reads or its retry, which an insert waiting for its quorum outlasts, so Postgres
-    ends the transaction under it: an `--abort` that empties the copy and deletes the
-    marker could run in between, and the marker written after it would name a copy no
-    Postgres holds."""
+    ended, or with the session's default idle bound or one that leaves out the insert's two
+    reads or its retry, which an insert waiting for its quorum outlasts, so Postgres ends
+    the transaction under it: an `--abort` that empties the copy and deletes the marker
+    could run in between, and the marker written after it would name a copy no Postgres
+    holds."""
     events: list[Any] = []
     conn = _CopyConn(events)
 
@@ -2284,12 +2284,12 @@ async def test_a_pass_marks_its_copy_while_postgres_holds_the_record_for_it(
 async def test_a_refusal_copy_reads_under_a_bounded_idle_and_the_org_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an org's refusal copy holds no idle bound before its first read, or
-    reads before it holds the org's lock, which the org's deletion takes to remove the
-    org's refusals from the copy: a copy that read them before the deletion would commit
-    them after the removal, and every later pass would fail their verification. Fails
-    too when a ClickHouse read, the mutation check included, is not followed by a
-    Postgres statement, which keeps the transaction from idling across two reads."""
+    """Fails when an org's refusal copy holds no idle bound before its first read, or reads
+    before it holds the org's lock, which the org's deletion takes to remove the org's
+    refusals from the copy: a copy that read them before the deletion would commit them
+    after the removal, and every later pass would fail their verification. Fails too when a
+    ClickHouse read, the mutation check included, is not followed by a Postgres statement,
+    which keeps the transaction from idling across two reads."""
 
     events: list[Any] = []
 
@@ -2317,9 +2317,9 @@ async def test_a_refusal_copy_reads_under_a_bounded_idle_and_the_org_lock(
 async def test_no_two_reads_of_a_copy_leave_its_transaction_idle_between_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a copy runs two ClickHouse reads with no Postgres statement between
-    them: pages that store nothing (heads left out, rows skipped) would add their reads
-    to one idle stretch, past the bound the transaction sets for one."""
+    """Fails when a copy runs two ClickHouse reads with no Postgres statement between them:
+    pages that store nothing (heads left out, rows skipped) would add their reads to one
+    idle stretch, past the bound the transaction sets for one."""
 
     events: list[Any] = []
 
@@ -2408,8 +2408,8 @@ class _ReadBack:
 async def test_verification_reads_on_a_dedicated_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when verification reads the copy through the pool, whose statement timeout
-    a large scope's read-back runs past, or reads a table before it takes the record
+    """Fails when verification reads the copy through the pool, whose statement timeout a
+    large scope's read-back runs past, or reads a table before it takes the record
     `FOR SHARE`: an `--abort` beside a pass that lost its lock takes the record, then
     empties the tables, and each would wait on the other's lock."""
 
@@ -2452,8 +2452,8 @@ async def test_a_pass_leaves_a_deferred_scope_and_records_no_part_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when a pass waits on mutations after it read the fingerprints, stops at a
-    deferred scope, or records the part sets a deferred scope's older fingerprints
-    would then be skipped at."""
+    deferred scope, or records the part sets a deferred scope's older fingerprints would
+    then be skipped at."""
     monkeypatch.setattr(settings, "ch_timeout_read_s", 30)
 
     calls: list[Any] = []
@@ -2517,8 +2517,8 @@ async def _passes(changed: set[Any]) -> dict[str, mover.Pass]:
 async def test_a_pass_with_nothing_to_write_refuses_once_its_copy_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a pass that copied nothing finishes, and `--precopy` records it, after
-    an `--abort` emptied its copy: its lock went with its connection, and none of its
+    """Fails when a pass that copied nothing finishes, and `--precopy` records it, after an
+    `--abort` emptied its copy: its lock went with its connection, and none of its
     transactions read the record. Fails too when the check reads on the pool, whose
     statement timeout an `--abort` holding the record can outlast."""
     held: list[Any] = ["c"]

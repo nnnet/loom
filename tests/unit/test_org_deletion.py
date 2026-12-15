@@ -757,7 +757,11 @@ async def test_an_org_the_pre_copy_may_still_hold_is_not_closed_and_ends_stuck(
     else:
         doing = "removing org 'acme' from" if step == "delete" else "counting org 'acme' in"
         why = f"{doing} the pre-copy failed: LOOM_PG_DSN does not"
-        fix = org_delete._COPY_FIRST
+        fix = (
+            "fix what keeps this worker from the `loom authority migrate` pre-copy first "
+            "(most often LOOM_PG_DSN unset or naming another Postgres, or an unfinished "
+            "`--abort`), then `loom org erase` runs it again"
+        )
     assert why in caplog.text
     assert f"is stuck after 3 rounds (RuntimeError); {fix}" in caplog.text
     assert store.closed == []

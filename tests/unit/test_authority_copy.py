@@ -611,10 +611,9 @@ async def test_a_postgres_that_is_not_the_marked_copy_loses_nothing(
 async def test_a_removal_during_an_unfinished_abort_names_the_abort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a removal or an org deletion's count that meets the marked copy
-    emptied by an `--abort` that has not finished changes anything there, or tells the
-    operator to fix a LOOM_PG_DSN that names the right Postgres instead of running the
-    abort again."""
+    """Fails when a removal or an org deletion's count that meets the marked copy emptied by
+    an `--abort` that has not finished changes anything there, or tells the operator to fix
+    a LOOM_PG_DSN that names the right Postgres instead of running the abort again."""
     conn = _Conn(namespaces=["n"], bound=(authority_copy.ABORTING, DEPLOYMENT), held=COPY.copy_id)
     _dedicated(monkeypatch, conn)
     for removal in (
@@ -692,8 +691,8 @@ async def test_the_marker_counts_only_under_the_clickhouse_authority(
 ) -> None:
     """Fails when the marker read answers a copy under the Postgres authority (or reads
     ClickHouse there at all), misses the one marker under the ClickHouse authority, or
-    answers one of two markers instead of refusing with both, its advice and the
-    marker's table in the configured database."""
+    answers one of two markers instead of refusing with both, its advice and the marker's
+    table in the configured database."""
     monkeypatch.setattr(settings, "storage_authority", "clickhouse")
     assert await authority_copy.marker(_MarkerCH(1)) == COPY
     assert await authority_copy.marker(_MarkerCH(0)) is None

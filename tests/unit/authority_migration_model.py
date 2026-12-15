@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """An explicit-state model of `loom authority migrate`
-(docs/architecture/authority-migration.md): `--precopy`, `--apply` and `--abort`, with
-the processes that run beside them.
+(docs/architecture/authority-migration.md): `--precopy`, `--apply` and `--abort`, with the
+processes that run beside them.
 
-A breadth-first search over every interleaving of the actors' atomic steps, with a crash
-of the mover possible before each of its steps. A crashed mover keeps only durable state
+A breadth-first search over every interleaving of the actors' atomic steps, with a crash of
+the mover possible before each of its steps. A crashed mover keeps only durable state
 (ClickHouse and Postgres contents, grants, the two authority records); the operator then
 runs a command again. Each invariant is a named predicate. `explore` returns the first
 violation with its shortest trace, or none.
@@ -33,34 +33,34 @@ Actors
   ch        ClickHouse itself: an accepted insert finishing, an async-insert flush, a
             background merge, a mutation applying
 
-Data: scope A holds key a (version 1, with an unmerged duplicate in memory_versions);
-scope B holds key b (version 2 live, version 3 a deletion, the target of the erasure or
-the redaction). The answer check's fixed sample is key a.
+Data: scope A holds key a (version 1, with an unmerged duplicate in memory_versions); scope
+B holds key b (version 2 live, version 3 a deletion, the target of the erasure or the
+redaction). The answer check's fixed sample is key a.
 
 What it leaves out: one mover runs at a time, so it has no pass lock, and it has no
 ClickHouse marker, copy id or fence record; an erasure reaches Postgres only after the
 switch. Its `--abort` empties the copy, gives the old user back what the fence took and
-records `clickhouse` again, with no marker to delete and wait out and no copy id to
-drop, and it deletes `loom.authority` with the emptying, where the code records
-`aborting` until its last step: a `--precopy` or an `--apply` after a crash there binds
-Postgres again in the model, which the code refuses, so the model explores more states
-than the code reaches. `tests/unit/test_authority_abort.py` checks the abort's order
-around the marker, the record and the copy id, and
-`tests/integration/test_authority_migrate.py` its runs against real stores.
+records `clickhouse` again, with no marker to delete and wait out and no copy id to drop,
+and it deletes `loom.authority` with the emptying, where the code records `aborting` until
+its last step: a `--precopy` or an `--apply` after a crash there binds Postgres again in the
+model, which the code refuses, so the model explores more states than the code reaches.
+`tests/unit/test_authority_abort.py` checks the abort's order around the marker, the record
+and the copy id, and `tests/integration/test_authority_migrate.py` its runs against real
+stores.
 
-Bounds and reductions: a scenario (`SCENARIOS`) runs the mover, ClickHouse, the
-operator, the replicas, the admin and a crash before every mover step, plus the actors it
-names; all actors in one search would be about 3e9 states. A pure read of the mover is
-merged into its next durable step when nothing can change what it reads in between, or
-when the steps between commute with it (a ClickHouse read followed by a Postgres commit);
-a client's acknowledgement is merged into its insert finishing; the insert queues are
-multisets. Visited states are kept as 64-bit hashes (a collision could hide a state,
-with a probability of about n^2 / 2^65).
+Bounds and reductions: a scenario (`SCENARIOS`) runs the mover, ClickHouse, the operator,
+the replicas, the admin and a crash before every mover step, plus the actors it names; all
+actors in one search would be about 3e9 states. A pure read of the mover is merged into its
+next durable step when nothing can change what it reads in between, or when the steps
+between commute with it (a ClickHouse read followed by a Postgres commit); a client's
+acknowledgement is merged into its insert finishing; the insert queues are multisets.
+Visited states are kept as 64-bit hashes (a collision could hide a state, with a probability
+of about n^2 / 2^65).
 
-`DESIGN` holds the design's rules, each True. A mutation flips one, and the search
-should then find a violation: `tests/unit/test_authority_migration_model.py` checks each
-rule the model catches with reduced bounds, and says why it cannot see the others. The
-full bounds take minutes:
+`DESIGN` holds the design's rules, each True. A mutation flips one, and the search should
+then find a violation: `tests/unit/test_authority_migration_model.py` checks each rule the
+model catches with reduced bounds, and says why it cannot see the others. The full bounds
+take minutes:
 
   python3 tests/unit/authority_migration_model.py                 # every scenario
   python3 tests/unit/authority_migration_model.py --mutation-report
@@ -76,28 +76,28 @@ from array import array
 from collections import deque
 
 # ---------------------------------------------------------------------------
-# The design's rules, each True as designed. A mutation flips one. The comment names
-# the section of docs/architecture/authority-migration.md the rule comes from; quoted
-# text is the page's own.
+# The design's rules, each True as designed. A mutation flips one. The comment names the
+# section of docs/architecture/authority-migration.md the rule comes from; quoted text is
+# the page's own.
 # ---------------------------------------------------------------------------
 DESIGN = {
     # Preconditions: "Loom's ClickHouse user can be fenced." It "holds its `loom.*`
     # privileges directly rather than through a role"; checked by --precopy and --apply.
     "fence_precondition": True,
-    # Preconditions: "A second ClickHouse user exists for the Postgres deployment."
-    # "The mover connects as it and checks that `CHECK GRANT INSERT ON loom.memory`
-    # returns 1"; checked by --precopy and --apply.
+    # Preconditions: "A second ClickHouse user exists for the Postgres deployment." "The
+    # mover connects as it and checks that `CHECK GRANT INSERT ON loom.memory` returns 1";
+    # checked by --precopy and --apply.
     "new_user_precondition": True,
     # --apply 1 Freeze: ClickHouse's record `authority = 'migrating'` at epoch+1.
     "freeze": True,
-    # --apply 1: builds N-1 and N refuse to boot on any authority other than the
-    # configured one (`pg_profile._require_authority`).
+    # --apply 1: builds N-1 and N refuse to boot on any authority other than the configured
+    # one (`pg_profile._require_authority`).
     "boot_check": True,
-    # --apply 1: builds "refuse to boot, and the CLI refuses to run, on an authority
-    # other than the configured one".
+    # --apply 1: builds "refuse to boot, and the CLI refuses to run, on an authority other
+    # than the configured one".
     "cli_check": True,
-    # --apply 2 Fence: revoke INSERT and ALTER on every copied ClickHouse table
-    # from Loom's ClickHouse user.
+    # --apply 2 Fence: revoke INSERT and ALTER on every copied ClickHouse table from Loom's
+    # ClickHouse user.
     "fence_revoke": True,
     # --apply 2: "The mover checks the revoke and the lock on every replica through
     # `system.grants` and `system.users`."
@@ -107,41 +107,41 @@ DESIGN = {
     "fence_wait": True,
     # --apply 2: require system.asynchronous_inserts empty on every replica.
     "async_queue_empty": True,
-    # Preconditions checked by --apply only: no unfinished mutation on a copied
-    # table (system.mutations WHERE is_done = 0).
+    # Preconditions checked by --apply only: no unfinished mutation on a copied table
+    # (system.mutations WHERE is_done = 0).
     "mutation_check": True,
     # Preconditions checked by --apply only: no erasure queued, in_progress or failed.
     "erasure_check": True,
-    # Same paragraph: --apply then lifts the fence (grant back, record back to
-    # `clickhouse`) and says to start the deployment and let the erasures finish.
+    # Same paragraph: --apply then lifts the fence (grant back, record back to `clickhouse`)
+    # and says to start the deployment and let the erasures finish.
     "drain_lifts_fence": True,
-    # Copy unit, the order: "The fingerprint recorded for a scope is the one computed
-    # before its copy read."
+    # Copy unit, the order: "The fingerprint recorded for a scope is the one computed before
+    # its copy read."
     "fp_before_read": True,
-    # Copy unit, Change detection: sum(cityHash64(..., version, content_sha256, ...)),
-    # so an ALTER UPDATE redaction (no new version) changes the fingerprint.
+    # Copy unit, Change detection: sum(cityHash64(..., version, content_sha256, ...)), so an
+    # ALTER UPDATE redaction (no new version) changes the fingerprint.
     "fp_content_sha": True,
     # Copy unit: "There is no watermark." Change detection is the fingerprint.
     "fp_not_watermark": True,
-    # Copy unit: partitions whose active part set (system.parts) is unchanged are
-    # skipped; a mutation rewrites parts, so it changes the part set.
+    # Copy unit: partitions whose active part set (system.parts) is unchanged are skipped; a
+    # mutation rewrites parts, so it changes the part set.
     "partset_sees_mutations": True,
-    # Table classification, memory_revisions: `memory_versions FINAL`
-    # (deduplicated on its ORDER BY key).
+    # Table classification, memory_revisions: `memory_versions FINAL` (deduplicated on its
+    # ORDER BY key).
     "copy_final": True,
-    # Copy unit: copying a scope "deletes its rows of the four Postgres tables and
-    # inserts them again from one ClickHouse read, in one Postgres transaction".
+    # Copy unit: copying a scope "deletes its rows of the four Postgres tables and inserts
+    # them again from one ClickHouse read, in one Postgres transaction".
     "scope_one_txn": True,
     # Copy unit: the scope is "replaced whole" (delete then insert), not upserted.
     "scope_delete_first": True,
-    # Copy unit, Verification: hash every row read from ClickHouse and every row
-    # read back from Postgres after the copy's commit; they must match.
+    # Copy unit, Verification: hash every row read from ClickHouse and every row read back
+    # from Postgres after the copy's commit; they must match.
     "verify_readback": True,
-    # --precopy: record (scope, partition, ch_fingerprint) and verified_at once the
-    # copy is verified.
+    # --precopy: record (scope, partition, ch_fingerprint) and verified_at once the copy is
+    # verified.
     "record_after_verify": True,
-    # Copy unit, Answer check before the switch: a fixed key sample plus the
-    # scopes re-copied in this window, Postgres answers against ClickHouse's.
+    # Copy unit, Answer check before the switch: a fixed key sample plus the scopes
+    # re-copied in this window, Postgres answers against ClickHouse's.
     "answer_check": True,
     # Table classification: idempotency "copied in the window".
     "idem_in_window": True,
@@ -149,21 +149,20 @@ DESIGN = {
     "ledger_in_window": True,
     # --apply 4: "Check that the old user is still locked on every replica."
     "switch_recheck": True,
-    # --apply 4: one Postgres transaction writes `loom.authority` as `postgres` at
-    # epoch+2 first, then "write ClickHouse's record as `postgres` at the same epoch".
+    # --apply 4: one Postgres transaction writes `loom.authority` as `postgres` at epoch+2
+    # first, then "write ClickHouse's record as `postgres` at the same epoch".
     "switch_pg_first": True,
-    # --apply 2: "Record in Postgres the privileges that user held on those tables and
-    # its host list, then lock it (`ALTER USER … HOST NONE`) on every server": a GRANT
-    # made since then gives a locked user nothing. Lifting the fence and --abort restore
-    # both.
+    # --apply 2: "Record in Postgres the privileges that user held on those tables and its
+    # host list, then lock it (`ALTER USER … HOST NONE`) on every server": a GRANT made
+    # since then gives a locked user nothing. Lifting the fence and --abort restore both.
     "fence_lock": True,
-    # After a crash: "Step 4 reads `loom.authority` first. If that already says
-    # `postgres`, it only writes ClickHouse's record."
+    # After a crash: "Step 4 reads `loom.authority` first. If that already says `postgres`,
+    # it only writes ClickHouse's record."
     "recovery_reads_pg": True,
     # --abort: "It refuses when ClickHouse or Postgres records `postgres`".
     "abort_refuses_postgres": True,
-    # --abort 3: "if the fence ran, it gives the old user back exactly the privileges
-    # and host list the fence recorded".
+    # --abort 3: "if the fence ran, it gives the old user back exactly the privileges and
+    # host list the fence recorded".
     "abort_grant_back": True,
 }
 AS_DESIGNED = dict(DESIGN)
@@ -199,8 +198,8 @@ NS = len(SCOPES)
 R_OLD, B_CH, B_PG = 0, 1, 2
 SRV_NAME = ("R_old", "B_ch", "B_pg")
 
-# A row is (key, version, flag): 0 live, 1 deleted head (tombstone), 2 live with
-# its content replaced by a redaction (same version, new content_sha256).
+# A row is (key, version, flag): 0 live, 1 deleted head (tombstone), 2 live with its content
+# replaced by a redaction (same version, new content_sha256).
 LIVE, DELETED, REDACTED = 0, 1, 2
 
 FIELDS = (
@@ -359,8 +358,8 @@ def fingerprint(s, si):
 
 def enq(queue, item):
     """Queues are multisets (sorted tuples): ClickHouse finishes accepted inserts and
-    flushes async inserts in no fixed order, and a canonical form merges the
-    interleavings that only differ in the order two clients sent."""
+    flushes async inserts in no fixed order, and a canonical form merges the interleavings
+    that only differ in the order two clients sent."""
     return tuple(sorted(queue + (item,)))
 
 
@@ -384,8 +383,8 @@ def ch_boot_allowed(s):
 
 
 def pg_boot_allowed(s):
-    # `pg_profile._require_authority` configured postgres: ClickHouse's record must
-    # say postgres and Postgres must hold a record of the same deployment.
+    # `pg_profile._require_authority` configured postgres: ClickHouse's record must say
+    # postgres and Postgres must hold a record of the same deployment.
     if not DESIGN["boot_check"]:
         return s[F_PG_AUTH] is not None and s[F_NEW_USER]
     if not s[F_NEW_USER]:
@@ -487,8 +486,8 @@ def erasure_steps(s):
         return []
     status, kind, phase, target = s[F_ER]
     if status == "none":
-        # The request row, and the worker taking it: `queued` and `in_progress`
-        # are refused alike by --apply, so one state stands for both.
+        # The request row, and the worker taking it: `queued` and `in_progress` are refused
+        # alike by --apply, so one state stands for both.
         return [
             ("E: erasure of key b requested", rep(s, er=("in_progress", "erase", 0, frozenset()))),
             (
@@ -645,9 +644,9 @@ def i_steps(s):
 
 
 def admin_steps(s):
-    """An administrator's statements, which read no record: creating the second
-    ClickHouse user (`ch_setup._moving` guards only what `loom ch-setup` runs itself),
-    and a GRANT to Loom's user."""
+    """An administrator's statements, which read no record: creating the second ClickHouse
+    user (`ch_setup._moving` guards only what `loom ch-setup` runs itself), and a GRANT to
+    Loom's user."""
     out = []
     if not s[F_NEW_USER]:
         out.append(("admin: CREATE USER for the new ClickHouse user", rep(s, new_user=True)))
@@ -673,8 +672,8 @@ def ledger_rows(s):
 
 
 def start_cmd(s, cmd):
-    """The operator starts a command; its first read of loom.authority is part of the
-    step (only the mover writes loom.authority, so nothing can change it between)."""
+    """The operator starts a command; its first read of loom.authority is part of the step
+    (only the mover writes loom.authority, so nothing can change it between)."""
     p, a, b, f = s[F_CNT]
     cnt = (p + (cmd == "precopy"), a + (cmd == "apply"), b + (cmd == "abort"), f)
     s = rep(s, cnt=cnt, outcome=None)
@@ -745,8 +744,8 @@ def finish_scope(s, mv, si):
 
 
 def answers_match(s, mv):
-    """memory.get / memory.history served from Postgres against the ClickHouse
-    authority: the fixed sample (key a) plus a re-copied scope of this window."""
+    """memory.get / memory.history served from Postgres against the ClickHouse authority:
+    the fixed sample (key a) plus a re-copied scope of this window."""
     keys = {"a"}
     if mv[7]:
         keys.add(KEY_OF[min(mv[7])])
@@ -784,8 +783,8 @@ def mover_steps(s, allow_fault=True):
             ]
         return [(lab + " changed", rep(s, mv=mvr(mv, "rc", fp=None, gobs=None, fails=0)))]
     if pc == "rc":
-        # The snapshot read (ClickHouse) and the commit (Postgres) in one step: a
-        # ClickHouse change between them commutes with the Postgres commit.
+        # The snapshot read (ClickHouse) and the commit (Postgres) in one step: a ClickHouse
+        # change between them commutes with the Postgres commit.
         snap = tuple(sorted(s[F_CH_ROWS][si])) if DESIGN["copy_final"] else physical_rows(s, si)
         mv2 = mvr(mv, pc, snap=snap)
         if not DESIGN["record_after_verify"]:
@@ -807,8 +806,8 @@ def mover_steps(s, allow_fault=True):
             for more, t in commits(s, mv, si, mv[5], "vrec", allow_fault)
         ]
     if pc == "vrec":
-        # Read back and compare, then record the fingerprint; nothing else writes
-        # Postgres before the switch, so the read back and the record are one step.
+        # Read back and compare, then record the fingerprint; nothing else writes Postgres
+        # before the switch, so the read back and the record are one step.
         snap = mv[5]
         if DESIGN["verify_readback"] and s[F_PG_ROWS][si] != snap:
             fails = mv[6] + 1
@@ -896,8 +895,8 @@ def mover_steps(s, allow_fault=True):
             )
         ]
     if pc == "window":
-        # The window-only copies and the answer check (reads; one step each would
-        # leave the same crash outcomes: both copies are idempotent).
+        # The window-only copies and the answer check (reads; one step each would leave the
+        # same crash outcomes: both copies are idempotent).
         s2 = s
         if DESIGN["idem_in_window"]:
             s2 = rep(s2, pg_idem=s2[F_CH_IDEM])
@@ -1077,12 +1076,12 @@ def first_violation(s):
 
 
 # ---------------------------------------------------------------------------
-# Re-run convergence, checked from every state a mover crash leaves: re-running
-# --apply with no further crash ends switched; or with the fence lifted, and once
-# the operator lets the erasure finish, a further --apply ends switched; or it
-# stops before the switch and --abort then ends aborted. Running --abort instead
-# ends aborted with the ClickHouse authority able to resume, or refuses because
-# Postgres says postgres, and --apply then finishes the switch.
+# Re-run convergence, checked from every state a mover crash leaves: re-running --apply with
+# no further crash ends switched; or with the fence lifted, and once the operator lets the
+# erasure finish, a further --apply ends switched; or it stops before the switch and --abort
+# then ends aborted. Running --abort instead ends aborted with the ClickHouse authority able
+# to resume, or refuses because Postgres says postgres, and --apply then finishes the
+# switch.
 # ---------------------------------------------------------------------------
 def run_to_end(s, trace, limit=200):
     for _ in range(limit):
@@ -1216,8 +1215,8 @@ def check_converges(s):
 
 
 # ---------------------------------------------------------------------------
-# Breadth-first search with hash compaction; traces are rebuilt by replaying the
-# recorded successor choice from the initial state.
+# Breadth-first search with hash compaction; traces are rebuilt by replaying the recorded
+# successor choice from the initial state.
 # ---------------------------------------------------------------------------
 def describe(s):
     keys = (
@@ -1295,14 +1294,13 @@ def explore(quiet=False):
 
 
 # ---------------------------------------------------------------------------
-# Scenarios. Putting every actor in one search is about 3e9 states (measured
-# factors over the bare mover: the idempotent client x81, P with the CLI x120,
-# the erasure x15, faults x2, the merge x2.7), beyond a pure-Python search in 10
-# minutes and 2 GB. Each scenario runs the mover, ClickHouse, the operator, the
-# replicas, the admin and crashes at every step with the actors listed, every
-# interleaving of their steps explored. Writers interact with each other only
-# through the clock and the shared queues the fence drains, so each property
-# is checked in a scenario holding every actor it involves.
+# Scenarios. Putting every actor in one search is about 3e9 states (measured factors over
+# the bare mover: the idempotent client x81, P with the CLI x120, the erasure x15, faults
+# x2, the merge x2.7), beyond a pure-Python search in 10 minutes and 2 GB. Each scenario
+# runs the mover, ClickHouse, the operator, the replicas, the admin and crashes at every
+# step with the actors listed, every interleaving of their steps explored. Writers interact
+# with each other only through the clock and the shared queues the fence drains, so each
+# property is checked in a scenario holding every actor it involves.
 # ---------------------------------------------------------------------------
 _NONE = dict(P_WRITES=0, CLI_RUNS=0, I_ATTEMPTS=0, ERASURE=0, FAULT_MAX=0, ROLE_USER=0, MERGE=0)
 SCENARIOS = {
@@ -1331,9 +1329,9 @@ SCENARIOS = {
     ),
 }
 DEFAULT_SCENARIOS = list(SCENARIOS)
-# A hazard outside the design, run on request, which finds a violation: a retry runs
-# again when the fence refused the first try's idempotency insert after its memory
-# insert landed, as it does whenever that insert fails under the ClickHouse authority.
+# A hazard outside the design, run on request, which finds a violation: a retry runs again
+# when the fence refused the first try's idempotency insert after its memory insert landed,
+# as it does whenever that insert fails under the ClickHouse authority.
 SCENARIOS.update(
     {
         "hazard_idempotency_fail_open": (

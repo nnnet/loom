@@ -177,8 +177,8 @@ async def unmark(ch: Any, copy_id: str) -> None:
     """Delete the marker of `copy_id`, once `--abort` emptied that copy: no erasure,
     redaction or org deletion skips one that holds memory. A row short of its quorum goes
     too; another copy's marker, a first pass on another Postgres meanwhile, stays. Every
-    replica has applied it when it returns. Whatever the user's profile sets, a
-    lightweight delete is enabled."""
+    replica has applied it when it returns. Whatever the user's profile sets, a lightweight
+    delete is enabled."""
     await ch.execute(
         f"DELETE FROM {MARKER} WHERE copy_id = {{copy:String}} "
         "SETTINGS lightweight_deletes_sync = 2, enable_lightweight_delete = 1",

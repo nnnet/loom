@@ -1148,9 +1148,8 @@ def test_ch_setup_refuses_while_the_authority_is_being_moved(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ch: Any, refused: bool
 ) -> None:
     """Fails when ch-setup writes a user or a grant while ClickHouse records `migrating`,
-    where `loom authority migrate --apply` holds Loom's user fenced and a setup would
-    change users and grants under it, or when it refuses a fresh service or another
-    record."""
+    where `loom authority migrate --apply` holds Loom's user fenced and a setup would change
+    users and grants under it, or when it refuses a fresh service or another record."""
     monkeypatch.setattr(ch_setup, "reader_status", lambda r: (True, "its profile does not match"))
     monkeypatch.setattr(ch_setup, "reader_objects", lambda ch, r: "user")
     analyst: list[str] = []
@@ -1169,9 +1168,9 @@ def test_ch_setup_refuses_while_the_authority_is_being_moved(
 def test_ch_setup_prints_the_admin_sql_for_a_user_that_cannot_read_the_record(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Fails when the record is read before the grants are checked: a user without
-    Loom's grants, such as one created for the move, may not read it, and ch-setup
-    would fail on that read instead of printing the SQL an admin runs."""
+    """Fails when the record is read before the grants are checked: a user without Loom's
+    grants, such as one created for the move, may not read it, and ch-setup would fail on
+    that read instead of printing the SQL an admin runs."""
     denied = "Code: 497. DB::Exception: Not enough privileges. (ACCESS_DENIED)"
     ch = _Recorded(error=497, replica_error=denied)
     assert ch_setup._set_up(ch, "loom_app", "loom_reader") == 1

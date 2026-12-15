@@ -143,14 +143,14 @@ async def _precopy(ch: Any, args: argparse.Namespace) -> int:
     )
     await mover.check_live_builds(ch)
     estimate = await mover.check_capacity(ch, args.pg_capacity_gb)
-    # From the first look at the copy to the pass's last write to it: an `--abort`
-    # beside it could empty a copy this pass then marks.
+    # From the first look at the copy to the pass's last write to it: an `--abort` beside it
+    # could empty a copy this pass then marks.
     async with mover.pass_lock():
         marked = await mover.one_marker(ch)
         copy = await mover.bind_postgres(ch_authority, marked)
         if marked is None:
-            # Before the copy holds any memory: erasures, redactions and org deletions
-            # reach it from now on.
+            # Before the copy holds any memory: erasures, redactions and org deletions reach
+            # it from now on.
             await mover.mark(ch, copy)
             # Read again: another first pass, on another Postgres, may have marked too.
             again = await mover.one_marker(ch)

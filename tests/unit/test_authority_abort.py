@@ -1,5 +1,5 @@
-"""`loom authority migrate --abort`: what it refuses, the order of its steps, a run
-resumed after a stop, and the command around it."""
+"""`loom authority migrate --abort`: what it refuses, the order of its steps, a run resumed
+after a stop, and the command around it."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ _HELD = "SELECT authority, deployment_id FROM loom.authority"
 
 class _PG:
     """A Postgres holding the copy `copy` and the record `held`; each statement but the
-    reads of the copy id and of which tables exist is appended to `events`. `migrated`:
-    its Loom tables exist; `tables`: which of the tables `--abort` empties exist."""
+    reads of the copy id and of which tables exist is appended to `events`. `migrated`: its
+    Loom tables exist; `tables`: which of the tables `--abort` empties exist."""
 
     def __init__(self, events: list[Any], copy: str | None, held: Any) -> None:
         self.events, self.copy, self.held = events, copy, held
@@ -89,9 +89,9 @@ class _PG:
 
 class _CH:
     """A ClickHouse whose marker names `marked` (deployment, copy) pairs, read on the
-    replica `r1`, and on `r2` too for `lagging` reads of a copy after its row is
-    deleted. `database`: the name and engine of the current database. Each statement but
-    the marker's read is appended to `events`."""
+    replica `r1`, and on `r2` too for `lagging` reads of a copy after its row is deleted.
+    `database`: the name and engine of the current database. Each statement but the marker's
+    read is appended to `events`."""
 
     def __init__(
         self,
@@ -182,9 +182,9 @@ def _deployment(
     entries: tuple[Any, ...] = (),
     topology: cell_ch.Topology | None = None,
 ) -> None:
-    """`store` as the deployment's Postgres, and `topology` as what `read_topology`
-    answers, its cluster the one configured (`LOOM_CH_CLUSTER`, '' for none): by default
-    the cluster `c` listing `entries`."""
+    """`store` as the deployment's Postgres, and `topology` as what `read_topology` answers,
+    its cluster the one configured (`LOOM_CH_CLUSTER`, '' for none): by default the cluster
+    `c` listing `entries`."""
     answered = topology or cell_ch.Topology("c", 1, entries)
     monkeypatch.setattr(settings, "ch_cluster", answered.cluster)
 
@@ -257,12 +257,12 @@ def _steps(events: list[Any]) -> list[Any]:
 async def test_an_abort_empties_the_copy_before_it_unmarks_it_and_drops_its_id_last(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the marker goes before the copy is empty (an erasure, a redaction or
-    an org deletion would skip a copy holding memory), the copy's tables go before the
-    record is locked (a removal from the copy and a pass's transaction hold it first), the
-    copy's id goes before every replica stopped reading the marker (a run that stopped
-    there could not tell its Postgres again), or a replica still reading the marker is
-    not waited for."""
+    """Fails when the marker goes before the copy is empty (an erasure, a redaction or an
+    org deletion would skip a copy holding memory), the copy's tables go before the record
+    is locked (a removal from the copy and a pass's transaction hold it first), the copy's
+    id goes before every replica stopped reading the marker (a run that stopped there could
+    not tell its Postgres again), or a replica still reading the marker is not waited for.
+    """
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     _deployment(monkeypatch, store)
@@ -285,7 +285,8 @@ async def test_an_abort_empties_the_copy_before_it_unmarks_it_and_drops_its_id_l
         "COMMIT",
     ]
     assert ch.marked == [] and store.copy is None and store.held is None
-    # The delete before the emptying names no copy: the marker stays until the copy is empty.
+    # The delete before the emptying names no copy: the marker stays until the copy is
+    # empty.
     assert ch.deletes == ["", "c1"]
     # The wait reads the connected server (no cluster) for this copy's id alone.
     assert events[4][2] == events[14][2] == {"c": "", "copy": "c1"}
@@ -314,11 +315,11 @@ def _marked_after_the_read(ch: _CH, marked: list[tuple[str, str]]) -> None:
 async def test_an_abort_deletes_a_marker_its_first_read_did_not_see(
     monkeypatch: pytest.MonkeyPatch, seen: str
 ) -> None:
-    """Fails when an abort deletes the marker only if its first read saw it: a pass
-    that lost its lock may mark the copy before the abort's transaction takes the
-    record, and on several replicas a row short of its quorum is one the wait reads and
-    that read does not. Either way the marker would outlive the copy, and the abort
-    would wait on it on every run."""
+    """Fails when an abort deletes the marker only if its first read saw it: a pass that
+    lost its lock may mark the copy before the abort's transaction takes the record, and on
+    several replicas a row short of its quorum is one the wait reads and that read does not.
+    Either way the marker would outlive the copy, and the abort would wait on it on every
+    run."""
     events: list[Any] = []
     _deployment(monkeypatch, _PG(events, "c1", dict(_MIGRATING)), entries=_TWO_SERVERS)
     if seen == "marked since":
@@ -335,10 +336,10 @@ async def test_an_abort_deletes_a_marker_its_first_read_did_not_see(
 async def test_an_abort_deletes_only_the_marker_of_the_copy_it_emptied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an abort deletes every marker row: a first pass on another Postgres,
-    which the pass lock of this one does not hold back, may mark its own copy after the
-    abort read the marker, and its erasures, redactions and org deletions would skip
-    that copy from then on."""
+    """Fails when an abort deletes every marker row: a first pass on another Postgres, which
+    the pass lock of this one does not hold back, may mark its own copy after the abort read
+    the marker, and its erasures, redactions and org deletions would skip that copy from
+    then on."""
     events: list[Any] = []
     _deployment(monkeypatch, _PG(events, "c1", dict(_MIGRATING)))
     ch = _CH(events, [("d1", "c1")])
@@ -362,8 +363,8 @@ _UNANSWERED_IDS = ["clickhouse", "deadline", "gone", "busy"]
 async def test_an_abort_refuses_a_delete_the_replicas_would_refuse_before_it_changes_anything(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an abort empties the copy before it has run the marker's delete once:
-    a replica read-only or without its Keeper session answers reads, and a profile's
+    """Fails when an abort empties the copy before it has run the marker's delete once: a
+    replica read-only or without its Keeper session answers reads, and a profile's
     constraint or `readonly` passes the grant's check, but each refuses the delete, which
     would fail after the copy emptied."""
     events: list[Any] = []
@@ -387,10 +388,10 @@ async def test_an_abort_refuses_a_delete_the_replicas_would_refuse_before_it_cha
 async def test_a_stopped_abort_run_again_against_another_deployment_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an abort that stopped after emptying the copy, run again with
-    ClickHouse settings naming another deployment, deletes that deployment's markers of
-    the copy (none) and drops the copy's id: the marker on the deployment it emptied
-    would name no Postgres, and its erasures would fail closed for good."""
+    """Fails when an abort that stopped after emptying the copy, run again with ClickHouse
+    settings naming another deployment, deletes that deployment's markers of the copy (none)
+    and drops the copy's id: the marker on the deployment it emptied would name no Postgres,
+    and its erasures would fail closed for good."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_ABORTING_RECORD))
     _deployment(monkeypatch, store)
@@ -414,10 +415,10 @@ async def test_an_abort_refuses_when_a_replica_does_not_answer_the_wait(
     monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
     """Fails when a replica the wait cannot reach, that runs the read past the client's
-    deadline, or that the client finds too busy, ends the abort with the error alone, or
-    as if it no longer read the marker: it may still send its erasures, redactions and
-    org deletions to the copy. The replica answers the read the abort runs before it
-    changes anything, and goes down once the marker's delete ran."""
+    deadline, or that the client finds too busy, ends the abort with the error alone, or as
+    if it no longer read the marker: it may still send its erasures, redactions and org
+    deletions to the copy. The replica answers the read the abort runs before it changes
+    anything, and goes down once the marker's delete ran."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     _deployment(monkeypatch, store, entries=_TWO_SERVERS)
@@ -446,10 +447,9 @@ async def test_an_abort_whose_marker_delete_fails_refuses_and_finishes_when_run_
     monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
     """Fails when a marker delete that fails (a replica down or with no Keeper session,
-    which ClickHouse reports at once, a row short of its quorum past the client's
-    deadline, or a pool that stays busy) ends the abort with the error alone instead of
-    saying to run it again, or drops the copy's id, so a run again could not tell its
-    Postgres."""
+    which ClickHouse reports at once, a row short of its quorum past the client's deadline,
+    or a pool that stays busy) ends the abort with the error alone instead of saying to run
+    it again, or drops the copy's id, so a run again could not tell its Postgres."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     _deployment(monkeypatch, store)
@@ -474,8 +474,8 @@ async def test_an_abort_refuses_a_copy_bound_since_its_first_read(
 ) -> None:
     """Fails when an abort empties a copy other than the one it read first: an `--abort`
     beside it, its lock gone with its session, may have finished that copy, and a
-    `--precopy` bound another, whose rows this one would empty and whose marker and id
-    it would leave behind."""
+    `--precopy` bound another, whose rows this one would empty and whose marker and id it
+    would leave behind."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     store.rebound = "c2"
@@ -515,12 +515,12 @@ async def test_an_abort_on_several_replicas_waits_for_every_one(
     database: tuple[str, str],
     cluster: str,
 ) -> None:
-    """Fails when an abort on more than one server reads the marker on one replica
-    alone, instead of through the configured cluster when it lists several servers, else
-    the one a Replicated database is named after, a cluster configured or not: another
-    that still holds it sends its erasures, redactions and org deletions to a copy that
-    is gone. The read runs once before it changes anything too, after the checks that its
-    user may delete the marker and read every replica."""
+    """Fails when an abort on more than one server reads the marker on one replica alone,
+    instead of through the configured cluster when it lists several servers, else the one a
+    Replicated database is named after, a cluster configured or not: another that still
+    holds it sends its erasures, redactions and org deletions to a copy that is gone. The
+    read runs once before it changes anything too, after the checks that its user may delete
+    the marker and read every replica."""
     events: list[Any] = []
     _deployment(monkeypatch, _PG(events, "c1", dict(_MIGRATING)), topology=topology)
     await mover.abort(_CH(events, [("d1", "c1")], database=database), _RECORD)
@@ -537,9 +537,9 @@ async def test_an_abort_on_a_shared_database_with_no_cluster_reads_the_connected
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an abort on ClickHouse Cloud's `Shared` database with no cluster
-    configured reads the marker without sequential consistency, which may answer from
-    the parts loaded before the delete, or through a cluster it has no name for, or
-    asks for a grant to read other replicas that it does not read."""
+    configured reads the marker without sequential consistency, which may answer from the
+    parts loaded before the delete, or through a cluster it has no name for, or asks for a
+    grant to read other replicas that it does not read."""
     events: list[Any] = []
     _deployment(monkeypatch, _PG(events, "c1", dict(_MIGRATING)), topology=_NO_CLUSTER)
     ch = _CH(events, [("d1", "c1")], database=("loom", "Shared"))
@@ -583,12 +583,12 @@ async def test_an_abort_refuses_a_user_without_its_grants_before_it_changes_anyt
     denied: set[str],
     named: str,
 ) -> None:
-    """Fails when an abort whose ClickHouse user may not delete the marker, or on
-    several replicas read each of them, empties the copy first: the copy would be empty
-    and the marker left on every replica, so every erasure, redaction and org deletion
-    would fail until someone added the grant. It names each missing grant as
-    the operator must grant it, on the configured database (the client checks the
-    grant there), and a run again once they are granted finishes."""
+    """Fails when an abort whose ClickHouse user may not delete the marker, or on several
+    replicas read each of them, empties the copy first: the copy would be empty and the
+    marker left on every replica, so every erasure, redaction and org deletion would fail
+    until someone added the grant. It names each missing grant as the operator must grant
+    it, on the configured database (the client checks the grant there), and a run again once
+    they are granted finishes."""
     monkeypatch.setattr(settings, "ch_database", database)
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
@@ -611,9 +611,9 @@ async def test_an_abort_refuses_a_user_without_its_grants_before_it_changes_anyt
 async def test_an_abort_refuses_once_a_replica_reads_the_marker_past_the_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an abort drops the copy's id while a replica still reads the marker,
-    waits for it without end, does not name the replicas that lag, or, run again once
-    the marker is gone, drops the id without waiting again."""
+    """Fails when an abort drops the copy's id while a replica still reads the marker, waits
+    for it without end, does not name the replicas that lag, or, run again once the marker
+    is gone, drops the id without waiting again."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     _deployment(monkeypatch, store)
@@ -685,11 +685,11 @@ async def test_an_abort_refuses_a_copy_it_does_not_hold_before_it_changes_anythi
 async def test_an_abort_finishes_beside_another_copys_marker(
     monkeypatch: pytest.MonkeyPatch, held: Any, marked: list[tuple[str, str]]
 ) -> None:
-    """Fails when an abort refuses a marker another Postgres's first pass wrote, beside
-    its own copy's row or, once the copy emptied, alone: a run again of a stopped abort
-    could not finish (`--precopy` and `--status` on this Postgres say to run `--abort`
-    again), and the operator of two raced first passes would be told to delete a row by
-    hand. It deletes its own copy's row and keeps the other."""
+    """Fails when an abort refuses a marker another Postgres's first pass wrote, beside its
+    own copy's row or, once the copy emptied, alone: a run again of a stopped abort could
+    not finish (`--precopy` and `--status` on this Postgres say to run `--abort` again), and
+    the operator of two raced first passes would be told to delete a row by hand. It deletes
+    its own copy's row and keeps the other."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(held))
     _deployment(monkeypatch, store)
@@ -711,9 +711,8 @@ async def test_an_abort_finishes_beside_another_copys_marker(
 async def test_an_abort_checks_the_record_again_under_its_lock(
     monkeypatch: pytest.MonkeyPatch, locked: Any, reason: str
 ) -> None:
-    """Fails when the abort's transaction empties the copy on what it read before it
-    locked the record: a switch, or another deployment's mover, may have written it in
-    between."""
+    """Fails when the abort's transaction empties the copy on what it read before it locked
+    the record: a switch, or another deployment's mover, may have written it in between."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     store.locked = locked
@@ -740,10 +739,10 @@ def test_a_copy_refusal_names_the_marker_in_the_configured_database(
 async def test_an_abort_refuses_a_table_another_session_holds_past_its_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the TRUNCATE waits without a bound for a session that holds a table
-    of the copy (a dump, an open query), with the record held FOR UPDATE so every
-    erasure step, redaction and org deletion waits too, or when the wait past its bound
-    ends the abort with the error alone, or after a change a run again would not find."""
+    """Fails when the TRUNCATE waits without a bound for a session that holds a table of the
+    copy (a dump, an open query), with the record held FOR UPDATE so every erasure step,
+    redaction and org deletion waits too, or when the wait past its bound ends the abort
+    with the error alone, or after a change a run again would not find."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     store.contended = True
@@ -768,8 +767,8 @@ async def test_an_abort_with_nothing_to_undo_changes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an abort on a Postgres that holds no copy, with no marker set, writes
-    anything or reads past the record, instead of answering that there is nothing to
-    undo."""
+    anything or reads past the record, instead of answering that there is nothing to undo.
+    """
     events: list[Any] = []
     _deployment(monkeypatch, _PG(events, None, None))
     assert await mover.abort(_CH(events, []), _RECORD) is None
@@ -781,9 +780,9 @@ async def test_an_abort_empties_only_the_tables_its_postgres_has(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an abort on a Postgres an earlier build bound names in its TRUNCATE a
-    table that Postgres lacks, which refuses the whole statement so the copy never
-    empties, or applies the migrations first, which could build an index on a full copy
-    before it empties."""
+    table that Postgres lacks, which refuses the whole statement so the copy never empties,
+    or applies the migrations first, which could build an index on a full copy before it
+    empties."""
     events: list[Any] = []
     store = _PG(events, "c1", None)
     store.tables -= {"knowledge_heads", "knowledge_datasets", "memory_refusals"}
@@ -799,10 +798,10 @@ async def test_an_abort_empties_only_the_tables_its_postgres_has(
 async def test_an_abort_on_a_postgres_with_no_loom_tables_reads_no_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an abort reads `loom.authority` on a Postgres no Loom migration has
-    run on (a LOOM_PG_DSN naming a fresh database), so it fails on the missing table
-    instead of answering that there is nothing to undo, or of refusing a marked copy
-    this Postgres does not hold."""
+    """Fails when an abort reads `loom.authority` on a Postgres no Loom migration has run on
+    (a LOOM_PG_DSN naming a fresh database), so it fails on the missing table instead of
+    answering that there is nothing to undo, or of refusing a marked copy this Postgres does
+    not hold."""
     events: list[Any] = []
     store = _PG(events, None, None)
     store.migrated = False
@@ -822,10 +821,10 @@ async def test_an_abort_refuses_a_statement_clickhouse_does_not_answer_before_it
     monkeypatch: pytest.MonkeyPatch, statement: str, error: Exception
 ) -> None:
     """Fails when the marker's read, the read of the replicas the wait goes through (the
-    cell's servers, else the Replicated database), a grant's check, the wait's own read
-    (a replica down, a login the replicas refuse) or the marker's delete of no copy ends
-    the abort with the error alone, or comes once the copy is emptied: a run again finds
-    nothing changed."""
+    cell's servers, else the Replicated database), a grant's check, the wait's own read (a
+    replica down, a login the replicas refuse) or the marker's delete of no copy ends the
+    abort with the error alone, or comes once the copy is emptied: a run again finds nothing
+    changed."""
     events: list[Any] = []
     store = _PG(events, "c1", dict(_MIGRATING))
     _deployment(monkeypatch, store)
@@ -857,10 +856,10 @@ async def test_an_abort_refuses_a_statement_clickhouse_does_not_answer_before_it
 
 
 def test_an_abort_empties_every_table_a_move_fills_and_keeps_the_copy_id() -> None:
-    """Fails when a table a pass, the window or the switch fills is left out of the
-    abort, so a later pass would find rows nothing copied; when the copy's id goes with
-    the tables (a run that stopped before the marker went could not tell its Postgres
-    again); or when a new class of table is not sorted here."""
+    """Fails when a table a pass, the window or the switch fills is left out of the abort,
+    so a later pass would find rows nothing copied; when the copy's id goes with the tables
+    (a run that stopped before the marker went could not tell its Postgres again); or when a
+    new class of table is not sorted here."""
     emptied = {
         "copied, scope unit",
         "copied, org unit",
@@ -917,10 +916,10 @@ def _command(
 async def test_the_abort_command_checks_its_settings_and_the_record_then_aborts_under_the_lock(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Fails when `--abort` runs without the pass lock, where a `--precopy` beside it
-    could mark a copy it empties; reads the record or checks its settings after it
-    changed something; asks for a pass's settings (a read timeout or a TTL), which
-    nothing it does depends on; or reports what it did not do."""
+    """Fails when `--abort` runs without the pass lock, where a `--precopy` beside it could
+    mark a copy it empties; reads the record or checks its settings after it changed
+    something; asks for a pass's settings (a read timeout or a TTL), which nothing it does
+    depends on; or reports what it did not do."""
     calls: list[str] = []
     _command(monkeypatch, calls, _RECORD)
     assert await authority_migrate._abort(None) == 0
@@ -954,9 +953,9 @@ async def test_the_abort_command_refused_by_the_record_changes_nothing(
 async def test_abort_runs_connected_as_a_write_of_every_org(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when `--abort` does not reach `_abort`, or runs as a read or for no org: on
-    a cell it must be refused on another cell's stores, as a write is. Its Postgres pool
-    is closed after it."""
+    """Fails when `--abort` does not reach `_abort`, or runs as a read or for no org: on a
+    cell it must be refused on another cell's stores, as a write is. Its Postgres pool is
+    closed after it."""
     import argparse
 
     seen: dict[str, Any] = {}

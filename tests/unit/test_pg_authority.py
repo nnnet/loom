@@ -1197,9 +1197,9 @@ async def test_a_replica_of_the_other_authority_refuses(
 async def test_a_replica_refuses_a_move_in_progress_naming_how_to_end_it(
     monkeypatch: pytest.MonkeyPatch, authority: dict[str, object], configured: str
 ) -> None:
-    """Fails when a replica boots while ClickHouse records `migrating`, or its refusal
-    does not name how the move ends, or names `--abort`, which refuses that record in
-    this build."""
+    """Fails when a replica boots while ClickHouse records `migrating`, or its refusal does
+    not name how the move ends, or names `--abort`, which refuses that record in this build.
+    """
     from server.core.pg import AuthorityMismatch
     from server.core.pg_profile import _require_authority
 
