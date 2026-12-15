@@ -4,23 +4,26 @@ when the document they were mined from is removed for privacy or a speaker is er
 
 Per namespace, in groups of at most `GROUP_KEYS` keys: the ids and records are read
 first; then, inside the rule-256 fence a forget takes (`refusals.forget_fence`), the
-Postgres authority's rows and then every ClickHouse table of `DECISION_PURGE_TABLES`;
-then a residue check, of the Postgres heads too, and only for the keys with nothing left
-are the lineage edges written `deleted`. A key whose rows are still readable (a running
-mutation, a fence that was busy, a delivery that landed during the deletes) keeps its
-edges and is answered unconfirmed, for the caller's next call. No content refusal is
-recorded: a purged decision is not refused.
+Postgres authority's rows, under Postgres the wait for the namespace's content sends in
+flight, and then every ClickHouse table of `DECISION_PURGE_TABLES`; then a residue check,
+of the Postgres heads too, and only for the keys with nothing left are the lineage edges
+written `deleted`. A key whose rows are still readable (a running mutation, a fence that
+was busy, a delivery that landed during the deletes) keeps its edges and is answered
+unconfirmed, for the caller's next call, as is the group while a content send of its
+namespace may still land. No content refusal is recorded: a purged decision is not
+refused.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Final, Literal
 
-from server.core import ch_params, lease_writes, pg
+from server.core import ch_params, content_deliveries, lease_writes, pg, rmt_carry
 from server.core.ch import write_limit_s
 from server.memory.app import webhooks
 from server.memory.domain.lineage import ERASURE_CAUSE, EXTRACTOR_AGENT, MemoryKey
@@ -41,6 +44,9 @@ log = logging.getLogger(__name__)
 # not a setting: one mutation running and one queued, per table (ClickHouse orders a
 # table's mutations across all parts; a sum over tables would let one table queue six)
 MUTATIONS_AHEAD_PER_TABLE: Final = 2
+# not a setting: the share of the fence block's time left the wait for content sends may
+# take; the rest is the ClickHouse deletes'
+SENDS_SHARE: Final = 0.5
 
 
 async def mutations_behind() -> bool:
@@ -134,6 +140,7 @@ async def _purge_group(
     # the deletes and the residue check bind one part at a time.
     parts = list(ch_params.chunks_multi(group, widths=_widths(ids, records)))
     fence = refusals.forget_fence(rows)
+    sends: list[content_deliveries.InFlight] = []
     try:
         async with lease_writes.fenced_many(
             sorted(fence.names), gates=fence.gates, slots=fence.slots, wait_s=write_limit_s()
@@ -141,6 +148,7 @@ async def _purge_group(
             if pg.enabled():  # 3: the authority first; nothing is sent to ClickHouse yet
                 pairs = [(namespace, i) for k in group for i in ids.get(k, ())]
                 await pg_memory.delete_pg_memory_keys(org, pairs, rows=rows)
+                sends = await _content_sends_left(org, namespace)
             uncertain(True)
             await _delete(org, namespace, parts, ids, records, shared, vectors, due_by)
             uncertain(False)
@@ -163,7 +171,31 @@ async def _purge_group(
         await webhooks.announce(
             [("memory.tombstoned", memory_change(r, int(r.version))) for r in live]
         )
+    if sends:
+        # The next call deletes by key what such a send landed, then confirms.
+        log.info(
+            "decision purge: %d content sends of %s may still land; the group waits for "
+            "the next call",
+            len(sends),
+            org,
+        )
+        return 0
     return await _confirm(org, namespace, parts, ids, identities, cause=cause, pass_id=pass_id)
+
+
+async def _content_sends_left(org: str, namespace: str) -> list[content_deliveries.InFlight]:
+    """Wait for the namespace's content sends in flight, up to `SENDS_SHARE` of the fence
+    block's time left, and answer those still there. Read after the Postgres deletes
+    committed: a send admitted under a purged key's head lock before them opened its row
+    before that. A chunk send takes no head lock: one that opens later retires its own
+    chunks once its read after the insert finds the key gone (`set_chunks`)."""
+    end = rmt_carry.lease_writes_end()
+    if end is None:
+        raise RuntimeError("the purge waits for content sends inside its fence")
+    now = time.monotonic()
+    until = now + (end - rmt_carry.send_bound_s() - now) * SENDS_SHARE
+    seen = await content_deliveries.in_scope(org, [namespace])
+    return await content_deliveries.wait_gone(org, seen, until=until)
 
 
 def _ids_of(part: Sequence[str], ids: Mapping[str, Collection[str]]) -> dict[str, Collection[str]]:

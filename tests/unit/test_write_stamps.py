@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from server.core import ch as ch_mod
-from server.core import lease_writes, pg, rmt_carry, unconfirmed, write_stamps
+from server.core import content_deliveries, lease_writes, pg, rmt_carry, unconfirmed, write_stamps
 from server.core.ch_writes import partition_of
 from server.memory.store import MemoryRow, pg_memory, refusals, shared
 from server.settings import settings
@@ -66,6 +66,10 @@ class _Conn:
             self.log.append(("mark", list(marks)))
         elif sql == pg_memory._mark_sql():
             self.log.append(("mark", list(zip(*args, strict=True))))
+        elif sql == content_deliveries._OPEN:
+            self.log.append(("open", None))
+        elif sql == content_deliveries._DELETE:
+            self.log.append(("close", None))
         else:
             self.log.append(("sql", sql))
         return "OK"
@@ -403,8 +407,10 @@ def admitted(monkeypatch: pytest.MonkeyPatch, log: list[tuple[str, Any]]) -> Non
 async def test_a_content_insert_marks_on_its_publications_connection(
     conn: _Conn, ch: ch_mod.CHClient, log: list[tuple[str, Any]], table: str
 ) -> None:
+    """The send's delivery row opens in a statement of its own before the transaction, and
+    closes as the block's last statement, before the markers."""
     await refusals.insert_content_rows(ch, table, [{"agent": "a", **KEYED[table], "content": "c"}])
-    assert _kinds(log) == ["BEGIN", "lock", "insert", "mark", "COMMIT"]
+    assert _kinds(log) == ["open", "BEGIN", "lock", "insert", "close", "mark", "COMMIT"]
 
 
 def _shared_row(**over: Any) -> dict[str, Any]:

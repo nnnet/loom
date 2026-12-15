@@ -160,6 +160,7 @@ PG_EXEMPT: dict[str, str] = {
     "loom.graph_inflight": "the graph projections in flight; ids and start times, no content",
     "loom.graph_writes": "a graph-write counter per namespace; no content",
     "loom.suite_sends": "written by no build; tokens and deadlines, no content",
+    "loom.content_deliveries": "a content send in flight; a random token and a lease end",
     "loom.suites_backfill": "the boot copy's one row: the last namespace its walk copied",
     "loom.erasure_ledger": "the erasures requested of an org; holds no content",
     "loom.authority_mover_scopes": "a pre-copy's progress per scope; holds no content",

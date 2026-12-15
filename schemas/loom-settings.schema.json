@@ -7040,7 +7040,7 @@
           "default": 30,
           "minimum": 5,
           "type": "integer",
-          "description": "Seconds the delivery workers hold a memory revision's or a knowledge document's delivery before another may take it; also how long the conflict resolver sets aside a row whose flagged peer is not yet in ClickHouse."
+          "description": "Seconds the delivery workers hold a memory revision's or a knowledge document's delivery before another may take it; also the lease of a content send's delivery row (evidence, chunks, user corrections), which an erasure waits out when its sender stopped, and how long the conflict resolver sets aside a row whose flagged peer is not yet in ClickHouse."
         },
         "pg_delivery_max_attempts": {
           "default": 10,

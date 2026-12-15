@@ -6624,8 +6624,10 @@ settings:
   # pg_publish_confirm_budget_ms: 1000
 
   # Seconds the delivery workers hold a memory revision's or a knowledge document's
-  # delivery before another may take it; also how long the conflict resolver sets aside
-  # a row whose flagged peer is not yet in ClickHouse. [restart]
+  # delivery before another may take it; also the lease of a content send's delivery row
+  # (evidence, chunks, user corrections), which an erasure waits out when its sender
+  # stopped, and how long the conflict resolver sets aside a row whose flagged peer is
+  # not yet in ClickHouse. [restart]
   # pg_delivery_lease_seconds: 30
 
   # Background delivery of committed memory revisions and knowledge documents a request

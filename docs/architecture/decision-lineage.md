@@ -492,7 +492,10 @@ namespace, in groups of at most 500 keys:
    Postgres authority's heads, revisions, deliveries, unconfirmed markers, followers,
    usage counters and content keys of every id, in one transaction with the commit's lock order (heads,
    generations, deliveries), each id kept as evidence, and the wait for the removed
-   deliveries' leases (a delivery's send holds no stripe); then the embeddings and the
+   deliveries' leases (a delivery's send holds no stripe); then, under Postgres, the
+   namespace's content delivery rows are read and waited for, within half the fence's time
+   left (a content send holds no stripe either, and one admitted under a key's head lock
+   before the purge's opened its row before that commit); then the embeddings and the
    memory index's purge request, records, conflicts, chunks, statistics, the entity rows,
    the graph rows no other key links, the key links, entity vectors, by-id references,
    cached answers and precedents, the history and the heads last.
@@ -501,7 +504,9 @@ namespace, in groups of at most 500 keys:
    of the group at a time as the deletes are, so its keys and ids fit one form field.
    Under Postgres it also reads the keys' heads in the authority: a delivery's send holds
    no stripe, so a key committed again during the deletes, or under an id step 1 missed,
-   can land between them, and its head keeps the key unconfirmed.
+   can land between them, and its head keeps the key unconfirmed. A content delivery row
+   still there after step 2's wait keeps the whole group unconfirmed, with no residue
+   check: the next call deletes by key what that send landed, then confirms.
 
 A transfer job whose payload carries one of the ids loses it in the same Postgres
 transaction, every pair in one statement (`jobs.scrub_memories`).

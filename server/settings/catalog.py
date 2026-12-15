@@ -6703,8 +6703,10 @@ class StorageSettings(BaseModel):
     # their namespace waits on (self-managed replicas) or reads sequentially past (shared).
     pg_publish_confirm_budget_ms: Annotated[int, LIVE] = Field(default=1000, ge=0)
     # Seconds the delivery workers hold a memory revision's or a knowledge document's
-    # delivery before another may take it; also how long the conflict resolver sets aside
-    # a row whose flagged peer is not yet in ClickHouse.
+    # delivery before another may take it; also the lease of a content send's delivery row
+    # (evidence, chunks, user corrections), which an erasure waits out when its sender
+    # stopped, and how long the conflict resolver sets aside a row whose flagged peer is
+    # not yet in ClickHouse.
     pg_delivery_lease_seconds: int = Field(default=30, ge=5)
     # Background delivery of committed memory revisions and knowledge documents a request
     # did not publish (the publication lanes, the pg_delivery and knowledge_pg_delivery

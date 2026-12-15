@@ -148,8 +148,14 @@ async def test_native_committed_history_delivers_after_point_deletion_but_not_er
     async def transaction():
         yield conn
 
+    autocommitted: list[str] = []
+
+    async def execute(sql, *args):
+        autocommitted.append(sql.split(" (")[0])
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(pg, "execute", execute)
     rows = [build_memory_version_row(_row(value="retired copper lark"))]
 
     async def publish():
@@ -190,6 +196,10 @@ async def test_native_committed_history_delivers_after_point_deletion_but_not_er
                 else:
                     await refusals.insert_content_rows(ch, table, [raw])
             assert ch.inserts == []
+        # Each refused content send opened its content delivery row and discarded it.
+        opened = "INSERT INTO loom.content_deliveries"
+        discarded = "DELETE FROM loom.content_deliveries WHERE"
+        assert autocommitted == [opened, discarded] * len(tables)
     else:
         await refusals.check_postgres(conn, rows)
 

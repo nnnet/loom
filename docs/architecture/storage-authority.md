@@ -96,64 +96,60 @@ holders until every admitted send has finished or expired. Batches admit keys in
 waves and keep the earliest send deadline. Under the Postgres authority a delivery's sends
 take none: a flush's memory rows, search documents and old vectors' retirement, and the
 publication lanes', hold only the refusal locks and checks in Postgres
-([publication](#publication)). Every other sender keeps its fence there, and so does every
-sender under the ClickHouse authority. Memory rows commit before their embedding rows are
-inserted, so a refused value write publishes no searchable text.
-The timeout and send guard use absolute deadlines sampled before the remaining
-holder budget is read, so a process suspension cannot extend its ownership window.
-Contending writers wait within the effective write timeout's admission budget. A
-partially admitted batch releases its holders before waiting and trying again.
-A high-sensitivity write refused before admission leaves prior search data live;
-an admitted memory send is still fenced if its outcome is unknown or cancellation
-arrives during holder release.
-Acknowledged copies record their commit before holder cleanup, and still run their
-announcements and follow-ups when that cleanup is cancelled.
-Point writes retain their hash-only receipt and announcement after an acknowledged
-insert, including cancellation during holder release.
-On ClickHouse, a successful `memory.set` insert requires an acknowledged audit receipt.
-Receipt failure reports `BACKEND_UNAVAILABLE` for `memory.set.audit`, with
-`outcome_unknown=true`, after completing the committed row's safety follow-ups.
-The deferred error leaves graph reconciliation and high-sensitivity edge-drop
-obligations intact; their ordered follow-ups finish even under cancellation.
-The error says that memory was written: read the current row before retrying.
-The memory and audit inserts are separate; a process loss between them is not an
-atomic transaction. Postgres commits the revision receipt and delivery debt with the row.
-These follow-up sequences and the high-sensitivity fence finish despite repeated
-request cancellation, and propagate the original cancellation once they finish.
-A fence over many keys takes them in waves: when no key of a wave is held, one holder
-takes the whole wave with one read and one strict insert, which lands every key or none,
-and releases it with one delete. A wave with a key another holder keeps live is refused
-after that read, as that key alone would be, and admission retries it; a wave whose held
-key is stale is taken key by key, which takes that key over. The names are the same
-either way, so an eraser or an older build taking one key sees the wave.
-A write's refusal stripes are not taken in waves: it reads its first wave of key fences and
-the gate and all 32 stripes of each of its scopes in one statement, and inserts the free key
-fences and one free stripe of each scope in one; its further key fences follow in waves.
-A deletion takes the gates of its scopes, then their stripes in waves in sorted order,
-keeping the free run of each wave and waiting for a held key alone while it holds the rest.
-Holder release uses bounded waves too, so a batch does not exhaust its own connection
-pool during cleanup. Large ClickHouse namespace restores insert bounded batches to
-keep admission inside each batch's lease budget.
-`LOOM_CH_WRITE_FENCE_CONCURRENCY` bounds each wave, capped by a bounded HTTP pool;
-`LOOM_CH_RESTORE_BATCH_ROWS` bounds each restore insert.
-A fence's own deadline answers 503 `BACKEND_UNAVAILABLE`; `outcome_unknown` is true
-when an admitted send may have landed, and its holders stay until sends expire.
-A busy fence or an unavailable
-Keeper refuses the write with a retryable 503. A forget that meets a fence another write
-left to expire, which frees later than its wait allows, answers 503 `BACKEND_UNAVAILABLE`,
-"another write in this scope may still land, so the deletion stopped this time; it is safe
-to retry once that write's hold expires", with `retry_after_s` the seconds until that fence
-frees (1 to 60). A `memory.clear` admits each block of 16 keys on its own, so one refused
-part-way keeps the blocks it already tombstoned, and resending it finishes the rest. An
-erasure step that meets such a fence fails with the same text in its `failure_reason`, and
-the saga runs the step again. The check covers version inserts, not in-place counter
-updates or redaction mutations. A serving build without these fences does not participate;
-during a rolling upgrade, the guarantee requires every writer to run a build that takes
-them and every older writer's admitted send to have settled.
-The [memory writer fence cutover](../operations/upgrades.md#memory-writer-fence-cutover)
-stops serving and background writers, waits out bounded sends, and states when the
-guarantee and optional settings apply. Both builds serve the same schema.
-An older writer can still reproduce the unchecked expiry race during that transition.
+([publication](#publication)). Nor does a content send (evidence, chunks, user corrections):
+it commits a content delivery row instead ([content deliveries](#content-deliveries)). Every
+other sender keeps its fence there, and so does every sender under the ClickHouse authority.
+Memory rows commit before their embedding rows are inserted, so a refused value write
+publishes no searchable text. The timeout and send guard use absolute deadlines sampled
+before the remaining holder budget is read, so a process suspension cannot extend its
+ownership window. Contending writers wait within the effective write timeout's admission
+budget. A partially admitted batch releases its holders before waiting and trying again. A
+high-sensitivity write refused before admission leaves prior search data live; an admitted
+memory send is still fenced if its outcome is unknown or cancellation arrives during holder
+release. Acknowledged copies record their commit before holder cleanup, and still run their
+announcements and follow-ups when that cleanup is cancelled. Point writes retain their
+hash-only receipt and announcement after an acknowledged insert, including cancellation
+during holder release. On ClickHouse, a successful `memory.set` insert requires an
+acknowledged audit receipt. Receipt failure reports `BACKEND_UNAVAILABLE` for
+`memory.set.audit`, with `outcome_unknown=true`, after completing the committed row's safety
+follow-ups. The deferred error leaves graph reconciliation and high-sensitivity edge-drop
+obligations intact; their ordered follow-ups finish even under cancellation. The error says
+that memory was written: read the current row before retrying. The memory and audit inserts
+are separate; a process loss between them is not an atomic transaction. Postgres commits the
+revision receipt and delivery debt with the row. These follow-up sequences and the
+high-sensitivity fence finish despite repeated request cancellation, and propagate the
+original cancellation once they finish. A fence over many keys takes them in waves: when no
+key of a wave is held, one holder takes the whole wave with one read and one strict insert,
+which lands every key or none, and releases it with one delete. A wave with a key another
+holder keeps live is refused after that read, as that key alone would be, and admission
+retries it; a wave whose held key is stale is taken key by key, which takes that key over.
+The names are the same either way, so an eraser or an older build taking one key sees the
+wave. A write's refusal stripes are not taken in waves: it reads its first wave of key
+fences and the gate and all 32 stripes of each of its scopes in one statement, and inserts
+the free key fences and one free stripe of each scope in one; its further key fences follow
+in waves. A deletion takes the gates of its scopes, then their stripes in waves in sorted
+order, keeping the free run of each wave and waiting for a held key alone while it holds the
+rest. Holder release uses bounded waves too, so a batch does not exhaust its own connection
+pool during cleanup. Large ClickHouse namespace restores insert bounded batches to keep
+admission inside each batch's lease budget. `LOOM_CH_WRITE_FENCE_CONCURRENCY` bounds each
+wave, capped by a bounded HTTP pool; `LOOM_CH_RESTORE_BATCH_ROWS` bounds each restore
+insert. A fence's own deadline answers 503 `BACKEND_UNAVAILABLE`; `outcome_unknown` is true
+when an admitted send may have landed, and its holders stay until sends expire. A busy fence
+or an unavailable Keeper refuses the write with a retryable 503. A forget that meets a fence
+another write left to expire, which frees later than its wait allows, answers 503
+`BACKEND_UNAVAILABLE`, "another write in this scope may still land, so the deletion stopped
+this time; it is safe to retry once that write's hold expires", with `retry_after_s` the
+seconds until that fence frees (1 to 60). A `memory.clear` admits each block of 16 keys on
+its own, so one refused part-way keeps the blocks it already tombstoned, and resending it
+finishes the rest. An erasure step that meets such a fence fails with the same text in its
+`failure_reason`, and the saga runs the step again. The check covers version inserts, not
+in-place counter updates or redaction mutations. A serving build without these fences does
+not participate; during a rolling upgrade, the guarantee requires every writer to run a
+build that takes them and every older writer's admitted send to have settled. The [memory
+writer fence cutover](../operations/upgrades.md#memory-writer-fence-cutover) stops serving
+and background writers, waits out bounded sends, and states when the guarantee and optional
+settings apply. Both builds serve the same schema. An older writer can still reproduce the
+unchecked expiry race during that transition.
 
 ## Atomic episodic appends
 
@@ -202,6 +198,7 @@ that moves it.
 | `loom.memory_revisions`                 | `(org, namespace, seq)`                                    | every committed row, append-only (a redaction scrubs one in place, and with `LOOM_PG_PAYLOAD_CLEAR_ENABLED` the clearing pass clears a delivered one's payload past the horizon: [payload clearing](#payload-clearing)), with its hash-only audit row and its metadata in typed columns ([revision metadata](#revision-metadata))                                                       |
 | `loom.memory_deliveries`                | `(org, namespace, seq)`                                    | the targets a revision still owes ClickHouse (bits: 1 memory row, 2 search document, 4 audit row, 8 a deleted decision's record, 16 the old vectors), its lease and fencing token; deleted when the last target lands                                                                                                                                                                   |
 | `loom.memory_unconfirmed`               | `(org, namespace, id)`                                     | on a replicated ClickHouse, the rows ClickHouse acknowledged that no confirm has seen on every replica: a table, a witness row's key and version, and the revision (`seq`) of a delivery's marker; keys and versions, no values ([confirmed publication](#confirmed-publication))                                                                                                       |
+| `loom.content_deliveries`               | `(org, namespace, token)`                                  | a ClickHouse send of evidence, chunks or a user correction that may still land: a random token and its lease end, no content ([content deliveries](#content-deliveries))                                                                                                                                                                                                                |
 | `loom.memory_journal`                   | `(org, namespace, seq, committed_at)`                      | each commit's payload (its stored row and audit row) with its identity in typed columns, append-only, partitioned by the hour of the commit; written by no build yet ([the journal and the vector stage](#the-journal-and-the-vector-stage))                                                                                                                                            |
 | `loom.memory_journal_floor`             | `(org, namespace)`                                         | the highest seq of a dropped journal partition; empty while none with rows is dropped                                                                                                                                                                                                                                                                                                   |
 | `loom.memory_vector_stage`              | `(org, namespace, memory_id, version)`                     | UNLOGGED: a writer's vectors for one version until a send publishes them; written by no build yet                                                                                                                                                                                                                                                                                       |
@@ -1008,6 +1005,33 @@ older version, lands under them). The table TTL a retention setting puts on
 `retention_days`) would delete ClickHouse's copies alone, so it is not applied to any of
 the three under this authority, and the boot refuses the two settings.
 
+### Content deliveries
+
+A ClickHouse send of memory content that no memory delivery publishes (an evidence row, a
+long value's chunks, a user correction) takes no refusal fence under this authority. Before
+its checked transaction it commits one row of `loom.content_deliveries` per (org, namespace)
+of its rows, in one autocommitted statement, leased for `LOOM_PG_DELIVERY_LEASE_SECONDS`
+(`server/core/content_deliveries.py`). The checked transaction takes the refusal locks,
+checks the refusals and the open erasures, runs the insert, which starts only within the
+row's lease, and deletes the row as its last statement. A send refused before it sent
+anything (a held lock, an open erasure, a refused value, checks that outlasted the lease)
+deletes its row at once, through a cancellation too; one whose insert may still be running
+(a timeout, a cancel) leaves it, and the retention sweep deletes it once its lease and the
+insert bound have passed. So a send costs two round trips where a fence took three, an org
+has no cap on its sends in flight, and an uncertain send holds back no other writer.
+
+An erasure's Postgres step reads its scope's rows after its ledger row committed and waits
+until each is gone or past its lease and the insert bound ([erasure](#erasure)). A row it
+does not see was deleted once nothing its send started could still land, or committed after
+the read, so its checked transaction starts later, meets the open ledger row and sends
+nothing. The row commits before the checked transaction rather than in it: committed there
+it would show only after the insert ended, too late to bound an insert a rolled-back
+transaction left running. The decision purge reads its namespace's rows after its Postgres
+deletes commit and waits for them within half its fence's time left; while one is left, the
+group stays unconfirmed for the next call
+([decision lineage](decision-lineage.md#purge)). The extraction queue's payloads keep
+their fence: the first capture still reads that table after its drain.
+
 ### Audit
 
 Every committed row's hash-only audit row (`memory.revision`: key, id, version, content
@@ -1539,7 +1563,9 @@ answers its retryable 503, as its own commit would while the standby is down.
 Rows that have served their time are deleted by two always-on workers, not by the
 delivery passes: `pg_retention_sweep` deletes idempotency keys past their 24 hours,
 erased memories' ids past `LOOM_PG_ERASURE_EVIDENCE_HOURS` (with the usage counter row
-of each that no head holds) and taken-over settled deliveries past the insert bound;
+of each that no head holds), taken-over settled deliveries past the insert bound, staged
+vectors no delivery owes and [content delivery](#content-deliveries) rows past their lease
+and the insert bound;
 `knowledge_pg_retention_sweep` deletes erased documents' ids, settled knowledge
 deliveries and ingestion jobs no run has saved for 30 days. They run whatever
 `LOOM_PG_DELIVERY_ENABLED` says, so switching delivery off around a ClickHouse incident
@@ -1580,16 +1606,16 @@ other reasons first (the request path's commits and the transaction ids they use
 a cell shows a growing `loom.pg.sweep_backlog_age_s` and is closed to new orgs
 ([monitoring](../operations/monitoring.md#retention-sweeps)).
 
-The swept tables (`idempotency`, its TOAST table, `erased_memories`, `erased_documents`)
-and `audit_outbox` are vacuumed as queues, by 1000 dead rows rather than a fraction of
-the table, with no cost settings of their own, so they stay in the shared autovacuum
-cost balance at the cell's rate (`023` to `026` in `schemas/pg_migrations/`, one file
-per table); `knowledge_jobs` and `memory_deliveries` already were. Postgres 16 skips the
-index pass of a vacuum that finds dead items on under 2% of the heap's pages, so a small
-threshold does not cost a full index scan per cycle. `idempotency` has `fillfactor` 90.
-Partitioning is declined: `idempotency`'s primary key `(org, key_hash)` is what replay
-relies on, and a takeover moves a key's expiry, so a key could exist in two daily
-partitions.
+The swept tables (`idempotency`, its TOAST table, `erased_memories`, `erased_documents`) and
+`audit_outbox` are vacuumed as queues, by 1000 dead rows rather than a fraction of the
+table, with no cost settings of their own, so they stay in the shared autovacuum cost
+balance at the cell's rate (`023` to `026` in `schemas/pg_migrations/`, one file per table);
+`knowledge_jobs`, `memory_deliveries` and `content_deliveries` already were. Postgres 16
+skips the index pass of a vacuum that finds dead items on under 2% of the heap's pages, so a
+small threshold does not cost a full index scan per cycle. `idempotency` has a
+`fillfactor` of 90. Partitioning is declined: `idempotency`'s primary key `(org, key_hash)`
+is what replay relies on, and a takeover moves a key's expiry, so a key could exist in two
+daily partitions.
 
 ## Idempotency
 
@@ -1682,12 +1708,16 @@ a parked delivery is waited for by its `fenced_until`, the last moment a holder 
 longer holds it may send (the lease of its last holder when a claim parks it, or the
 time of a failed publish). The ClickHouse steps run after that wait, which is part of
 `erasure.request`'s answer when it runs the saga: about 80 s past the latest such lease
-with the default settings. Between the wait and those steps, `memory.refusals.delivered`
-records refusals from the scope's memory rows and search documents in ClickHouse, the one
-capture of those two tables: `memory.refusals` reads neither under this authority, since a
-delivery's send takes no fence for its drain to wait out. A replay after a restore does not
-run it; a resumed saga that runs `pg_memory.delete` again runs it again too, and an erasure
-requeued after a Postgres restore runs both captures again, which record only what
+with the default settings. The step also reads, once and before its pages, the [content
+delivery](#content-deliveries) rows of its scope (a namespace erasure its namespaces', a
+user erasure every one of the org's), and waits, alongside the publishers, until each is
+gone or past its lease and the insert bound. Between the wait and those steps,
+`memory.refusals.delivered` records refusals from the scope's memory rows, search
+documents, evidence and chunks in ClickHouse, the one capture of those four tables:
+`memory.refusals` reads none of them under this authority, since neither a delivery's send
+nor a content send takes a fence for its drain to wait out. A replay after a restore does
+not run it; a resumed saga that runs `pg_memory.delete` again runs it again too, and an
+erasure requeued after a Postgres restore runs both captures again, which record only what
 ClickHouse still holds. So each capture page's refusal rows also go to ClickHouse's
 `loom.memory_refusals`, the refusal twin: a page of `memory.refusals` or
 `memory.refusals.delivered` once its transaction has committed and before the step's

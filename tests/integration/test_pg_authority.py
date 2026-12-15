@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -9472,7 +9473,44 @@ async def test_user_erasure_covers_every_appended_occurrence(
 
 def _land_late(ch_client: Any, table: str, org: str, ns: str, user: str, text: str) -> None:
     """A memory row (copied into `loom.memory_versions` by its view) or a search document
-    of the scope, as a delivery's send lands it."""
+    of the scope, as a delivery's send lands it, or an evidence row or a long value's chunk,
+    as a content send lands it."""
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if table == "loom.memory_evidence":
+        ch_client.insert(
+            table,
+            [[uuid.uuid4(), org, ns, "a", user, "s", text, digest]],
+            column_names=[
+                "evidence_id",
+                "org",
+                "namespace",
+                "agent",
+                "user_id",
+                "session_id",
+                "content",
+                "content_sha256",
+            ],
+        )
+        return
+    if table == "loom.memory_chunks":
+        ch_client.insert(
+            table,
+            [[org, ns, "a", user, "-", 0, digest, text, [0.0] * 3072, "m", "late"]],
+            column_names=[
+                "org",
+                "namespace",
+                "agent",
+                "user_id",
+                "session_id",
+                "chunk_index",
+                "content_sha256",
+                "content",
+                "embedding",
+                "embedding_model",
+                "parent_memory_key",
+            ],
+        )
+        return
     identity = [org, ns, "a", user, "-", "late", "fact"]
     columns = ["org", "namespace", "agent", "user_id", "session_id", "memory_key", "memory_type"]
     if table == "loom.memory_versions":
@@ -9500,15 +9538,24 @@ def _land_late(ch_client: Any, table: str, org: str, ns: str, user: str, text: s
 
 @pytest.mark.usefixtures("process_ch")
 @pytest.mark.parametrize("landed", ["before", "after"])
-@pytest.mark.parametrize("table", ["loom.memory_versions", "loom.memory_embeddings"])
+@pytest.mark.parametrize(
+    "table",
+    [
+        "loom.memory_versions",
+        "loom.memory_embeddings",
+        "loom.memory_evidence",
+        "loom.memory_chunks",
+    ],
+)
 @pytest.mark.parametrize("kind", ["namespace", "user_id"])
 async def test_an_erasure_refuses_what_a_delivery_landed_after_its_refusal_step(
     call: Any, pg_conn: Any, org: str, ch_client: Any, kind: str, table: str, landed: str
 ) -> None:
-    """A memory row or search document of the scope, landed before or after the refusal
-    step, is refused once `pg_memory.delete` and `memory.refusals.delivered` have run, and
-    not before: the refusal step reads neither table under this authority. The unit order
-    test pins `memory.refusals.delivered` right after `pg_memory.delete`."""
+    """A memory row, search document, evidence row or long value's chunk of the scope,
+    landed before or after the refusal step, is refused once `pg_memory.delete` and
+    `memory.refusals.delivered` have run, and not before: the refusal step reads none of
+    these tables under this authority. The unit order test pins
+    `memory.refusals.delivered` right after `pg_memory.delete`."""
     from server.core import pg
     from server.erasure.app.saga_steps import NAMESPACE_STEPS, USER_STEPS, authority_steps
 
@@ -9634,6 +9681,61 @@ async def test_a_refusal_step_does_not_wait_for_a_delivery_send_and_the_next_cap
     returned = await call(
         "memory.set", _set("future", "again", refused, user_id=user, classify=False)
     )
+    assert returned.status_code == 422, returned.text
+    assert returned.json()["detail"]["reason"] == "forgotten"
+
+
+@pytest.mark.usefixtures("process_ch")
+async def test_a_refusal_step_does_not_wait_for_a_content_send_and_the_erasure_waits_for_its_row(
+    call: Any, pg_conn: Any, org: str
+) -> None:
+    """An evidence send of the user's, held inside its insert, holds its content delivery
+    row and no fence, so the refusal step does not wait for it. `pg_memory.delete` waits
+    until the row goes when the send lands, well before its lease and the insert bound,
+    and `memory.refusals.delivered` then records the evidence, whose text is refused."""
+    from server.core import pg
+    from server.core.ch import get_client
+    from server.erasure.app.saga_steps import USER_STEPS, authority_steps
+    from server.memory.store import refusals
+
+    ns, user = f"pg-{uuid.uuid4().hex[:8]}", f"u-{uuid.uuid4().hex[:8]}"
+    text = f"evidence a held send carries {uuid.uuid4().hex}"
+    row = {
+        "evidence_id": str(uuid.uuid4()),
+        "org": org,
+        "namespace": ns,
+        "agent": "a",
+        "user_id": user,
+        "session_id": "s",
+        "content": text,
+        "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }
+    rows_of = "SELECT count(*) FROM loom.content_deliveries WHERE org = $1"
+    held = _HeldInsert(get_client(), "loom.memory_evidence")
+    steps = dict(authority_steps(USER_STEPS))
+    sending = asyncio.create_task(refusals.insert_content_rows(held, "loom.memory_evidence", [row]))
+    deleting: asyncio.Task[Any] | None = None
+    try:
+        await asyncio.wait_for(held.entered.wait(), timeout=30)
+        assert await pg_conn.fetchval(rows_of, org) == 1
+        # Well inside the write limit a drain waits on a held fence.
+        assert await asyncio.wait_for(steps["memory.refusals"](org, user), timeout=20) == 0
+        assert not sending.done()
+        deleting = asyncio.create_task(steps["pg_memory.delete"](org, user))
+        await asyncio.sleep(1)
+        assert not deleting.done()
+        held.release.set()
+        await asyncio.wait_for(sending, timeout=30)
+        # The row's lease and the insert bound are more than a minute away.
+        await asyncio.wait_for(deleting, timeout=15)
+        recorded = await steps["memory.refusals.delivered"](org, user)
+    finally:
+        held.release.set()
+        await asyncio.gather(sending, *([deleting] if deleting else []), return_exceptions=True)
+        await pg.close_pool()
+    assert recorded > 0
+    assert await pg_conn.fetchval(rows_of, org) == 0
+    returned = await call("memory.set", _set("future", "again", text, user_id=user, classify=False))
     assert returned.status_code == 422, returned.text
     assert returned.json()["detail"]["reason"] == "forgotten"
 

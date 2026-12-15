@@ -1,7 +1,8 @@
 """Statements over loom.memory_user_corrections: the user turns session captures examined
 and the user corrections found in them (`server.memory.app.user_corrections`). Every row
-is inserted through the refusal fence (`refusals.insert_content_rows`), which holds the
-erasure lease, so no row lands after an erasure of its scope."""
+is inserted through `refusals.insert_content_rows`, so no row lands after an erasure of its
+scope: under Postgres the send commits a content delivery row that the erasure waits for,
+under ClickHouse alone it holds the refusal fence that the erasure drains."""
 
 from __future__ import annotations
 

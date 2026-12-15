@@ -19,7 +19,7 @@ import asyncpg
 import pytest
 from pydantic import ValidationError
 
-from server.core import idempotency, pg
+from server.core import content_deliveries, idempotency, pg
 from server.knowledge.store import pg_documents, pg_jobs
 from server.memory.store import pg_memory
 from server.observability import pg_pipeline
@@ -522,6 +522,7 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         (pg_memory, "sweep_erasure_evidence", "erasure_evidence_age"),
         (pg_memory, "sweep_settled", "settled_age"),
         (pg_memory, "sweep_staged", "staged_age"),
+        (content_deliveries, "sweep_expired", "expired_age"),
         (pg_documents, "sweep_erasure_evidence", "erasure_evidence_age"),
         (pg_documents, "sweep_settled", "settled_age"),
         (pg_jobs, "expire", "expired_age"),
@@ -544,7 +545,7 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
     [
         (
             "server.memory.workers.pg_retention_sweep",
-            ["expired_keys", "expired_evidence", "swept_settled", "swept_staged"],
+            ["expired_keys", "expired_evidence", "swept_settled", "swept_staged", "swept_content"],
         ),
         (
             "server.knowledge.workers.pg_retention_sweep",
@@ -640,6 +641,7 @@ def _fetchrow(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[tuple[str, t
         (lambda after: idempotency.sweep_expired(50, after), "expires_at"),
         (lambda after: pg_memory.sweep_erasure_evidence(50, after), "erased_at"),
         (lambda after: pg_memory.sweep_settled(50, after), "lease_until"),
+        (lambda after: content_deliveries.sweep_expired(50, after), "lease_until"),
         (lambda after: pg_documents.sweep_erasure_evidence(50, after), "erased_at"),
         (lambda after: pg_documents.sweep_settled(50, after), "lease_until"),
         (lambda after: pg_jobs.expire(50, after), "updated_at"),
@@ -664,6 +666,18 @@ async def test_erasure_evidence_is_swept_after_its_hours(monkeypatch: pytest.Mon
     assert await pg_memory.sweep_erasure_evidence(50) == (3, T0)
     assert seen[0][1] == (6, 50, None)
     assert "counters AS (DELETE FROM loom.memory_usage_counters" in seen[0][0]
+
+
+async def test_content_rows_are_swept_past_their_lease_and_the_insert_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bound the readers keep (`in_scope`, `wait_gone`), so no row whose send may
+    still land is deleted."""
+    seen = _fetchrow(monkeypatch, (3, T0))
+    assert await content_deliveries.sweep_expired(50, T0) == (3, T0)
+    ((sql, args),) = seen
+    assert args == (pg.insert_bound_s(), T0, 50)
+    assert "lease_until < now() - make_interval(secs => $1::float8)" in sql
 
 
 async def test_job_expiry_is_one_autocommit_statement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -694,6 +708,7 @@ def _fetchval(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[tuple[str, t
         idempotency.expired_age,
         pg_memory.erasure_evidence_age,
         pg_memory.settled_age,
+        content_deliveries.expired_age,
         pg_documents.erasure_evidence_age,
         pg_documents.settled_age,
         pg_jobs.expired_age,

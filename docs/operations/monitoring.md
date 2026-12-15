@@ -600,12 +600,13 @@ Alerts:
 ### Retention sweeps
 
 Under the Postgres authority the `pg_retention_sweep` and `knowledge_pg_retention_sweep`
-workers delete expired idempotency keys, deletion evidence, settled deliveries and
-ingestion jobs ([storage authority](../architecture/storage-authority.md#retention-sweeps)),
-and read the swept tables' vacuum statistics first in each pass. A pass's row in
-`loom.worker_status` carries the rows each sweep deleted (`expired_keys`,
-`expired_evidence`, `swept_settled`, `expired_jobs`), `rescans_failed` and
-`sweep_seconds`, the time its batches ran.
+workers delete expired idempotency keys, deletion evidence, settled deliveries, staged
+vectors, content delivery rows past their lease and ingestion jobs
+([storage authority](../architecture/storage-authority.md#retention-sweeps)), and read the
+swept tables' vacuum statistics first in each pass. A pass's row in `loom.worker_status`
+carries the rows each sweep deleted (`expired_keys`, `expired_evidence`, `swept_settled`,
+`swept_staged`, `swept_content`, `expired_jobs`), `rescans_failed` and `sweep_seconds`,
+the time its batches ran.
 
 | Gauge                                            | Reads                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

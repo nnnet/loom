@@ -1,10 +1,12 @@
 """`purge_decisions`: its fence, the order of its deletes, every incarnation's id, the
 history's mutation held back while entity rows remain, and edges written `deleted` only
-for keys whose rows read clean, in ClickHouse and, under Postgres, in the authority."""
+for keys whose rows read clean, in ClickHouse and, under Postgres, in the authority, and
+with no content send of the namespace still in flight."""
 
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -12,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from server.core import ch_params, lease_writes
+from server.core import ch_params, lease_writes, rmt_carry
 from server.memory.app import decision_purge as app
 from server.memory.domain.lineage import EXTRACTOR_AGENT
 from server.memory.store import decision_purge as store
@@ -46,6 +48,10 @@ class _World:
         self.review_ids: list[list[str]] = []
         self.inside = False
         self.instant = False  # a mutation sent finishes before the residue reads
+        # The fence block's time, and the content sends each call's wait leaves.
+        self.block_s = 57.0
+        self.sends_left: list[list[Any]] = []
+        self.waits: list[float] = []
 
 
 @pytest.fixture
@@ -79,9 +85,20 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
             raise lease_writes.FenceUnavailableError("busy", kind="busy")
         w.inside = True
         try:
-            yield lambda _v: None
+            with rmt_carry.under_lease(time.monotonic() + w.block_s):
+                yield lambda _v: None
         finally:
             w.inside = False
+
+    async def in_scope(org: str, namespaces: Any, conn: Any = None) -> list[Any]:
+        note("sends")
+        assert namespaces == ["team"] or len(namespaces) == 1
+        return ["row"] if w.sends_left else []
+
+    async def wait_gone(org: str, seen: list[Any], *, until: float | None = None) -> list[Any]:
+        assert until is not None
+        w.waits.append(until - time.monotonic())
+        return w.sends_left.pop(0) if w.sends_left else []
 
     async def delete_embeddings(org: str, ns: str, keys: list[str], **kw: Any) -> None:
         note(f"embeddings:{kw['vectors']}")
@@ -201,6 +218,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     monkeypatch.setattr(app.pg_memory, "heads_by_keys", pg_heads)
     monkeypatch.setattr(app.pg, "enabled", lambda: True)
     monkeypatch.setattr(app.decision_reviews, "delete_by_memory_ids", delete_reviews)
+    monkeypatch.setattr(app.content_deliveries, "in_scope", in_scope)
+    monkeypatch.setattr(app.content_deliveries, "wait_gone", wait_gone)
     return w
 
 
@@ -269,6 +288,7 @@ async def test_the_deletes_run_inside_the_fence_and_the_rest_outside(world: _Wor
         "record_ids",
         "shared_keys",
         "pg@fence",
+        "sends@fence",
         "embeddings:window@fence",
         "rows@fence",
         "entity_mutations@fence",
@@ -344,6 +364,44 @@ async def test_a_key_committed_again_during_the_deletes_stays_unconfirmed(
     assert len(world.edge_writes) == 1
 
 
+async def test_a_content_send_left_at_the_budget_keeps_the_group_for_the_next_call(
+    world: _World,
+) -> None:
+    """Under Postgres the namespace's content delivery rows are read after the Postgres
+    deletes and waited for up to half the fence block's time left; the ClickHouse deletes
+    run whatever the wait left, and a row still there answers 0 with no residue read and
+    no edge written. The next call, the row gone, deletes again and confirms."""
+    world.heads = {(ORG, "team", EXTRACTOR_AGENT, "-", "-", "decision:a"): _head("m1")}
+    world.block_s = 40.0
+    world.sends_left = [["row"]]
+    keys = [_key("team", "decision:a")]
+    assert await app.purge_decisions(ORG, keys, cause="retention", pass_id="p", vectors="now") == 0
+    assert 19 < world.waits[0] <= 20
+    first = world.log[: world.log.index("downgrade")]
+    assert first.index("pg@fence") < first.index("sends@fence") < first.index("rows@fence")
+    assert "announce" in world.log
+    assert "residue" not in world.log and world.edge_writes == []
+    world.log.clear()
+    assert await app.purge_decisions(ORG, keys, cause="retention", pass_id="p", vectors="now") == 1
+    assert "sends@fence" in world.log and "rows@fence" in world.log
+    assert "residue" in world.log and len(world.edge_writes) == 1
+
+
+async def test_a_content_send_that_answers_in_the_wait_is_purged_in_one_call(
+    world: _World,
+) -> None:
+    world.heads = {(ORG, "team", EXTRACTOR_AGENT, "-", "-", "decision:a"): _head("m1")}
+    world.sends_left = [[]]  # the row went while the purge waited
+    keys = [_key("team", "decision:a")]
+    assert await app.purge_decisions(ORG, keys, cause="retention", pass_id="p", vectors="now") == 1
+    assert world.waits and len(world.edge_writes) == 1
+
+
+async def test_the_wait_for_content_sends_runs_inside_a_fence() -> None:
+    with pytest.raises(RuntimeError, match="inside its fence"):
+        await app._content_sends_left(ORG, "team")
+
+
 async def test_clickhouse_alone_reads_no_postgres_heads(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -352,6 +410,7 @@ async def test_clickhouse_alone_reads_no_postgres_heads(
     keys = [_key("team", "decision:a")]
     assert await app.purge_decisions(ORG, keys, cause="retention", pass_id="p", vectors="now") == 1
     assert "pg@fence" not in world.log and "pg_heads" not in world.log
+    assert "sends@fence" not in world.log
 
 
 async def test_a_group_with_entity_rows_waits_one_more_call_for_its_history(

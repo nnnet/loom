@@ -1,8 +1,9 @@
 """Under Postgres a delivery's ClickHouse sends (a flush's memory rows, search documents
 and old vectors' retirement, and the publication lanes') take no fence: each runs under
 its delivery lease, takes the refusal locks and checks the refusals in its Postgres
-transaction, and sends its insert inside it. Every other sender, and every sender under
-ClickHouse alone, keeps its fence. docs/architecture/rolling-upgrades.md, rule 317."""
+transaction, and sends its insert inside it. A content send commits a content delivery row
+instead (`content_deliveries`). Every other sender, and every sender under ClickHouse
+alone, keeps its fence. docs/architecture/rolling-upgrades.md, rule 317."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from server.core import lease_writes, pg, pg_lease
+from server.core import content_deliveries, lease_writes, pg, pg_lease
 from server.core.errors import BackendUnavailableError, ValidationError
 from server.core.hashing import served_row_value, sha256_value
 from server.memory.store import (
@@ -110,7 +111,8 @@ class _Connection:
         self.stores, self.n = stores, n
 
     async def execute(self, sql: str, *args: Any) -> None:
-        return None
+        if sql == content_deliveries._DELETE:
+            self.stores.events.append(("close", self.n))
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
         return not self.stores.locked if "pg_try_advisory" in sql else None
@@ -416,11 +418,26 @@ async def test_a_reject_with_no_hash_keeps_its_fence(stores: _Stores) -> None:
     _keeps_its_fence(stores)
 
 
-async def test_raw_content_keeps_its_fence(stores: _Stores) -> None:
+async def test_raw_content_commits_a_content_row_and_takes_no_fence(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A content send opens its delivery row before the checked transaction and closes it
+    in that transaction after the insert (`content_deliveries`)."""
+    opened: list[str] = []
+
+    async def execute(sql: str, *args: Any) -> str:
+        opened.append(sql)
+        return "OK"
+
+    monkeypatch.setattr(pg, "execute", execute)
     chunk = {**_head(stores), "content": _VALUE, "caption": "", "chunk_index": 0}
     await refusals.insert_content_rows(stores, "loom.memory_chunks", [chunk])
     assert stores.inserted["loom.memory_chunks"]
-    _keeps_its_fence(stores)
+    assert opened == [content_deliveries._OPEN]
+    stores.checked_before("loom.memory_chunks")
+    (insert,) = [e for e in stores.events if e[0] == "insert"]
+    assert stores.events[stores.events.index(insert) + 1] == ("close", insert[2])
+    assert stores.unfenced()
 
 
 async def test_an_extraction_payload_keeps_its_fence(stores: _Stores) -> None:

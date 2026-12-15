@@ -73,7 +73,10 @@ ClickHouse writers and deletions share admission fences. Every scope (organizati
 namespace, user id) has 32 admission stripes and a gate. A publisher takes one stripe of
 each scope its rows are in, any stripe that is free, and none while a deletion holds the
 scope's gate; its row count does not change what it takes. Under Postgres a delivery's send
-takes none: its delivery lease bounds it, and the erasure waits that lease out. A deletion
+takes none: its delivery lease bounds it, and the erasure waits that lease out. Nor does a
+content send (evidence, chunks, a user correction): it commits a content delivery row
+before its checked transaction and deletes it once its send answered, and an erasure waits
+until that row is gone or past its lease and the insert bound. A deletion
 takes the gate of each scope it covers, then every stripe of it, in one order shared by all
 deletions, holding what it has while it waits for the rest: a successful delete covers its
 user's scope, or its namespace's when the user id is `'-'`, the default shared across
@@ -107,8 +110,9 @@ those namespaces' writes; the erasure's open ledger row still blocks the intake 
 (below). Erasure pages order among themselves on the organization lock, which writers do not
 take: a user erasure holds it exclusively, and a namespace erasure shares it, including when
 it spans several namespaces. Under Postgres, once the erasure has waited out the publishers
-of the deliveries it removed, its next step is the one capture of the scope's memory rows
-and search documents, so whatever a delivery's send landed is refused too.
+of the deliveries it removed and the content sends in flight, its next step is the one
+capture of the scope's memory rows, search documents, evidence and chunks, so whatever
+those sends landed is refused too.
 
 Why the fences hold: a deletion holds every stripe of each scope it covers, and a fenced
 write holds at least one stripe of each scope it is in, so the two hold a common key, and a

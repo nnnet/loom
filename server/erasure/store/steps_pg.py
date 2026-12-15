@@ -39,6 +39,7 @@ publishers.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -46,7 +47,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from server.core import jobs, org_quota, pg, pg_cursors, usage_counts
+from server.core import content_deliveries, jobs, org_quota, pg, pg_cursors, usage_counts
 from server.core.datetimes import to_naive_utc
 from server.erasure.domain.scopes import ERASED
 from server.erasure.store.predicates import PERSON_COLUMNS, PRINCIPAL_KINDS
@@ -116,12 +117,18 @@ _BUMP_SCOPES = (
 
 
 async def _erase(org: str, namespaces: list[str] | None, user_id: str | None) -> int:
-    """The scope's rows out of Postgres, then the wait for their publishers."""
+    """The scope's rows out of Postgres, then the wait for their publishers and for the
+    content sends in flight, the longer of the two."""
+    # Read once, before the pages and after the ledger row committed: a content send whose
+    # row commits later checks the refusals after that, meets the open ledger row and sends
+    # nothing. A user erasure refuses every send of the org (`scopes.may_cover`) and its
+    # capture reads rows other identities derived from the user's: it reads the org's rows.
+    sends = await content_deliveries.in_scope(org, namespaces if user_id is None else None)
     removed, leases = await _erase_once(org, namespaces, user_id)
     # A delivery another holder finished is kept settled until the insert bound has
     # passed after its lease and any fence (`pg_memory.sweep_settled`): its lease is
     # among these.
-    await pg.wait_out(leases)
+    await asyncio.gather(pg.wait_out(leases), content_deliveries.wait_gone(org, sends))
     return removed
 
 
@@ -1024,6 +1031,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     ),
     "loom.suite_sends": (
         "a random token and a deadline per row; no content, and no build writes it."
+    ),
+    "loom.content_deliveries": (
+        "a random token and a lease end per (org, namespace) of a content send in flight; "
+        "no content. Deleted by its sender once its send answered, or past its lease and "
+        "the insert bound by the retention sweep; an erasure waits for its rows."
     ),
     "loom.memory_usage_counters": (
         "the usage fold's counts and last recall time per (org, namespace, memory_id); no "

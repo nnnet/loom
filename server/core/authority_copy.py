@@ -51,6 +51,7 @@ TABLE_CLASSES: Mapping[str, str] = {
     "suite_sends": "empty by design",
     "cursors": "empty by design",
     "cursor_entries": "empty by design",
+    "content_deliveries": "empty by design",
     "idempotency": "copied in the window",
     "idempotency_fences": "empty by design",
     "erased_memories": "empty by design",

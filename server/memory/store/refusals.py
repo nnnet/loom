@@ -26,7 +26,7 @@ from datetime import UTC
 from functools import partial
 from typing import Any
 
-from server.core import lease_writes, leases, pg, rmt_carry
+from server.core import content_deliveries, lease_writes, leases, pg, rmt_carry
 from server.core.ch import sequential_reads, set_query_tag, write_limit_s
 from server.core.ch_params import chunks
 from server.core.ch_writes import batched_insert_settings, committed_insert_settings
@@ -39,6 +39,7 @@ from server.erasure.domain.ledger_sql import LIVE_SESSION_ROWS
 from server.erasure.domain.scopes import may_cover_intake
 from server.memory.domain import refusals
 from server.memory.domain.vector_index import MEMORY_INDEX
+from server.settings import settings
 
 # Protocol constant: a deletion takes every stripe of its scopes, a publication one stripe
 # of each of its scopes; every build must use the same number.
@@ -1517,12 +1518,14 @@ def _raw_content_values(row: Mapping[str, Any]) -> list[Any]:
 
 
 async def insert_content_rows(ch: _CHClient, table: str, rows: Sequence[Mapping[str, Any]]) -> None:
-    """Refuse raw content under the same policy fences as canonical memory."""
+    """Refuse raw content under the same policy checks as canonical memory. Under Postgres
+    the send commits a content delivery row (`content_deliveries`) and takes no fence;
+    under ClickHouse alone it holds the refusal fence."""
     if table not in {"loom.memory_evidence", "loom.memory_chunks", "loom.memory_user_corrections"}:
         raise ValueError("unsupported refusal-protected content table")
     policy = [content_policy_row(row, _raw_content_values(row)) for row in rows]
     if policy:
-        async with publication(ch, policy):
+        async with publication(ch, policy, content=True):
             if table == "loom.memory_evidence":
                 await ch.insert(
                     "loom.memory_evidence",
@@ -1625,25 +1628,35 @@ async def publication(
     committed: bool = False,
     retired: list[dict[str, Any]] | None = None,
     delivered: bool = False,
+    content: bool = False,
 ) -> AsyncIterator[Sequence[Mapping[str, Any]]]:
     """Hold the policy admission through the complete memory/vector send.
 
     Under Postgres a delivery's send (`delivered`) takes no fence, only the refusal locks
     and checks: its delivery lease bounds it (`pg_lease.leased`), and an erasure waits
     that lease out before `memory.refusals.delivered` captures what it landed. One sent
-    outside a lease raises before any refusal lock or insert. Every other sender, and every
-    sender under ClickHouse alone, holds the fence through its send."""
+    outside a lease raises before any refusal lock or insert. A content send (`content`,
+    one no memory delivery publishes) takes no fence either: it commits a content delivery
+    row before its checked transaction, sends under that row's lease, and deletes the row
+    as the transaction's last statement (`content_deliveries.sending`); an erasure waits
+    until the row is gone. Every other sender, and every sender under ClickHouse alone,
+    holds the fence through its send. The three modes share the one body below."""
+    if delivered and content:
+        raise ValueError("a send is a delivery's or a content send, not both")
     unfenced = delivered and pg.enabled()
     if unfenced and not rmt_carry.sent_under_lease():
         # Nothing would bound when its insert starts, so the capture could miss it.
         raise RuntimeError("a delivery's send runs under its delivery lease (pg_lease.leased)")
-    fence: AbstractAsyncContextManager[Callable[[bool], None]] = (
-        nullcontext(_unfenced)
-        if unfenced
-        else lease_writes.fenced_many(
+    fence: AbstractAsyncContextManager[Callable[[bool], None]]
+    if unfenced:
+        fence = nullcontext(_unfenced)
+    elif content and pg.enabled():
+        pairs = {(str(r["org"]), str(r["namespace"])) for r in rows}
+        fence = content_deliveries.sending(pairs, settings.pg_delivery_lease_seconds)
+    else:
+        fence = lease_writes.fenced_many(
             [], slots=fence_slots(rows), ch=_lease_client(ch), wait_s=_admission_wait_s()
         )
-    )
     async with fence as mark:
         if pg.enabled():
             from server.memory.store import pg_memory
@@ -1688,6 +1701,9 @@ async def publication(
                 mark(True)
                 yield admitted
                 mark(False)
+                if isinstance(mark, content_deliveries.Send):
+                    # Last, so the row goes with the commit of a send that answered.
+                    await mark.close(conn)
         else:
             admitted, sources = await _embedding_sources(ch, rows) if embeddings else (rows, rows)
             if embeddings:
