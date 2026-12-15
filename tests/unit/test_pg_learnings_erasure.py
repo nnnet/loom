@@ -3,7 +3,7 @@
 its pages (keys read with no transaction open, deleted by key in a transaction under the
 org's definition lock held alone, at most 1000 rows a table), its ClickHouse read of the
 reports outside every transaction, its census, and the table's migration
-(schemas/pg_migrations/051_learnings.sql). What its statements do to rows is in
+(schemas/pg_migrations/052_learnings.sql). What its statements do to rows is in
 tests/integration/test_pg_learnings_erasure.py."""
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from server.memory.domain.assistant_rules import SOURCE_KIND as ASSISTANT_RULE_K
 from server.memory.domain.curator import REPORT_SOURCE_PREFIX
 from server.memory.domain.definitions import CURATOR_DRAFT_KIND, PRIVATE_CANDIDATE_KINDS
 
-MIGRATION = Path(__file__).resolve().parents[2] / "schemas/pg_migrations/051_learnings.sql"
+MIGRATION = Path(__file__).resolve().parents[2] / "schemas/pg_migrations/052_learnings.sql"
 STEP = "pg_learnings.delete"
 BATCH = steps_pg._LEARNINGS_BATCH
 
