@@ -47,8 +47,9 @@ WITH gone AS (
     RETURNING 1)
 SELECT count(*) FROM gone
 """
-# Seconds since the first job a retention sweep deletes from its cursor became deletable:
-# once its last run's lease is past the insert bound, $1 (`jobs.QUIET`).
+# Seconds since the first job `sweep_finished` deletes from its cursor became deletable: at
+# its finish, or once the insert bound ($1) has passed since its last run's lease ended,
+# whichever is later (`jobs.QUIET`).
 _FINISHED_AGE = (
     "SELECT greatest(extract(epoch FROM now() - greatest(finished_at, "
     "lease_until + make_interval(secs => $1))), 0) FROM loom.jobs "
