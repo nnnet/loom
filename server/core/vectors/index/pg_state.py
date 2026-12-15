@@ -65,8 +65,9 @@ _REPLACE = (
     f"detail = EXCLUDED.detail, actor = EXCLUDED.actor, written_at = {_VERSION}"
 )
 # Only an erasure's own reset (it carries `drop`) is written over an erasure's reset whose
-# partition drop is still to come: its resume finds the namespace by that row. Neither side
-# is ever NULL: a missing key is simply not contained.
+# partition drop is still to come: its resume finds the namespace by that row. The restore
+# reset below is the one other. Neither side is ever NULL: a missing key is simply not
+# contained.
 _PENDING = f"'{json.dumps(PENDING_DETAIL, sort_keys=True)}'::jsonb"
 _UNLESS_PENDING = f" WHERE EXCLUDED.detail ? 'drop' OR NOT t.detail @> {_PENDING}"
 
@@ -79,14 +80,18 @@ WRITE_RESET = (
     + _REPLACE
     + _UNLESS_PENDING
 )
-WRITE_RESET_EVERY_INDEX = (
+_EVERY_INDEX = (
     _INSERT
     + f"SELECT m.org, m.namespace, '{RESET}', '', $1::jsonb, $2, {_NOW} "
     + f"FROM loom.chunk_vector_state m WHERE m.slot = '{METHOD}' AND m.value = '{HNSW}' "
     + 'ORDER BY m.org COLLATE "C", m.namespace COLLATE "C" '
     + _REPLACE
-    + _UNLESS_PENDING
 )
+WRITE_RESET_EVERY_INDEX = _EVERY_INDEX + _UNLESS_PENDING
+# `loom reconcile`'s reset after a restore is written over a pending drop too. Every server
+# and worker is stopped, and the build it begins drops every partition of the namespace
+# before it copies the chunks again, which is what that drop was to do.
+WRITE_RESTORE_RESET = _EVERY_INDEX
 
 
 def _layered(slot: str) -> str:
@@ -337,6 +342,12 @@ async def write_reset_every_index(*, detail: str, actor: str) -> None:
     """One `reset` row for every namespace of the deployment whose method is `hnsw`,
     under the same condition."""
     await pg.execute(WRITE_RESET_EVERY_INDEX, encoded(detail), _actor(actor))
+
+
+async def write_restore_reset(*, detail: str, actor: str) -> None:
+    """One `reset` row for every namespace of the deployment whose method is `hnsw`, over
+    an erasure's pending drop too."""
+    await pg.execute(WRITE_RESTORE_RESET, encoded(detail), _actor(actor))
 
 
 async def _write_layered(

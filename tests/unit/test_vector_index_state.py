@@ -50,9 +50,10 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
         }
     },
     vi.RESET: {
-        # the two statements, called by the app module that owns the slot
+        # the statements, called by the app module that owns the slot
         "write_reset": {"server/core/vectors/index/state.py"},
         "write_reset_every_index": {"server/core/vectors/index/state.py"},
+        "write_restore_reset": {"server/core/vectors/index/state.py"},
         # an erasure's step, a write, a move or a restore that raced an erasure, and
         # the op that sets the method, before its `hnsw` row
         "request_reset": {
@@ -61,11 +62,10 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/knowledge/app/vector_search_option.py",
             "server/memory/app/vector_index_build.py",
         },
-        # the embedding rebuild's publication, and `loom reconcile` after a restore
-        "request_reset_every_index": {
-            "server/insights/app/provider_rebuild_backend.py",
-            "server/knowledge/app/restore_reconcile.py",
-        },
+        # the embedding rebuild's publication
+        "request_reset_every_index": {"server/insights/app/provider_rebuild_backend.py"},
+        # `loom reconcile` after a restore
+        "request_restore_reset": {"server/knowledge/app/restore_reconcile.py"},
     },
     # the index build, which alone says what an index is; core's state module sends the
     # document index's to Postgres under its authority
@@ -145,6 +145,7 @@ def test_each_slot_has_its_writers() -> None:
         pg_state.WRITE_METHOD: vi.METHOD,
         pg_state.WRITE_RESET: vi.RESET,
         pg_state.WRITE_RESET_EVERY_INDEX: vi.RESET,
+        pg_state.WRITE_RESTORE_RESET: vi.RESET,
         pg_state.WRITE_BUILD: vi.BUILD,
     }
     statements = {
@@ -480,15 +481,18 @@ def test_a_postgres_reset_locks_its_rows_in_the_byte_order_of_the_key() -> None:
     """Two resets that share rows take their row locks in one order whatever the
     database's collation, so they queue instead of deadlocking; a held reset is kept
     by containment, which is never NULL (tests/integration/test_chunk_vector_state_pg.py
-    runs both)."""
+    runs both). The restore reset alone is written over a pending drop."""
     assert 'ORDER BY ns COLLATE "C"' in pg_state.WRITE_RESET
     every = pg_state.WRITE_RESET_EVERY_INDEX
-    assert 'ORDER BY m.org COLLATE "C", m.namespace COLLATE "C"' in every
+    unless_pending = (
+        " WHERE EXCLUDED.detail ? 'drop' OR NOT t.detail @> "
+        '\'{"drop": "pending", "reason": "erasure"}\'::jsonb'
+    )
+    for sql in (every, pg_state.WRITE_RESTORE_RESET):
+        assert 'ORDER BY m.org COLLATE "C", m.namespace COLLATE "C"' in sql
     for sql in (pg_state.WRITE_RESET, every):
-        assert sql.endswith(
-            "WHERE EXCLUDED.detail ? 'drop' OR NOT t.detail @> "
-            '\'{"drop": "pending", "reason": "erasure"}\'::jsonb'
-        )
+        assert sql.endswith(unless_pending)
+    assert every == pg_state.WRITE_RESTORE_RESET + unless_pending
 
 
 @needs_clickhouse

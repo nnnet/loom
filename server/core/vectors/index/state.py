@@ -31,8 +31,9 @@ state table's migration (`verified_states`), kept as long. The beat is the
 deployment's, so one read of it serves every org. Fail closed here too: a search that
 cannot read them reads no index.
 
-`request_reset` and `request_reset_every_index` are the writers of the `reset` slot,
-`request_purge` of the `purge` slot and `write_size` of the `size` slot.
+`request_reset`, `request_reset_every_index` and `request_restore_reset` are the writers
+of the `reset` slot, `request_purge` of the `purge` slot and `write_size` of the `size`
+slot.
 
 With the spec's cap setting at 0 the index is turned off for the deployment: every org
 reads as having no indexed namespace (`disabled`), and no state statement is sent for
@@ -77,6 +78,7 @@ from server.core.vectors.index.domain import (
     READY_AT,
     RESET,
     RESET_ERASURE,
+    RESET_RESTORE,
     SIZE,
     STATE_CACHE_SECONDS,
     IndexSpec,
@@ -779,6 +781,15 @@ async def request_reset_every_index(
 ) -> None:
     """Ask for every index of the deployment to be built again."""
     await write_reset_every_index(spec, detail=json.dumps({"reason": reason}), actor=actor, ch=ch)
+
+
+async def request_restore_reset(spec: IndexSpec, *, actor: str) -> None:
+    """Ask for every index of the deployment to be built again after a restore, over an
+    erasure's pending drop too (`pg_state.WRITE_RESTORE_RESET`). Only a state Postgres holds
+    is reset so: a ClickHouse-only restore rewinds the state with the partitions."""
+    if not in_postgres(spec):
+        raise ValueError("only a state Postgres holds is reset after a restore")
+    await pg_state.write_restore_reset(detail=json.dumps({"reason": RESET_RESTORE}), actor=actor)
 
 
 async def request_purge(

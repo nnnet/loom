@@ -5,11 +5,12 @@ its detail as Postgres's jsonb holds it, and every statement sent.
 
 It decides as the statements do: a version is the later of the clock and one
 millisecond after the held row's, a reset is not written over an erasure's pending drop
-unless it carries `drop`, a layered write keeps the held row's non-empty times named in
-`keep` and stamps the clock under each key of `stamp`, and a read cuts the list a detail
-holds under its `sample` key to the first. A detail holding text Postgres cannot store
-(a NUL, a lone surrogate) is refused, as jsonb refuses `\\u0000`. Reads answer
-`later_ms` after the clock, as a read that much later would; writes use the clock.
+unless it carries `drop` or is the restore reset, a layered write keeps the held row's
+non-empty times named in `keep` and stamps the clock under each key of `stamp`, and a
+read cuts the list a detail holds under its `sample` key to the first. A detail holding
+text Postgres cannot store (a NUL, a lone surrogate) is refused, as jsonb refuses
+`\\u0000`. Reads answer `later_ms` after the clock, as a read that much later would;
+writes use the clock.
 """
 
 from __future__ import annotations
@@ -114,11 +115,14 @@ class FakePg:
             org, names, detail, actor = args
             for ns in sorted(names):
                 self._reset((org, ns, vi.RESET), detail, actor, now)
-        elif sql == s.WRITE_RESET_EVERY_INDEX:
+        elif sql in (s.WRITE_RESET_EVERY_INDEX, s.WRITE_RESTORE_RESET):
             detail, actor = args
             for org, ns, slot in sorted(self.rows):
                 if slot == vi.METHOD and self.rows[(org, ns, slot)]["value"] == vi.HNSW:
-                    self._reset((org, ns, vi.RESET), detail, actor, now)
+                    if sql == s.WRITE_RESTORE_RESET:
+                        self._write((org, ns, vi.RESET), "", detail, actor, now)
+                    else:
+                        self._reset((org, ns, vi.RESET), detail, actor, now)
         elif sql in _LAYERED:
             slot = _LAYERED[sql]
             org, ns, value, detail, keep, stamps, actor = args

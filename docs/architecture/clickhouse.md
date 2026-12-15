@@ -1093,12 +1093,11 @@ The state then sits in one store and the partitions it describes in the other, a
 rewinds only one of them. So after a restore of either store, once the erasures ran again,
 `loom reconcile` resets every document index in one statement, with the reason `restore`: no
 restored `ready` row vouches for partitions that changed after the point, and searches scan
-until each index is built again. After a Postgres restore it also runs a user erasure's
-`chunk_vectors.drop` again, for one abandoned since the point or left pending by a replay
-too: its two resets are Postgres rows that mark nothing in the erasure ledger, so a restore
-between them brings back the `drop: pending` reset, on which the build would wait for good,
-while ClickHouse records the step as done ([backup and
-recovery](../operations/backup-and-recovery.md)).
+until each index is built again. The reset is written over an erasure's `drop: pending`
+reset too, which a Postgres restore between a user erasure's two resets brings back while
+ClickHouse records the step as done. Every server and worker is stopped, and the build
+drops every partition of the namespace before it copies the chunks again, as that drop
+would ([backup and recovery](../operations/backup-and-recovery.md)).
 
 **Setting the method.** `knowledge.vector_search_set`
 (`server/knowledge/app/vector_search_option.py`) writes the `method` row, for a

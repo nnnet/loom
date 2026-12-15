@@ -290,7 +290,7 @@ async def _reconcile(
     # so one completed before the point is in the restored store, and running it again
     # would delete what the user wrote after it.
     after = point - margin()
-    erasures, still_open, stopped, redactions = await _listed(store, point, after, steps)
+    erasures, still_open, redactions = await _listed(store, point, after, steps)
     if not apply:
         with _timed(steps, "source_cleanup"):
             return await _private_sources(ch, apply=False, restored=store)
@@ -327,8 +327,6 @@ async def _reconcile(
     ):
         return 1
     failed = await _erasures(store, point, erasures, still_open, steps)
-    if store == "postgres":
-        failed += await _stopped_index_drops(stopped, steps)
     failed += await _index_reset(steps)
     if store == "clickhouse":
         with _timed(steps, "publish") as step:
@@ -390,35 +388,16 @@ async def _erasures(
     return failed
 
 
-async def _stopped_index_drops(stopped: list[dict[str, Any]], steps: list[StepTime]) -> int:
-    """After a Postgres restore, the index drop of each user erasure abandoned since the
-    point or left pending by a replay, run again (`replay.drop_index_again`): how many did
-    not complete."""
-    from server.erasure.app import replay as erasure_replay
-
-    failed = 0
-    with _timed(steps, "stopped_erasures") as step:
-        step.rows = len(stopped)
-        for entry in stopped:
-            status = await _run_entry(erasure_replay.drop_index_again(entry))
-            print(f"  erasure {entry['id']} (user_id): index drop {status}")
-            failed += status == "failed"
-    return failed
-
-
 async def _index_reset(steps: list[StepTime]) -> int:
-    """Every document vector index asked to be built again: 1 when that did not complete.
-    After the erasures: their `drop: done` resets first replace the pending ones, which the
-    reset leaves alone."""
+    """Every document vector index asked to be built again, after the erasures: 1 when that
+    did not complete."""
     from server.knowledge.app import restore_reconcile as knowledge_reconcile
 
-    with _timed(steps, "index_reset") as step:
-        indexes = await _run_entry(knowledge_reconcile.reset_document_indexes())
-        if indexes == "failed":
+    with _timed(steps, "index_reset"):
+        if await _run_entry(knowledge_reconcile.reset_document_indexes()) == "failed":
             print("  document vector indexes: failed")
             return 1
-        step.rows = indexes
-        print(f"  document vector indexes: reset, {indexes} to build again")
+        print("  document vector indexes: reset")
     return 0
 
 
@@ -443,10 +422,9 @@ async def _copy_refusals_back(
 
 async def _listed(
     store: Restored, point: datetime, after: datetime, steps: list[StepTime]
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """The erasures to run again, those still open, the user erasures whose index drop runs
-    again (after a Postgres restore) and the redactions to run again, printed with the
-    document vector indexes to build again and the sources to ingest again."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """The erasures to run again, those still open and the redactions to run again, printed
+    with the document vector indexes to build again and the sources to ingest again."""
     from server.erasure.app import replay as erasure_replay
     from server.knowledge.app import restore_reconcile as knowledge_reconcile
     from server.memory.app import restore_reconcile
@@ -454,27 +432,19 @@ async def _listed(
     with _timed(steps, "list") as step:
         erasures = await erasure_replay.completed_since(store, point)
         still_open = await erasure_replay.still_open(store)
-        stopped: list[dict[str, Any]] = []
-        if store == "postgres":
-            stopped = await erasure_replay.stopped_users(point)
         redactions = await restore_reconcile.redactions_lost_by(store, after)
-        indexes = await knowledge_reconcile.document_indexes()
+        indexes = await knowledge_reconcile.count_document_indexes()
         # A dataset's rows live in ClickHouse alone too, and only an ingest builds them.
         lost: list[dict[str, Any]] = []
         if store == "clickhouse":
             lost = await knowledge_reconcile.dataset_sources_lost(after)
-        step.rows = len(erasures) + len(still_open) + len(stopped) + len(redactions) + len(lost)
+        step.rows = len(erasures) + len(still_open) + len(redactions) + len(lost)
     print(f"restored: {store}, point {point.isoformat()}, counting from {after.isoformat()}")
     print(f"  erasures completed since, to run again: {len(erasures)}")
     print(
         f"  erasures still open: {len(still_open)}, left to the recovery worker unless "
         "the restored ledger shows them ended"
     )
-    if store == "postgres":
-        print(
-            f"  user erasures abandoned since or left pending by a replay: {len(stopped)}, "
-            "their index drop to run again"
-        )
     print(f"  redactions to run again: {len(redactions)}")
     print(
         f"  document vector indexes to build again: {indexes}, searches scanning until each "
@@ -485,7 +455,7 @@ async def _listed(
             f"  to ingest again (its datasets may miss rows): org {s['org']}, "
             f"namespace {s['namespace']}, source_uri {s['source_uri']}"
         )
-    return erasures, still_open, stopped, redactions
+    return erasures, still_open, redactions
 
 
 @dataclass(slots=True)

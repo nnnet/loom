@@ -35,9 +35,8 @@ from tests.unit.clock_fake import ManualClock
 pytestmark = pytest.mark.usefixtures("no_mirrors")
 
 # Taken before `_restored_reads` stands in for them.
-_RESET_EVERY_INDEX = index_state.request_reset_every_index
+_RESTORE_RESET = index_state.request_restore_reset
 _BUILD_STATES = index_state.build_states
-_STOPPED_USERS = replay.stopped_users
 
 
 def _names(steps: Any) -> set[str]:
@@ -71,10 +70,9 @@ def _restored_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ledger, "promote_mirror_mark", none)
     monkeypatch.setattr(knowledge_reconcile, "held_sources", no_sources)
     monkeypatch.setattr(knowledge_reconcile, "dataset_sources_lost", no_lost)
-    # No document index state to reset, and no stopped user erasure.
-    monkeypatch.setattr(index_state, "request_reset_every_index", none)
+    # No document index state to reset.
+    monkeypatch.setattr(index_state, "request_restore_reset", none)
     monkeypatch.setattr(index_state, "build_states", no_rows)
-    monkeypatch.setattr(replay, "stopped_users", no_rows)
 
     # These cases isolate memory and erasure replay participants; their restored
     # store contains no connected accounts or crawl sources, and Postgres holds no
@@ -127,15 +125,10 @@ def test_a_clickhouse_restore_runs_every_step_but_each_authoritys_own(
 def test_a_postgres_restore_runs_only_the_postgres_steps(scope_type: str, steps: Any) -> None:
     ran = _names(replay._replayed(scope_type, "postgres"))
     # The replay answers' cache has a Postgres copy the restore brought back.
-    undone = replay.PG_USER_STEPS if scope_type == "user_id" else replay.PG_STEPS
-    assert ran == _names(steps) & undone
+    assert ran == _names(steps) & replay.PG_STEPS
     assert PG_ONLY_STEPS - {"pg_vector_state.delete"} <= ran and "idempotency.delete" in ran
     # A namespace's vector index state: a user erasure deletes none.
     assert ("pg_vector_state.delete" in ran) == (scope_type == "namespace")
-    # A user erasure's index drop writes its resets to Postgres, which holds the document
-    # index's state: the restore can bring back its pending one. A namespace erasure's state
-    # goes in `pg_vector_state.delete`.
-    assert ("chunk_vectors.drop" in ran) == (scope_type == "user_id")
     # Not the capture of what the removed deliveries landed: ClickHouse holds what the
     # user wrote after the erasure, which would be refused.
     assert "memory.refusals.delivered" not in ran
@@ -346,7 +339,7 @@ def test_a_clickhouse_restore_holds_then_erases_then_publishes_then_redacts(
     monkeypatch.setattr(replay, "completed_since", completed_since)
     monkeypatch.setattr(replay, "still_open", still_open)
     monkeypatch.setattr(replay, "requeue", requeue)
-    monkeypatch.setattr(index_state, "request_reset_every_index", reset)
+    monkeypatch.setattr(index_state, "request_restore_reset", reset)
     monkeypatch.setattr(restore_reconcile, "hold_heads_behind", behind)
     monkeypatch.setattr(knowledge_reconcile, "hold_documents_behind", documents_behind)
     monkeypatch.setattr(replay, "replay", run)
@@ -397,7 +390,7 @@ def _erasure_order(monkeypatch: pytest.MonkeyPatch, order: list[str]) -> None:
     monkeypatch.setattr(replay, "copy_refusals", copy)
     monkeypatch.setattr(replay, "replay", adding("erase", "completed"))
     monkeypatch.setattr(replay, "requeue", adding("requeue", None))
-    monkeypatch.setattr(index_state, "request_reset_every_index", adding("reset", None))
+    monkeypatch.setattr(index_state, "request_restore_reset", adding("reset", None))
     monkeypatch.setattr(restore_reconcile, "redactions_lost_by", adding("list", []))
     monkeypatch.setattr(restore_reconcile, "hold", adding("hold", 0))
     monkeypatch.setattr(restore_reconcile, "hold_heads_behind", adding("hold", 0))
@@ -457,47 +450,39 @@ def test_a_restore_asks_every_document_index_to_be_built_again_after_the_erasure
     """Under the Postgres authority the document index's state is in Postgres and its
     partitions in ClickHouse, so a restore of either leaves `ready` rows that vouch for
     partitions they no longer describe. Fails unless one Postgres statement resets every
-    index with the reason `restore`, after the erasures: a replay's `drop: done` reset must
-    replace the pending one first, which the reset leaves alone, as it leaves the pending
-    drop of an erasure still open. The listing and the step count the `hnsw` indexes, that
-    one included: its drop resets it."""
+    index with the reason `restore` after the erasures, over a pending drop too: a Postgres
+    restore can bring one back from an erasure ClickHouse records as done, and the build
+    would wait on it for good. The listing counts the `hnsw` indexes."""
     from tests.unit.pg_state_fake import FakePg
 
     order: list[str] = []
     _erasure_order(monkeypatch, order)
     monkeypatch.setattr(index_state, "build_states", _BUILD_STATES)
     db = FakePg(clock=lambda: 1_800_000_000_000).install(monkeypatch)
-    for ns in ("a", "b", "open"):
+    for ns in ("a", "b", "pending"):
         db.put("o", ns, vi.METHOD, vi.HNSW, written_ms=1_700_000_000_000)
         db.put("o", ns, vi.RESET, detail={"reason": vi.RESET_SET}, written_ms=1_700_000_000_000)
-    db.put("o", "open", vi.RESET, detail=dict(vi.PENDING_DETAIL), written_ms=1_700_000_000_000)
+    db.put("o", "pending", vi.RESET, detail=dict(vi.PENDING_DETAIL), written_ms=1_700_000_000_000)
     db.put("o", "scan", vi.METHOD, vi.BRUTE_FORCE)
 
     async def reset(*a: Any, **k: Any) -> None:
         order.append("reset")
-        await _RESET_EVERY_INDEX(*a, **k)
+        await _RESTORE_RESET(*a, **k)
 
-    monkeypatch.setattr(index_state, "request_reset_every_index", reset)
+    monkeypatch.setattr(index_state, "request_restore_reset", reset)
     rc = asyncio.run(
         cli_restore.reconcile(restored, _now(), apply=True, live=True, ch=_CH(), steps=[])
     )
     assert rc == 0
     assert [n for n in order if n in ("erase", "requeue", "reset")] == ["erase", "requeue", "reset"]
-    assert db.statements() == [
-        pg_state.BUILD_STATES,
-        pg_state.BUILD_STATES,
-        pg_state.WRITE_RESET_EVERY_INDEX,
-    ]
+    assert db.statements() == [pg_state.BUILD_STATES, pg_state.WRITE_RESTORE_RESET]
     resets = {ns: row["detail"] for (_, ns, slot), row in db.rows.items() if slot == vi.RESET}
-    assert resets == {
-        "a": {"reason": vi.RESET_RESTORE},
-        "b": {"reason": vi.RESET_RESTORE},
-        "open": vi.PENDING_DETAIL,
-    }
-    assert {db.rows[("o", ns, vi.RESET)]["actor"] for ns in ("a", "b")} == {"process:reconcile"}
+    assert resets == dict.fromkeys(("a", "b", "pending"), {"reason": vi.RESET_RESTORE})
+    actors = {db.rows[("o", ns, vi.RESET)]["actor"] for ns in resets}
+    assert actors == {"process:reconcile"}
     out = capsys.readouterr().out
     assert "document vector indexes to build again: 3, searches scanning" in out
-    assert "document vector indexes: reset, 3 to build again" in out
+    assert "document vector indexes: reset" in out
 
 
 def test_a_failed_index_reset_is_run_again_and_the_rest_runs(
@@ -511,7 +496,7 @@ def test_a_failed_index_reset_is_run_again_and_the_rest_runs(
     async def unreachable(*a: Any, **k: Any) -> None:
         raise ConnectionError("postgres unreachable")
 
-    monkeypatch.setattr(index_state, "request_reset_every_index", unreachable)
+    monkeypatch.setattr(index_state, "request_restore_reset", unreachable)
     rc = asyncio.run(
         cli_restore.reconcile("clickhouse", _now(), apply=True, live=True, ch=_CH(), steps=[])
     )
@@ -522,99 +507,20 @@ def test_a_failed_index_reset_is_run_again_and_the_rest_runs(
     assert "failed: ConnectionError" in err and "did not complete; run again" in err
 
 
-@pytest.mark.parametrize("restored", ["clickhouse", "postgres"])
-def test_a_postgres_restore_runs_a_stopped_user_erasures_index_drop_again(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], restored: str
-) -> None:
-    """A user erasure abandoned since the point or left pending by a replay is neither run
-    again nor requeued, and its checkpoint lists `chunk_vectors.drop`: fails unless a
-    Postgres restore runs that step again after the erasures and before the reset, so the
-    `drop: pending` reset the restore brought back is replaced. A ClickHouse restore leaves
-    Postgres's resets as they are and lists none."""
-    order: list[str] = []
-    _erasure_order(monkeypatch, order)
-    stopped = {"id": "e3", "org": "o", "scope_type": "user_id", "scope_value": "u"}
-
-    async def stopped_users(point: datetime) -> list[dict[str, Any]]:
-        order.append("stopped")
-        return [stopped]
-
-    async def drop(entry: dict[str, Any]) -> str:
-        assert entry is stopped
-        order.append("drop")
-        return "completed"
-
-    monkeypatch.setattr(replay, "stopped_users", stopped_users)
-    monkeypatch.setattr(replay, "drop_index_again", drop)
-    rc = asyncio.run(
-        cli_restore.reconcile(restored, _now(), apply=True, live=True, ch=_CH(), steps=[])
-    )
-    assert rc == 0
-    ran = [name for name in order if name in ("stopped", "erase", "requeue", "drop", "reset")]
-    out = capsys.readouterr().out
-    if restored == "postgres":
-        assert ran == ["stopped", "erase", "requeue", "drop", "reset"]
-        assert "user erasures abandoned since or left pending by a replay: 1" in out
-        assert "erasure e3 (user_id): index drop completed" in out
-    else:
-        assert ran == ["erase", "requeue", "reset"]
-        assert "abandoned since" not in out
-
-
-def test_a_failed_index_drop_of_a_stopped_erasure_is_run_again_and_the_reset_runs(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    order: list[str] = []
-    _erasure_order(monkeypatch, order)
-
-    async def stopped_users(point: datetime) -> list[dict[str, Any]]:
-        return [{"id": "e3", "org": "o", "scope_type": "user_id", "scope_value": "u"}]
-
-    async def unreachable(entry: dict[str, Any]) -> str:
-        raise ConnectionError("clickhouse unreachable")
-
-    monkeypatch.setattr(replay, "stopped_users", stopped_users)
-    monkeypatch.setattr(replay, "drop_index_again", unreachable)
-    rc = asyncio.run(
-        cli_restore.reconcile("postgres", _now(), apply=True, live=True, ch=_CH(), steps=[])
-    )
-    assert rc == 1
-    assert order[-1] == "reset"
-    out, err = capsys.readouterr()
-    assert "erasure e3 (user_id): index drop failed" in out
-    assert "did not complete; run again" in err
-
-
-def test_a_stopped_users_index_drop_runs_that_step_alone(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only the user erasures among those stopped, and of each only its index drop, under
-    the erasure's own id: the operator's `loom erasure-re-verify` owns the rest."""
-    from server.erasure.store import ledger
-
-    order: list[str] = []
-    _steps(monkeypatch, order)
-    user, namespace = _open(["chunk_vectors.drop"]), {**_open([]), "scope_type": "namespace"}
-
-    async def stopped_since(point: datetime) -> list[dict[str, Any]]:
-        return [user, namespace]
-
-    monkeypatch.setattr(ledger, "stopped_since", stopped_since)
-    monkeypatch.setattr(replay, "stopped_users", _STOPPED_USERS)
-    assert asyncio.run(replay.stopped_users(_now())) == [user]
-    assert asyncio.run(replay.drop_index_again(user)) == "completed"
-    assert order == ["bump", "chunk_vectors.drop"]
-
-
 def test_clickhouse_only_asks_no_index_to_be_built_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """A ClickHouse-only backup holds the index's state with its partitions, so a restore
-    rewinds both together: `loom reconcile` refuses before it sends anything, and
-    `loom restore-cleanup` writes no reset."""
+    rewinds both together: `loom reconcile` refuses before it sends anything, `loom
+    restore-cleanup` writes no reset, and the restore reset refuses a state ClickHouse
+    holds."""
+    from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 
     async def refused(*a: Any, **k: Any) -> None:
         raise AssertionError("a reset of every index under the ClickHouse authority")
 
     monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    with pytest.raises(ValueError, match="only a state Postgres holds"):
+        asyncio.run(_RESTORE_RESET(DOCUMENT_INDEX, actor="process:reconcile"))
+    monkeypatch.setattr(index_state, "request_restore_reset", refused)
     monkeypatch.setattr(index_state, "request_reset_every_index", refused)
     monkeypatch.setattr(cli_restore, "run_connected", lambda go, org_free: asyncio.run(go(_CH())))
     args = argparse.Namespace(
@@ -724,10 +630,7 @@ def _timed_steps(monkeypatch: pytest.MonkeyPatch, clock: ManualClock) -> None:
     monkeypatch.setattr(replay, "copy_refusals", taking(8, 12))
     monkeypatch.setattr(replay, "replay", taking(4, "completed"))
     monkeypatch.setattr(replay, "requeue", taking(5, None))
-    monkeypatch.setattr(replay, "stopped_users", taking(0, [{"id": "e3", "scope_type": "user_id"}]))
-    monkeypatch.setattr(replay, "drop_index_again", taking(10, "completed"))
-    monkeypatch.setattr(knowledge_reconcile, "document_indexes", taking(0, 4))
-    monkeypatch.setattr(index_state, "request_reset_every_index", taking(9, None))
+    monkeypatch.setattr(index_state, "request_restore_reset", taking(9, None))
     monkeypatch.setattr(restore_reconcile, "publish_held", taking(6, 2))
     monkeypatch.setattr(knowledge_reconcile, "publish_held", taking(0, 1))
     monkeypatch.setattr(restore_reconcile, "replay_redaction", taking(7, "redacted"))
@@ -751,7 +654,7 @@ def test_a_reconcile_ends_with_each_steps_seconds_and_rows(
         "  source_cleanup: 3.000 s",
         "  erasures: 4.000 s, rows: 1",
         "  open_erasures: 5.000 s, rows: 1",
-        "  index_reset: 9.000 s, rows: 4",
+        "  index_reset: 9.000 s",
         "  publish: 6.000 s, rows: 3",
         "  redactions: 7.000 s, rows: 1",
     ]
@@ -782,7 +685,6 @@ def test_a_step_time_keeps_its_width_on_a_whole_second(monkeypatch: pytest.Monke
                 "refusals",
                 "erasures",
                 "open_erasures",
-                "stopped_erasures",
                 "index_reset",
                 "redactions",
             ],
@@ -1183,41 +1085,6 @@ def test_a_postgres_restore_requeue_reruns_both_captures(
     assert ck["steps_completed"] == sorted(kept)
 
 
-@pytest.mark.parametrize("scope_type", ["user_id", "namespace"])
-def test_a_postgres_restore_requeue_reopens_a_user_erasures_index_drop(
-    monkeypatch: pytest.MonkeyPatch, scope_type: str
-) -> None:
-    """A user erasure's `chunk_vectors.drop` writes a `drop: pending` reset before its
-    partition drop and a `drop: done` reset after it, Postgres rows that mark nothing in
-    `pg_steps`: a restore between the two brings the pending one back while ClickHouse's
-    checkpoint lists the step. Fails when the resumed saga does not run it again: the build
-    waits on that drop for good. A namespace erasure's state goes in
-    `pg_vector_state.delete`, so its index drop stays done."""
-    from server.erasure.store import pg_ledger
-
-    written: list[dict[str, Any]] = []
-
-    async def checkpoint(**kw: Any) -> None:
-        written.append(kw)
-
-    async def record(row: Any) -> None:
-        return None
-
-    async def marked(org: str, erasure_id: str) -> set[str]:
-        return set()
-
-    monkeypatch.setattr(replay, "checkpoint", checkpoint)
-    monkeypatch.setattr(pg_ledger, "record", record)
-    monkeypatch.setattr(pg_ledger, "pg_steps", marked)
-    entry = {**_open(["chunks.supersede", "chunk_vectors.drop"]), "scope_type": scope_type}
-    asyncio.run(replay.requeue(entry, "postgres", _now()))
-    (ck,) = written
-    if scope_type == "user_id":
-        assert ck["steps_completed"] == ["chunks.supersede"]
-    else:
-        assert ck["steps_completed"] == ["chunk_vectors.drop", "chunks.supersede"]
-
-
 def _steps(monkeypatch: pytest.MonkeyPatch, order: list[str], fail: bool = False) -> None:
     """Fake saga steps that record their name, or fail."""
     from server.core import namespace_write_marks
@@ -1277,7 +1144,7 @@ def test_a_postgres_replay_runs_only_the_postgres_steps_then_completes_its_row(
     assert status == "completed"
     # Recorded open, the steps, then completed at the time ClickHouse records.
     assert order[:2] == ["record", "bump"] and order[-1] == "complete:2026-01-02T00:00:00"
-    assert set(order[2:-1]) == replay.PG_USER_STEPS & _names(USER_STEPS)
+    assert set(order[2:-1]) == replay.PG_STEPS & _names(USER_STEPS)
 
 
 def _clickhouse_replay(
@@ -1514,7 +1381,7 @@ def test_a_replay_skips_the_steps_the_restored_copy_shows_ran(
     monkeypatch.setattr(pg_ledger, "pg_steps", marked)
     monkeypatch.setattr(pg_ledger, "complete", complete)
     asyncio.run(replay.replay(_completed(), "postgres", _now()))
-    assert set(order) - {"bump"} == replay.PG_USER_STEPS & _names(USER_STEPS) - {"pg_memory.delete"}
+    assert set(order) - {"bump"} == replay.PG_STEPS & _names(USER_STEPS) - {"pg_memory.delete"}
 
 
 def test_a_postgres_step_is_marked_in_the_transaction_it_commits() -> None:

@@ -47,28 +47,22 @@ async def hold_documents_behind(ch: Any, *, page: int = 2000) -> int:
         after = keys[-1]
 
 
-async def document_indexes() -> int:
-    """How many document vector indexes are built again after `reset_document_indexes`: the
-    namespaces whose method is `hnsw`, one whose drop is still to come included, which that
-    drop resets."""
+async def count_document_indexes() -> int:
+    """How many document vector indexes `reset_document_indexes` asks to be built again: the
+    namespaces whose method is `hnsw`."""
     states = await index_state.build_states(DOCUMENT_INDEX)
     return sum(state.method == vi.HNSW for state in states)
 
 
-async def reset_document_indexes() -> int:
-    """Ask every document vector index to be built again, once the erasures ran again; how
-    many are built again (`document_indexes`). Under the Postgres authority the index's
-    state is in Postgres and its partitions in ClickHouse, so a restore of either leaves
-    `ready` rows that vouch for partitions they no longer describe. The reset is not
-    written over a pending drop. After a Postgres restore the user erasures run again first
-    wrote `drop: done` over theirs, those abandoned or left pending by a replay included
-    (`replay.drop_index_again`), so a pending drop left is an open erasure's, whose resumed
-    drop writes its own reset."""
-    indexes = await document_indexes()
-    await index_state.request_reset_every_index(
-        DOCUMENT_INDEX, vi.RESET_RESTORE, actor="process:reconcile"
-    )
-    return indexes
+async def reset_document_indexes() -> None:
+    """Ask every document vector index to be built again, once the erasures ran again. Under
+    the Postgres authority the index's state is in Postgres and its partitions in
+    ClickHouse, so a restore of either leaves `ready` rows that vouch for partitions they no
+    longer describe. The reset is written over an erasure's pending drop too, one the
+    restore brought back included: every server and worker is stopped, and the build drops
+    every partition of the namespace before it copies the chunks again, as that drop would.
+    An open erasure's resumed drop still finds the user's namespaces by their index rows."""
+    await index_state.request_restore_reset(DOCUMENT_INDEX, actor="process:reconcile")
 
 
 async def held_sources() -> list[dict[str, Any]]:

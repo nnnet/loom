@@ -5,15 +5,13 @@ alone.
 
 A defect these fail on: a Postgres restore between a user erasure's `drop: pending` and
 `drop: done` resets that leaves the pending one, on which the build waits for good, because
-neither the replay of the completed erasure nor the reconcile's run of an abandoned one runs
-the user's `chunk_vectors.drop` again; a reconcile that leaves a restored `ready` row
-vouching for partitions it no longer describes; and a namespace erasure's state rows the
-restore brought back.
+the reconcile's reset of every index is not written over it; a reconcile that leaves a
+restored `ready` row vouching for partitions it no longer describes; and a namespace
+erasure's state rows the restore brought back.
 """
 
 from __future__ import annotations
 
-import functools
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -27,8 +25,7 @@ from server.core.ch import get_client
 from server.core.vectors.index import domain as vi
 from server.core.vectors.index import state as index_state
 from server.erasure.app import replay, saga_steps
-from server.erasure.app.saga_steps import NAMESPACE_STEPS, USER_STEPS
-from server.erasure.domain.failure_reason import ABANDONED_REASON_PREFIX
+from server.erasure.app.saga_steps import NAMESPACE_STEPS
 from server.knowledge.app import restore_reconcile
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.settings import settings
@@ -47,13 +44,6 @@ _CHUNKS = (
     "number % 10, concat('chunk ', toString(number)), {model:String}, {dim:UInt16}, "
     "arrayMap(i -> toFloat32(cityHash64(number, i) % 2000) / 1000 - 1, range({dim:UInt16})), "
     "1, 'writer', 'u-1', '-' FROM numbers({n:UInt32})"
-)
-# A user erasure of u-1 the recovery worker abandoned now, its checkpoint naming the index
-# drop as done.
-_ABANDONED = (
-    "INSERT INTO loom.erasure_requests (id, org, scope_type, scope_value, requester, status, "
-    "failure_reason, steps_completed, version) VALUES ({id:UUID}, {org:String}, 'user_id', "
-    "'u-1', 'test', 'failed', {reason:String}, ['chunk_vectors.drop'], 1)"
 )
 
 
@@ -76,26 +66,6 @@ async def ch() -> AsyncIterator[Any]:
         yield client
     finally:
         await client.disconnect()
-
-
-@pytest.fixture
-def no_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """The replayed index drop without its waits for a fill and a search: nothing fills or
-    searches here but the test. The seconds it was asked to wait."""
-    asked: list[float] = []
-
-    async def sleep(seconds: float) -> None:
-        asked.append(seconds)
-
-    def unslept(steps: Any) -> tuple[Any, ...]:
-        return tuple(
-            (n, functools.partial(step, sleep=sleep) if n == "chunk_vectors.drop" else step)
-            for n, step in steps
-        )
-
-    monkeypatch.setattr(replay, "USER_STEPS", unslept(USER_STEPS))
-    monkeypatch.setattr(replay, "NAMESPACE_STEPS", unslept(NAMESPACE_STEPS))
-    return asked
 
 
 async def _indexed(ch: Any, org: str, ns: str) -> None:
@@ -149,67 +119,38 @@ async def _turn(org: str, ns: str) -> str:
     return "begins" if state.detail.get("reset") != state.reset else state.build
 
 
-async def _drop_restored_between_resets(org: str) -> datetime:
+async def test_a_postgres_restore_between_a_user_erasures_two_resets_builds_to_ready_again(
+    dsn: str, ch: Any
+) -> None:
     """User u-1's index drop over "docs", with Postgres restored to a point between its two
-    resets; the point. The pending reset is back afterwards."""
-    point: list[tuple[str, datetime]] = []
+    resets: the pending reset is back. The replay runs no index drop, and the reconcile's
+    reset is written over the pending one, so the index builds to ready with every row."""
+    org = unique_org("idx-restore")
+    await _indexed(ch, org, "docs")
+    point: list[str] = []
 
     async def hold(seconds: float) -> None:
         if seconds == vi.SEARCH_HOLD_SECONDS:
-            point.append((await _backup(org), datetime.now(UTC)))
+            point.append(await _backup(org))
 
     assert await saga_steps._step_drop_chunk_vectors_by_user(org, "u-1", sleep=hold) == 300
     assert await _turn(org, "docs") == "begins"
-    ((table, at),) = point
+    (table,) = point
     await _restore(org, table)
     assert await _turn(org, "docs") == "waiting"  # the pending drop is back
-    return at
 
-
-async def _built_again(org: str, no_waits: list[float]) -> None:
-    """The step ran again, its hold included, and wrote its `done` reset, which the restore
-    reset then replaced: the index builds to ready."""
-    assert vi.SEARCH_HOLD_SECONDS in no_waits
+    entry = _completed(org, "user_id", "u-1")
+    assert await replay.replay(entry, "postgres", datetime.now(UTC)) == "completed"
+    assert await _turn(org, "docs") == "waiting"
+    await restore_reconcile.reset_document_indexes()
     state = await index_state.build_state(DOCUMENT_INDEX, org, "docs")
     assert state.reset_reason == vi.RESET_RESTORE and not state.reset_pending
     ready = await _vector_index.build_until_ready(org, "docs", model=MODEL)
     assert ready.detail["reset"] == state.reset and ready.detail["rows"] == 300
 
 
-async def test_a_postgres_restore_between_a_user_erasures_two_resets_builds_to_ready_again(
-    dsn: str, ch: Any, no_waits: list[float]
-) -> None:
-    org = unique_org("idx-restore")
-    await _indexed(ch, org, "docs")
-    await _drop_restored_between_resets(org)
-
-    entry = _completed(org, "user_id", "u-1")
-    assert await replay.replay(entry, "postgres", datetime.now(UTC)) == "completed"
-    assert await restore_reconcile.reset_document_indexes() == 1
-    await _built_again(org, no_waits)
-
-
-async def test_an_abandoned_user_erasures_index_drop_runs_again_after_a_postgres_restore(
-    dsn: str, ch: Any, no_waits: list[float]
-) -> None:
-    """The erasure is abandoned after the point, so the reconcile neither runs it again nor
-    requeues it, and its checkpoint lists the index drop, which `--resume` would skip."""
-    org = unique_org("idx-restore")
-    await _indexed(ch, org, "docs")
-    point = await _drop_restored_between_resets(org)
-    erasure_id = uuid.uuid4()
-    reason = f"{ABANDONED_REASON_PREFIX}5) exceeded"
-    await ch.execute(_ABANDONED, {"id": erasure_id, "org": org, "reason": reason})
-
-    (entry,) = [e for e in await replay.stopped_users(point) if e["org"] == org]
-    assert str(entry["id"]) == str(erasure_id)
-    assert await replay.drop_index_again(entry) == "completed"
-    assert await restore_reconcile.reset_document_indexes() == 1
-    await _built_again(org, no_waits)
-
-
 async def test_a_reconcile_resets_a_restored_ready_index_and_erases_a_namespace_again(
-    dsn: str, ch: Any, no_waits: list[float]
+    dsn: str, ch: Any
 ) -> None:
     org = unique_org("idx-restore")
     await _indexed(ch, org, "kept")
@@ -225,7 +166,8 @@ async def test_a_reconcile_resets_a_restored_ready_index_and_erases_a_namespace_
 
     entry = _completed(org, "namespace", "gone")
     assert await replay.replay(entry, "postgres", datetime.now(UTC)) == "completed"
-    assert await restore_reconcile.reset_document_indexes() == 1
+    assert await restore_reconcile.count_document_indexes() == 1
+    await restore_reconcile.reset_document_indexes()
 
     rows = await _vector_index.state_rows(org)
     assert {r["namespace"] for r in rows} == {"kept"}
