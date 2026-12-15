@@ -1,9 +1,9 @@
 """The cell's jobs under the Postgres authority (`loom.jobs`, with `loom.job_users` and
 `loom.job_memories` indexing the content each job carries): enqueue, claim, a run's fenced
 writes and its renewed lease, cancel, the publish loop's claim across orgs and its batch
-completion, the backlog reading, the retention sweeps, and the steps erasure and redaction
-run. The protocol is docs/architecture/storage-layout.md, "Jobs". A
-ClickHouse-only deployment has no such tables.
+completion, the retention sweeps, and the steps erasure and redaction run. The protocol is
+docs/architecture/storage-layout.md, "Jobs". A ClickHouse-only deployment has no such
+tables.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import logging
 import time
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
@@ -147,26 +146,6 @@ FROM held JOIN unnest($1::text[], $2::uuid[], $5::float8[]) AS d(org, id, delay)
     ON d.org = held.org AND d.id = held.id
 WHERE j.org = held.org AND j.id = held.id
 """
-# A kind's ($1) ready and running jobs, counted up to $2 through `jobs_due`, and how long
-# the oldest org queue has waited: a loose index scan of `jobs_due` walks up to $2 orgs
-# holding such a job, and each gives the enqueue time of the job a claim takes first. So a
-# late org's stuck job shows however many jobs the orgs before it hold.
-_PENDING = "j.kind = $1 AND j.state IN ('ready', 'running')"
-_BACKLOG = f"""
-WITH RECURSIVE walk AS (
-    SELECT (SELECT j.org FROM loom.jobs j WHERE {_PENDING} ORDER BY j.org LIMIT 1) AS org,
-        1 AS n
-    UNION ALL
-    SELECT (SELECT j.org FROM loom.jobs j WHERE {_PENDING} AND j.org > walk.org
-            ORDER BY j.org LIMIT 1), walk.n + 1
-    FROM walk WHERE walk.org IS NOT NULL AND walk.n < $2
-)
-SELECT (SELECT count(*) FROM (SELECT 1 FROM loom.jobs j WHERE {_PENDING} LIMIT $2) c)
-        AS pending,
-    (SELECT extract(epoch FROM clock_timestamp() - min(head.created_at)) FROM walk,
-        LATERAL (SELECT j.created_at FROM loom.jobs j WHERE {_PENDING} AND j.org = walk.org
-                 ORDER BY j.lease_until LIMIT 1) head) AS oldest
-"""
 _INSERT = """
 WITH job AS (
     INSERT INTO loom.jobs AS j (org, id, kind, namespace, fair_key, serial_key, dedup_key,
@@ -256,25 +235,12 @@ _LEFT_S = (
 # would wait it out (`_LEFT_S` plus the insert bound, $2): its row is the only record of
 # that run's lease, and a running job's row holds its serial key.
 _QUIET = f"coalesce({_LEFT_S} + $2::float8, 0) <= 0"
-# A kind's jobs in the states $3 that finished more than $4 seconds ago, from $5 (the
-# sweep's cursor, NULL for the head of `jobs_finished`), once no run of them may send.
-_FINISHED = (
-    "j.kind = $1 AND j.state = ANY($3::text[]) AND j.finished_at IS NOT NULL "
-    "AND j.finished_at < now() - make_interval(secs => $4) "
-    f"AND j.finished_at >= coalesce($5::timestamptz, '-infinity') AND {_QUIET}"
-)
 _SWEEP_FINISHED = f"""
 WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
-    SELECT ctid FROM loom.jobs j WHERE {_FINISHED}
-    ORDER BY j.finished_at LIMIT $6 FOR UPDATE SKIP LOCKED) RETURNING finished_at)
-SELECT count(*), max(finished_at) FROM gone
-"""
-# When the first job the sweep would delete became deletable: its retention and the insert
-# bound past its lease, both passed.
-_FINISHED_AGE = f"""
-SELECT extract(epoch FROM now() - greatest(j.finished_at + make_interval(secs => $4),
-    j.lease_until + make_interval(secs => $2)))
-FROM loom.jobs j WHERE {_FINISHED} ORDER BY j.finished_at LIMIT 1
+    SELECT ctid FROM loom.jobs j WHERE j.kind = $1 AND j.state = ANY($3::text[])
+      AND j.finished_at < now() - make_interval(secs => $4) AND {_QUIET}
+    ORDER BY j.finished_at LIMIT $5 FOR UPDATE SKIP LOCKED) RETURNING 1)
+SELECT count(*) FROM gone
 """
 # A kind whose payload says when the job expires (`expires_at`) keeps it $3 seconds past
 # that, whatever its state.
@@ -788,21 +754,6 @@ async def fail_many(batch: Sequence[Job], error: str, retry_after_s: Sequence[fl
     return int(status.rsplit(" ", 1)[-1])
 
 
-async def backlog(kinds: Sequence[str], cap: int) -> tuple[int, float | None]:
-    """The ready and running jobs of `kinds`, each kind counted up to `cap` + 1 so that
-    more than `cap` says the count stopped, and the age in seconds (None for none) of the
-    oldest of the jobs each org's claim takes first, over the first `cap` + 1 orgs of each
-    kind, from its enqueue. Read through `jobs_due` alone, so a kind's finished jobs cost
-    nothing."""
-    pending, oldest = 0, None
-    for kind in kinds:
-        row = await pg.fetchrow(_BACKLOG, kind, int(cap) + 1)
-        pending += int(row["pending"])
-        if row["oldest"] is not None:
-            oldest = max(oldest or 0.0, float(row["oldest"]))
-    return pending, oldest
-
-
 async def cancel(org: str, job_id: UUID) -> bool:
     """Cancel a ready or running job, raising its token so its run writes nothing more;
     False when it had ended or is gone."""
@@ -810,41 +761,14 @@ async def cancel(org: str, job_id: UUID) -> bool:
         return await conn.fetchval(_CANCEL, org, job_id) is not None
 
 
-def _finished_args(
-    kind: str, keep_s: float, states: Collection[str], after: datetime | None
-) -> tuple[Any, ...]:
+async def sweep(kind: str, keep_s: float, *, limit: int, states: Collection[str] = FINISHED) -> int:
+    """Delete up to `limit` jobs of `kind` in `states`, finished states only, that finished
+    more than `keep_s` ago, oldest first, except one a run may still send under; returns how
+    many."""
     if not set(states) <= set(FINISHED):
         raise ValueError(f"only finished jobs are swept by when they finished: {sorted(states)}")
-    return (kind, pg.insert_bound_s(), list(states), float(keep_s), after)
-
-
-async def sweep(
-    kind: str,
-    keep_s: float,
-    *,
-    limit: int,
-    after: datetime | None = None,
-    states: Collection[str] = FINISHED,
-) -> tuple[int, datetime | None]:
-    """Delete up to `limit` jobs of `kind` in `states`, finished states only, that finished
-    more than `keep_s` ago, oldest first from `after` (a retention worker's cursor), except
-    one a run may still send under. Returns how many, and the latest `finished_at` deleted
-    (`server.workers.pg_sweep`'s delete)."""
-    row = await pg.fetchrow(_SWEEP_FINISHED, *_finished_args(kind, keep_s, states, after), limit)
-    return int(row[0]), row[1]
-
-
-async def finished_age(
-    kind: str,
-    keep_s: float,
-    *,
-    after: datetime | None = None,
-    states: Collection[str] = FINISHED,
-) -> float:
-    """Seconds since the first job `sweep` would delete from `after` became deletable; 0
-    for none (`server.workers.pg_sweep`'s due age)."""
-    age = await pg.fetchval(_FINISHED_AGE, *_finished_args(kind, keep_s, states, after))
-    return float(age or 0)
+    args = (kind, pg.insert_bound_s(), list(states), float(keep_s), int(limit))
+    return int(await pg.fetchval(_SWEEP_FINISHED, *args) or 0)
 
 
 async def sweep_enqueued(kind: str, keep_s: float, *, limit: int) -> int:

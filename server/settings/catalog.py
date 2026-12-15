@@ -6737,7 +6737,7 @@ class StorageSettings(BaseModel):
     # holder it replaced may still insert it) is parked the same way
     # (`postgres.parked_audits`), and so is a knowledge document's row
     # (`postgres.parked_knowledge_deliveries`). An unavailable ClickHouse counts no attempt.
-    # A publish job is never parked: it does not apply to jobs.
+    # Publish jobs have no attempts cap and are never parked.
     pg_delivery_max_attempts: int = Field(default=10, ge=1)
     # Hours an erased memory's id, or an erased knowledge document's `doc_id`, is kept as
     # deletion evidence, refusing a write built from a head read before the erasure

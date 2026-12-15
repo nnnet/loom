@@ -1,8 +1,9 @@
 """The publish loop on a Postgres database of its own beside the test ClickHouse, with a
 head table and a projection of the test's own: rows a job names reach the projection at
 their versions, the orgs of a pass are claimed in a few statements whatever their number,
-a ClickHouse outage delays the jobs and fails none, a round an erasure's fence cut short
-still completes its other jobs, and the retention sweep keeps a failed job."""
+a round over more than 100 partitions goes in blocks the server takes, a ClickHouse outage
+delays the jobs and fails none, a round an erasure's fence cut short still completes its
+other jobs, and the retention sweep keeps a failed job."""
 
 from __future__ import annotations
 
@@ -47,14 +48,20 @@ def _needs_clickhouse() -> None:
     os.environ.get("LOOM_CH_HOST") or pytest.skip("LOOM_CH_HOST not set")
 
 
-@pytest.fixture
-def projection(ch_client: Any) -> Iterator[str]:
-    """A ReplacingMergeTree projection of the test heads, dropped afterwards."""
+def _create_projection(ch_client: Any, partition_by: str = "") -> str:
+    """A ReplacingMergeTree projection of the test heads."""
     table = f"loom.test_publish_{uuid4().hex[:10]}"
     ch_client.command(
         f"CREATE TABLE {table} (org String, id UInt64, namespace String, name String, "
-        "version UInt64) ENGINE = ReplacingMergeTree(version) ORDER BY (org, id)"
+        f"version UInt64) ENGINE = ReplacingMergeTree(version) {partition_by} ORDER BY (org, id)"
     )
+    return table
+
+
+@pytest.fixture
+def projection(ch_client: Any) -> Iterator[str]:
+    """An unpartitioned projection, dropped afterwards."""
+    table = _create_projection(ch_client)
     try:
         yield table
     finally:
@@ -66,7 +73,7 @@ async def stores(monkeypatch: pytest.MonkeyPatch, projection: str) -> AsyncItera
     async with own_database() as dsn:
         monkeypatch.setattr(settings, "pg_dsn", dsn)
         monkeypatch.setattr(settings, "storage_authority", "postgres")
-        monkeypatch.setattr(loop, "_partition_keys", {})
+        monkeypatch.setattr(loop, "_partitions", {})
         monkeypatch.setattr(loop, "_after", {})
         await pg.execute(_HEADS)
         client = ch.get_client()
@@ -150,7 +157,7 @@ async def test_a_pass_publishes_every_orgs_rows_in_a_few_claim_statements(
     assert statements[0] == 200 and len(statements) <= 5 and sum(statements) == 200
     heads = await _heads(orgs)
     assert len(heads) == 400 and _projection(ch_client, projection, orgs) == heads
-    assert await jobs.backlog([KIND], 10) == (0, None)
+    assert await pg.fetchval("SELECT count(*) FROM loom.jobs WHERE state <> 'done'") == 0
 
 
 async def test_a_later_version_wins_and_a_deleted_row_sends_nothing(
@@ -172,6 +179,29 @@ async def test_a_later_version_wins_and_a_deleted_row_sends_nothing(
     assert sent[org, first] == ("ns", "moved", 2)
     # The deleted row's projection row stays as sent: removing it is its writer's step.
     assert sent[org, second] == ("ns", "name 2", 1)
+
+
+async def test_a_round_over_more_than_100_partitions_goes_in_blocks_the_server_takes(
+    stores: str, ch_client: Any
+) -> None:
+    """ClickHouse prints a key of several columns as a tuple; a round of 150 orgs' rows
+    under it goes in blocks of at most 100 partitions, where one insert would be refused
+    (Code 252, too many partitions for a single insert block)."""
+    table = _create_projection(ch_client, "PARTITION BY (org, namespace)")
+    try:
+        key = ch_client.query(
+            "SELECT partition_key FROM system.tables WHERE database = 'loom' AND name = {t:String}",
+            parameters={"t": table.split(".", 1)[1]},
+        ).result_rows
+        assert key == [("(org, namespace)",)]
+        orgs = [unique_org("publish") for _ in range(150)]
+        for org in orgs:
+            await _write(org, "ns", 1)
+        run = await _publish([_publisher(table)])
+        assert (run.completed, run.retried) == (150, 0)
+        assert _projection(ch_client, table, orgs) == await _heads(orgs)
+    finally:
+        ch_client.command(f"DROP TABLE IF EXISTS {table} SYNC")
 
 
 async def test_a_clickhouse_outage_delays_the_jobs_and_fails_none(
@@ -274,9 +304,6 @@ async def test_the_retention_sweep_keeps_a_failed_publish_job(stores: str) -> No
     await jobs.fail(by_ns["failed"], "for good")
     # Every run's lease and the insert bound past.
     await pg.execute("UPDATE loom.jobs SET lease_until = now() - interval '1 hour'")
-    swept = ("done", "cancelled")
-    assert await jobs.finished_age(KIND, 0, states=swept) > 0
-    n, _ = await jobs.sweep(KIND, 0, limit=10, states=swept)
-    assert n == 2
+    assert await jobs.sweep(KIND, 0, limit=10, states=("done", "cancelled")) == 2
     left = await pg.fetch("SELECT namespace FROM loom.jobs")
     assert [r["namespace"] for r in left] == ["failed"]

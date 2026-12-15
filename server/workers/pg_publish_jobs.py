@@ -24,14 +24,13 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Hashable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from server.core import ch, ch_errors, ch_writes, jobs, org_registry, pg_lease
 from server.core.ch_names import split_table
 from server.core.error_summary import error_summary
-from server.core.schema.table_rebuild import key_columns
 from server.settings import settings
 from server.workers import pass_context
 
@@ -43,9 +42,9 @@ _clock = time.monotonic
 # not a setting: the ceiling of a refused round's backoff, as long as a slow delivery waits
 _MAX_BACKOFF_S = 300.0
 
-# Each projection's partition key, as its top-level expressions, read once per process: none
-# for a table without one, whose inserts are never split.
-_partition_keys: dict[str, list[str]] = {}
+# Each projection's partition (`ch_writes.partition_of`), from its live partition key read
+# once per process: None for a table without one, whose inserts are never split.
+_partitions: dict[str, ch_writes.Partition | None] = {}
 
 # The last org each kind's claims walked, kept across passes so that successive claims
 # reach every org with due jobs, not only the first ones of each pass.
@@ -61,9 +60,6 @@ class Publisher:
     # (jobs, page) -> pages of at most `page` projection rows, each at its head's version;
     # an id with no head gives no row.
     rows: Callable[[Sequence[jobs.Job], int], AsyncIterator[list[dict[str, Any]]]]
-    # A row's partition as the projection's partition key computes it, for a key that is
-    # an expression; None when the key is columns of the row.
-    partition: Callable[[dict[str, Any]], Hashable] | None = None
 
 
 @dataclass
@@ -164,28 +160,23 @@ def _backoff(attempts: int) -> float:
 
 async def _insert(publisher: Publisher, rows: list[dict[str, Any]]) -> None:
     """One committed insert of `rows`, split into blocks of at most 100 partitions when the
-    live table has a partition key the loop can compute for a row: the publisher's
-    `partition`, or the key's columns. Unsplit otherwise, as ClickHouse takes it."""
+    live table has a partition key."""
     if not rows:
         return
-    key = await _partition_key(publisher.table)
-    blocks = [rows]
-    if key and publisher.partition is not None:
-        blocks = ch_writes.partition_blocks(rows, publisher.partition)
-    elif key and all(c in rows[0] for c in key):
-        blocks = ch_writes.partition_blocks(rows, lambda row: tuple(row[c] for c in key))
+    partition = await _partition(publisher.table)
+    blocks = [rows] if partition is None else ch_writes.partition_blocks(rows, partition)
     client = ch.get_client()
     for block in blocks:
         await client.insert(publisher.table, block, settings=ch_writes.committed_insert_settings())
 
 
-async def _partition_key(table: str) -> list[str]:
-    if table not in _partition_keys:
+async def _partition(table: str) -> ch_writes.Partition | None:
+    if table not in _partitions:
         db, name = split_table(table)
         row = await ch.get_client().query_one(
             "SELECT partition_key FROM system.tables WHERE database = {db:String} "
             "AND name = {t:String}",
             params={"db": db, "t": name},
         )
-        _partition_keys[table] = key_columns(str((row or {}).get("partition_key") or ""))
-    return _partition_keys[table]
+        _partitions[table] = ch_writes.partition_of(str((row or {}).get("partition_key") or ""))
+    return _partitions[table]

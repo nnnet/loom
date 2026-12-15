@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -488,25 +488,14 @@ async def test_the_sweep_deletes_a_kinds_jobs_finished_before_their_retention(ds
     await pg.execute(
         "UPDATE loom.jobs SET finished_at = now() - interval '2 days' WHERE id = $1", cancelled
     )
-    assert await jobs.sweep(KIND, 86400, limit=10, states=("done",)) == (0, None)  # failed kept
-    finished_old = (await _row("o", old))["finished_at"]
-    assert await jobs.sweep(KIND, 86400, limit=10) == (1, finished_old)
+    assert await jobs.sweep(KIND, 86400, limit=10, states=("done",)) == 0  # failed kept
+    assert await jobs.sweep(KIND, 86400, limit=10) == 1
     assert await _row("o", old) is None and await _row("o", waiting) is not None
     assert await _row("o", cancelled) is not None
-    # The cancelled job's run may send until its lease ends; then it is deletable, and the
-    # sweep from the cursor past it, a key larger than its own, finds nothing.
-    assert await jobs.finished_age(KIND, 86400) == 0
     await pg.execute(
         "UPDATE loom.jobs SET lease_until = now() - interval '1 day' WHERE id = $1", cancelled
     )
-    assert await jobs.finished_age(KIND, 86400) > 0
-    finished_cancelled = (await _row("o", cancelled))["finished_at"]
-    past = finished_cancelled + timedelta(microseconds=1)
-    assert await jobs.sweep(KIND, 86400, limit=10, after=past) == (0, None)
-    assert await jobs.sweep(KIND, 86400, limit=10, after=finished_cancelled) == (
-        1,
-        finished_cancelled,
-    )
+    assert await jobs.sweep(KIND, 86400, limit=10) == 1
 
 
 async def test_the_enqueue_sweep_deletes_a_kinds_old_jobs_once_no_run_can_send(dsn: str) -> None:
@@ -678,30 +667,3 @@ async def test_a_batch_ends_every_job_it_holds_and_leaves_a_fenced_one(dsn: str)
     )
     assert (await _row("o", batch[1].id))["state"] == "cancelled"
     assert await jobs.complete_many([]) == 0 and await jobs.fail_many([], "x", []) == 0
-
-
-async def test_the_backlog_counts_due_jobs_up_to_its_cap(dsn: str) -> None:
-    assert await jobs.backlog([KIND], 10) == (0, None)
-    for _ in range(4):
-        await jobs.enqueue("o", KIND, {})
-    _, (done,) = await jobs.claim_spread(KIND, limit=1, lease_s=60)
-    await jobs.complete(done)
-    await pg.execute(
-        "UPDATE loom.jobs SET created_at = now() - interval '1 hour' WHERE kind = $1", KIND
-    )
-    pending, oldest = await jobs.backlog([KIND, "other"], 10)
-    assert pending == 3 and oldest is not None and oldest >= 3600
-    assert (await jobs.backlog([KIND], 2))[0] == 3  # past the cap: the count stopped
-
-
-async def test_the_backlog_age_reaches_a_late_orgs_job_past_the_cap(dsn: str) -> None:
-    """The count stops at the cap within the first org; the age still reads the queue of
-    every org, so a stuck job behind them shows."""
-    for _ in range(5):
-        await jobs.enqueue("a", KIND, {})
-    stuck = await jobs.enqueue("z", KIND, {})
-    await pg.execute(
-        "UPDATE loom.jobs SET created_at = now() - interval '2 hours' WHERE id = $1", stuck
-    )
-    pending, oldest = await jobs.backlog([KIND], 2)
-    assert pending == 3 and oldest is not None and oldest >= 7200

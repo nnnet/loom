@@ -1,6 +1,6 @@
 """The publish loop of the Postgres delivery pass (server/workers/pg_publish_jobs.py): its
 spread claim's two statements, its rounds over the publishers within the pass's budget,
-committed inserts split by partition only for a partitioned projection, the retry of a
+committed inserts split by the projection's live partition key, the retry of a
 refused round with no attempts cap, and the stop when ClickHouse refused nothing; and the
 delivery worker's pass that runs it. The statements run against Postgres in
 tests/integration/test_jobs_pg.py and tests/integration/test_pg_publish_jobs.py."""
@@ -85,7 +85,7 @@ def ended(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
     return seen
 
 
-def _publisher(kind: str, sent: list[tuple[str, list[dict[str, Any]]]], *, fail: Any = None):
+def _publisher(kind: str, *, fail: BaseException | None = None) -> loop.Publisher:
     async def rows(batch: Sequence[jobs.Job], page: int) -> AsyncIterator[list[dict[str, Any]]]:
         if fail is not None:
             raise fail
@@ -180,7 +180,7 @@ async def test_a_round_takes_every_publisher_and_rounds_repeat_until_none_claims
     monkeypatch.setattr(settings, "pg_delivery_batch_rows", 2)
     queue = _Queue({"a": [_job(ids=[1]), _job(ids=[2]), _job(ids=[3])], "b": [_job(ids=[4])]})
     monkeypatch.setattr(jobs, "claim_spread", queue.claim_spread)
-    publishers = [_publisher("a", inserts), _publisher("b", inserts)]
+    publishers = [_publisher("a"), _publisher("b")]
     run = await loop.run(publishers, until=FAR)
     assert (run.claimed, run.completed, run.retried) == (4, 4, 0)
     assert [len(b) for b in ended["completed"]] == [2, 1, 1]
@@ -207,7 +207,7 @@ async def test_a_claim_takes_again_while_its_batch_has_room(
         return answers.pop(0) if answers else (None, [])
 
     monkeypatch.setattr(jobs, "claim_spread", claim_spread)
-    run = await loop.run([_publisher("a", inserts)], until=FAR)
+    run = await loop.run([_publisher("a")], until=FAR)
     assert run.claimed == 3 and [len(b) for b in ended["completed"]] == [3]
     # The next round's claim starts past the last org this pass walked.
     assert walked == [None, "b", "a", "a"]
@@ -234,8 +234,8 @@ async def test_the_next_pass_claims_from_past_the_last_org_walked(
         clock.advance(10)  # the first round spends the pass's budget
 
     monkeypatch.setattr(loop, "_insert", insert)
-    await loop.run([_publisher("a", inserts)], until=5.0)
-    await loop.run([_publisher("a", inserts)], until=FAR)
+    await loop.run([_publisher("a")], until=5.0)
+    await loop.run([_publisher("a")], until=FAR)
     assert walked[:2] == [None, "b"]
 
 
@@ -255,7 +255,7 @@ async def test_rounds_stop_at_the_budget_the_publishers_share(
     monkeypatch.setattr(jobs, "claim_spread", claim_spread)
     until = loop.budget_end()
     assert until == 130.0  # half a delivery lease from the pass's start
-    run = await loop.run([_publisher("a", inserts), _publisher("b", inserts)], until=until)
+    run = await loop.run([_publisher("a"), _publisher("b")], until=until)
     # a at 110, b at 120, a at 130: the budget ended, b is not claimed again.
     assert [k for k, _ in queue.limits] == ["a", "b", "a"] and run.claimed == 3
 
@@ -271,7 +271,7 @@ async def test_a_stopped_pass_claims_nothing_more(
 
     monkeypatch.setattr(pass_context, "check_stop", stopped)
     with pytest.raises(pass_context.PassStopped):
-        await loop.run([_publisher("a", inserts)], until=FAR)
+        await loop.run([_publisher("a")], until=FAR)
     assert queue.limits == []
 
 
@@ -286,10 +286,10 @@ async def test_a_shut_cell_gate_claims_no_publish_job(
 
     monkeypatch.setattr(jobs, "claim_spread", claim_spread)
     open_gate[0] = ["held"]
-    await loop.run([_publisher("a", [])], until=FAR)
+    await loop.run([_publisher("a")], until=FAR)
     assert claims == [["held"]]  # the refused orgs go to every claim
     open_gate[0] = None
-    assert await loop.run([_publisher("a", [])], until=FAR) == loop.PublishRun()
+    assert await loop.run([_publisher("a")], until=FAR) == loop.PublishRun()
     assert claims == [["held"]]
 
 
@@ -319,7 +319,7 @@ async def test_a_refused_round_retries_its_jobs_after_a_doubling_backoff_and_goe
     failing = [_job(attempts=1), _job(attempts=3), _job(attempts=40)]
     queue = _Queue({"a": failing, "b": [_job(ids=[7])]})
     monkeypatch.setattr(jobs, "claim_spread", queue.claim_spread)
-    publishers = [_publisher("a", inserts, fail=ValueError("bad row")), _publisher("b", inserts)]
+    publishers = [_publisher("a", fail=ValueError("bad row")), _publisher("b")]
     run = await loop.run(publishers, until=FAR)
     ((batch, error, delays),) = ended["retried"]
     assert batch == failing and error == "ValueError"  # the class alone, never a row
@@ -345,7 +345,7 @@ async def test_a_round_clickhouse_refused_nothing_stops_the_publishers(
     monkeypatch.setattr(ch_errors, "refused_nothing", down)
     queue = _Queue({"a": [_job(attempts=6)], "b": [_job()]})
     monkeypatch.setattr(jobs, "claim_spread", queue.claim_spread)
-    publishers = [_publisher("a", inserts, fail=error), _publisher("b", inserts)]
+    publishers = [_publisher("a", fail=error), _publisher("b")]
     run = await loop.run(publishers, until=FAR)
     assert (run.claimed, run.retried) == (1, 1) and {k for k, _ in queue.limits} == {"a"}
     ((_, _, delays),) = ended["retried"]
@@ -374,29 +374,38 @@ async def _no_rows(batch: Sequence[jobs.Job], page: int) -> AsyncIterator[list[d
     yield []
 
 
+# 250 rows: two orgs, a namespace and a month of their own each.
+_ROWS = [
+    {
+        "org": f"o{n // 125}",
+        "namespace": f"ns{n}",
+        "created_at": f"{2000 + n // 12}-{n % 12 + 1:02}-01",
+    }
+    for n in range(250)
+]
+
+
 @pytest.mark.parametrize(
-    ("key", "partition", "blocks"),
+    ("key", "blocks"),
     [
-        ("", None, [250]),
-        ("org", None, [100, 100, 50]),
-        # An expression the publisher computes for a row.
-        ("toYYYYMM(created_at)", lambda row: row["org"], [100, 100, 50]),
-        # One it does not: sent as one insert, ClickHouse computing the partitions.
-        ("toYYYYMM(created_at)", None, [250]),
-        # A key the table has but a rebuilt one dropped: never split.
-        ("", lambda row: row["org"], [250]),
+        ("", [250]),
+        ("org", [250]),
+        # A key of several columns, as ClickHouse prints it.
+        ("(org, namespace)", [100, 100, 50]),
+        ("toYYYYMM(created_at)", [100, 100, 50]),
+        ("(org, toYYYYMM(created_at))", [100, 100, 50]),
+        ("cityHash64(org) % 16", [250]),
     ],
 )
-async def test_an_insert_is_committed_and_split_only_for_a_partitioned_projection(
-    monkeypatch: pytest.MonkeyPatch, key: str, partition: Any, blocks: list[int]
+async def test_an_insert_is_committed_and_split_by_the_live_partition_key(
+    monkeypatch: pytest.MonkeyPatch, key: str, blocks: list[int]
 ) -> None:
     client = _Client(key)
     monkeypatch.setattr(ch, "get_client", lambda: client)
-    monkeypatch.setattr(loop, "_partition_keys", {})
-    publisher = loop.Publisher("k", "loom.projection", _no_rows, partition)
-    rows = [{"org": f"o{n}", "created_at": 0} for n in range(250)]
-    await loop._insert(publisher, rows)
-    await loop._insert(publisher, rows[:1])
+    monkeypatch.setattr(loop, "_partitions", {})
+    publisher = loop.Publisher("k", "loom.projection", _no_rows)
+    await loop._insert(publisher, _ROWS)
+    await loop._insert(publisher, _ROWS[:1])
     await loop._insert(publisher, [])  # a page whose ids were all deleted sends nothing
     assert [n for _, n, _ in client.inserts] == [*blocks, 1]
     assert {s["async_insert"] for _, _, s in client.inserts} == {0}

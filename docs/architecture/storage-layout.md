@@ -468,8 +468,8 @@ turn:
 - **Send.** The rows the jobs name are read durably, at their heads' versions, and sent
   in committed inserts of at most `LOOM_PG_PUBLISH_INSERT_ROWS` rows under the earliest
   claimed lease. When the projection has a partition key, an insert is split into blocks
-  of at most 100 partitions, by the key's columns or by the partition the kind computes
-  for a row when the key is an expression. An id with no row sends nothing.
+  of at most 100 partitions, as `ch_writes.partition_of` reads them from the live key. An
+  id with no row sends nothing.
 - **Complete.** One statement ends the round's jobs (`jobs.complete_many`), leaving one
   whose token an erasure's fence raised, so the others still end.
 
@@ -480,10 +480,7 @@ with no attempts cap. When ClickHouse refused nothing the loop stops for the pas
 jobs are due again after `LOOM_PG_DELIVERY_INTERVAL_SECONDS`; any other failure retries
 them after a backoff that doubles from that interval up to 300 s, and the loop goes on
 with the next kind. A pass that claimed a job is not idle, and its row in
-`loom.worker_status` counts the jobs claimed, completed and released for a retry. Each
-kind has a backlog source, its ready and running jobs counted through `jobs_due` and the
-age of the oldest org's next job (`jobs.backlog`), none parked, and a retention sweep of
-its done and cancelled jobs once no run of them may send.
+`loom.worker_status` counts the jobs claimed, completed and released for a retry.
 
 **The `datasets` exception.** The `datasets` projection of `knowledge_datasets` is a
 named exception: its writer inserts it inline after the catalog commit (`insert_catalog`
