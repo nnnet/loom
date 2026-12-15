@@ -30968,7 +30968,8 @@ pub enum ErasureListRowStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WaitingOnHold {
-    pub hold_id: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub hold_id: Option<String>,
     pub namespace: String,
     pub documents: Integer,
     #[serde(default = "default_waiting_on_hold_turns")]

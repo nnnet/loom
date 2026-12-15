@@ -1,7 +1,9 @@
 """The erasure saga (server/erasure/store/): every step's
 count + mutation under the user and namespace scopes, as a single namespace and a
 namespace list, and under the session scope, lightweight vs part-rewrite; the census (the
-Substrate registry), the exports, the request ledger reads."""
+Substrate registry), the exports, the request ledger reads; under a legal hold, the reads
+of what it keeps, the document steps and counts under each filter mode, and the hold-wait
+rows."""
 
 from __future__ import annotations
 
@@ -335,6 +337,158 @@ async def _consent_capture(ch: RecordingCH, c: dict[str, Any]) -> None:
             )
 
 
+_FREE_DOC = {"namespace": "n", "source_uri": "doc://b"}
+
+
+def _held_rows(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    """Namespace `n` holds an active hold over `doc://a` and an unheld `doc://b`: each
+    read of what the hold keeps answers a row, so the next read and the filters render."""
+    head = " ".join(sql.split())
+    if head.startswith("SELECT DISTINCT namespace FROM loom.legal_holds"):
+        return [{"namespace": "n"}]
+    if head.startswith("SELECT org, namespace, hold_no, state"):
+        return []  # the held set reads empty: its reads run against the stub anyway
+    if "AS k, arrayFirst" in head:
+        return [{"namespace": "n", "source_uri": "doc://a", "k": 1, "stag": "source:wiki"}]
+    if head.startswith("SELECT DISTINCT version_id FROM loom.chunk_terms"):
+        return [{"version_id": 1}]
+    if head.startswith("SELECT DISTINCT namespace, sha FROM"):
+        # the held originals, then (bound with `uid`) those only erasable documents name
+        return [{"namespace": "n", "sha": ("b" if "uid" in params else "a") * 64}]
+    if "LIMIT {page:UInt32}" in head and "UNION DISTINCT" in head:
+        return [_FREE_DOC]
+    if head.startswith("SELECT cityHash64(p.1, p.2)"):
+        return [{"k": 2}]
+    if head.startswith("SELECT DISTINCT namespace, source_uri, version_id"):
+        return [{**_FREE_DOC, "version_id": 2}]
+    if head.startswith("SELECT namespace, source_uri, sha FROM"):
+        return [{**_FREE_DOC, "sha": "b" * 64}]
+    if head.startswith(
+        ("SELECT DISTINCT namespace, source_uri, sha FROM", "SELECT source_uri FROM (")
+    ):
+        return []  # no other head names the bytes; no released document is held again
+    if head.startswith("SELECT 1 FROM ("):
+        return [{"1": 1}]
+    return _ROWS(sql, params)
+
+
+async def _document_steps(ch: RecordingCH, user: bool, scope: Any) -> None:
+    """Every ClickHouse statement of the saga's DOCUMENT_STEPS for the scope, each step
+    on its own so one stub mismatch hides no other."""
+    from server.erasure.store import steps_discussion_turns as turns
+    from server.erasure.store import steps_living_documents as living
+    from server.erasure.store import steps_memory as memory
+
+    if user:
+        steps: list[Any] = [
+            functools.partial(memory.delete_chunks_by_user, ORG, "alice"),
+            functools.partial(memory.delete_chunk_terms_by_user, ORG, "alice"),
+            functools.partial(memory.erase_blobs_by_user, ORG, "alice"),
+            functools.partial(memory.delete_ingestions_by_user, ORG, "alice"),
+            functools.partial(memory.delete_documents_by_user, ORG, "alice"),
+            functools.partial(living.scrub_document_people, ORG, ["alice"]),
+            functools.partial(living.delete_by_user, ORG, ["alice"]),
+            functools.partial(living.delete_drafts_by_user, ORG, ["alice"]),
+            functools.partial(turns.delete_by_user, ORG, ["alice"]),
+        ]
+    else:
+        steps = [
+            functools.partial(memory.delete_chunks_by_namespace, ORG, scope),
+            functools.partial(memory.delete_chunk_terms_by_namespace, ORG, scope),
+            functools.partial(memory.delete_document_blobs_by_namespace, ORG, scope),
+            functools.partial(memory.stamp_blobs_erased, ORG, scope),
+            functools.partial(memory.delete_blob_uploads_by_namespace, ORG, scope),
+            functools.partial(memory.delete_ingestions_by_namespace, ORG, scope),
+            functools.partial(memory.delete_documents_by_namespace, ORG, scope),
+            functools.partial(living.delete_by_namespace, ORG, scope),
+            functools.partial(living.delete_drafts_by_namespace, ORG, scope),
+            functools.partial(turns.delete_by_namespace, ORG, scope),
+        ]
+    for step in steps:
+        with contextlib.suppress(Exception):
+            await step(ch=ch)
+
+
+async def _legal_hold_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """A scope with a held namespace: its held namespaces, whether it skips a held
+    document, the held scope's four reads, the census's held addresses, a page of
+    erasable documents, a release runner's keys; then the document steps under the
+    `mode` filter (one run excluding the held documents, the run outside the held
+    namespaces, an include filter's page or release), the census and the re-verify counts
+    with the held rows left out, and a release runner's document residue."""
+    from server.erasure.domain.held_scope import DocFilter
+    from server.erasure.store import census as erasure_census
+    from server.erasure.store import mutations as erasure_mutations
+    from server.erasure.store import steps_held
+    from server.erasure.store import steps_living_documents as living
+
+    user = c["scope"] == "user_id"
+    scope_type = "user_id" if user else c["scope"]
+    scope: Any = "alice" if user else (["n", "n2"] if c["scope"] == "namespace_list" else "n")
+    spellings = ["alice"] if user else []
+    uid = "alice" if user else ""
+    held_ns = await steps_held.held_namespaces(ORG, scope_type, scope, ch=ch)
+    await steps_held.scope_has_held_documents(
+        ORG, scope_type, scope, user_id=uid, spellings=spellings, ch=ch
+    )
+    held = await steps_held.held_scope(
+        ORG, scope_type, scope, user_id=uid, spellings=spellings, held_ns=held_ns, ch=ch
+    )
+    await steps_held.held_addresses(ORG, scope_type, scope, spellings=spellings, ch=ch)
+    pages = [
+        p
+        async for p in steps_held.erasable_pages(
+            ORG, scope_type, scope, held, user_id=uid, spellings=spellings, ch=ch
+        )
+    ]
+    keys = await steps_held.release_keys(ORG, "n", ["doc://b"], user_id=uid, ch=ch)
+    await steps_held.released_have_vectors(ORG, "n", ["doc://b"], ch=ch)
+    filters = {
+        "exclude": steps_held.exclusion(held),
+        "outside": DocFilter(mode="outside", namespaces=held.namespaces),
+        "include": pages[0],
+    }
+    with (
+        erasure_mutations.saga_scope("erasure-corpus"),
+        erasure_mutations.doc_filter_scope(filters[c["mode"]]),
+    ):
+        await _document_steps(ch, user, scope)
+    kind = "user_id" if user else "namespace"
+    await erasure_census.residue_census(ORG, kind, scope, ch=ch, spellings=spellings or None)
+    cut = datetime(2026, 1, 1)
+    await living.count_before(ORG, kind, scope, spellings=spellings, verified_at=cut, ch=ch)
+    await living.count_drafts_before(ORG, kind, scope, spellings=spellings, verified_at=cut, ch=ch)
+    if user:
+        await living.count_document_people_before(ORG, spellings, verified_at=cut, ch=ch)
+    await erasure_census.document_residue(ORG, kind, scope, keys, spellings=spellings, ch=ch)
+
+
+async def _hold_waits(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """The hold-wait rows: an erasure's stored rows, the release leg's discovery, free
+    rows, expired `done` keys and their delete, the status's grouped counts and its rows
+    at held addresses, the vectors a rebuild left, and the org-wide view's namespaces."""
+    from server.erasure.store import hold_waits
+
+    await hold_waits.stored_rows(ORG, "n", _ID, ["doc://a"], ch=ch)
+    await hold_waits.waiting_versions(days=30, ch=ch)
+    await hold_waits.free_waiting_rows(ORG, "n", 100, ch=ch)
+    await hold_waits.expired_done_keys(ORG, "n", days=30, limit=100, ch=ch)
+    with contextlib.suppress(RuntimeError):
+        await hold_waits.delete_done(ORG, "n", {(_ID, "doc://a"): 2}, ch=ch)
+    await hold_waits.hold_counts(ORG, [_ID], ch=ch)
+    await hold_waits.waiting_rows_at(ORG, [_ID], [("n", "doc://a")], ch=ch)
+    await hold_waits.released_vectors_left(ORG, "n", ["doc://a"], ch=ch)
+    await hold_waits.visible_namespaces(
+        ["n", "n2"], " AND namespace NOT IN {ns_hidden:Array(String)}", {"ns_hidden": ["r"]}, ch=ch
+    )
+
+
+def _wait_rows(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    if "SELECT erasure_id, source_uri, version FROM loom.erasure_hold_waits" in sql:
+        return [{"erasure_id": _ID, "source_uri": "doc://a", "version": 1}]
+    return _ROWS(sql, params)
+
+
 def cases() -> list[Case]:
     steps: list[Case] = []
     for module in STEP_MODULES:
@@ -402,5 +556,22 @@ def cases() -> list[Case]:
             _exports,
             {"scope_type": ("namespace", "user_id"), "include_tombstoned": (False, True)},
             rows=_ROWS,
+        ),
+        Case(
+            "erasure.legal_holds",
+            "server.erasure.store.steps_held",
+            _legal_hold_reads,
+            {
+                "scope": ("namespace", "namespace_list", "user_id"),
+                "mode": ("exclude", "outside", "include"),
+            },
+            rows=_held_rows,
+        ),
+        Case(
+            "erasure.hold_waits",
+            "server.erasure.store.hold_waits",
+            _hold_waits,
+            {},
+            rows=_wait_rows,
         ),
     ]

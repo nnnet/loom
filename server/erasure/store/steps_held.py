@@ -18,7 +18,15 @@ from server.core import pg
 from server.core.ch import sequential_reads
 from server.core.ch_params import chunks
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
-from server.erasure.domain.held_scope import ERASABLE_PAGE, DocFilter, HeldScope, Kind, include
+from server.erasure.domain.held_scope import (
+    ERASABLE_PAGE,
+    DocFilter,
+    FilterOverflow,
+    HeldScope,
+    Kind,
+    include,
+)
+from server.erasure.store.predicates import DOCUMENT_PERSON, DRAFT_PERSON
 from server.knowledge.domain.legal_holds import (
     HELD_DOCUMENTS_SQL,
     HeldSet,
@@ -46,11 +54,22 @@ ADDRESS_TABLES: tuple[str, ...] = (
     "loom.datasets",
     "loom.dataset_rows",
     "loom.discussion_turns",
+    "loom.document_drafts",
 )
-# A link row names a person as its writer or as its target's: either is the user's row.
-_LINK_TABLES = frozenset({"loom.document_links", "loom.document_link_targets"})
 _HELD_NS = "{held_ns:Array(String)}"
 _UIDS = "lowerUTF8(user_id) IN {uids:Array(String)}"
+_LINK_USER = f"({_UIDS} OR lowerUTF8(target_user_id) IN {{uids:Array(String)}})"
+# The user's rows of a table beyond its writer column, as the user's steps reach them: a
+# link row naming them as its target's writer, a draft they acted on, decided or
+# authorized (`DRAFT_PERSON`), and a document version naming them as its publisher,
+# protector or hidden-passage reviewer (`DOCUMENT_PERSON`), whose names the documents
+# step blanks.
+_USER_ROWS = {
+    "loom.document_links": _LINK_USER,
+    "loom.document_link_targets": _LINK_USER,
+    "loom.document_drafts": DRAFT_PERSON,
+    "loom.documents": f"({_UIDS} OR {DOCUMENT_PERSON})",
+}
 
 
 def _branch(table: str, *, user: bool, after: bool) -> str:
@@ -58,11 +77,7 @@ def _branch(table: str, *, user: bool, after: bool) -> str:
     if table == "loom.chunk_terms":
         where += " AND term = ''"
     if user:
-        where += (
-            f" AND ({_UIDS} OR lowerUTF8(target_user_id) IN {{uids:Array(String)}})"
-            if table in _LINK_TABLES
-            else f" AND {_UIDS}"
-        )
+        where += f" AND {_USER_ROWS.get(table, _UIDS)}"
     if after:
         where += " AND (namespace, source_uri) > ({a_ns:String}, {a_uri:String})"
     return f"SELECT namespace, source_uri FROM {table} WHERE {where}"
@@ -70,10 +85,10 @@ def _branch(table: str, *, user: bool, after: bool) -> str:
 
 def scope_addresses_sql(*, user: bool, after: bool = False) -> str:
     """(namespace, source_uri) of every row of the held namespaces in ADDRESS_TABLES (the
-    user's, for a user scope; past the keyset `(a_ns, a_uri)` with `after`). Not
-    loom.documents alone: another writer's later version of an address in the same month
-    merges the user's row away there, while the user's chunks, chunk rows, parses, marks
-    and turn maps of that address stay for the user's steps to delete."""
+    user's, for a user scope, `_USER_ROWS`; past the keyset `(a_ns, a_uri)` with
+    `after`). Not loom.documents alone: another writer's later version of an address in
+    the same month merges the user's row away there, while the user's chunks, chunk rows,
+    parses, marks and turn maps of that address stay for the user's steps to delete."""
     branches = " UNION DISTINCT ".join(_branch(t, user=user, after=after) for t in ADDRESS_TABLES)
     return f"SELECT namespace, source_uri FROM ({branches})"
 
@@ -94,7 +109,7 @@ def _params(
         if not spellings:
             # Without them a user's held documents would be read under one spelling only.
             raise TypeError("a user scope's held documents need the user's spellings")
-        params["uids"] = sorted({s.lower() for s in spellings})
+        params["uids"] = params["spellings"] = sorted({s.lower() for s in spellings})
     return params
 
 
@@ -485,23 +500,28 @@ async def _filter_of(
         originals.setdefault((str(r["namespace"]), str(r["sha"])), set()).add(str(r["source_uri"]))
     shared: set[tuple[str, str]] = set()
     if originals:
-        names = sorted({ns for ns, _ in originals})
         # Bytes another head of the namespace still names stay: held, or written since.
+        # Only the hashes are bound, a slice at a time: the page's own heads are told
+        # apart here, as a bound list of a page's addresses outgrows one form field.
         srows = await _read(
-            "SELECT DISTINCT namespace, sha FROM (SELECT namespace, source_uri, "
+            "SELECT DISTINCT namespace, source_uri, sha FROM (SELECT namespace, source_uri, "
             "arrayJoin([blob_path, artifact_sha256]) AS sha FROM loom.documents FINAL "
             f"WHERE org = {{org:String}} AND namespace IN {_HELD_NS}) "
-            "WHERE sha IN {shas:Array(String)} "
-            "AND (namespace, source_uri) NOT IN {pairs:Array(Tuple(String, String))}",
+            "WHERE sha IN {shas:Array(String)}",
             {
                 "org": org,
-                "held_ns": names,
+                "held_ns": sorted({ns for ns, _ in originals}),
                 "shas": sorted({sha for _, sha in originals}),
-                "pairs": pairs,
             },
             ch=ch,
+            sliced="shas",
         )
-        shared = {(str(r["namespace"]), str(r["sha"])) for r in srows}
+        page = set(pairs)
+        shared = {
+            (str(r["namespace"]), str(r["sha"]))
+            for r in srows
+            if (str(r["namespace"]), str(r["source_uri"])) not in page
+        }
     owned = {k: tuple(sorted(v)) for k, v in originals.items() if k not in shared}
     f = include(chunks, pairs, keys, list(versions), list(owned))
     return f, versions, owned
@@ -539,7 +559,7 @@ async def erasable_pages(
         f, _, _ = await _filter_of(org, docs, user_id=user_id if user else "", ch=ch)
         if f is None:
             if page == 1:
-                raise RuntimeError("one document's keys overflow a filter")
+                raise FilterOverflow("one document's keys overflow a filter")
             page = max(1, page // 2)
             continue
         yield f
@@ -560,8 +580,8 @@ async def release_keys(
     """The include filter of the released documents `docs` of `namespace`, their chunk
     versions (the user's own for a user runner: what its chunk-term step reaches) and the
     originals only they name. A document held again since the leg read its row is left
-    out, so the residue names it and its row waits. ValueError past one filter: the
-    caller pages them smaller."""
+    out, so the residue names it and its row waits. FilterOverflow past one filter: the
+    caller halves `docs`."""
     held = await _read(
         f"SELECT source_uri FROM ({HELD_DOCUMENTS_SQL}) WHERE source_uri IN {{uris:Array(String)}}",
         {"org": org, "held_ns": [namespace], "uris": list(docs)},
@@ -572,5 +592,5 @@ async def release_keys(
     free = [(namespace, u) for u in dict.fromkeys(docs) if u not in still]
     f, versions, originals = await _filter_of(org, free, user_id=user_id, ch=ch)
     if f is None:
-        raise ValueError(f"{len(docs)} documents overflow one filter")
+        raise FilterOverflow(f"{len(docs)} documents overflow one filter")
     return ReleaseKeys(filter=f, versions=versions, originals=originals)

@@ -21545,10 +21545,10 @@ type WaitingErasure struct {
 
 // WaitingOnHold is a model used by Loom operations.
 type WaitingOnHold struct {
-	HoldID    string `json:"hold_id"`
-	Namespace string `json:"namespace"`
-	Documents int64  `json:"documents"`
-	Turns     *int64 `json:"turns,omitempty"`
+	HoldID    *string `json:"hold_id"`
+	Namespace string  `json:"namespace"`
+	Documents int64   `json:"documents"`
+	Turns     *int64  `json:"turns,omitempty"`
 }
 
 // WebhookDeliveriesInput is the request to webhook.deliveries.

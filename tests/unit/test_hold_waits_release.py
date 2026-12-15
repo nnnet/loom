@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from server.erasure.app import hold_waits
+from server.erasure.domain.held_scope import FilterOverflow
 from server.erasure.store import hold_waits as store
 from server.knowledge.domain.legal_holds import HeldSet
 from server.workers import pass_context
@@ -207,6 +208,99 @@ def test_a_stop_before_a_page_leaves_it_waiting_and_keeps_what_finished(
         _run()
     assert w.runs == [(E1, ["doc://a"])]
     assert [r["source_uri"] for r in w.written] == ["doc://a"]
+
+
+def test_a_stop_marks_done_only_what_needs_no_rebuild_and_rebuilds_nothing(
+    w: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pages finished before the stop: one whose runner asked for an index rebuild waits
+    for the next pass, which rebuilds; the other is done. Nothing is rebuilt or deleted
+    after the stop."""
+    monkeypatch.setattr(hold_waits, "RELEASE_PAGE", 1)
+    w.rows = [_row("doc://a"), _row("doc://b"), _row("doc://c")]
+    w.expired = {(E1, "doc://old"): 7}
+    w.behaviour = lambda docs: hold_waits.note_index_due(NS) if docs == ["doc://a"] else None
+    calls = {"n": 0}
+
+    def check_stop() -> None:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise pass_context.PassStopped
+
+    monkeypatch.setattr(pass_context, "check_stop", check_stop)
+    with pytest.raises(pass_context.PassStopped):
+        _run()
+    assert [d for _, d in w.runs] == [["doc://a"], ["doc://b"]]
+    assert [r["source_uri"] for r in w.written] == ["doc://b"]
+    assert w.rebuilds == [] and w.deleted == []
+
+
+def test_a_page_past_one_filter_runs_as_halves_until_every_document_finishes(
+    w: World,
+) -> None:
+    w.rows = [_row(f"doc://{i}") for i in range(5)]
+
+    def overflows(docs: Sequence[str]) -> None:
+        if len(docs) > 2:
+            raise FilterOverflow(f"{len(docs)} documents")
+
+    w.behaviour = overflows
+    assert _run() == 5
+    assert [len(d) for _, d in w.runs] == [5, 2, 3, 1, 2]
+    assert sorted(r["source_uri"] for r in w.written) == [f"doc://{i}" for i in range(5)]
+
+
+def test_a_document_that_overflows_alone_waits_and_the_others_finish(w: World) -> None:
+    w.rows = [_row("doc://a"), _row("doc://huge"), _row("doc://c")]
+
+    def overflows(docs: Sequence[str]) -> None:
+        if "doc://huge" in docs:
+            raise FilterOverflow("one document")
+
+    w.behaviour = overflows
+    assert _run() == 2
+    assert sorted(r["source_uri"] for r in w.written) == ["doc://a", "doc://c"]
+
+
+def test_a_runner_reads_its_keys_before_any_step_and_runs_under_their_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The include filter is read before the first step deletes anything, every document
+    step runs under it as a release step, and the residue is counted after them."""
+    from server.erasure.app import saga_steps
+    from server.erasure.domain.held_scope import DocFilter
+    from server.erasure.store import census, mutations, steps_held
+
+    order: list[str] = []
+    f = DocFilter(mode="include", doc_keys=((1,),), docs=((NS, "doc://a"),))
+
+    async def release_keys(*_a: Any, **_k: Any) -> steps_held.ReleaseKeys:
+        order.append("keys")
+        return steps_held.ReleaseKeys(filter=f)
+
+    async def no_vectors(*_a: Any, **_k: Any) -> bool:
+        return False
+
+    def step(name: str) -> Any:
+        async def run(_org: str, _scope: Any) -> int:
+            saga, at = mutations.current_saga()
+            assert mutations.current_doc_filter() == f and saga == E1
+            order.append(at)
+            return 0
+
+        return run
+
+    async def residue(*_a: Any, **_k: Any) -> dict[str, int]:
+        order.append("residue")
+        return {"doc://a": 0}
+
+    steps = [(n, step(n)) for n in ("chunks.supersede", "memory.delete", "chunk_vectors.drop")]
+    monkeypatch.setattr(steps_held, "release_keys", release_keys)
+    monkeypatch.setattr(steps_held, "released_have_vectors", no_vectors)
+    monkeypatch.setattr(saga_steps, "authority_steps", lambda _steps: steps)
+    monkeypatch.setattr(census, "document_residue", residue)
+    asyncio.run(hold_waits._run_namespace_docs(ORG, NS, ["doc://a"], erasure_id=E1, rows=[]))
+    assert order == ["keys", "release:chunks.supersede", "residue"]
 
 
 def test_a_stop_at_already_passed_runs_nothing(w: World) -> None:

@@ -24,11 +24,12 @@ from server.auth import context as auth_context
 from server.core import ch
 from server.core.errors import HoldsUnreadableError, OverloadedError
 from server.core.logging_config import log_value
-from server.erasure.domain.held_scope import ERASABLE_PAGE
+from server.erasure.domain.held_scope import ERASABLE_PAGE, FilterOverflow
 from server.erasure.domain.scopes import HOLD_WAITS_MIGRATION, parse_namespace_list
 from server.erasure.store import census, steps_held
 from server.erasure.store import hold_waits as store
 from server.erasure.store.mutations import (
+    RELEASE_STEP_PREFIX,
     doc_filter_scope,
     recorded_scope,
     saga_scope,
@@ -88,12 +89,12 @@ async def record_waits(
     turns: Mapping[str, int] | None = None,
     source_names: Mapping[str, str] | None = None,
     reopen_done: bool = False,
-) -> None:
+) -> int:
     """One `waiting` row per address of `held` (address -> the holds covering it now),
     each version above the stored one. An address whose row of this erasure is `done`
-    stays done unless `reopen_done`."""
+    stays done unless `reopen_done`. The rows written."""
     if not held:
-        return
+        return 0
     stored = await store.stored_rows(org, namespace, erasure_id, sorted(held))
     now_ns = time.time_ns()
     now = _now()
@@ -124,6 +125,7 @@ async def record_waits(
             }
         )
     await store.write(rows)
+    return len(rows)
 
 
 # ---- The request gate ----
@@ -233,19 +235,34 @@ async def _held_sets(org: str, namespaces: Sequence[str]) -> dict[str, HeldSet |
     return dict(zip(namespaces, sets, strict=True))
 
 
-def _attributed(row: Mapping[str, Any], held: HeldSet | None) -> int:
-    now = held.covers(str(row["source_name"]) or None, str(row["source_uri"])) if held else ()
-    ids = now or tuple(int(x) for x in row["hold_ids"] or ())
-    return min(ids) if ids else 0
+def _keeper(name: str, uri: str, stored: Sequence[int], held: HeldSet | None) -> int | None:
+    """The hold waiting documents are shown under: the lowest active hold covering them
+    now (by `name`, their recorded source, or by `uri`); the lowest they recorded when
+    the namespace's holds are unread; None when no active hold covers them any more,
+    whose erasure the release leg finishes on its next pass."""
+    ids = tuple(stored) if held is None else held.covers(name or None, uri)
+    return min(ids) if ids else None
+
+
+# (erasure_id, namespace, recorded source, recorded holds): a group of waiting rows.
+_Group = tuple[str, str, str, tuple[int, ...]]
+
+
+def _group(row: Mapping[str, Any]) -> _Group:
+    hold_ids = tuple(int(x) for x in row["hold_ids"] or ())
+    return str(row["erasure_id"]), str(row["namespace"]), str(row["source_name"]), hold_ids
 
 
 async def hold_fields(org: str, erasures: Sequence[tuple[str, str, str]]) -> dict[str, HoldFields]:
     """The hold fields of each erasure (erasure_id, scope_type, scope_value) for the
     caller: the documents it skipped in namespaces whose holds the caller reads, those
     still waiting by the hold that keeps them, and whether the scope reaches namespaces
-    the caller may not read. Empty fields for a caller who reads no namespace's holds."""
-    rows = await store.rows_of_erasures(org, [e for e, _, _ in erasures])
-    namespaces = {str(r["namespace"]) for r in rows}
+    the caller may not read. Empty fields for a caller who reads no namespace's holds.
+    Counted in SQL per group of rows that attribute alike; only the rows at a document
+    target of an active hold are read one by one."""
+    ids = [e for e, _, _ in erasures]
+    counts = await store.hold_counts(org, ids)
+    namespaces = {str(r["namespace"]) for r in counts}
     for _, scope_type, scope_value in erasures:
         namespaces.update(_scope_namespaces(scope_type, scope_value))
     auth = auth_context.current_auth()
@@ -253,42 +270,51 @@ async def hold_fields(org: str, erasures: Sequence[tuple[str, str, str]]) -> dic
     admitted = await admin_namespaces(org, sorted(namespaces))
     if admitted is None or (not org_wide and not admitted):
         return {}
-    waiting_ns = sorted({str(r["namespace"]) for r in rows if r["state"] == WAITING} & admitted)
+    counts = [r for r in counts if str(r["namespace"]) in admitted]
+    waiting_ns = sorted({str(r["namespace"]) for r in counts if r["state"] == WAITING})
     sets = await _held_sets(org, waiting_ns)
-    by_erasure: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for r in rows:
-        if str(r["namespace"]) in admitted:
-            by_erasure[str(r["erasure_id"])].append(r)
+    targets = sorted({(ns, uri) for ns in waiting_ns if (h := sets[ns]) for uri in h.docs})
+    targeted = await store.waiting_rows_at(org, ids, targets)
+    skipped: dict[str, int] = defaultdict(int)
+    # (erasure_id, keeper, namespace) -> [documents, turns]
+    waits: dict[tuple[str, int | None, str], list[int]] = defaultdict(lambda: [0, 0])
+    untargeted: dict[_Group, list[int]] = defaultdict(lambda: [0, 0])
+    for r in counts:
+        skipped[str(r["erasure_id"])] += int(r["documents"])
+        if r["state"] == WAITING:
+            group = untargeted[_group(r)]
+            group[0] += int(r["documents"])
+            group[1] += int(r["turns"] or 0)
+    for r in targeted:
+        eid, ns, name, stored = key = _group(r)
+        untargeted[key][0] -= 1
+        untargeted[key][1] -= int(r["turns"] or 0)
+        w = waits[(eid, _keeper(name, str(r["source_uri"]), stored, sets.get(ns)), ns)]
+        w[0] += 1
+        w[1] += int(r["turns"] or 0)
+    for (eid, ns, name, stored), (d, t) in untargeted.items():
+        if d > 0:
+            w = waits[(eid, _keeper(name, "", stored, sets.get(ns)), ns)]
+            w[0] += d
+            w[1] += t
+    by_erasure: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for (eid, keeper, ns), (d, t) in sorted(
+        waits.items(), key=lambda kv: (kv[0][2], kv[0][1] is None, kv[0][1] or 0)
+    ):
+        hold_id = hold_label(keeper) if keeper is not None else None
+        by_erasure[eid].append({"hold_id": hold_id, "namespace": ns, "documents": d, "turns": t})
     org_view: bool | None = None
     out: dict[str, HoldFields] = {}
     for erasure_id, scope_type, scope_value in erasures:
         if scope_type == "user_id" and org_view is None and auth is not None and org_wide:
             org_view = await legal_holds.org_view_partial(org)
         partial = await holds_partial(org, scope_type, scope_value, admitted, org_view=org_view)
-        mine = by_erasure.get(erasure_id, [])
-        if not mine and not partial:
+        n = skipped.get(erasure_id, 0)
+        if not n and not partial:
             continue  # nothing skipped where the caller reads, and nothing hidden
-        groups: dict[tuple[int, str], list[int]] = {}
-        for w in mine:
-            if w["state"] != WAITING:
-                continue
-            ns = str(w["namespace"])
-            key = (_attributed(w, sets.get(ns)), ns)
-            docs_turns = groups.setdefault(key, [0, 0])
-            docs_turns[0] += 1
-            docs_turns[1] += int(w["turns"] or 0)
-        waiting = [
-            {
-                "hold_id": hold_label(no) if no else "",
-                "namespace": ns,
-                "documents": d,
-                "turns": t,
-            }
-            for (no, ns), (d, t) in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][0]))
-        ]
         out[erasure_id] = HoldFields(
-            held_skipped=len(mine) or None,
-            waiting_on_holds=waiting or None,
+            held_skipped=n or None,
+            waiting_on_holds=by_erasure.get(erasure_id) or None,
             holds_partial=partial,
         )
     return out
@@ -356,7 +382,7 @@ async def _run_docs(
     with saga_scope(erasure_id), recorded_scope(_now()), doc_filter_scope(keys.filter):
         for name, fn in saga_steps.authority_steps(steps):
             if name in saga_steps.DOCUMENT_STEPS and name != "chunk_vectors.drop":
-                with step_scope(f"release:{name}"):
+                with step_scope(f"{RELEASE_STEP_PREFIX}{name}"):
                     await fn(org, scope)
     spellings = await saga_steps.folded_spellings(org, user_id) if user_id else []
     residue = await census.document_residue(
@@ -367,7 +393,8 @@ async def _run_docs(
         skip=("loom.chunk_vectors",),
         spellings=spellings,
     )
-    still = {u for u in docs if u not in {uri for _, uri in keys.filter.docs}}
+    released = {uri for _, uri in keys.filter.docs}
+    still = {u for u in docs if u not in released}  # held again since the row was read
     left = sorted({u for u, n in residue.items() if n} | still)
     if left:
         raise ReleaseLeft(left)
@@ -445,27 +472,35 @@ async def run_released(org: str, namespace: str, *, stop_at: float | None = None
     """Finish the waiting documents of `namespace` no active hold covers, a page at a time
     until `stop_at` (monotonic): run their erasure's steps, rebuild the document index
     once when any had vectors, mark the finished ones done, and delete the done rows past
-    DONE_KEPT_DAYS. The rows made done. HoldsUnreadable when the holds cannot be read."""
+    DONE_KEPT_DAYS. The rows made done. HoldsUnreadable when the holds cannot be read.
+    A stopped pass marks done only the finished rows whose vectors no rebuild is owed
+    for, and rebuilds or deletes nothing more before PassStopped."""
     load_runners()
     groups = await _free_groups(org, namespace)
-    due: set[str] = set()
-    token = _INDEX_DUE.set(due)
-    try:
-        finished, stopped = await _run_groups(org, namespace, groups, stop_at)
-        if namespace in due:
-            uris = [str(r["source_uri"]) for rs in finished.values() for r in rs]
-            vectors_left = await _rebuild(org, namespace, uris)
-            for scope_type in list(finished):
-                finished[scope_type] = [
-                    r for r in finished[scope_type] if str(r["source_uri"]) not in vectors_left
-                ]
-    finally:
-        _INDEX_DUE.reset(token)
+    run = await _run_groups(org, namespace, groups, stop_at)
+    finished = run.finished
+    if run.stopped is not None:
+        owed = run.indexed  # finished, but their vector copies wait for a rebuild
+        await _mark_done(
+            org,
+            namespace,
+            {st: [r for r in rs if _key(r) not in owed] for st, rs in finished.items()},
+        )
+        raise run.stopped
+    if run.indexed:
+        uris = [str(r["source_uri"]) for rs in finished.values() for r in rs]
+        vectors_left = await _rebuild(org, namespace, uris)
+        finished = {
+            st: [r for r in rs if str(r["source_uri"]) not in vectors_left]
+            for st, rs in finished.items()
+        }
     made = await _mark_done(org, namespace, finished)
     await _delete_expired(org, namespace)
-    if stopped is not None:
-        raise stopped
     return made
+
+
+def _key(row: Mapping[str, Any]) -> tuple[str, str]:
+    return str(row["erasure_id"]), str(row["source_uri"])
 
 
 async def _free_groups(org: str, namespace: str) -> dict[tuple[str, str], list[dict[str, Any]]]:
@@ -482,15 +517,24 @@ async def _free_groups(org: str, namespace: str) -> dict[tuple[str, str], list[d
     return groups
 
 
+@dataclass(slots=True)
+class _Pass:
+    """What a call's runners did: the rows they finished, by scope type; the keys of
+    those whose runner asked for an index rebuild; the stop that ended the pass early."""
+
+    finished: dict[str, list[dict[str, Any]]]
+    indexed: set[tuple[str, str]]
+    stopped: pass_context.PassStopped | None = None
+
+
 async def _run_groups(
     org: str,
     namespace: str,
     groups: Mapping[tuple[str, str], list[dict[str, Any]]],
     stop_at: float | None,
-) -> tuple[dict[str, list[dict[str, Any]]], pass_context.PassStopped | None]:
-    """Each group's runner over its rows a page at a time: the rows it finished, by scope
-    type, and the stop that ended the pass early."""
-    finished: dict[str, list[dict[str, Any]]] = defaultdict(list)
+) -> _Pass:
+    """Each group's runner over its rows a page at a time."""
+    run = _Pass(finished=defaultdict(list), indexed=set())
     unrun: set[str] = set()
     for (scope_type, erasure_id), group in groups.items():
         runner = RELEASE_RUNNERS.get(scope_type)
@@ -507,14 +551,13 @@ async def _run_groups(
             try:
                 pass_context.check_stop()
             except pass_context.PassStopped as e:
-                return finished, e
+                run.stopped = e
+                return run
             if stop_at is not None and time.monotonic() >= stop_at:
                 break
             page = group[i : i + RELEASE_PAGE]
-            left = await _run_page(org, namespace, runner, erasure_id, page)
-            if left is not None:
-                finished[scope_type] += [r for r in page if str(r["source_uri"]) not in left]
-    return finished, None
+            await _run_page(org, namespace, runner, erasure_id, page, run, scope_type)
+    return run
 
 
 async def _run_page(
@@ -522,14 +565,56 @@ async def _run_page(
     namespace: str,
     runner: ReleaseRunner,
     erasure_id: str,
-    page: Sequence[Mapping[str, Any]],
-) -> set[str] | None:
-    """The documents of `page` its runner left, or None when the runner failed."""
-    docs = [str(r["source_uri"]) for r in page]
+    page: Sequence[dict[str, Any]],
+    run: _Pass,
+    scope_type: str,
+) -> None:
+    """Run `page` and add its finished rows to `run`. A page whose documents overflow one
+    filter runs as two halves, down to one document."""
     try:
-        await runner.run(org, namespace, docs, erasure_id=erasure_id, rows=page)
+        attempt = await _attempt(org, namespace, runner, erasure_id, page)
+    except FilterOverflow:
+        if len(page) == 1:
+            log.warning(
+                "hold waits: a document of erasure %s in %s overflows one filter",
+                erasure_id,
+                log_value(namespace),
+            )
+            return
+        half = len(page) // 2
+        for part in (page[:half], page[half:]):
+            await _run_page(org, namespace, runner, erasure_id, part, run, scope_type)
+        return
+    if attempt is None:
+        return
+    left, indexed = attempt
+    done = [r for r in page if str(r["source_uri"]) not in left]
+    run.finished[scope_type] += done
+    if indexed:
+        run.indexed |= {_key(r) for r in done}
+
+
+async def _attempt(
+    org: str,
+    namespace: str,
+    runner: ReleaseRunner,
+    erasure_id: str,
+    page: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], bool] | None:
+    """One run of `page`: the documents its runner left and whether it asked for an
+    index rebuild; None when the runner failed, which leaves every row waiting.
+    FilterOverflow passes through."""
+    due: set[str] = set()
+    token = _INDEX_DUE.set(due)
+    try:
+        await runner.run(
+            org, namespace, [str(r["source_uri"]) for r in page], erasure_id=erasure_id, rows=page
+        )
+        left: set[str] = set()
     except ReleaseLeft as e:
-        return set(e.left)
+        left = set(e.left)
+    except FilterOverflow:
+        raise
     except Exception as e:  # noqa: BLE001 — one erasure's documents must not stop another's
         log.warning(
             "hold waits: erasure %s in %s not finished: %s",
@@ -538,7 +623,9 @@ async def _run_page(
             type(e).__name__,
         )
         return None
-    return set()
+    finally:
+        _INDEX_DUE.reset(token)
+    return left, bool(due)
 
 
 async def _mark_done(

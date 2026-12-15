@@ -15,7 +15,7 @@ documents once their holds are released). docs/architecture/legal-holds.md,
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 HELD_PARAMS = 4  # not a setting: a mutation binds at most four 64 KiB lists of a kind
@@ -27,6 +27,11 @@ Mode = Literal["exclude", "include", "outside"]
 _DOC = "cityHash64(namespace, source_uri)"
 # Cuts a list into lists that each fit one bound parameter (`ch_params.chunks`).
 Chunker = Callable[[Sequence[Any]], Iterable[Sequence[Any]]]
+
+
+class FilterOverflow(Exception):
+    """A document list needs more than HELD_PARAMS parameters of a kind: the caller
+    halves it and builds a filter for each half."""
 
 
 def _fitting[T](chunk: Chunker, values: Sequence[T]) -> tuple[tuple[T, ...], ...] | None:
@@ -57,6 +62,11 @@ class DocFilter:
     # filter carries its documents.
     docs: tuple[tuple[str, str], ...] = ()
     namespaces: tuple[str, ...] = ()  # exclude and outside: the held namespaces
+    # `blobs` as one set: a bucket listing asks `keeps_object` once per key.
+    _blob_set: frozenset[tuple[str, str]] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_blob_set", frozenset(b for part in self.blobs for b in part))
 
     def predicate(self, kind: Kind, *, sha: str = "toString(sha256)") -> tuple[str, dict[str, Any]]:
         """The fragment (leading ` AND`) and its parameters for a table of `kind`. `sha`
@@ -93,18 +103,10 @@ class DocFilter:
         """Whether a bucket object of the original (namespace, sha) stays."""
         if self.mode == "outside":
             return namespace in self.namespaces
-        named = any((namespace, sha) in part for part in self.blobs)
+        named = (namespace, sha) in self._blob_set
         if self.mode == "include":
             return not named
         return namespace in self.namespaces and not named
-
-    def keeps_document(self, namespace: str, source_uri: str) -> bool:
-        """Whether a statement under the filter leaves the document's rows."""
-        if self.mode == "outside":
-            return namespace in self.namespaces
-        if self.mode == "include":
-            return (namespace, source_uri) not in set(self.docs)
-        return namespace in self.namespaces and (namespace, source_uri) in set(self.docs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +121,10 @@ class HeldScope:
     # Originals in held namespaces an erasable head names and no held head does: the only
     # originals of a held namespace the erasure deletes.
     erasable_blobs: tuple[tuple[str, str], ...] = ()
+    _erasable_set: frozenset[tuple[str, str]] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_erasable_set", frozenset(self.erasable_blobs))
 
     def empty(self) -> bool:
         return not self.namespaces
@@ -126,7 +132,7 @@ class HeldScope:
     def keeps_object(self, namespace: str, sha: str) -> bool:
         """Whether the erasure keeps a bucket object of the original (namespace, sha):
         in a held namespace, every original but those only erasable documents name."""
-        return namespace in self.namespaces and (namespace, sha) not in set(self.erasable_blobs)
+        return namespace in self.namespaces and (namespace, sha) not in self._erasable_set
 
     def exclusion(self, chunk: Chunker) -> DocFilter | None:
         """The `exclude` filter of the held documents, each list cut into bound parameters

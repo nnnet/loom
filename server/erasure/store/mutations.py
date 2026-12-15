@@ -76,6 +76,9 @@ class MutationStillRunning(TimeoutError):
 # in system.mutations and waits for it instead of submitting another.
 _SAGA_ID: contextvars.ContextVar[str] = contextvars.ContextVar("loom_erasure_saga_id", default="")
 _STEP: contextvars.ContextVar[str] = contextvars.ContextVar("loom_erasure_step", default="")
+# The step names of a release runner (`hold_waits`): they tag its mutations only. The saga
+# they finish has completed, so no ledger records them as its steps.
+RELEASE_STEP_PREFIX = "release:"
 
 
 @contextlib.contextmanager
@@ -152,6 +155,8 @@ DOC_FILTER_KINDS: dict[str, Kind] = {
     "loom.datasets": "doc",
     "loom.dataset_rows": "doc",
     "loom.discussion_turns": "doc",
+    # An agent's proposed edit of a document: a held document keeps its drafts too.
+    "loom.document_drafts": "doc",
     "loom.chunk_terms": "version",
     "loom.document_blobs": "blob",
     "loom.blob_uploads": "blob",
@@ -164,10 +169,6 @@ DOC_FILTER_EXEMPT: dict[str, str] = {
     "loom.decision_sources": (
         "lineage of memory rows, which holds never cover; a decision mined from a held "
         "document follows the cascade's rules"
-    ),
-    "loom.document_drafts": (
-        "an agent's unpublished proposed edit, not the document a hold preserves; the "
-        "erasure deletes it with the writer's other rows"
     ),
 }
 _DOC_FILTER: contextvars.ContextVar[DocFilter | None] = contextvars.ContextVar(

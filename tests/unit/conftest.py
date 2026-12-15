@@ -259,7 +259,7 @@ def _no_legal_holds(request: pytest.FixtureRequest) -> Iterator[None]:
     waiting_before = document_removals.deferred_uris
     erasure_before = (
         steps_held.held_namespaces,
-        hold_waits.rows_of_erasures,
+        hold_waits.hold_counts,
         hold_waits.waiting_versions,
     )
     if not request.node.get_closest_marker("legal_holds"):
@@ -288,7 +288,7 @@ def _no_legal_holds(request: pytest.FixtureRequest) -> Iterator[None]:
         legal_holds.still_held_wait_addresses = _none  # type: ignore[assignment]
         document_removals.deferred_uris = _empty_set  # type: ignore[assignment]
         steps_held.held_namespaces = _none  # type: ignore[assignment]
-        hold_waits.rows_of_erasures = _none  # type: ignore[assignment]
+        hold_waits.hold_counts = _none  # type: ignore[assignment]
         hold_waits.waiting_versions = _no_counts  # type: ignore[assignment]
     yield
     for name, read in before.items():
@@ -296,7 +296,7 @@ def _no_legal_holds(request: pytest.FixtureRequest) -> Iterator[None]:
     document_removals.deferred_uris = waiting_before
     (
         steps_held.held_namespaces,
-        hold_waits.rows_of_erasures,
+        hold_waits.hold_counts,
         hold_waits.waiting_versions,
     ) = erasure_before
 

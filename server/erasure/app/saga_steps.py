@@ -463,9 +463,8 @@ async def _step_delete_documents_by_user(org: str, user_id: str) -> int:
     await memory_steps.delete_ingestions_by_user(org, user_id)
     n = await memory_steps.delete_documents_by_user(org, user_id)
     spellings = await folded_spellings(org, user_id)
-    f = current_doc_filter()
-    if f is None or f.mode != "include":  # a release runner changes only its documents
-        await pg_steps.scrub_pg_document_people(org, spellings)
+    # Both scrubs carry the legal-hold filter: a held document keeps the names.
+    await pg_steps.scrub_pg_document_people(org, spellings)
     return n + await living_steps.scrub_document_people(org, spellings)
 
 
@@ -663,6 +662,7 @@ DOCUMENT_STEPS: frozenset[str] = frozenset(
         "chunk_vectors.drop",
         "documents.tombstone",
         "living_documents.delete",
+        "document_drafts.delete",
         "discussion_turns.delete",
         "discussion_turns.delete_by_user",
     }
@@ -676,18 +676,19 @@ async def beside_holds(
     run: Callable[[], Awaitable[int]],
     *,
     user_id: str = "",
+    ch: _CHClient | None = None,
 ) -> int:
     """Run a document step so that it skips the documents a legal hold covers: with no
     held document as it always ran; with the held ones' keys fitting one filter, once
     under it; else once outside the held namespaces and once per page of their erasable
     documents. HoldsUnreadable when the holds cannot be read: the step fails, and the
-    saga runs it again."""
-    held_ns = await held_steps.held_namespaces(org, scope_type, scope)
+    saga runs it again. `ch`: the client the step itself writes through."""
+    held_ns = await held_steps.held_namespaces(org, scope_type, scope, ch=ch)
     if not held_ns:
         return await run()
     spellings = await folded_spellings(org, user_id) if scope_type == "user_id" else []
     held = await held_steps.held_scope(
-        org, scope_type, scope, user_id=user_id, spellings=spellings, held_ns=held_ns
+        org, scope_type, scope, user_id=user_id, spellings=spellings, held_ns=held_ns, ch=ch
     )
     if held.empty():
         return await run()
@@ -697,7 +698,7 @@ async def beside_holds(
     with doc_filter_scope(DocFilter(mode="outside", namespaces=held.namespaces)):
         n = await run()
     async for page in held_steps.erasable_pages(
-        org, scope_type, scope, held, user_id=user_id, spellings=spellings
+        org, scope_type, scope, held, user_id=user_id, spellings=spellings, ch=ch
     ):
         with doc_filter_scope(page):
             n += await run()
@@ -737,7 +738,7 @@ async def record_held_waits(
         holds = {
             uri: by_tags.get(uri) or hs.covers(name or None, uri) for uri, name in names.items()
         }
-        await hold_waits.record_waits(
+        written += await hold_waits.record_waits(
             org,
             ns,
             erasure_id,
@@ -747,7 +748,6 @@ async def record_held_waits(
             user_id=user_id if user else "-",
             source_names=names,
         )
-        written += len(holds)
     return written
 
 

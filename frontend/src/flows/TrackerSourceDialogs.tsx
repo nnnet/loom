@@ -29,6 +29,7 @@ import { TextField } from "@clickhouse/click-ui/TextField";
 import {
   addTrackerSource,
   getTrackerContract,
+  heldNamespacesNotice,
   inspectTrackerSource,
   removeTrackerSource,
   rotateTrackerSource,
@@ -1351,12 +1352,8 @@ export function RetireSourceDialog({
     try {
       const out = await removeTrackerSource(org, name, typed.trim());
       onRetired(out.namespaces_retired);
-      const held = out.namespaces_under_legal_hold ?? [];
-      if (held.length)
-        toast(
-          `${held.join(", ")} ${held.length === 1 ? "stays" : "stay"} while a legal hold is active on ${held.length === 1 ? "it" : "them"}`,
-          "info",
-        );
+      const held = heldNamespacesNotice(out.namespaces_under_legal_hold ?? []);
+      if (held) toast(held, "info");
       onOpenChange(false);
     } catch (e) {
       setError(humanizeError(e));

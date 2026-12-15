@@ -1630,6 +1630,7 @@ jobs:
           tests/integration/test_knowledge_bulk_delete.py
           tests/integration/test_legal_holds.py
           tests/integration/test_legal_hold_deferral.py
+          tests/integration/test_erasure_legal_holds.py
           tests/integration/test_knowledge_get.py
           tests/integration/test_knowledge_grep.py::test_grep_under_the_postgres_authority
           tests/integration/test_knowledge_covering.py::test_postgres_deleted_head_is_not_covered

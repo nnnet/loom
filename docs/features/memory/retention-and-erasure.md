@@ -1020,8 +1020,9 @@ loom holds release H-7 --namespace legal --dry-run
 **Erasures.** An erasure, of a namespace or of a user, skips every document a hold
 covers and completes; its census leaves out what the holds keep. `erasure.status` and
 `erasure.list` answer a namespace admin `held_skipped`, the documents it skipped, and
-`waiting_on_holds`, per hold the documents not erased yet; `holds_partial: true` says the
-scope reaches namespaces whose holds the caller may not read, and that both count only
+`waiting_on_holds`, per hold the documents not erased yet (`hold_id: null` once their
+hold is released and the release leg has not erased them yet); `holds_partial: true` says
+the scope reaches namespaces whose holds the caller may not read, and that both count only
 the others. A hold's `waiting_erasures`, and a document's `waiting_erasure` in `get`, name
 the erasures waiting on it; a release's `would_run.erasures` names those it lets finish.
 Once no hold keeps a document, the `knowledge_source_governance` worker runs the rest of

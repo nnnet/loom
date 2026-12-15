@@ -190,8 +190,9 @@ ERASURE_HOLD_FIELDS = ("held_skipped", "waiting_on_holds", "holds_partial")
 
 
 class WaitingOnHold(BaseModel):
-    # The hold that keeps the documents, as "H-7".
-    hold_id: str
+    # The hold that keeps the documents, as "H-7"; null when no active hold keeps them any
+    # more: their hold was released, and the release leg erases them on its next pass.
+    hold_id: str | None
     # The namespace of the hold and its documents.
     namespace: str
     # Documents of the erasure the hold keeps, not erased yet.

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // The dashboard renders only the code results, so its code reads ask for no lessons.
 const post = vi.hoisted(() => vi.fn());
 vi.mock("../api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../api")>()), post }));
-import { codeCallees, codeCallers, codeDiagram, codeSearch, codeSymbol } from "./code";
+import { codeCallees, codeCallers, codeDiagram, codeSearch, codeSymbol, heldNamespaceNote } from "./code";
 
 const id = { org: "acme", namespace: "code-repo" };
 
@@ -38,5 +38,12 @@ describe("code client", () => {
       ["/v1/code.diagram", { ...id, kind: "calls", name: "f" }],
       ["/v1/code.diagram", { ...id, kind: "change", pr_number: 12 }],
     ]);
+  });
+
+  it("says how to finish a removal whose namespace a legal hold kept", () => {
+    expect(heldNamespaceNote({})).toBe("");
+    expect(heldNamespaceNote({ namespace_under_legal_hold: true })).toBe(
+      " · its namespace stays because a legal hold was placed on it during the removal; release the hold, then delete the namespace",
+    );
   });
 });

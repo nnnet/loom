@@ -195,6 +195,16 @@ export interface TrackerSourceRemoved {
   namespaces_under_legal_hold?: string[];
 }
 
+/** The notice of a removal that kept namespaces under legal hold, with what finishes it;
+ *  "" when none was kept. */
+export function heldNamespacesNotice(held: readonly string[]): string {
+  if (!held.length) return "";
+  const one = held.length === 1;
+  return one
+    ? `1 namespace stays under legal hold: ${held[0]}. Release the hold, then delete it.`
+    : `${held.length} namespaces stay under legal hold: ${held.join(", ")}. Release the holds, then delete them.`;
+}
+
 /** The contract before a connection — every table and column Loom reads, what each holds, and a blank view per table (no I/O). */
 export async function getTrackerContract(
   org: string,

@@ -630,8 +630,8 @@ async def waiting_by_hold(
     org: str, holds: Sequence[Hold]
 ) -> dict[tuple[str, int], list[WaitingErasure]] | None:
     """Per (namespace, hold number), the erasures waiting on documents each hold keeps:
-    the rows naming one of its source targets, and those on one of its document targets
-    that name none of them. One statement for a page of holds. A released hold answers
+    the rows naming one of its source targets or at one of its document targets, each
+    counted once. One statement for a page of holds. A released hold answers
     []; None, noted in `degraded`, when the count is unread."""
     active = [h for h in holds if h.state == "active" and h.hold_no]
     out: dict[tuple[str, int], list[WaitingErasure]] = {
@@ -652,7 +652,7 @@ async def waiting_by_hold(
         for ns, eid, ref, name, uri, n, turns in rows:
             if ns != h.namespace:
                 continue
-            if name in names or (uri and uri in docs and name not in names):
+            if name in names or (uri and uri in docs):
                 entry = per.setdefault(eid, [ref, 0, 0])
                 entry[0] = entry[0] or ref
                 entry[1] += n

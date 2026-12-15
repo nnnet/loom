@@ -195,6 +195,20 @@ def test_delete_and_bulk_delete_refuse_first(held: HoldsWorld, no_claims: None) 
     assert held.writes == []
 
 
+def test_unread_holds_refuse_a_delete_with_nothing_deleted(
+    held: HoldsWorld, no_claims: None
+) -> None:
+    held.unreadable = True
+    with pytest.raises(HoldsUnreadableError) as e:
+        asyncio.run(
+            writes.handle_knowledge_delete(
+                KnowledgeDeleteInput(org=ORG, namespace=NS, source_uri="docs://free")
+            )
+        )
+    assert e.value.status_code == 503 and e.value.message == unreadable_message("delete")
+    assert held.writes == []
+
+
 def test_a_document_held_by_its_second_source_tag_is_refused(
     world: HoldsWorld, no_claims: None
 ) -> None:
@@ -610,6 +624,16 @@ async def test_a_move_with_one_held_document_moves_nothing(
         await run_move(uris=uris)
     assert e.value.extra["held"] == ["doc://2"] and e.value.extra["namespace"] == "src"
     assert "moved" not in e.value.extra  # refused before anything moved
+    assert store["copied"] == [] and store["deleted"] == []
+
+
+async def test_unread_holds_refuse_a_move_with_nothing_moved(
+    held: HoldsWorld, store: dict[str, Any]
+) -> None:
+    held.unreadable = True
+    with pytest.raises(HoldsUnreadableError) as e:
+        await run_move()
+    assert e.value.status_code == 503 and e.value.message == unreadable_message("move")
     assert store["copied"] == [] and store["deleted"] == []
 
 

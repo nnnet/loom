@@ -456,11 +456,11 @@ async def _capture_history(
 
 async def _mark_step(conn: Any, org: str) -> None:
     """The running saga's step recorded in its ledger row, in this step's transaction
-    (`pg_ledger.mark_step`); outside a saga, nothing."""
+    (`pg_ledger.mark_step`); outside a saga, or in a release runner's step, nothing."""
     from server.erasure.store import mutations, pg_ledger
 
     saga, step = mutations.current_saga()
-    if saga and step:
+    if saga and step and not step.startswith(mutations.RELEASE_STEP_PREFIX):
         await pg_ledger.mark_step(conn, org, saga, step)
 
 
@@ -602,15 +602,17 @@ _PG_WORKER_METADATA = (
 )
 
 
-def _pg_doc_filter(f: DocFilter | None) -> tuple[str, list[Any]]:
-    """The Postgres form of the legal-hold filter on a document table whose first two
-    arguments are the org and the scope: held addresses left out (`exclude`), held
-    namespaces left out (`outside`), or only the filter's addresses (`include`)."""
+def _pg_doc_filter(f: DocFilter | None, first: int = 3) -> tuple[str, list[Any]]:
+    """The Postgres form of the legal-hold filter on a document table, its arguments
+    numbered from `first`: held addresses left out (`exclude`), held namespaces left out
+    (`outside`), or only the filter's addresses (`include`)."""
     if f is None:
         return "", []
     if f.mode == "outside":
-        return " AND NOT (namespace = ANY($3::text[]))", [list(f.namespaces)]
-    pairs = "(namespace, source_uri) IN (SELECT * FROM unnest($3::text[], $4::text[]))"
+        return f" AND NOT (namespace = ANY(${first}::text[]))", [list(f.namespaces)]
+    pairs = (
+        f"(namespace, source_uri) IN (SELECT * FROM unnest(${first}::text[], ${first + 1}::text[]))"
+    )
     args: list[Any] = [[ns for ns, _ in f.docs], [uri for _, uri in f.docs]]
     if f.mode == "include":
         return f" AND {pairs}", args
@@ -628,7 +630,8 @@ async def held_unpublished_heads(
     """Heads of `namespaces` that a delivery still owes ClickHouse, tagged with one of
     `tags` or at one of `uris`: (namespace, source_uri, tags, blob_path, artifact_sha256).
     A held document committed here whose loom.documents row is not published yet is
-    among them. With `spellings`, only the heads those users wrote."""
+    among them. With `spellings`, only the heads those users wrote or that name one of
+    them in `PERSON_COLUMNS`, as a user's documents step reaches them."""
     if not pg.enabled() or pg.unstorable(org):
         return []
     names = [n for n in namespaces if not pg.unstorable(n)]
@@ -637,7 +640,7 @@ async def held_unpublished_heads(
     args: list[Any] = [org, names, list(tags), list(uris)]
     mine = ""
     if spellings:
-        mine = " AND lower(h.user_id) = ANY($5::text[])"
+        mine = f" AND (lower(h.user_id) = ANY($5::text[]) OR {_pg_document_person('$5')})"
         args.append([s for s in spellings if not pg.unstorable(s)])
     rows = await pg.fetch(
         "SELECT h.namespace, h.source_uri, "
@@ -872,27 +875,34 @@ async def scrub_pg_document_people(
     name them (`spellings`, lower-cased) in one of `PERSON_COLUMNS`, with `before` only
     for a name set before that time (as `steps_living_documents.scrub_document_people`),
     then wait out the publishers that may still send an owed row as it was, so the
-    ClickHouse rewrite after this finds every copy. The values rewritten; 0 without the
+    ClickHouse rewrite after this finds every copy. Under a legal-hold filter, a held
+    document's rows keep the name (`_pg_doc_filter`). The values rewritten; 0 without the
     Postgres authority."""
     names = [s for s in spellings if not pg.unstorable(s)]
     if not pg.enabled() or pg.unstorable(org) or not names:
         return 0
     bound = [] if before is None else [to_naive_utc(before)]
+    f = current_doc_filter()
+    locked, held_args = _pg_doc_filter(f)
+    kept, _ = _pg_doc_filter(f, 4 + len(bound))
     rewritten, leases = 0, []
     # A user's documents span the org: its own connection, with no statement timeout.
     async with pg.dedicated(session_class="long") as conn, conn.transaction():
         # Locked in a commit's order: heads by key, then the deliveries.
         await conn.execute(
             "SELECT 1 FROM loom.knowledge_heads "
-            f"WHERE org = $1 AND {_pg_document_person('$2')} {_KNOWLEDGE_KEY_ORDER} FOR UPDATE",
+            f"WHERE org = $1 AND {_pg_document_person('$2')}{locked} "
+            f"{_KNOWLEDGE_KEY_ORDER} FOR UPDATE",
             org,
             names,
+            *held_args,
         )
         for key, set_at in PERSON_COLUMNS.items():
             erased = f"row = jsonb_set(row, '{{{key}}}', to_jsonb($3::text))"
             named = f"org = $1 AND {_pg_names_user(key, '$2')}"
             if bound:  # the row keeps its times as ClickHouse's ISO text
                 named += f" AND (row->>'{set_at}')::timestamp < $4"
+            named += kept
             rewritten += int(
                 await conn.fetchval(
                     f"WITH s AS (UPDATE loom.knowledge_heads SET {erased} WHERE {named}"
@@ -901,6 +911,7 @@ async def scrub_pg_document_people(
                     names,
                     ERASED,
                     *bound,
+                    *held_args,
                 )
             )
             owed = await conn.fetch(
@@ -910,6 +921,7 @@ async def scrub_pg_document_people(
                 names,
                 ERASED,
                 *bound,
+                *held_args,
             )
             rewritten += len(owed)
             leases += [float(r["left_s"]) for r in owed if r["left_s"] is not None]

@@ -6180,6 +6180,7 @@ full stop covers it.
      alone. A decision purge N-1 runs leaves the purged decision's records (reviewer
      names, reasons, notes; no decision text): delete them with the statement in
      [upgrades](../operations/upgrades.md#rollback). The mixed-version gate does not
+     check this rule.
 
 319. **Drafts from code** (route `internal:code_draft`, no migration): N reads a base-0
      draft by `loom-code-docs` (`drafts.CODE_DRAFT_AGENT`) with no live document as

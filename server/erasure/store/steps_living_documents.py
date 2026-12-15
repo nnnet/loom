@@ -436,9 +436,11 @@ async def delete_drafts_by_user(
     written before that time of the drafts one of those names the user. The rows
     deleted."""
     ch = ch or _default_client()
-    cut = f" AND {_BEFORE}" if before is not None else ""
-    params: dict[str, Any] = {"org": org, "spellings": list(spellings)}
-    keyed: dict[str, Any] = {"org": org}
+    # A held document's drafts are never read, so their ids are never bound.
+    kept, kept_params = doc_filter_sql(DRAFTS)
+    cut = (f" AND {_BEFORE}" if before is not None else "") + kept
+    params: dict[str, Any] = {"org": org, "spellings": list(spellings), **kept_params}
+    keyed: dict[str, Any] = {"org": org, **kept_params}
     if before is not None:
         params["cut"] = keyed["cut"] = before
     with sequential_reads():
@@ -474,10 +476,13 @@ async def count_drafts_before(
     else:
         where, params = DRAFT_PERSON, {"spellings": list(spellings)}
     params |= {"org": org, "cut": verified_at}
+    # The drafts a legal hold keeps are not the erasure's to have deleted.
+    await steps_held.bind_held(params, org, scope_type, scope, ch=ch)
     with _count_deadline(scope_type), sequential_reads():
         row = await (ch or _default_client()).query_one(
             f"SELECT count() AS n FROM {DRAFTS}"
-            f" WHERE org = {{org:String}} AND {where} AND {_BEFORE}",
+            f" WHERE org = {{org:String}} AND {where} AND {_BEFORE}"
+            + steps_held.held_exclusion(DRAFTS, scope_type, params.get("held_ns")),
             params,
         )
     return int((row or {}).get("n") or 0)
@@ -528,12 +533,15 @@ async def count_document_people_before(
     org: str, spellings: Sequence[str], *, verified_at: datetime, ch: _CHClient | None = None
 ) -> int:
     """The document versions that name the user in one of `PERSON_COLUMNS` set before a
-    completed user erasure's census (`verified_at`)."""
-    params = {"org": org, "spellings": list(spellings), "cut": verified_at}
+    completed user erasure's census (`verified_at`), but those a legal hold keeps."""
+    params: dict[str, Any] = {"org": org, "spellings": list(spellings), "cut": verified_at}
+    # A user's held namespaces are every held namespace of the org: no scope value is read.
+    await steps_held.bind_held(params, org, "user_id", "", ch=ch)
     with _count_deadline("user"), sequential_reads():
         row = await (ch or _default_client()).query_one(
             f"SELECT count() AS n FROM {DOCUMENTS}"
-            f" WHERE org = {{org:String}} AND ({' OR '.join(_people(verified_at).values())})",
+            f" WHERE org = {{org:String}} AND ({' OR '.join(_people(verified_at).values())})"
+            + steps_held.held_exclusion(DOCUMENTS, "user_id", params.get("held_ns")),
             params,
         )
     return int((row or {}).get("n") or 0)

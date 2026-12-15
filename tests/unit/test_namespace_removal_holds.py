@@ -94,18 +94,100 @@ def test_the_delete_reads_the_holds_under_both_locks_before_any_write(
 
 
 def test_the_tracker_keeps_and_names_a_held_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
-    import inspect
+    """A source's namespace a hold is active on is refused by its delete before any write
+    and named in the answer; the source's other namespace goes."""
+    from server.tracker.api.models import TrackerSourceRemoveInput
+    from server.tracker.app import registry_sources, sources
+    from server.tracker.store.source import qa_intel
 
-    from server.tracker.api.models import TrackerSourceRemoveOutput
-    from server.tracker.app import sources
+    written: list[str] = []
 
-    src = inspect.getsource(sources.handle_tracker_source_remove)
-    assert "except LegalHoldError:" in src and "namespaces_under_legal_hold=held" in src
-    out = TrackerSourceRemoveOutput(
-        name="s", deactivated=True, namespaces_retired=["a"], namespaces_under_legal_hold=["b"]
+    async def nothing(*_a: Any, **_k: Any) -> Any:
+        return None
+
+    async def authority(*_a: Any, **_k: Any) -> Any:
+        return SimpleNamespace(namespaces=["trk-held", "trk-free"])
+
+    @asynccontextmanager
+    async def lock(*_a: Any) -> Any:
+        yield
+
+    async def refuse_held(org: str, ns: str, *, removal: str) -> None:
+        if ns == "trk-held":
+            raise LegalHoldError("held", hold_ids=["H-1"], namespace=ns, removal=removal)
+
+    async def retire_sources(org: str, ns: str) -> list[str]:
+        written.append(ns)  # the delete's first write
+        return []
+
+    async def deactivated(*_a: Any, **_k: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(sources, "_require_self_service", lambda: None)
+    monkeypatch.setattr(sources, "_authority", authority)
+    monkeypatch.setattr(sources, "_forget_feed", nothing)
+    monkeypatch.setattr(registry_sources, "deactivate_source", deactivated)
+    monkeypatch.setattr(registry_sources, "refresh_db_sources", nothing)
+    monkeypatch.setattr(qa_intel, "forget", nothing)
+    monkeypatch.setattr(namespace_ops, "sources_lease", lock)
+    monkeypatch.setattr(namespace_ops, "account_change", lock)
+    monkeypatch.setattr(namespace_ops, "get_client", lambda: None)
+    monkeypatch.setattr(legal_holds, "assert_namespace_not_held", refuse_held)
+    monkeypatch.setattr(namespace_ops.namespaces_repo, "fetch_row", nothing)
+    monkeypatch.setattr(namespace_ops, "deactivate_namespace_sources", retire_sources)
+    out = asyncio.run(
+        sources.handle_tracker_source_remove(
+            TrackerSourceRemoveInput(org="acme", name="trk", confirm="trk")
+        )
     )
-    assert out.namespaces_under_legal_hold == ["b"]
-    assert TrackerSourceRemoveOutput(name="s", deactivated=True).namespaces_under_legal_hold == []
+    assert out.namespaces_under_legal_hold == ["trk-held"]
+    assert written == ["trk-free"]
+
+
+def test_a_hold_landing_during_a_repository_removal_keeps_its_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The removal's own check passed; a hold placed before its namespace delete refuses
+    that delete. The repository is retired, the namespace stays, and the answer says so."""
+    from server.code.app import repo_admin
+
+    async def refresh(*_a: Any, **_k: Any) -> None:
+        return None
+
+    async def held_delete(_input: Any) -> Any:
+        raise LegalHoldError("held", hold_ids=["H-1"], namespace="code-a", removal="delete")
+
+    monkeypatch.setattr(repo_admin.reg, "refresh_db_repos", refresh)
+    monkeypatch.setattr(namespace_ops, "handle_namespace_delete", held_delete)
+    cfg = SimpleNamespace(
+        org="acme", namespace="code-a", repo="acme/a", git_branch="main", label="acme/a@main"
+    )
+    out = asyncio.run(repo_admin._finish_retirement(cfg, True, ["src"], 4))
+    assert out.namespace_under_legal_hold is True
+    assert (out.registry_deactivated, out.directory_deactivated) == (True, False)
+    assert out.sources_deactivated == ["src"] and out.purged_tables == 4
+
+
+def test_a_held_collection_is_refused_before_its_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.erasure.app import handlers as erasure_handlers
+    from server.identity.api.models_collections import CollectionDeleteInput
+    from server.identity.app import collections
+
+    purged: list[str] = []
+
+    async def erase(org: str, ns: str, **_k: Any) -> Any:
+        purged.append(ns)
+
+    _holds(monkeypatch, [_hold(3)])
+    monkeypatch.setattr(erasure_handlers, "erase_namespace", erase)
+    with pytest.raises(LegalHoldError) as e:
+        asyncio.run(
+            collections.handle_collection_delete(
+                CollectionDeleteInput(org="acme", namespace="col-matter")
+            )
+        )
+    assert e.value.status_code == 423 and e.value.extra["hold_ids"] == ["H-3"]
+    assert purged == []
 
 
 # ---- namespace_gc ----

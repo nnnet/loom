@@ -524,24 +524,32 @@ function HeldLeft({ waiting, onClose }: { waiting: WaitingOnHold[]; onClose: () 
   return (
     <>
       Nothing outside legal holds
-      {waiting.map((w) => (
-        <span key={`${w.namespace}/${w.hold_id}`}>
-          {" · "}
-          {waitsOn(w)}{" "}
-          <Link
-            component="button"
-            type="button"
-            size="sm"
-            aria-label={`Open legal hold ${w.hold_id} in ${w.namespace}`}
-            onClick={() => {
-              onClose();
-              navigate("admin:legal_holds", holdLink(w));
-            }}
-          >
-            {w.hold_id}
-          </Link>
-        </span>
-      ))}
+      {waiting.map((w) => {
+        const holdId = w.hold_id;
+        return (
+          <span key={`${w.namespace}/${holdId ?? ""}`}>
+            {" · "}
+            {waitsOn(w)}
+            {holdId === null ? null : (
+              <>
+                {" "}
+                <Link
+                  component="button"
+                  type="button"
+                  size="sm"
+                  aria-label={`Open legal hold ${holdId} in ${w.namespace}`}
+                  onClick={() => {
+                    onClose();
+                    navigate("admin:legal_holds", holdLink({ hold_id: holdId, namespace: w.namespace }));
+                  }}
+                >
+                  {holdId}
+                </Link>
+              </>
+            )}
+          </span>
+        );
+      })}
     </>
   );
 }

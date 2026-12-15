@@ -251,10 +251,16 @@ before rolling back. The rules are in [rolling upgrades](rolling-upgrades.md).
 An erasure never deletes a document a hold covers. Every step of an erasure that deletes
 a document's rows (`DOCUMENT_STEPS`: Postgres knowledge rows, chunks, chunk terms, the
 document index, documents and their originals, living documents with their marks and
-links, discussion turns) runs beside the holds of its scope (`beside_holds`), for a
-namespace, a list of namespaces and a user alike, and the census leaves what the holds
-keep out of its counts. The erasure completes; the documents it skipped wait for their
-holds, and the release leg erases them once no hold keeps them.
+links, document drafts, discussion turns) runs beside the holds of its scope
+(`beside_holds`), for a namespace, a list of namespaces and a user alike, and the census
+leaves what the holds keep out of its counts. The erasure completes; the documents it
+skipped wait for their holds, and the release leg erases them once no hold keeps them.
+
+A user's documents are those with a row of the user in any document table: rows the user
+wrote, drafts the user wrote, decided or authorized, and document versions of any writer
+that name the user as publisher, protector or hidden-passage reviewer. A held document of
+another writer that names the user keeps the name until its hold is released, and the
+release blanks it.
 
 **The filter.** A mutation binds no subquery, so the held documents reach a statement as
 bound lists of hashes (`server/erasure/domain/held_scope.py`): a document by
@@ -285,8 +291,10 @@ the index state kept; an unheld namespace's index is dropped with its state as b
 `waiting` row per held document of the scope in `loom.erasure_hold_waits`, with the holds
 that cover it and the source its head names. `erasure.status` and `erasure.list` answer
 an admin of the namespaces `held_skipped`, the documents the erasure skipped, and
-`waiting_on_holds`, per hold the documents not erased yet; `holds_partial` says the scope
-reaches namespaces whose holds the caller may not read, so both count only the others.
+`waiting_on_holds`, per hold the documents not erased yet. An entry's `hold_id` is null
+when no active hold keeps its documents any more: their hold was released, and the release
+leg erases them on its next pass. `holds_partial` says the scope reaches namespaces whose
+holds the caller may not read, so both count only the others.
 `knowledge.legal_hold.get` answers `waiting_erasures` on the hold and `waiting_erasure` on
 each document, and a release's `would_run.erasures` names the erasures it lets finish.
 
@@ -295,9 +303,11 @@ waiting row too. `hold_waits.run_released` reads the waiting rows no active hold
 and runs, per erasure and page, the erasure's release runner (`RELEASE_RUNNERS`, one per
 scope type): the document steps again under the `include` filter of exactly those
 documents, then their residue per address (`census.document_residue`). The index is
-rebuilt once per call when any released document had vectors. A finished row is written
+rebuilt once per call when any released document had vectors. A page whose documents
+overflow one filter runs as two halves, down to one document. A finished row is written
 `done`, with one `erasure.hold_wait.finished` audit row (an address hash, no user id); a
-document left, or a runner that fails, stays `waiting` for the next pass. Done rows are
+document left, or a runner that fails, stays `waiting` for the next pass. A pass stopped
+early writes `done` only the finished rows whose vector copies need no rebuild. Done rows are
 deleted 90 days after they finished, every version at or below the `done` one, never by
 TTL: a TTL could leave an older `waiting` version for `FINAL`.
 

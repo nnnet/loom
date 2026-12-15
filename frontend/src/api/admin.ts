@@ -635,8 +635,9 @@ export interface ErasureListRow extends ErasureHoldFields {
 /** Mirrors `server/erasure/api/erasure.py::WaitingOnHold`: documents of an erasure a
  *  legal hold keeps, not erased yet. */
 export interface WaitingOnHold {
-  /** "H-7". */
-  hold_id: string;
+  /** "H-7"; null when no active hold keeps the documents any more: their hold was
+   *  released, and the release leg erases them on its next pass. */
+  hold_id: string | null;
   /** The namespace of the hold and its documents. */
   namespace: string;
   documents: number;

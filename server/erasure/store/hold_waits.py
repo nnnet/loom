@@ -168,20 +168,45 @@ async def waiting_versions(*, days: int, ch: _CHClient | None = None) -> dict[tu
         after = (str(rows[-1]["org"]), str(rows[-1]["namespace"]))
 
 
-async def rows_of_erasures(
+async def hold_counts(
     org: str, erasure_ids: Sequence[str], *, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
-    """Every row of the erasures, any state: what `erasure.status` and `erasure.list` read
-    their hold fields from."""
+    """The rows of the erasures, any state, and their turns, per (erasure, namespace,
+    state, recorded source, recorded holds): what `erasure.status` and `erasure.list`
+    count their hold fields from, one row per group, never one per document."""
     if not erasure_ids:
         return []
     rows = await query_all_sliced(
         _ch(ch),
-        "SELECT erasure_id, namespace, source_uri, source_name, "
-        f"hold_ids, turns, state FROM {TABLE} FINAL WHERE org = {{org:String}} "
-        "AND erasure_id IN {ids:Array(UUID)}",
+        "SELECT erasure_id, namespace, state, source_name, hold_ids, "
+        f"count() AS documents, sum(turns) AS turns FROM {TABLE} FINAL "
+        "WHERE org = {org:String} AND erasure_id IN {ids:Array(UUID)} "
+        "GROUP BY erasure_id, namespace, state, source_name, hold_ids",
         {"org": org, "ids": list(erasure_ids)},
         "ids",
+    )
+    return _texts(rows)
+
+
+async def waiting_rows_at(
+    org: str,
+    erasure_ids: Sequence[str],
+    addresses: Sequence[tuple[str, str]],
+    *,
+    ch: _CHClient | None = None,
+) -> list[dict[str, Any]]:
+    """The waiting rows of the erasures at `addresses` (namespace, source_uri): those a
+    document target of an active hold names, which a hold attributes by address."""
+    if not erasure_ids or not addresses:
+        return []
+    rows = await query_all_sliced(
+        _ch(ch),
+        "SELECT erasure_id, namespace, source_uri, source_name, hold_ids, turns "
+        f"FROM {TABLE} FINAL WHERE org = {{org:String}} AND erasure_id IN {{ids:Array(UUID)}} "
+        "AND state = 'waiting' "
+        "AND (namespace, source_uri) IN {addresses:Array(Tuple(String, String))}",
+        {"org": org, "ids": list(erasure_ids), "addresses": list(addresses)},
+        "addresses",
     )
     return _texts(rows)
 

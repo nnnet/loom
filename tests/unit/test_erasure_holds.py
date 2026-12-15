@@ -2,7 +2,10 @@
 document statement carries in each mode, how a document step runs beside held documents
 (`beside_holds`), the record of the documents it skipped (`record_waits`), unread holds
 failing a step so the saga runs it again, the document index of a held namespace rebuilt
-rather than dropped with its state, and who reads an erasure's hold fields."""
+rather than dropped with its state, the people scrubs keeping a held document's names, a
+release leaving the rows that are not its documents', and the hold fields of an erasure:
+counted per group, attributed to the hold that keeps them, for the admins of their
+namespaces."""
 
 from __future__ import annotations
 
@@ -375,3 +378,340 @@ def test_unread_holds_refuse_the_request(gate: dict[str, Any]) -> None:
     gate["held"] = HoldsUnreadable("ValueError")
     with pytest.raises(HoldsUnreadableError):
         asyncio.run(hold_waits.require_holds_rollout("o", "namespace", "legal"))
+
+
+# ---- the people of documents, under each filter ----
+
+
+def test_the_people_scrub_carries_the_filter_so_a_held_document_keeps_the_name() -> None:
+    """A held document another writer wrote that names the user as its publisher,
+    protector or hidden-passage reviewer is left as it is (`exclude`), and a release
+    blanks the name on its documents alone (`include`)."""
+    from server.erasure.store import steps_living_documents as living
+
+    for f, fragment in (
+        (EXCLUDE, " AND cityHash64(namespace, source_uri) NOT IN {f_d0:Array(UInt64)}"),
+        (INCLUDE, " AND (cityHash64(namespace, source_uri) IN {f_d0:Array(UInt64)})"),
+    ):
+        ch = _CH()
+        with mutations.doc_filter_scope(f):
+            asyncio.run(living.scrub_document_people("o", ["ana"], ch=ch))  # type: ignore[arg-type]
+        ((count_sql, _),) = ch.counts
+        ((update_sql, params),) = ch.executed
+        assert fragment in count_sql and fragment in update_sql
+        assert "UPDATE published_by" in update_sql and params["f_d0"] == list(f.doc_keys[0])
+
+
+class _PgConn:
+    def __init__(self) -> None:
+        self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def execute(self, sql: str, *args: Any) -> None:
+        self.statements.append((sql, args))
+
+    async def fetchval(self, sql: str, *args: Any) -> int:
+        self.statements.append((sql, args))
+        return 0
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        self.statements.append((sql, args))
+        return []
+
+
+def test_the_postgres_people_scrub_keeps_a_held_documents_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    from contextlib import asynccontextmanager
+
+    from server.erasure.store import steps_pg
+
+    conn = _PgConn()
+
+    @asynccontextmanager
+    async def dedicated(**_k: Any) -> Any:
+        yield conn
+
+    @asynccontextmanager
+    async def transaction() -> Any:
+        yield
+
+    async def wait_out(_leases: Any) -> None:
+        return None
+
+    conn.transaction = transaction  # type: ignore[attr-defined]
+    monkeypatch.setattr(steps_pg.pg, "enabled", lambda: True)
+    monkeypatch.setattr(steps_pg.pg, "dedicated", dedicated)
+    monkeypatch.setattr(steps_pg.pg, "wait_out", wait_out)
+    held = DocFilter(mode="exclude", docs=(("legal", "doc://held"),), namespaces=("legal",))
+    with mutations.doc_filter_scope(held):
+        asyncio.run(steps_pg.scrub_pg_document_people("o", ["ana"], before=None))
+    assert len(conn.statements) == 7  # the lock, then a head and an owed update per column
+    for sql, args in conn.statements:
+        assert "AND NOT (namespace, source_uri) IN (SELECT * FROM unnest(" in sql
+        # Every placeholder has its argument, the held addresses last.
+        assert max(int(n) for n in re.findall(r"\$(\d+)", sql)) == len(args)
+        assert args[-2:] == (["legal"], ["doc://held"])
+
+
+# ---- a release runner leaves the rows that are not its documents' ----
+
+
+def test_a_user_release_rewrites_no_setter_and_scrubs_no_other_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.erasure.store import steps_living_documents as living
+
+    called: list[str] = []
+
+    def recorded(name: str) -> Any:
+        async def run(*_a: Any, **_k: Any) -> Any:
+            called.append(name)
+            return set()
+
+        return run
+
+    for name in ("scrub_rules", "scrub_repository_setters", "scrub_link_targets"):
+        monkeypatch.setattr(living, name, recorded(name))
+    monkeypatch.setattr(living, "scrub_anchor_cursors", recorded("scrub_anchor_cursors"))
+
+    class _Empty(_CH):
+        async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
+            return []
+
+    for f, expected in (
+        (INCLUDE, ["scrub_anchor_cursors"]),
+        (
+            EXCLUDE,
+            [
+                "scrub_link_targets",
+                "scrub_anchor_cursors",
+                "scrub_rules",
+                "scrub_repository_setters",
+            ],
+        ),
+    ):
+        called.clear()
+        with mutations.doc_filter_scope(f):
+            asyncio.run(living.delete_by_user("o", ["ana"], ch=_Empty(n=0)))  # type: ignore[arg-type]
+        assert called == expected, f.mode
+
+
+def test_a_release_step_is_not_recorded_as_the_sagas(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.erasure.store import pg_ledger, steps_pg
+
+    marked: list[str] = []
+
+    async def mark_step(_conn: Any, _org: str, _saga: str, step: str) -> None:
+        marked.append(step)
+
+    monkeypatch.setattr(pg_ledger, "mark_step", mark_step)
+    with mutations.saga_scope(ERASURE):
+        for step in ("release:pg_knowledge.delete", "pg_knowledge.delete"):
+            with mutations.step_scope(step):
+                asyncio.run(steps_pg._mark_step(None, "o"))
+    assert marked == ["pg_knowledge.delete"]
+
+
+# ---- the record step counts what it wrote ----
+
+
+def test_the_record_step_counts_the_rows_it_wrote(
+    monkeypatch: pytest.MonkeyPatch, waits: _WaitStore
+) -> None:
+    from server.knowledge.app import legal_holds
+    from server.knowledge.domain.legal_holds import HeldSet
+
+    held = HeldScope(
+        namespaces=("legal",),
+        docs=(("legal", "doc://a", "planning"), ("legal", "doc://b", "")),
+    )
+
+    async def held_namespaces(*_a: Any, **_k: Any) -> list[str]:
+        return ["legal"]
+
+    async def held_scope(*_a: Any, **_k: Any) -> HeldScope:
+        return held
+
+    async def held_set(*_a: Any, **_k: Any) -> HeldSet:
+        return HeldSet(sources={"planning": (1,)}, docs={"doc://b": (2,)})
+
+    async def by_tags(*_a: Any, **_k: Any) -> dict[str, tuple[int, ...]]:
+        return {}
+
+    monkeypatch.setattr(steps_held, "held_namespaces", held_namespaces)
+    monkeypatch.setattr(steps_held, "held_scope", held_scope)
+    monkeypatch.setattr(legal_holds, "held_set", held_set)
+    monkeypatch.setattr(legal_holds, "held_documents", by_tags)
+    waits.stored = {"doc://a": {"state": "done", "version": 1, "created_at": None}}
+    n = asyncio.run(saga_steps.record_held_waits("o", "namespace", "legal", erasure_id=ERASURE))
+    assert n == 1 and [r["source_uri"] for r in waits.written] == ["doc://b"]
+
+
+# ---- the hold fields of erasure.status and erasure.list ----
+
+
+E2 = "00000000-0000-0000-0000-0000000000e2"
+
+
+@pytest.fixture
+def fields(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """The grouped counts, the waiting rows at a document target, the holds of each
+    namespace ("lost" unreadable) and the reads made."""
+    from server.knowledge.app import legal_holds
+    from server.knowledge.domain.legal_holds import HeldSet
+
+    state: dict[str, Any] = {
+        "counts": [],
+        "targeted": [],
+        "sets": {"legal": HeldSet(sources={"planning": (1,)}, docs={"doc://x": (3,)})},
+        "asked": [],
+    }
+
+    async def hold_counts(_org: str, ids: Any, **_k: Any) -> list[dict[str, Any]]:
+        state["asked"].append(("counts", list(ids)))
+        return state["counts"]
+
+    async def waiting_rows_at(_org: str, ids: Any, addresses: Any, **_k: Any) -> list[Any]:
+        state["asked"].append(("targeted", list(addresses)))
+        return [r for r in state["targeted"] if (r["namespace"], r["source_uri"]) in addresses]
+
+    async def held_set(_org: str, ns: str) -> HeldSet:
+        if ns not in state["sets"]:
+            raise HoldsUnreadable("ValueError")
+        return state["sets"][ns]
+
+    monkeypatch.setattr(wait_store, "hold_counts", hold_counts)
+    monkeypatch.setattr(wait_store, "waiting_rows_at", waiting_rows_at)
+    monkeypatch.setattr(legal_holds, "held_set", held_set)
+    return state
+
+
+def _group(eid: str, ns: str, state: str, name: str, holds: list[int], n: int) -> dict[str, Any]:
+    return {
+        "erasure_id": eid,
+        "namespace": ns,
+        "state": state,
+        "source_name": name,
+        "hold_ids": holds,
+        "documents": n,
+        "turns": 0,
+    }
+
+
+def test_hold_fields_count_groups_and_attribute_each_by_the_hold_that_keeps_it(
+    fields: dict[str, Any],
+) -> None:
+    fields["counts"] = [
+        _group(ERASURE, "legal", "waiting", "planning", [1], 3),
+        _group(ERASURE, "legal", "waiting", "", [2], 2),
+        _group(ERASURE, "legal", "done", "", [2], 4),
+        _group(ERASURE, "lost", "waiting", "", [5, 4], 1),
+        _group(E2, "legal", "done", "planning", [1], 1),
+    ]
+    # One of the two rows recorded under H-2 sits at H-3's document target.
+    fields["targeted"] = [
+        {
+            "erasure_id": ERASURE,
+            "namespace": "legal",
+            "source_uri": "doc://x",
+            "source_name": "",
+            "hold_ids": [2],
+            "turns": 0,
+        }
+    ]
+    out = asyncio.run(
+        hold_waits.hold_fields(
+            "o", [(ERASURE, "namespace_list", '["legal", "lost"]'), (E2, "namespace", "legal")]
+        )
+    )
+    assert out[ERASURE].held_skipped == 10
+    assert out[ERASURE].waiting_on_holds == [
+        {"hold_id": "H-1", "namespace": "legal", "documents": 3, "turns": 0},
+        {"hold_id": "H-3", "namespace": "legal", "documents": 1, "turns": 0},
+        # Recorded under H-2, which no longer covers it: released, the leg erases it next.
+        {"hold_id": None, "namespace": "legal", "documents": 1, "turns": 0},
+        # The namespace's holds are unread: the lowest hold it recorded.
+        {"hold_id": "H-4", "namespace": "lost", "documents": 1, "turns": 0},
+    ]
+    assert out[E2].held_skipped == 1 and out[E2].waiting_on_holds is None
+    # One grouped read; the rows read one by one are those at a document target only.
+    assert fields["asked"] == [
+        ("counts", [ERASURE, E2]),
+        ("targeted", [("legal", "doc://x")]),
+    ]
+
+
+def test_hold_fields_leave_out_a_namespace_the_caller_does_not_administer(
+    fields: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fields["counts"] = [
+        _group(ERASURE, "legal", "waiting", "planning", [1], 2),
+        _group(ERASURE, "other", "waiting", "", [7], 5),
+    ]
+
+    async def admitted(_org: str, _names: Any) -> set[str]:
+        return {"legal"}
+
+    async def partial(_org: str, _t: str, _v: str, admitted: set[str], **_k: Any) -> bool:
+        return "other" not in admitted
+
+    monkeypatch.setattr(hold_waits, "admin_namespaces", admitted)
+    monkeypatch.setattr(hold_waits, "holds_partial", partial)
+    out = asyncio.run(
+        hold_waits.hold_fields("o", [(ERASURE, "namespace_list", '["legal", "other"]')])
+    )
+    assert out[ERASURE].held_skipped == 2 and out[ERASURE].holds_partial is True
+    assert out[ERASURE].waiting_on_holds == [
+        {"hold_id": "H-1", "namespace": "legal", "documents": 2, "turns": 0}
+    ]
+    assert "H-7" not in str(out)
+
+
+# ---- a released document's residue ----
+
+
+def test_a_released_documents_residue_counts_its_versions_and_its_originals() -> None:
+    """A chunk-term row counts against the document of its version (a posting row stores
+    no address), a catalog row against every document whose head names the original."""
+    from server.erasure.store import census
+
+    keys = steps_held.ReleaseKeys(
+        filter=DocFilter(
+            mode="include",
+            doc_keys=((1, 2),),
+            version_ids=((101, 102),),
+            blobs=((("legal", "sha-b"),),),
+            docs=(("legal", "doc://a"), ("legal", "doc://b")),
+        ),
+        versions={101: "doc://a", 102: "doc://b"},
+        originals={("legal", "sha-b"): ("doc://b",)},
+    )
+
+    class _Left:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
+            self.reads.append(sql)
+            if "FROM loom.chunk_terms" in sql:
+                return [{"version_id": 101, "n": 3}, {"version_id": 999, "n": 5}]
+            if "FROM loom.document_blobs" in sql:
+                return [{"namespace": "legal", "sha": "sha-b", "n": 1}]
+            if "FROM loom.chunks WHERE" in sql:
+                return [{"source_uri": "doc://b", "n": 2}, {"source_uri": "doc://other", "n": 4}]
+            return []
+
+    ch = _Left()
+    out = asyncio.run(
+        census.document_residue(
+            "o",
+            "namespace",
+            "legal",
+            keys,
+            skip=("loom.chunk_vectors",),
+            ch=ch,  # type: ignore[arg-type]
+        )
+    )
+    assert out == {"doc://a": 3, "doc://b": 3}
+    assert not any("loom.chunk_vectors" in sql for sql in ch.reads)

@@ -97,27 +97,25 @@ def test_include_keeps_to_what_it_names() -> None:
     assert include(_one_each, [], list(range(HELD_PARAMS + 1)), [], []) is None
 
 
-def test_which_documents_and_objects_each_mode_keeps() -> None:
+def test_which_objects_each_mode_keeps() -> None:
     exclude = SCOPE.exclusion(ch_params.chunks)
     assert exclude is not None
-    assert exclude.keeps_document("legal", "doc://a")
-    assert not exclude.keeps_document("legal", "doc://free")
-    assert not exclude.keeps_document("other", "doc://a")
     assert exclude.keeps_object("legal", "sha-held")
     assert not exclude.keeps_object("legal", "sha-free")
     assert not exclude.keeps_object("other", "sha-held")
 
     outside = SCOPE.outside()
-    assert outside.keeps_document("legal", "doc://free")
     assert outside.keeps_object("legal", "sha-free")
     assert not outside.keeps_object("other", "sha-held")
 
+    # The originals of a filter cut into several parameters are one set.
     page = DocFilter(
-        mode="include", blobs=((("legal", "sha-free"),),), docs=(("legal", "doc://free"),)
+        mode="include",
+        blobs=((("legal", "sha-free"),), (("legal", "sha-also"),)),
+        docs=(("legal", "doc://free"),),
     )
-    assert not page.keeps_document("legal", "doc://free")
-    assert page.keeps_document("legal", "doc://a")
     assert not page.keeps_object("legal", "sha-free")
+    assert not page.keeps_object("legal", "sha-also")
     assert page.keeps_object("legal", "sha-held")
 
 

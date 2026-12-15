@@ -1,11 +1,13 @@
 """Erasures under legal hold against a running server, under either memory authority (CI
 runs the file in the ClickHouse parts and in `integration-postgres`): a hold placed
 through `knowledge.legal_hold.place` keeps its documents out of a namespace's and a
-user's erasure, which completes, reports the documents it skipped to an admin only and
-passes its census; releasing the hold lets the release leg finish the erasure, after
-which nothing of the documents is left and the census passes again. A hold this build
-cannot read refuses the erasure with nothing recorded, and a held namespace refuses its
-removal.
+user's erasure, which completes, reports the documents it skipped and passes its census;
+releasing the hold lets the release leg finish the erasure, after which nothing of the
+documents is left and the census passes again. A user's name on a held document someone
+else wrote stays until the release, as the document does. A hold this build cannot read
+refuses the erasure with nothing recorded, and a held namespace refuses its removal.
+Who reads the hold fields is the cross-principal leakage suite's case: these parts run
+with auth off.
 
 The release leg runs in this process (`hold_waits.run_released`), on this test's
 namespace only, so another test's waits are left alone. Skips without LOOM_CH_HOST.
@@ -269,13 +271,144 @@ def test_a_users_erasure_skips_their_held_upload_and_finishes_when_released(
     assert "waiting_on_holds" not in status
     assert _left(_census(org, "user_id", user)) == {}
 
-    # A viewer of the namespace reads neither field.
-    viewer = mint_test_token(org=org, namespaces=[ns], roles=["reader"], subject="viewer@acme.com")
-    seen = _Api(control_plane_url, viewer, org, ns).call(
-        "erasure.status", erasure_id=out["erasure_id"]
+
+def _protect(org: str, ns: str, user: str, uris: list[str], monkeypatch: Any) -> None:
+    """`user` protects the documents at `uris`, in this process: protection is a person's
+    act on a server that requires sign-in, which these parts' server does not."""
+    from server.auth.context import current_auth, set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.knowledge.api.models_knowledge import KnowledgeUpdateMetadataInput
+    from server.knowledge.app import document_rules
+    from server.knowledge.app.writes import handle_knowledge_update_metadata
+    from server.observability import invocation
+    from server.operations.base import Role
+    from server.settings import settings
+
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda _s: True)
+
+    async def fleet_at(_ch: Any, _migration: int) -> bool:
+        return True
+
+    monkeypatch.setattr(document_rules, "fleet_at", fleet_at)
+
+    async def protect() -> None:
+        before = current_auth()
+        set_current_auth(
+            AuthInfo(
+                subject=user,
+                org=org,
+                namespaces=(ns,),
+                roles=(Role.WRITER,),
+                is_service_account=False,
+            )
+        )
+        try:
+            with invocation.http_call({}, "knowledge.update_metadata"):
+                for uri in uris:
+                    out = await handle_knowledge_update_metadata(
+                        KnowledgeUpdateMetadataInput(
+                            org=org, namespace=ns, source_uri=uri, protected=True
+                        )
+                    )
+                    assert out.protected_by == f"human:{user}", out
+        finally:
+            set_current_auth(before)
+
+    run(protect)
+
+
+def _protected_docs(
+    control_plane_url: str, mint_test_token: Any, monkeypatch: Any, prefix: str
+) -> tuple[_Api, str, str, str, str]:
+    """(admin, namespace, user, held, free): two documents the admin wrote and the user
+    protected, the first under hold H-1."""
+    org, tag = unique_org(prefix), uuid.uuid4().hex[:6]
+    ns, user = f"ehp-{tag}", f"u-{tag}@acme.com"
+    held, free = f"doc://held-{tag}.md", f"doc://free-{tag}.md"
+    api = _admin(control_plane_url, mint_test_token, org, ns)
+    api.add(held)
+    api.add(free)
+    _protect(org, ns, user, [held, free], monkeypatch)
+    assert _place(api, held) == "H-1"
+    return api, ns, user, held, free
+
+
+def _protector(api: _Api, uri: str) -> str:
+    got = api.ok("knowledge.get", source_uri=uri)
+    assert got["found"] and not got.get("superseded"), got
+    return str(got["protected_by"])
+
+
+@pytest.mark.slow
+def test_a_users_name_on_a_held_document_stays_until_the_hold_is_released(
+    control_plane_url: str, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A user's erasure blanks who protected the documents others wrote. A held one keeps
+    the user's name and waits with the erasure, the unheld one beside it loses the name,
+    and the census passes; the release leg then blanks the name on the held one, which
+    stays."""
+    api, ns, user, held, free = _protected_docs(
+        control_plane_url, mint_test_token, monkeypatch, "eraseheldp"
     )
-    if seen.status_code == 200:
-        assert "held_skipped" not in seen.json() and "waiting_on_holds" not in seen.json()
+
+    out = api.ok("erasure.request", scope_type="user_id", scope_value=user, requester="ops")
+    assert out["status"] == "completed", out
+    status = api.ok("erasure.status", erasure_id=out["erasure_id"])
+    assert status["waiting_on_holds"] == [
+        {"hold_id": "H-1", "namespace": ns, "documents": 1, "turns": 0}
+    ]
+    assert _protector(api, held) == f"human:{user}"
+    assert _protector(api, free) == "<erased>"
+    assert _left(out["census"]) == {}
+
+    _release(api, "H-1")
+    assert _leg(api.org, ns) == 1
+    assert _protector(api, held) == "<erased>"
+    assert "waiting_on_holds" not in api.ok("erasure.status", erasure_id=out["erasure_id"])
+    assert _left(_census(api.org, "user_id", user)) == {}
+
+
+@pytest.mark.slow
+def test_a_users_document_step_in_pages_blanks_the_name_on_unheld_documents_only(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where the held documents do not fit one filter, a user's document step runs outside
+    the held namespaces and then over pages of their erasable documents: in a held
+    namespace the unheld document loses the user's name, the held one keeps it, and the
+    documents' census counts nothing of the user. In this process, so ClickHouse only:
+    under the Postgres authority the saga first waits out the copiers."""
+    from server.core import pg
+
+    if pg.enabled():
+        pytest.skip("the step runs here without the saga's wait for the copiers")
+    from server.erasure.app import saga_steps
+    from server.erasure.store import census, steps_held
+
+    api, _ns, user, held, free = _protected_docs(
+        control_plane_url, mint_test_token, monkeypatch, "eraseheldpg"
+    )
+    monkeypatch.setattr(steps_held, "exclusion", lambda _held: None)
+
+    def step() -> Any:
+        return saga_steps.beside_holds(
+            api.org,
+            "user_id",
+            user,
+            lambda: saga_steps._step_delete_documents_by_user(api.org, user),
+            user_id=user,
+        )
+
+    run(step)
+    assert _protector(api, held) == f"human:{user}"
+    assert _protector(api, free) == "<erased>"
+    residue = run(lambda: census.table_residue(api.org, "user", user, spellings=[user]))
+    assert residue["loom.documents"] == 0
+    names = ch_client.query(
+        "SELECT DISTINCT source_uri FROM loom.documents WHERE org = {o:String}"
+        " AND protected_by = {p:String}",
+        parameters={"o": api.org, "p": f"human:{user}"},
+    ).result_rows
+    assert names == [(held,)]
 
 
 def test_an_unreadable_hold_refuses_the_erasure_with_nothing_recorded(

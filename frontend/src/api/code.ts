@@ -204,7 +204,9 @@ export interface CodeRepoRemoveResult {
 
 /** The tail of a retirement's notice when a legal hold keeps the namespace. */
 export function heldNamespaceNote(out: Pick<CodeRepoRemoveResult, "namespace_under_legal_hold">): string {
-  return out.namespace_under_legal_hold ? " · its namespace stays while a legal hold is active on it" : "";
+  return out.namespace_under_legal_hold
+    ? " · its namespace stays because a legal hold was placed on it during the removal; release the hold, then delete the namespace"
+    : "";
 }
 export async function removeCodeRepo(org: string, namespace: string): Promise<CodeRepoRemoveResult> {
   return post<CodeRepoRemoveResult>("/v1/code.repo.remove", { org, namespace, confirm: namespace });
