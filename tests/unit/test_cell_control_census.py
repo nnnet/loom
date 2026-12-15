@@ -418,6 +418,15 @@ GENERIC_SQL_EXCLUSIONS = {
         ("add_partition", "CREATE TABLE", "loom.{name}"): 1,
         ("_drop", "DROP TABLE", "loom.{name}"): 1,
     },
+    # A reconcile's ClickHouse scratch table, and its bulk republication from it into the
+    # memory tables.
+    "server/memory/store/restore_backlog.py": {
+        ("_fill.insert", "INSERT INTO", "{TABLE}"): 1,
+        ("_insert", "INSERT INTO", "loom.{table}"): 1,
+        ("create", "CREATE TABLE", "{TABLE}"): 1,
+        ("drop", "DROP TABLE IF EXISTS", "{TABLE}"): 1,
+        ("republish", "TRUNCATE TABLE", "{TABLE}"): 1,
+    },
     "server/memory/store/graph_projections.py": {("KeeperLayout", "INSERT INTO", "{TABLE}"): 1},
     "server/memory/store/lifecycle.py": {("_tombstone_where", "ALTER TABLE", "{table}"): 1},
     "server/memory/store/redaction.py": {("delete_by_key", "ALTER TABLE", "{table}"): 1},

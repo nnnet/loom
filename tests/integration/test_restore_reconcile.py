@@ -6,8 +6,10 @@ the org's rows (the restore), and reconciles. Then search serves what it served 
 the restore, and nothing erased or redacted after the copy is back.
 
 The Postgres authority job runs this file with no background workers, so the reconcile
-is the only publisher; it runs in this process with `--allow-live` (the server under test
-is up).
+is the only publisher; it runs in this process. After a Postgres restore it runs with
+`--allow-live` (the server under test is up); after a ClickHouse restore, which refuses
+it, it runs as with every worker stopped, then one embedding pass gives the search
+documents it sent their vectors, as the embedding worker does once the deployment starts.
 """
 
 from __future__ import annotations
@@ -131,6 +133,18 @@ async def _settled(org: str) -> None:
     await eventually(none_owed, description="the org's deliveries published")
 
 
+async def _reconcile_clickhouse(point: datetime, ch: Any, org: str) -> int:
+    """`loom reconcile --restored clickhouse` without `--allow-live`, then the embedding
+    pass that fills the org's stub search documents."""
+    from server.cli import restore as cli_restore
+    from server.memory.workers.embedding import EmbeddingWorkerConfig, run_pass
+
+    rc = await cli_restore.reconcile("clickhouse", point, apply=True, ch=ch, steps=[])
+    if rc == 0:
+        await run_pass(EmbeddingWorkerConfig(org_filter=org))
+    return rc
+
+
 def _ch_text(ch_sync: Any, org: str, text: str) -> int:
     """Rows of the org's memory tables in ClickHouse whose value holds `text`."""
     n = 0
@@ -205,8 +219,6 @@ async def _put_back(org: str, tag: str) -> None:
 async def test_a_clickhouse_restore_is_reconciled(
     control_plane_url: str, mint_test_token: Any, stores: Any, ch_client: Any
 ) -> None:
-    from server.cli import restore as cli_restore
-
     o = _Org(control_plane_url, mint_test_token)
     await o.set("u1", "k1", f"alpha: {_SECRET}")
     await o.set("u2", "k2", "beta note")
@@ -235,9 +247,7 @@ async def test_a_clickhouse_restore_is_reconciled(
             ch_client.insert(f"loom.{t}", rows.result_rows, column_names=rows.column_names)
     assert _ch_text(ch_client, o.org, _SECRET) > 0  # the erased memory came back
 
-    rc = await cli_restore.reconcile(
-        "clickhouse", point, apply=True, live=True, ch=stores, steps=[]
-    )
+    rc = await _reconcile_clickhouse(point, stores, o.org)
     # After a ClickHouse restore `loom reconcile` refuses a worker row that names no
     # owner or no worker account, and removes a registration whose account Postgres
     # does not hold: the orgs name the test that left a worker row.
@@ -262,6 +272,330 @@ async def test_a_clickhouse_restore_is_reconciled(
             parameters={"o": o.org},
         ).result_rows
         assert rows[0][0] == 1, table
+
+
+def _ch_rows(ch_sync: Any, sql: str, org: str) -> set[tuple[Any, ...]]:
+    return set(
+        ch_sync.query(sql, settings=_SEQUENTIAL, parameters={"o": org}).result_rows  # type: ignore[arg-type]
+    )
+
+
+async def test_a_clickhouse_restore_gets_the_journals_window_back_in_one_copy_and_bulk_inserts(
+    control_plane_url: str,
+    mint_test_token: Any,
+    stores: Any,
+    ch_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ClickHouse holds none of the org's memory rows, as after a restore to a point
+    before them: the reconcile reads the journal's window in one `COPY` and sends each
+    table one insert, the search documents three (the copies of a document ClickHouse holds
+    at an older version, the stubs, the tombstones under a head that serves none). Every
+    revision committed after the point is back in `loom.memory_versions`, each head in
+    `loom.memory` with its search document, and each revision's audit row once; a revision
+    committed before the point and stamped delivered after it is back by its stamp, and one
+    committed before it with no stamp is not sent. The margin and LATE_DELIVERY_S are none
+    here, so the window starts at the point."""
+    from datetime import timedelta
+
+    from server.cli import restore as cli_restore
+    from server.core import pg
+    from server.memory.store import pg_memory, restore_backlog
+
+    monkeypatch.setattr(cli_restore, "margin", lambda: timedelta(0))
+    monkeypatch.setattr(pg_memory, "LATE_DELIVERY_S", 0)
+    o = _Org(control_plane_url, mint_test_token)
+    await o.set("u1", "kept", "the restored copy holds this one")
+    await o.set("u1", "late", "delivered after the point")
+    await _settled(o.org)
+    await asyncio.sleep(1)  # the point is after the two above, at a second's grain
+    point = datetime.now(UTC)
+    await asyncio.sleep(1)  # and before everything below
+    await o.set("u1", "k1", "the first words")
+    await o.set("u1", "k1", "the second words")
+    await o.set("u2", "k2", "a note the user then deletes")
+    await o.call(
+        "memory.delete", {"namespace": o.ns, "agent": "a", "user_id": "u2", "memory_key": "k2"}
+    )
+    await _settled(o.org)
+    # As a delivery after LATE_DELIVERY_S stamps it.
+    await pg.execute(
+        "UPDATE loom.memory_journal SET delivered_at = now() "
+        "WHERE org = $1 AND memory_key = 'late'",
+        o.org,
+    )
+    journal = {
+        (r["memory_key"], int(r["version"]), r["payload"]["audit"]["row_hash"])
+        for r in await pg.fetch(
+            "SELECT memory_key, version, payload FROM loom.memory_journal WHERE org = $1 "
+            "AND memory_key <> 'kept'",
+            o.org,
+        )
+    }
+    assert {k for k, _, _ in journal} == {"late", "k1", "k2"} and len(journal) == 5
+    heads = {
+        (r["memory_key"], int(r["version"]))
+        for r in await pg.fetch(
+            "SELECT memory_key, version FROM loom.memory_current WHERE org = $1", o.org
+        )
+    }
+
+    # The restore: none of the org's memory rows.
+    for t in ("memory", "memory_versions", "memory_embeddings"):
+        ch_client.command(f"DELETE FROM loom.{t} WHERE org = {{o:String}}", parameters={"o": o.org})
+    ch_client.command(
+        "ALTER TABLE loom.audit_log DELETE WHERE org = {o:String} "
+        "AND event_type = 'memory.revision' SETTINGS mutations_sync = 2",
+        parameters={"o": o.org},
+    )
+
+    copies: list[str] = []
+    stream = restore_backlog._stream
+
+    async def counted(sql: str, args: Any, insert: Any) -> int:
+        copies.append(sql)
+        return await stream(sql, args, insert)
+
+    inserts: list[str] = []
+    execute = type(stores).execute
+
+    async def seen(self: Any, sql: str, *args: Any, **kwargs: Any) -> Any:
+        if sql.startswith("INSERT INTO loom.") and restore_backlog.TABLE in sql:
+            inserts.append(sql.split(" ", 3)[2])
+        return await execute(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(restore_backlog, "_stream", counted)
+    monkeypatch.setattr(type(stores), "execute", seen)
+    # With the server under test serving: --allow-live is refused before anything is sent.
+    refused = await cli_restore.reconcile(
+        "clickhouse", point, apply=True, live=True, ch=stores, steps=[]
+    )
+    assert refused == 2 and copies == inserts == []
+    assert await _reconcile_clickhouse(point, stores, o.org) == 0
+    monkeypatch.undo()
+
+    assert copies == [restore_backlog._WINDOW]
+    documents = ["loom.memory_embeddings"] * 3
+    assert sorted(inserts) == sorted(
+        [restore_backlog.TABLE, "loom.memory", *documents, "loom.audit_log"]
+    )
+    versions = _ch_rows(
+        ch_client,
+        "SELECT memory_key, version FROM loom.memory_versions WHERE org = {o:String}",
+        o.org,
+    )
+    assert versions == {(k, v) for k, v, _ in journal}  # `kept` is not sent
+    assert _ch_rows(
+        ch_client,
+        "SELECT memory_key, version FROM loom.memory FINAL WHERE org = {o:String}",
+        o.org,
+    ) == heads - {h for h in heads if h[0] == "kept"}
+    # The live heads' documents, embedded by the pass after the reconcile (which writes each
+    # above its stub's version).
+    assert _ch_rows(
+        ch_client,
+        "SELECT memory_key FROM loom.memory_embeddings FINAL WHERE org = {o:String} "
+        "AND tombstoned_at IS NULL AND embedding_dim > 0",
+        o.org,
+    ) == {("late",), ("k1",)}
+    audit = ch_client.query(
+        "SELECT toString(row_hash), count() FROM loom.audit_log WHERE org = {o:String} "
+        "AND event_type = 'memory.revision' GROUP BY row_hash",
+        settings=_SEQUENTIAL,
+        parameters={"o": o.org},
+    ).result_rows
+    assert dict(audit) == {h: 1 for _, _, h in journal}
+
+
+async def test_a_point_the_journal_does_not_cover_republishes_every_head(
+    control_plane_url: str,
+    mint_test_token: Any,
+    stores: Any,
+    ch_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the journal may lack part of the window (a point older than its horizon), the
+    reconcile streams every head after the window: each is back in `loom.memory`, a
+    deleted one included, and a stub is written only where ClickHouse holds no live
+    search document of the head's content, so a restored embedded one keeps its vector."""
+    from datetime import timedelta
+
+    from server.cli import restore as cli_restore
+    from server.core import pg
+    from server.memory.app import restore_reconcile
+    from server.memory.store import pg_memory, restore_backlog
+
+    async def lacking(after: datetime) -> bool:
+        return False
+
+    monkeypatch.setattr(cli_restore, "margin", lambda: timedelta(0))
+    monkeypatch.setattr(pg_memory, "LATE_DELIVERY_S", 0)
+    monkeypatch.setattr(restore_reconcile, "covers", lacking)
+    o = _Org(control_plane_url, mint_test_token)
+    await o.set("u1", "kept", "the restored copy holds this one")
+    await o.set("u1", "lost", "the restored copy lost this one")
+    await o.set("u2", "gone", "a note the user then deletes")
+    await o.call(
+        "memory.delete", {"namespace": o.ns, "agent": "a", "user_id": "u2", "memory_key": "gone"}
+    )
+    await _settled(o.org)
+    heads = {
+        (r["memory_key"], int(r["version"]))
+        for r in await pg.fetch(
+            "SELECT memory_key, version FROM loom.memory_current WHERE org = $1", o.org
+        )
+    }
+    documents = (
+        "SELECT memory_key, embedding_dim > 0 FROM loom.memory_embeddings FINAL "
+        "WHERE org = {o:String} AND tombstoned_at IS NULL"
+    )
+    assert _ch_rows(ch_client, documents, o.org) == {("kept", True), ("lost", True)}
+    # The restore lost one key's rows, and the point is after every write above.
+    for t in ("memory", "memory_versions", "memory_embeddings"):
+        ch_client.command(
+            f"DELETE FROM loom.{t} WHERE org = {{o:String}} AND memory_key = 'lost'",
+            parameters={"o": o.org},
+        )
+    await asyncio.sleep(1)
+    point = datetime.now(UTC)
+
+    copies: list[str] = []
+    stream = restore_backlog._stream
+
+    async def counted(sql: str, args: Any, insert: Any) -> int:
+        copies.append(sql)
+        return await stream(sql, args, insert)
+
+    monkeypatch.setattr(restore_backlog, "_stream", counted)
+    rc = await cli_restore.reconcile("clickhouse", point, apply=True, ch=stores, steps=[])
+    monkeypatch.undo()
+
+    assert rc == 0
+    assert copies == [restore_backlog._WINDOW, restore_backlog._HEADS]
+    assert (
+        _ch_rows(
+            ch_client,
+            "SELECT memory_key, version FROM loom.memory FINAL WHERE org = {o:String}",
+            o.org,
+        )
+        == heads
+    )
+    # The lost key's stub waits for the embedding worker; the restored document stays.
+    assert _ch_rows(ch_client, documents, o.org) == {("kept", True), ("lost", False)}
+
+
+async def test_every_head_copies_the_document_of_its_content_and_leaves_a_parked_one_out(
+    control_plane_url: str,
+    mint_test_token: Any,
+    stores: Any,
+    ch_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write after the point that keeps the content (a touch, which sets the expiry)
+    owes its search document, and ClickHouse restored to before it holds the document at
+    the older version: every head republished copies that document at the head's version
+    with the head's expiry and keeps its vector, so nothing is embedded again. A revision
+    whose delivery is parked owing its memory row, which ClickHouse refused, is not sent:
+    it stays parked for `loom deliveries release`."""
+    from datetime import timedelta
+
+    from server.cli import restore as cli_restore
+    from server.core import pg
+    from server.memory.app import restore_reconcile
+    from server.memory.store import pg_memory
+
+    async def lacking(after: datetime) -> bool:
+        return False
+
+    monkeypatch.setattr(cli_restore, "margin", lambda: timedelta(0))
+    monkeypatch.setattr(pg_memory, "LATE_DELIVERY_S", 0)
+    monkeypatch.setattr(restore_reconcile, "covers", lacking)
+    o = _Org(control_plane_url, mint_test_token)
+    await o.set("u1", "touched", "a note the user touches after the point")
+    await o.set("u1", "parked", "a note ClickHouse refused")
+    await _settled(o.org)
+    document = (
+        "SELECT * FROM loom.memory_embeddings FINAL WHERE org = {o:String} "
+        "AND memory_key = 'touched' AND tombstoned_at IS NULL"
+    )
+    restored = ch_client.query(document, settings=_SEQUENTIAL, parameters={"o": o.org})
+    [old] = restored.named_results()
+    assert old["embedding_dim"] > 0
+    await o.call(
+        "memory.touch",
+        {
+            "namespace": o.ns,
+            "agent": "a",
+            "user_id": "u1",
+            "memory_key": "touched",
+            "ttl_seconds": 3600,
+        },
+    )
+    await _settled(o.org)
+    head = await pg.fetchrow(
+        "SELECT version, row->>'expires_at' AS expires_at FROM loom.memory_current "
+        "WHERE org = $1 AND memory_key = 'touched'",
+        o.org,
+    )
+    assert head["version"] > old["version"] and head["expires_at"] is not None
+    seq = await pg.fetchval(
+        "SELECT seq FROM loom.memory_current WHERE org = $1 AND memory_key = 'parked'", o.org
+    )
+    # The restore: the touched key's document as it was before the touch, and none of the
+    # parked key's rows, whose delivery ClickHouse kept refusing.
+    ch_client.command(
+        "DELETE FROM loom.memory_embeddings WHERE org = {o:String} AND memory_key = 'touched'",
+        parameters={"o": o.org},
+    )
+    ch_client.insert(
+        "loom.memory_embeddings", restored.result_rows, column_names=restored.column_names
+    )
+    for t in ("memory", "memory_versions", "memory_embeddings"):
+        ch_client.command(
+            f"DELETE FROM loom.{t} WHERE org = {{o:String}} AND memory_key = 'parked'",
+            parameters={"o": o.org},
+        )
+    await pg.execute(
+        "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until, "
+        "fenced_until, attempts, last_error, committed_at) "
+        "SELECT org, namespace, seq, $4, 'infinity', now(), 9, 'ClickHouse refused', "
+        "committed_at FROM loom.memory_journal WHERE org = $1 AND namespace = $2 AND seq = $3 "
+        "ORDER BY committed_at DESC LIMIT 1",
+        o.org,
+        o.ns,
+        seq,
+        pg_memory.MEMORY_ROW,
+    )
+    await asyncio.sleep(1)
+    point = datetime.now(UTC)
+    try:
+        rc = await cli_restore.reconcile("clickhouse", point, apply=True, ch=stores, steps=[])
+        assert rc == 0
+        [copied] = ch_client.query(
+            document, settings=_SEQUENTIAL, parameters={"o": o.org}
+        ).named_results()
+        assert copied["version"] == head["version"]
+        assert copied["expires_at"] is not None and copied["expires_at"] != old["expires_at"]
+        assert copied["embedding_dim"] == old["embedding_dim"]
+        assert copied["embedding"] == old["embedding"]
+        keys = _ch_rows(
+            ch_client, "SELECT memory_key FROM loom.memory FINAL WHERE org = {o:String}", o.org
+        )
+        assert keys == {("touched",)}
+        assert await pg.fetchval(
+            "SELECT lease_until = 'infinity' FROM loom.memory_deliveries "
+            "WHERE org = $1 AND namespace = $2 AND seq = $3",
+            o.org,
+            o.ns,
+            seq,
+        )
+    finally:
+        await pg.execute(
+            "DELETE FROM loom.memory_deliveries WHERE org = $1 AND namespace = $2 AND seq = $3",
+            o.org,
+            o.ns,
+            seq,
+        )
 
 
 async def test_a_postgres_restore_is_reconciled(
@@ -789,56 +1123,11 @@ async def test_the_ledger_copy_fills_in_what_postgres_missed_and_keeps_what_it_e
     await pg.execute("DELETE FROM loom.erasure_ledger WHERE org = $1", org)
 
 
-async def test_a_held_delivery_parked_out_of_attempts_is_owed_in_full_again(
-    control_plane_url: str, mint_test_token: Any, stores: Any
-) -> None:
-    """One parked out of attempts before the restore would be parked again at its claim,
-    or sent as the last attempt's stub: held, its attempts count from none."""
-    from server.core import pg, pg_lease
-    from server.memory.store import pg_memory
-
-    o = _Org(control_plane_url, mint_test_token)
-    await o.set("u1", "k1", "a parked delivery")
-    await _settled(o.org)
-    seq = await pg.fetchval(
-        "SELECT max(seq) FROM loom.memory_revisions WHERE org = $1 AND namespace = $2",
-        o.org,
-        o.ns,
-    )
-    await pg.execute(
-        "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until, "
-        "fenced_until, attempts, held, last_error) "
-        "VALUES ($1, $2, $3, $4, 'infinity', now(), 99, true, 'ClickHouse refused')",
-        o.org,
-        o.ns,
-        seq,
-        pg_memory.AUDIT_ROW,
-    )
-    try:
-        await pg_memory.hold([(o.org, o.ns, int(seq))], [pg_memory.MEMORY_ROW])
-        row = await pg.fetchrow(
-            "SELECT targets, attempts, held, last_error, lease_until = 'infinity' AS parked "
-            "FROM loom.memory_deliveries WHERE org = $1 AND namespace = $2 AND seq = $3",
-            o.org,
-            o.ns,
-            seq,
-        )
-        assert row["targets"] == pg_memory.AUDIT_ROW | pg_memory.MEMORY_ROW
-        assert (row["attempts"], row["held"]) == (0, False)
-        assert row["last_error"] == pg_lease.HELD_BY_RECONCILE and row["parked"]
-    finally:
-        await pg.execute(
-            "DELETE FROM loom.memory_deliveries WHERE org = $1 AND namespace = $2 AND seq = $3",
-            o.org,
-            o.ns,
-            seq,
-        )
-
-
 async def test_held_knowledge_deliveries_count_their_attempts_from_none(
     control_plane_url: str, mint_test_token: Any, stores: Any
 ) -> None:
-    """As for memory: a knowledge delivery parked out of attempts is owed in full."""
+    """A knowledge delivery parked out of attempts before the restore would be parked
+    again at its claim: held, its attempts count from none."""
     from datetime import timedelta
 
     from server.core import pg, pg_lease

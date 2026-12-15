@@ -57,6 +57,20 @@ def test_the_four_lists_are_disjoint_and_every_reason_is_written() -> None:
         assert len(reason.strip()) >= 20, (table, reason)
 
 
+def test_a_transient_table_is_outside_the_schema_and_its_reason_is_written() -> None:
+    """A table a command keeps only while it runs is in no schema list, and says why no
+    erasure step reaches it."""
+    from server.memory.store import restore_backlog
+
+    transient = set(erasure_census.TRANSIENT_TABLES)
+    assert restore_backlog.TABLE in transient
+    assert not transient & _schema_tables()
+    assert not transient & set(erasure_census.classified_tables())
+    for table, reason in erasure_census.TRANSIENT_TABLES.items():
+        assert table.startswith("loom."), table
+        assert len(reason.strip()) >= 20, (table, reason)
+
+
 def test_the_review_moved_the_named_tables_into_the_census() -> None:
     """These tables are census rows with an owner step in the namespace
     scope; the user scope reaches the ones with a user axis."""

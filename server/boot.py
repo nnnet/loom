@@ -407,12 +407,13 @@ async def start_postgres(ch: Any) -> None:
     their fence, the provider configuration lock, is a `loom.leases` row, and Postgres's
     own migrations take no lease. Then each delivery an older build wrote is pointed at a
     journal copy of its revision (`pg_memory.point_old_deliveries`), before this process's
-    workers start."""
+    workers start, and the scratch table of a reconcile cut off is dropped
+    (`restore_backlog.drop_leftover`) before an erasure can run."""
     from server.core import pg, pg_profile
 
     global SKIPPED_PG_MIGRATIONS
     if pg.enabled():
-        from server.memory.store import pg_journal, pg_memory
+        from server.memory.store import pg_journal, pg_memory, restore_backlog
 
         await pg_profile.check_recorded_deployment(ch)
         SKIPPED_PG_MIGRATIONS = tuple(f"pg:{name}" for name in await pg_profile.start())
@@ -420,6 +421,7 @@ async def start_postgres(ch: Any) -> None:
         # exist before this process's first commit, whether a worker keeps them or not.
         await pg_journal.prepare()
         await pg_memory.point_old_deliveries()
+        await restore_backlog.drop_leftover(ch)
 
 
 async def require_storage_authority(ch: Any) -> None:

@@ -80,15 +80,21 @@ def _placeholder_spec(table: str) -> tuple[str, tuple[str, ...], int]:
     return full, (), dim
 
 
+def placeholder_width(table: str, column: str) -> int:
+    """The width of a placeholder in `table.column`. A placeholder is never scored: it
+    takes the width its coded column was created at, so a write without a vector is never
+    refused for its width."""
+    full, _, dim = _placeholder_spec(table)
+    return codes_state.stored_width(full, column) or dim
+
+
 def pad_rows(table: str, rows: list[dict[str, Any]]) -> list[tuple[int, str]]:
     """Replace empty vectors in `rows` (in place) for a table that has
     placeholder columns. Returns the (row index, column) of each placeholder."""
-    full, cols, dim = _placeholder_spec(table)
+    _, cols, _ = _placeholder_spec(table)
     padded: list[tuple[int, str]] = []
     for c in cols:
-        # A placeholder is never scored: it takes the width its coded column was
-        # created at, so a write without a vector is never refused for its width.
-        width = codes_state.stored_width(full, c) or dim
+        width = placeholder_width(table, c)
         if width <= 0:
             continue
         for i, r in enumerate(rows):

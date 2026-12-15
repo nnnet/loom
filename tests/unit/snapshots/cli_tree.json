@@ -14555,7 +14555,7 @@
        "choices_help": [
         {
          "dest": "release",
-         "help": "Make parked deliveries due again with their attempts at 0, once what refused them is fixed. Leaves out those loom reconcile holds and those whose payload was cleared. Dry run by default.",
+         "help": "Make parked deliveries due again with their attempts at 0, once what refused them is fixed. Leaves out those whose payload was cleared. Dry run by default.",
          "metavar": "release"
         }
        ]
@@ -20995,7 +20995,7 @@
        "nargs": 0,
        "type": null,
        "required": false,
-       "help": "run although a worker reported a pass within two workers-lease terms (LOOM_SUPERVISOR_LEASE_TTL_S, a minute by default); refused on a cell (LOOM_CELL), where the org stop wait does not cover this command's publishes",
+       "help": "run although a worker reported a pass within two workers-lease terms (LOOM_SUPERVISOR_LEASE_TTL_S, a minute by default); refused with --restored clickhouse, whose bulk republication no erasure waits on, and on a cell (LOOM_CELL), where the org stop wait does not cover this command's publishes",
        "metavar": null
       },
       {
@@ -28701,7 +28701,7 @@
     },
     {
      "dest": "reconcile",
-     "help": "After a restore of ClickHouse or Postgres, run again in the restored store the erasures and redactions the other records past the restore point, and (after a ClickHouse restore) publish again every revision committed after it. Stop every server and worker first. Dry run by default.",
+     "help": "After a restore of ClickHouse or Postgres, run again in the restored store the erasures and redactions the other records past the restore point, and (after a ClickHouse restore) republish in bulk every memory revision ClickHouse may lack. Stop every server and worker first. Dry run by default.",
      "metavar": "reconcile"
     },
     {

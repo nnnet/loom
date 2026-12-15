@@ -5,11 +5,13 @@ authority, every 10 seconds.
 
 A pass reads the journal's tables, adds the missing hours in order, each in its own
 transaction, then drops each partition whose hour ended `keep()` or more ago
-(`pg_journal.drop_past`): the rows a delivery still points at are carried forward into
-the current hour, a partition a delivery still points at after that is kept, and each
-namespace's floor is raised to the partition's highest seq before it is detached. The
-redaction rows past the horizon go with the drops. Every DDL waits at most 100 ms for a
-lock; a refused one ends its step, and the next pass, 10 seconds later, tries it again.
+(`pg_journal.drop_past`): the rows a delivery still points at, and those stamped delivered
+late within the horizon, are carried forward into the current hour, a partition a delivery
+still points at after that is kept, and each namespace's floor is raised to the
+partition's highest seq, and to the end of its hour or the horizon's start, whichever is
+later, before it is detached. The redaction rows past the horizon go with the drops. Every
+DDL waits at most 100 ms for a lock; a refused one ends its step, and the next pass, 10
+seconds later, tries it again.
 Two passes at once are harmless: the second finds each partition the first made, and
 skips the drops while the first holds them.
 
@@ -68,7 +70,7 @@ async def run_pass() -> dict[str, int]:
             refused = await pg_journal.add_due(found, added)
             outcome["added"] = len(added)
             if past and not refused:
-                outcome["dropped"], refused = await pg_journal.drop_past(past)
+                outcome["dropped"], refused = await pg_journal.drop_past(past, kept)
                 await pg_journal.trim_redactions(kept)
             if refused:
                 log.warning(

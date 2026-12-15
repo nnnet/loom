@@ -76,6 +76,13 @@ COMPUTED_TARGETS = {
     ),
     ("server/memory/store/graph_projections.py", "<module>"): "graph projections",
     ("server/memory/store/pg_memory.py", "_mark_sql"): "the Postgres unconfirmed markers",
+    ("server/memory/store/restore_backlog.py", "insert"): (
+        "a reconcile's scratch table, outside namespace retention and dropped when it ends"
+    ),
+    ("server/memory/store/restore_backlog.py", "_insert"): (
+        "a reconcile's bulk republication: each row of a stamped target joins its "
+        "namespace's stamps (`retention_stamps.stamp_rows`), the audit rows carry none"
+    ),
     ("server/memory/store/webhooks.py", "mark_dead"): "webhook attempts",
 }
 

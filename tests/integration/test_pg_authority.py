@@ -8876,9 +8876,8 @@ async def test_a_revision_delivered_late_is_stamped_and_one_delivered_at_once_is
 ) -> None:
     """A completion stamps `delivered_at` only on a revision it delivers more than
     LATE_DELIVERY_S after its commit, here one a claim took over from a writer that
-    stopped an hour ago, replacing an older stamp (a revision a restore's reconcile owes
-    again is delivered a second time by a claim, and its horizon starts again from
-    then); the payload clearing counts an unstamped revision delivered that long after
+    stopped an hour ago, replacing an older stamp, so its horizon starts again from then;
+    the payload clearing counts an unstamped revision delivered that long after
     `committed_at`."""
     from server.memory.store.pg_memory import JOURNAL_COLUMNS
 
@@ -8984,6 +8983,50 @@ async def test_a_writer_finishing_its_own_delivery_late_stamps_it(
         org,
         ns,
     )
+
+
+@pytest.mark.usefixtures("process_ch")
+async def test_a_late_completion_stamps_the_journal_row_its_delivery_points_at(
+    pg_conn: Any, org: str, call: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A republication after a ClickHouse restore finds a revision delivered late by its
+    journal row's stamp: a completion more than LATE_DELIVERY_S after the commit time its
+    delivery points at stamps that row, one within it stamps none. The journal's
+    partitions start at the current hour, so the test moves the bound, not the commit."""
+    from server.core import pg
+    from server.memory.store import pg_memory
+
+    ns = f"pg-{uuid.uuid4().hex[:8]}"
+    assert (await call("memory.set", _set(ns, "k", "published at once"))).status_code == 200
+    await _published(pg_conn, org)
+    (seq,) = await pg_conn.fetchrow(
+        "SELECT seq FROM loom.memory_journal WHERE org = $1 AND namespace = $2", org, ns
+    )
+
+    async def completed(late_s: float) -> Any:
+        await pg_conn.execute(
+            "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until) "
+            "VALUES ($1, $2, $3, 1, now() + interval '1 minute')" + _OVER_SETTLED,
+            org,
+            ns,
+            seq,
+        )
+        await _point_at_journal(pg_conn, org)
+        monkeypatch.setattr(pg_memory, "LATE_DELIVERY_S", late_s)
+        try:
+            await pg_memory.complete([(org, ns, seq)], 1, tokens=pg_memory.FIRST_TOKEN)
+        finally:
+            await pg.close_pool()
+        return await pg_conn.fetchval(
+            "SELECT delivered_at FROM loom.memory_journal WHERE org = $1 AND namespace = $2",
+            org,
+            ns,
+        )
+
+    assert await completed(3600.0) is None  # within the hour since its commit
+    stamped = await completed(0.0)
+    assert stamped is not None
+    assert await pg_conn.fetchval("SELECT now()") - stamped < timedelta(minutes=5)
 
 
 @pytest.mark.usefixtures("pg_authority")

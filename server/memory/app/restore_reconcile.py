@@ -3,98 +3,47 @@ lost is made whole from the other, and nothing forgotten after the restore point
 back (docs/operations/backup-and-recovery.md).
 
 After a ClickHouse restore Postgres holds every revision of the journal's horizon, which
-reaches past every backup the runbook allows. Each one committed after the point is owed
-again (`hold`, held parked until the erasures ran, so none of it lands before the
-erasures it predates are run again), then published (`publish_held`); each redaction made
-after the point is run again (`replay_redaction`), which scrubs what ClickHouse restored
-and the caches and precedents quoting it. After a Postgres restore
-each redaction ClickHouse records after the point is run again on the restored copy.
+reaches past every backup the runbook allows. Once the erasures after the point ran
+again, the revisions ClickHouse may lack are republished in bulk (`republish`): those
+committed after the point less the margin and `LATE_DELIVERY_S`, and those delivered late
+after it less the margin; every head too when the journal may lack some of those
+(`covers`). Then each redaction made after the point is run again (`replay_redaction`),
+which scrubs what ClickHouse restored and the caches and precedents quoting it. After a
+Postgres restore each redaction ClickHouse records after the point is run again on the
+restored copy.
 """
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from server.core import org_registry
-from server.memory.store import pg_memory
+from server.memory.store import pg_journal, pg_memory, restore_backlog
 from server.memory.store import redaction as redaction_store
 
 if TYPE_CHECKING:
     from server.erasure.app.replay import Restored
 
-log = logging.getLogger(__name__)
+
+async def covers(after: datetime) -> bool:
+    """Whether the journal holds every revision a republication from `after` (the point
+    less the margin) reads, those committed after `restore_backlog.window_start`: no
+    namespace's floor says it may lack one (`pg_journal.lacks_through`)."""
+    lacks = await pg_journal.lacks_through()
+    return lacks is None or restore_backlog.window_start(after) >= lacks
 
 
-async def hold(after: datetime) -> int:
-    """Owe again every memory revision committed after `after`, held parked; returns how
-    many it marked."""
-    return await pg_memory.hold_for_republish(after)
+async def republish(after: datetime, ch: Any) -> restore_backlog.Republished:
+    """Republish in bulk what a ClickHouse restored to `after` plus the margin may lack
+    (`restore_backlog.republish`): the journal's rows of the window, and every head when
+    the journal does not cover it. Its stubs are written under the served embedder's
+    model, which the embedding worker fills."""
+    from server.embedding import get_embedder
 
-
-async def hold_heads_behind(ch: Any, *, page: int = 2000) -> int:
-    """After a ClickHouse restore, owe again every Postgres head ClickHouse holds at an
-    older version, or not at all: a revision committed before the point and published
-    after it (a backlog, a ClickHouse outage) is in neither the restored copy nor `hold`'s
-    window. Every head is compared, a page at a time; returns how many it held."""
-    from server.memory.store.rows import identity_key
-
-    held = 0
-    after: tuple[str, ...] | None = None
-    while True:
-        heads = await pg_memory.head_page(after, page)
-        if not heads:
-            return held
-        keys = [identity_key(h) for h in heads]
-        rows = await ch.query_all(
-            "SELECT org, namespace, agent, user_id, session_id, memory_key, max(version) AS v "
-            "FROM loom.memory WHERE (org, namespace, agent, user_id, session_id, memory_key) "
-            "IN {keys:Array(Tuple(String, String, String, String, String, String))} "
-            "GROUP BY org, namespace, agent, user_id, session_id, memory_key",
-            params={"keys": keys},
-        )
-        published = {identity_key(r): int(r["v"]) for r in rows}
-        behind = [
-            h for h, k in zip(heads, keys, strict=True) if published.get(k, -1) < int(h["version"])
-        ]
-        if behind:
-            n = await pg_memory.hold(
-                [(h["org"], h["namespace"], int(h["seq"])) for h in behind],
-                [pg_memory.republish_targets(h, is_head=True) for h in behind],
-            )
-            if n < len(behind):
-                log.warning(
-                    "loom reconcile: heads ClickHouse lacks or holds older that cannot be sent "
-                    "again (the revision erased, or older than the journal's horizon): %d",
-                    len(behind) - n,
-                )
-            held += n
-        after = keys[-1]
-
-
-async def publish_held(*, batch: int = 200, passes: int = 1000) -> int:
-    """Release what the holds held and publish every memory delivery due, as the delivery
-    worker would (none runs during a reconcile); returns the revisions published. Stops
-    when a pass claims nothing, or after `passes`: a delivery ClickHouse keeps refusing
-    parks after its attempts and is reported by health. An org that is not active keeps
-    its deliveries owed: the delivery worker publishes them once it is, and a registry
-    that cannot be read ends the command (503) before a claim."""
-    from server.memory.app.pg_delivery import publish_claims
-
-    await pg_memory.release_held()
-    published = 0
-    for _ in range(passes):
-        refused = await org_registry.work_refused()
-        if refused is None:  # a shut cell gate: nothing may be taken
-            return published
-        claims = await pg_memory.claim_due(batch, refused=refused)
-        if not claims:
-            return published
-        published += (await publish_claims(claims, refused=refused, worker=False))[0]
-    log.warning("loom reconcile: memory deliveries still due after %d passes", passes)
-    return published
+    every_head = not await covers(after)
+    model = get_embedder().model_name
+    return await restore_backlog.republish(ch, after, every_head=every_head, model=model)
 
 
 async def redactions_lost_by(restored: Restored, after: datetime) -> list[dict[str, Any]]:

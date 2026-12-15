@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from server.cli import deliveries
-from server.core import pg, pg_lease
+from server.core import pg
 from server.memory.store import pg_memory
 
 
@@ -63,7 +63,7 @@ def test_a_namespace_needs_its_org_and_clickhouse_only_refuses(
 
 
 @pytest.mark.asyncio
-async def test_the_release_leaves_out_what_reconcile_holds_and_cleared_payloads(
+async def test_the_release_leaves_out_cleared_payloads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sent: list[tuple[str, tuple[Any, ...]]] = []
@@ -76,4 +76,4 @@ async def test_the_release_leaves_out_what_reconcile_holds_and_cleared_payloads(
     assert await pg_memory.release_parked("o") == 2
     ((sql, args),) = sent
     assert "lease_until = now(), attempts = 0" in sql and "lease_until = 'infinity'" in sql
-    assert args == ("o", None, pg_lease.HELD_BY_RECONCILE, pg_memory.PAYLOAD_CLEARED)
+    assert args == ("o", None, pg_memory.PAYLOAD_CLEARED)

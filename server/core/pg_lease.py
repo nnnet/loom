@@ -25,8 +25,8 @@ from server.settings import settings
 
 log = logging.getLogger(__name__)
 
-# The `last_error` of a delivery `loom reconcile` holds parked until the erasures it
-# predates ran again (memory's and knowledge's alike).
+# The `last_error` of a knowledge delivery `loom reconcile` holds parked until the erasures
+# it predates ran again.
 HELD_BY_RECONCILE = "held by loom reconcile"
 
 

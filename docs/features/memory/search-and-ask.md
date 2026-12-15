@@ -718,13 +718,12 @@ Per namespace, `namespace.register` sets `retrieval_defaults` (`search_mode`, `t
   call).
 - **Off-model vectors are invisible** until `loom reembed` runs.
 - **A parked write is not searched.** Under the Postgres memory authority, a write
-  ClickHouse kept refusing waits, parked, until an operator retries it, or one a restore
-  reconcile holds until it releases it ([Postgres
-  operations](../../operations/postgres.md#what-the-boot-checks)). A search of its namespace
-  reads without it and names `memory.search: writes_parked` in `degraded`: with no time
-  field while the write is its key's current version, with one until ClickHouse holds it.
-  The note is the namespace's, so a search narrowed to one user or agent names another's
-  parked write too.
+  ClickHouse kept refusing waits, parked, until an operator retries it
+  ([Postgres operations](../../operations/postgres.md#what-the-boot-checks)). A search of
+  its namespace reads without it and names `memory.search: writes_parked` in `degraded`:
+  with no time field while the write is its key's current version, with one until ClickHouse
+  holds it. The note is the namespace's, so a search narrowed to one user or agent names
+  another's parked write too.
 - **A `reviewed_only` page can be short.** The pool is widened by a fixed multiplier and
   no further, so where rows a service account attested fill it, the page holds fewer
   than `top_k` rows.

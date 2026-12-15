@@ -18,7 +18,7 @@ import contextlib
 import contextvars
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -431,7 +431,7 @@ async def insert_audit_rows(
         return
     if start_by is not None and time.monotonic() > start_by:
         raise ClaimExpired
-    await _queue_late_windows(rows, ch)
+    await queue_late_windows([r["ts"] for r in rows], ch)
     if start_by is not None and time.monotonic() > start_by:
         raise ClaimExpired
     # Durable in Postgres already: ClickHouse's copy shares a flush with other writes,
@@ -442,18 +442,18 @@ async def insert_audit_rows(
         pg_pipeline.record_insert("audit_log", len(rows))
 
 
-async def _queue_late_windows(rows: Sequence[Mapping[str, Any]], ch: _CHClient) -> None:
-    """Queue the windows of rows that land after the audit verifier may have verified
-    them (a parked row retried by hand, a restore's row published again with the ts of
-    its first commit) for it to verify again. Written before the rows: until they land,
-    Postgres owes them, which keeps the verifier off their windows."""
+async def queue_late_windows(times: Iterable[datetime], ch: _CHClient) -> None:
+    """Queue the windows of audit rows of these `ts` that land after the audit verifier
+    may have verified them (a parked row retried by hand, a restore's row published again
+    with the ts of its first commit) for it to verify again. Written before the rows:
+    until they land, Postgres owes them, which keeps the verifier off their windows."""
     from server.observability.audit import emit_strict
 
     window = int(settings.audit_checkpoint_window_seconds)
     closed_by = time.time() - settings.audit_checkpoint_grace_seconds
     starts = set()
-    for r in rows:
-        ts = r["ts"] if r["ts"].tzinfo else r["ts"].replace(tzinfo=UTC)
+    for at in times:
+        ts = at if at.tzinfo else at.replace(tzinfo=UTC)
         start = int(ts.timestamp()) // window * window
         if start + window <= closed_by:
             starts.add(start)

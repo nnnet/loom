@@ -521,15 +521,13 @@ On the Helm chart ([Kubernetes](kubernetes.md)), with release `loom`:
   restore; `loom erasure-re-verify` counts a failed one by its session, and `--resume`
   runs it again;
 - after a ClickHouse restore: first holds, as deliveries that are not yet due, every
-  Postgres revision and knowledge head committed after the point (less a writer's lease
-  and an insert's bound, the margin a write drawn before the point may still commit
-  after it) and every Postgres head ClickHouse holds at an older version; then runs the
-  erasures, skipping their Postgres steps (they hold, and running them again would
-  delete what the user wrote after the erasure); publishes the held deliveries, each
-  audit row's window first queued for the audit verifier to verify again, since a
-  republished row keeps the time of its first commit
-  ([verifier](../features/observability/audit.md#the-verifier-worker)); then runs again
-  every redaction Postgres records after the point, which scrubs what ClickHouse
+  knowledge head committed after the point (less a writer's lease and an insert's bound, the
+  margin a write drawn before the point may still commit after it) and every knowledge head
+  ClickHouse holds at an older version; then runs the erasures, skipping their Postgres
+  steps (they hold, and running them again would delete what the user wrote after the
+  erasure); republishes the memory revisions ClickHouse may lack, in bulk
+  ([republication](#republication)), and publishes the held knowledge deliveries; then runs
+  again every redaction Postgres records after the point, which scrubs what ClickHouse
   restored and the cached answers and precedents quoting it;
 - after a ClickHouse restore, in the cleanup step: removes again each source worker
   registration whose account Postgres does not hold
@@ -573,22 +571,63 @@ restore pending"; run `loom reconcile` again until it exits 0 before starting th
 deployment, and before rolling back to a build that predates the reconcile, whose
 recovery worker would resume that row with a census.
 
-It refuses before writing anything when the point is later than now, when a worker
-reported a pass within two workers-lease terms (`LOOM_SUPERVISOR_LEASE_TTL_S`, a minute
-by default), when the point is older than `LOOM_ERASURE_LEDGER_DAYS` (ClickHouse's
-ledger reads keep 89 days), when a source worker row cannot be verified or read
-([above](#connected-account-authority-after-a-restore)), after a Postgres restore when
+It refuses before writing anything when the point is later than now, when a worker reported
+a pass within two workers-lease terms (`LOOM_SUPERVISOR_LEASE_TTL_S`, a minute by default),
+with `--allow-live` after a ClickHouse restore (the republication holds no lease an erasure
+waits on) or on a cell, when the point is older than `LOOM_ERASURE_LEDGER_DAYS`
+(ClickHouse's ledger reads keep 89 days), when a source worker row cannot be verified or
+read ([above](#connected-account-authority-after-a-restore)), after a Postgres restore when
 Postgres holds a write committed after an erasure it would run again completed, in that
 erasure's scope ([after a Postgres failover](#after-a-postgres-failover)), and for
 `--restored both`: erasures and redactions made after both restore points are in neither
-store, and must be issued again from the audit export. Both ledgers keep an erasure by
-when it was requested, so a point within the longest an erasure runs of that edge can
-miss one requested before the edge and completed after the point: keep backups younger
-than the ledger's days by that much. It reads the code repository registry before it
-writes, and refuses when that read fails. Every step it runs is idempotent, so a
-reconcile cut off, or one that exits 1, is run again whole before the deployment starts;
-deliveries it held are listed as parked by `GET /v1/health?include=postgres` until a run
-completes.
+store, and must be issued again from the audit export. Both ledgers keep an erasure by when
+it was requested, so a point within the longest an erasure runs of that edge can miss one
+requested before the edge and completed after the point: keep backups younger than the
+ledger's days by that much. It reads the code repository registry before it writes, and
+refuses when that read fails. Every step it runs is idempotent, so a reconcile cut off, or
+one that exits 1, is run again whole before the deployment starts; the knowledge deliveries
+it held are listed as parked by `GET /v1/health?include=postgres` until a run completes.
+
+### Republication
+
+After a ClickHouse restore, once the erasures ran again (a row republished before one ran
+would be deleted with it), `loom reconcile --apply` republishes memory from the Postgres
+journal in bulk:
+
+1. One `COPY` streams the journal's rows a restored copy may lack into the scratch table
+   `loom.restore_backlog`: those committed after the point less the margin and 15 minutes,
+   and those delivered late after the point less the margin. A delivery more than 15 minutes
+   after its commit stamps the journal row, and the partition worker carries a stamped row
+   into the current hour while its stamp is within the journal's horizon. A row whose
+   delivery is parked owing its memory row is left out: ClickHouse refused it before the
+   restore too, and `loom deliveries release` sends it once what refused it is fixed.
+2. One `INSERT ... SELECT` a table, or one per 100 of its partitions, publishes them (the
+   search documents, and the retirements of step 3, one for each batch of namespaces of up
+   to a million rows): the memory rows (`loom.memory_versions` follows through its view);
+   for each head that serves a search document ClickHouse lacks at the head's version, the
+   document it holds of the head's content copied with the head's status, tags and other
+   mirrored columns, or else a stub without a vector; and each revision's audit row
+   ClickHouse lacks, its verifier window queued again first, since a republished row keeps
+   the time of its first commit
+   ([verifier](../features/observability/audit.md#the-verifier-worker)). The embedding
+   worker embeds the stubs once the deployment starts, so search can miss a republished
+   memory until it has. With the conflict resolver on, each stub of the window owes it a
+   judgement, as a delivery's does.
+3. Each head that serves no search document (deleted, redacted, of high sensitivity or of a
+   type search leaves out) has the vectors ClickHouse holds below it retired, and a deleted
+   decision its record.
+
+When the journal may lack part of that window, every head Postgres holds is republished too,
+in the same way, a deleted one included; its stubs owe the conflict resolver nothing. Each
+namespace's floor (`loom.memory_journal_floor.through_at`) holds the latest time a dropped
+partition may have held a commit or a late delivery of, or the upgrade's time for a floor
+the journal started with: the window is covered when it starts at or after the latest of
+them. The dry run says which it does.
+
+The run drops the table when it starts and when it ends, and each of its statements has six
+hours. A run cut off leaves the table with the rows it copied, which `loom doctor` reports
+until the next run, or the next server's boot, drops it; no erasure step reaches it, since
+it holds memory content only while no erasure runs.
 
 ### After a Postgres failover
 
@@ -748,15 +787,15 @@ ClickHouse may still hold versions the backup lacks:
    is already cleared, and that version's content is then lost.
 5. Turn the switch back on when the deployment starts again at step 5 of
    [restoring one store](#restoring-one-store), and not before: by then
-   `loom reconcile --apply` has owed a delivery again for every revision committed after the
-   point, and a revision keeps its payload while it owes a delivery. First check
-   `LOOM_CH_BACKUP_INTERVAL_MINUTES` and `LOOM_PG_PAYLOAD_RESTORE_HORIZON_MINUTES` against
-   the backup schedule: the restore brought back their overrides from the backup's time, so
-   re-apply any changed since. A version ClickHouse still lacks after the restore keeps its
-   payload, and each pass that reaches it counts it in `missing_in_clickhouse`, which can
-   stay above zero. When step 5 of [restoring one store](#restoring-one-store) starts a
-   build that carries `010_revision_delivered_at.sql` on a deployment that served one
-   without it, the switch stays off until one clearing horizon after that build serves alone
+   `loom reconcile --apply` has published again every revision committed after the point
+   ([republication](#republication)). First check `LOOM_CH_BACKUP_INTERVAL_MINUTES` and
+   `LOOM_PG_PAYLOAD_RESTORE_HORIZON_MINUTES` against the backup schedule: the restore
+   brought back their overrides from the backup's time, so re-apply any changed since. A
+   version ClickHouse still lacks after the restore keeps its payload, and each pass that
+   reaches it counts it in `missing_in_clickhouse`, which can stay above zero. When step 5
+   of [restoring one store](#restoring-one-store) starts a build that carries
+   `010_revision_delivered_at.sql` on a deployment that served one without it, the switch
+   stays off until one clearing horizon after that build serves alone
    ([rule 43](../architecture/rolling-upgrades.md#the-rules)).
 
 On the [zero-downtime pair](./deployment.md#zero-downtime-pair):

@@ -4,8 +4,9 @@ ahead with the journal's keys and settings, a partition added beside an open wri
 refused while the journal's lock is held and added by the next pass, a table left out of
 the journal attached again, the partitions past the horizon dropped beside an open read
 with each namespace's floor raised, a delivery's row carried forward before its partition
-is dropped, a marked revision carried forward, the lost-version rule across a key's
-memories, a pending detach finished before an older partition's, and two passes at once."""
+is dropped, a marked revision carried forward, a row delivered late carried forward with
+its stamp, the lost-version rule across a key's memories, a pending detach finished before
+an older partition's, and two passes at once."""
 
 from __future__ import annotations
 
@@ -108,7 +109,12 @@ async def test_a_pass_keeps_48_hours_ahead_and_drops_the_partitions_past_the_hor
         f"loom.{first}",
     )
     columns = sorted(d["d"].split(" USING btree ")[1] for d in indexes)
-    assert columns == ["(org, memory_id)", "(org, namespace, seq, committed_at)", "(org, user_id)"]
+    assert columns == [
+        "(delivered_at) WHERE (delivered_at IS NOT NULL)",
+        "(org, memory_id)",
+        "(org, namespace, seq, committed_at)",
+        "(org, user_id)",
+    ]
     await _row(conn, "now()")
     assert await conn.fetchval("SELECT count(*) FROM loom.memory_journal") == 1
     # Caught up: the next pass adds and drops nothing.
@@ -425,6 +431,53 @@ async def test_a_lost_version_of_a_key_written_over_a_deleted_memory_is_lost(
     ]
     served = await pg_memory.revisions_at("o", "n", read)
     assert sorted(served) == [(str(a), 1)]
+
+
+async def test_a_row_delivered_late_within_the_horizon_is_carried_forward_with_its_stamp(
+    conn: Any,
+) -> None:
+    """A republication after a ClickHouse restore finds a row delivered late by its stamp:
+    the drop of its commit's hour copies it into the current hour, stamp kept, while the
+    stamp is within the horizon, and leaves a row stamped before it. The floor then holds
+    the horizon's start at the drop, later than the dropped hour's end, as the latest
+    commit time the journal may lack: a republication from before the row it left is not
+    covered."""
+    assert (await pg_journal_partitions.run_pass())["added"] == 49
+    old, at = await _past(conn, 3)
+    await _row(conn, f"'{at.isoformat()}'", seq=5)
+    await _row(conn, f"'{at.isoformat()}'", seq=6)
+    for seq, ago in ((5, "10 minutes"), (6, "2 hours")):
+        await conn.execute(
+            f"UPDATE loom.memory_journal SET delivered_at = now() - interval '{ago}' "
+            "WHERE seq = $1",
+            seq,
+        )
+    stamped = await conn.fetchval("SELECT delivered_at FROM loom.memory_journal WHERE seq = 5")
+    left = await conn.fetchval("SELECT delivered_at FROM loom.memory_journal WHERE seq = 6")
+    assert await pg_journal_partitions.run_pass() == {"added": 0, "dropped": 1, "refused": 0}
+    assert await conn.fetchval("SELECT to_regclass($1)", f"loom.{old}") is None
+    rows = await conn.fetch("SELECT seq, committed_at, delivered_at FROM loom.memory_journal")
+    assert [(r["seq"], r["delivered_at"]) for r in rows] == [(5, stamped)]
+    now = await conn.fetchval("SELECT now()")
+    assert now - rows[0]["committed_at"] < timedelta(minutes=5)
+    lacks = await pg_journal.lacks_through()
+    assert lacks is not None
+    assert at.replace(minute=0) + timedelta(hours=1) < left < lacks <= now - timedelta(hours=1)
+    assert await _floor(conn) == 6
+
+
+async def test_the_late_carry_copies_a_row_once(conn: Any) -> None:
+    """A pass that keeps the partition attached runs the late carry again: a row copied
+    into a later hour is not copied twice."""
+    assert (await pg_journal_partitions.run_pass())["added"] == 49
+    name, at = await _past(conn, 3)
+    await _row(conn, f"'{at.isoformat()}'", seq=5)
+    await conn.execute("UPDATE loom.memory_journal SET delivered_at = now() WHERE seq = 5")
+    end = pg_journal.hour_of(name) + timedelta(hours=1)
+    for _ in range(2):
+        await conn.execute(pg_journal._carry_late(name), timedelta(hours=1), end)
+    # The row and its one copy.
+    assert await conn.fetchval("SELECT count(*) FROM loom.memory_journal WHERE seq = 5") == 2
 
 
 async def test_a_table_left_out_of_the_journal_is_attached_again(conn: Any) -> None:

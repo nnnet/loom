@@ -4,7 +4,8 @@ that owns it in each scope, and the count that proves a saga left nothing.
 `_CENSUS` is the one registry the census, the sagas' step lists and a
 resumed saga's re-opened steps all read; `STEP_ONLY_TABLES` and
 `NO_MEMORY_CONTENT` classify the rest of the schema. `CANONICAL_OWNER_TABLES`
-classifies auth-owner registries erased by their private lifecycle. One count is not a
+classifies auth-owner registries erased by their private lifecycle, and
+`TRANSIENT_TABLES` the tables a command keeps only while it runs. One count is not a
 table's: `OBJECT_RESIDUE`, the scope's objects in the document bucket, which
 re-opens `documents.tombstone`.
 """
@@ -1194,6 +1195,20 @@ NO_MEMORY_CONTENT: dict[str, str] = {
     ),
     "loom.qa_fail_hours": ("tracker plane: failing tests and PR heads per CI hour; counts only."),
     "loom.qa_rollup_days": ("tracker plane: the roll-up worker's ledger per day; counts only."),
+}
+
+
+# Tables a command creates and drops within its own run, outside schemas/schema.sql, each
+# with why no erasure step reaches it. None is a census row: no erasure runs while one
+# exists. A cell scan refuses a leftover one as unclassified.
+TRANSIENT_TABLES: dict[str, str] = {
+    "loom.restore_backlog": (
+        "A reconcile after a ClickHouse restore copies the memory rows it republishes here, "
+        "scoped by (org, namespace, user_id) as loom.memory, while every server and worker "
+        "is stopped, so no erasure runs beside it; the command drops it before it starts "
+        "and when it ends, and a server's boot drops one a run cut off left "
+        "(`restore_backlog.drop_leftover`) before any erasure can run."
+    ),
 }
 
 

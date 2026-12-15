@@ -564,11 +564,10 @@ async def test_the_oldest_owed_row_is_of_a_delivery_that_can_still_send_it(
 ) -> None:
     # The relink sweep begins no later than this commit. Fails when a settled delivery, one
     # owing no memory row, one parked with its payload cleared or one of a refused or
-    # deleted org (no claim takes it) holds the sweep back, or when one leased, held by
-    # `loom reconcile` or parked out of attempts (an operator's retry sends it) does not.
+    # deleted org (no claim takes it) holds the sweep back, or when one leased or parked out
+    # of attempts (an operator's retry sends it) does not.
     import asyncpg
 
-    from server.core import pg_lease
     from server.core.datetimes import to_naive_utc
 
     async with own_database() as dsn:
@@ -617,8 +616,6 @@ async def test_the_oldest_owed_row_is_of_a_delivery_that_can_still_send_it(
             assert await pg_memory.oldest_owed_row_commit([]) is None
             await owe(4, 1, row | doc, leased)
             assert await pg_memory.oldest_owed_row_commit([]) == await committed(4)
-            await owe(5, 2, row, parked, error=pg_lease.HELD_BY_RECONCILE)
-            assert await pg_memory.oldest_owed_row_commit([]) == await committed(5)
             await owe(6, 3, row, parked, error="ClickHouseError code 241")
             assert await pg_memory.oldest_owed_row_commit([]) == await committed(6)
             await conn.execute(

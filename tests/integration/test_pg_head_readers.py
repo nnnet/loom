@@ -16,7 +16,7 @@ from server.core import pg
 from server.erasure.store import consent, steps_pg
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.domain.head_row import TYPED_HEAD_FIELDS
-from server.memory.store import pg_memory
+from server.memory.store import pg_memory, restore_backlog
 from server.memory.store.reads import _GUIDANCE_COLUMNS
 from tests.integration._pg_database import own_database
 
@@ -135,7 +135,10 @@ _READERS: dict[str, Callable[[Any], Awaitable[Any]]] = {
     ),
     "live_heads_of": lambda c: pg_memory.live_heads_of("o", "n", "a", "u1", "k"),
     "guidance_heads": lambda c: pg_memory.guidance_heads([KEY, OTHER], _GUIDANCE_COLUMNS),
-    "head_page": lambda c: pg_memory.head_page(None, 10),
+    # The JSON lines a republication after a ClickHouse restore streams.
+    "restore_backlog heads": lambda c: c.fetch(
+        restore_backlog._HEADS, dict(pg_memory.SPARSE_DEFAULTS)
+    ),
 }
 
 

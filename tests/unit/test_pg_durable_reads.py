@@ -34,7 +34,7 @@ _NOT_READS = {
         "embedded", "newer_copy", "commit_versions", "complete", "complete_each", "hand_over",
         "claim_due", "defer_audits", "release", "renew", "sweep_settled", "claim_outbox",
         "drop_outbox", "fail_outbox", "sweep_erasure_evidence", "record_failure", "redact",
-        "fold_usage", "republish_targets", "hold_for_republish", "hold", "release_held",
+        "fold_usage",
         "clear_payloads", "release_unanswered", "hold_back", "release_parked", "sweep_staged",
         "bfloat16_floats", "point_old_deliveries", "delete_pg_memory_keys",
     },
@@ -124,8 +124,8 @@ _CALLERS = {
     "server/memory/app/pg_delivery.py": "a head that is not the claimed revision is read again "
     "durably, and the document built or settled from that read; the owed audit read only "
     "holds the audit verifier back and sends nothing",
-    "server/memory/app/restore_reconcile.py": "the reconcile's heads decide holds, its "
-    "redactions run through a commit; a held revision reaches ClickHouse through a claim",
+    "server/memory/app/restore_reconcile.py": "the redactions a reconcile runs again run "
+    "through a commit",
     "server/memory/app/restore.py": "the outcome of the caller's own commit",
     "server/memory/app/retrieval/chunks.py": "drops the chunks of a parent a search would "
     "not serve, and dates the rest; sends nothing",
@@ -153,6 +153,9 @@ _CALLERS = {
     "serves a key's history; sends nothing",
     "server/memory/store/pg_publish.py": "live decision writers are read durably; a "
     "writer's wait reads its own deliveries and sends nothing",
+    "server/memory/store/restore_backlog.py": "a deleted decision's live writers are read "
+    "durably before its record retires; a reconcile's bulk republication streams rows with "
+    "every server and worker stopped, so none is in flight",
     "server/memory/store/reads.py": "point reads to the caller; a read receipt sends the "
     "served version and hash, never content, and may name a revision a failover loses; "
     "the heads read for use guidance filter what a search, a file lookup and a stack "

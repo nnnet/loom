@@ -8,8 +8,9 @@ reconciles. Then nothing the deletion removed is left, and what it did not remov
 the copy held it.
 
 `loom reconcile` acts on the whole deployment, so this file runs with the reconcile
-drills, after the storage tests, with no background workers and `--allow-live` (the
-server under test is up).
+drills, after the storage tests, with no background workers. A Postgres drill runs it
+with `--allow-live` (the server under test is up); a ClickHouse drill, which refuses it,
+runs it as with every worker stopped.
 """
 
 from __future__ import annotations
@@ -117,7 +118,7 @@ async def _reconcile(restored: str, point: datetime, *, apply: bool) -> int:
     from server.core.ch import get_client
 
     return await cli_restore.reconcile(
-        restored, point, apply=apply, live=True, ch=get_client(), steps=[]
+        restored, point, apply=apply, live=restored == "postgres", ch=get_client(), steps=[]
     )
 
 

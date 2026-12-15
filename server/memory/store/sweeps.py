@@ -318,24 +318,47 @@ async def _stub_rows(
     return rows
 
 
-# The loom.memory columns an embedding row mirrors, named as
-# loom.memory_embeddings names them, for `build_embedding_row(**row)`: only
-# columns that exist on loom.memory (`build_embedding_row` supplies `scope`'s
-# default). `status`, `invalid_at` and `verified` are carried: a default here
-# would revive a superseded fact, or drop a current attestation, for every
-# reader of the embedding row. `verified` is the attestation's current state
-# (trust.verification_state human/process), as memory.verify mirrors it.
-# `content_excerpt` is the whole stored value; a caller trims it.
-_EMBEDDING_MIRROR_COLUMNS = f"""m.org, m.namespace, m.agent, m.user_id, m.session_id, m.memory_key,
-               m.memory_type, m.value AS content_excerpt, m.run_id,
-               m.entities, m.tags, m.files, m.concepts,
-               m.valid_at, m.valid_to, m.expires_at,
-               m.temporal_anchor, m.temporal_confidence,
-               m.reinforcement_count, m.last_reinforced_at,
-               m.mentioned_at, m.source_resource_id, m.status, m.confidence,
-               m.source_class, m.invalid_at,
-               toUInt8({attested_sql("m.")}) AS verified,
-               m.content_sha256, m.created_at"""
+# The loom.memory columns an embedding row mirrors, named as loom.memory_embeddings names
+# them, for `build_embedding_row(**row)`: only columns that exist on loom.memory
+# (`build_embedding_row` supplies `scope`'s default). `status`, `invalid_at` and `verified`
+# are carried: a default here would revive a superseded fact, or drop a current attestation,
+# for every reader of the embedding row. `verified` is the attestation's current state
+# (trust.verification_state human/process), as memory.verify mirrors it. `content_excerpt`
+# is the whole stored value; a caller trims it. Each column's expression over the memory row
+# `m` (a reconcile's bulk stubs read it too).
+EMBEDDING_MIRROR: dict[str, str] = {
+    **{c: f"m.{c}" for c in (*IDENTITY_COLUMNS, "memory_type")},
+    "content_excerpt": "m.value",
+    **{
+        c: f"m.{c}"
+        for c in (
+            "run_id",
+            "entities",
+            "tags",
+            "files",
+            "concepts",
+            "valid_at",
+            "valid_to",
+            "expires_at",
+            "temporal_anchor",
+            "temporal_confidence",
+            "reinforcement_count",
+            "last_reinforced_at",
+            "mentioned_at",
+            "source_resource_id",
+            "status",
+            "confidence",
+            "source_class",
+            "invalid_at",
+        )
+    },
+    "verified": f"toUInt8({attested_sql('m.')})",
+    "content_sha256": "m.content_sha256",
+    "created_at": "m.created_at",
+}
+_EMBEDDING_MIRROR_COLUMNS = ", ".join(
+    expr if expr == f"m.{c}" else f"{expr} AS {c}" for c, expr in EMBEDDING_MIRROR.items()
+)
 
 
 class ReindexPosition(NamedTuple):

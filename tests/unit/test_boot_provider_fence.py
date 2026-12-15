@@ -215,7 +215,7 @@ async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
     """A Postgres that is not the deployment ClickHouse records is refused before its
     files apply and before the provider configuration lock, a row in it, is taken."""
     from server.core import pg, pg_profile
-    from server.memory.store import pg_journal, pg_memory
+    from server.memory.store import pg_journal, pg_memory, restore_backlog
 
     calls: list[object] = []
     ch = object()
@@ -234,15 +234,26 @@ async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
         calls.append("pointed")
         return 0
 
+    async def drop_leftover(client: object) -> None:
+        calls.append(("leftover dropped", client))
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_profile, "check_recorded_deployment", check)
     monkeypatch.setattr(pg_profile, "start", start)
     monkeypatch.setattr(pg_journal, "prepare", prepare)
     monkeypatch.setattr(pg_memory, "point_old_deliveries", point)
+    monkeypatch.setattr(restore_backlog, "drop_leftover", drop_leftover)
     monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
     await boot.start_postgres(ch)
-    # Each older build's delivery is pointed at the journal once its partition exists.
-    assert calls == [("checked", ch), "started", "prepared", "pointed"]
+    # Each older build's delivery is pointed at the journal once its partition exists, and
+    # a reconcile's leftover scratch table dropped before a worker can erase.
+    assert calls == [
+        ("checked", ch),
+        "started",
+        "prepared",
+        "pointed",
+        ("leftover dropped", ch),
+    ]
 
     async def refuse(client: object) -> None:
         raise pg.AuthorityMismatch("another deployment")

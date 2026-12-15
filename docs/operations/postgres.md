@@ -26,10 +26,10 @@ ClickHouse.
   in another failure domain, so an acknowledged write survives the loss of the primary.
 - `wal_level = logical` if the database will also feed a replication tool; Loom itself
   does not need it.
-- A lock table with room for 4 × P + 190 locks for each connection Loom holds at once, where
+- A lock table with room for 5 × P + 190 locks for each connection Loom holds at once, where
   P is the memory journal's partition count, about 100 with the default settings: a
   statement on the journal that does not prune its hourly partitions locks each one with its
-  three indexes, and the content keys' 64 partitions with theirs, and its transaction holds
+  four indexes, and the content keys' 64 partitions with theirs, and its transaction holds
   them until it ends
   ([the journal](../architecture/storage-authority.md#the-journal-and-the-vector-stage)).
   Postgres sizes the table as `max_locks_per_transaction` times `max_connections`, so
@@ -440,31 +440,28 @@ and `knowledge.ingest_cancel` answer 503 too, as each reads or commits its job t
 (`loom.knowledge_jobs`); a run stopped by an outage counts that attempt and runs again
 once Postgres answers.
 
-`parked_deliveries` counts every memory delivery with an endless lease: revisions
-committed in Postgres that ClickHouse refused `LOOM_PG_DELIVERY_MAX_ATTEMPTS` times, the
-superseded versions whose cleared payload left nothing to send (below), and the
-deliveries `loom reconcile` holds (`last_error` `held by loom reconcile`) until it
-releases them. One whose `targets` holds none of 1, 2 and 4 has its memory row in
-ClickHouse (its search document too when it gets one), its audit row there or in
-`loom.audit_outbox`, and owes only retirements: 8, its deleted decision's record, which
-`decision.chain` still serves until it is retired; 16, the vectors of the version it
-replaced, which search still finds until they are retired (for a `high` row, its fence
-hides the served model's vectors meanwhile). One out of attempts is not retried; its
-`last_error` in `loom.memory_deliveries` holds the error's type and its ClickHouse code,
-HTTP status or Postgres SQLSTATE, never its text, which may quote the memory. Until it is
-retried or released, one that still owes its memory row (`targets` holds 1) and has a
-payload to send starts every `graph_relink` sweep no later than its commit, so each sweep
-reads every row written since then
+`parked_deliveries` counts every memory delivery with an endless lease: revisions committed
+in Postgres that ClickHouse refused `LOOM_PG_DELIVERY_MAX_ATTEMPTS` times, and the
+superseded versions whose cleared payload left nothing to send (below). One whose `targets`
+holds none of 1, 2 and 4 has its memory row in ClickHouse (its search document too when it
+gets one), its audit row there or in `loom.audit_outbox`, and owes only retirements: 8, its
+deleted decision's record, which `decision.chain` still serves until it is retired; 16, the
+vectors of the version it replaced, which search still finds until they are retired (for a
+`high` row, its fence hides the served model's vectors meanwhile). One out of attempts is
+not retried; its `last_error` in `loom.memory_deliveries` holds the error's type and its
+ClickHouse code, HTTP status or Postgres SQLSTATE, never its text, which may quote the
+memory. Until it is retried or released, one that still owes its memory row (`targets`
+holds 1) and has a payload to send starts every `graph_relink` sweep no later than its
+commit, so each sweep reads every row written since then
 ([delivery](../architecture/storage-authority.md#delivery)). While one owes its memory row
 or search document (`targets` holds 1 or 2) and its revision is its key's live head, a
 `memory.search` of its namespace answers with `memory.search: writes_parked` in `degraded`;
 a search with a time field does so for any revision that owes its memory row (`targets`
 holds 1) and whose payload is not cleared
 ([search](../architecture/storage-authority.md#search)). Once what refused them is fixed,
-`loom deliveries release --apply` makes the parked deliveries due again with their
-attempts at 0 (`--org`, and `--namespace` with it, narrow it; without `--apply` it counts
-them). It leaves out the deliveries `loom reconcile` holds, which it releases itself, and
-those whose payload was cleared (below).
+`loom deliveries release --apply` makes the parked deliveries due again with their attempts
+at 0 (`--org`, and `--namespace` with it, narrow it; without `--apply` it counts them). It
+leaves out those whose payload was cleared (below).
 
 A publish that ends its process (out of memory on a huge value) counts as an attempt when a
 lane takes its claim over (`last_error` `stopped mid-publish`): at the limit the revision is

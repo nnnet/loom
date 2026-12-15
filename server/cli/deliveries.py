@@ -46,8 +46,7 @@ def register_deliveries_cli(sub: Any) -> None:
     r = dsub.add_parser(
         "release",
         help="Make parked deliveries due again with their attempts at 0, once what refused "
-        "them is fixed. Leaves out those loom reconcile holds and those whose payload was "
-        "cleared. Dry run by default.",
+        "them is fixed. Leaves out those whose payload was cleared. Dry run by default.",
     )
     r.add_argument("--org", help="only this org's")
     r.add_argument("--namespace", help="only this namespace's (with --org)")

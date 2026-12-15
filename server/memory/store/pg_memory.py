@@ -45,7 +45,6 @@ from server.core import (
     org_quota,
     org_registry,
     pg,
-    pg_lease,
     unconfirmed,
     usage_counts,
     write_stamps,
@@ -251,15 +250,15 @@ _JOURNAL = (
     ", ".join(f"j.{col}" for col in TYPED_HEAD_FIELDS)
     + f", j.payload->'row' AS row, {key_sql('j')} AS content_key"
 )
-# A journal row's columns, in a copy's insert and select (`hold`, the carry-forward).
+# A journal row's columns, in a copy's insert and select (the carry-forward).
 JOURNAL_COLUMNS = (
     "org, namespace, seq, committed_at, user_id, agent, session_id, memory_key, memory_id, "
     "version, content_sha256, actor, source_class, request_id, payload"
 )
 # `loom.memory_journal`'s payload's row: its typed columns hold the rest.
 _PAYLOAD_ROW = "(payload->'row')"
-# The journal row `j` that delivery `d` points at: a commit, a hold and a carry-forward
-# write the delivery and the row in one statement, at one time.
+# The journal row `j` that delivery `d` points at: a commit and a carry-forward write the
+# delivery and the row in one statement, at one time.
 _POINTED = (
     "(j.org, j.namespace, j.seq, j.committed_at) = (d.org, d.namespace, d.seq, d.committed_at)"
 )
@@ -298,9 +297,9 @@ def _dropped_through(alias: str, memory_key: str, ids: str) -> str:
 
 
 # The journal's rows of namespace $1, $2 with seqs above $3 through $4, one copy each (a
-# carry-forward or a hold copies a row to a later hour), in seq order, beside whether the
-# namespace's floor is above $3: a partition holding part of the range was dropped. One
-# statement, so a drop cannot fall between the floor's read and the rows'.
+# carry-forward copies a row to a later hour), in seq order, beside whether the namespace's
+# floor is above $3: a partition holding part of the range was dropped. One statement, so a
+# drop cannot fall between the floor's read and the rows'.
 _GAP = (
     f"SELECT f.below, j.* FROM (SELECT {_floor('$1', '$2')} > $3 AS below) f "
     f"LEFT JOIN LATERAL (SELECT DISTINCT ON (j.seq) j.seq, {_JOURNAL} "
@@ -1886,13 +1885,18 @@ _SENT = (
     "(due.org, due.namespace, due.seq, due.committed_at)"
 )
 # The staged vectors of the revisions `emptied` (org, namespace, seq, committed_at: the
-# journal row each delivery pointed at), published with them, then those revisions
-# delivered late ($6: LATE_DELIVERY_S) stamped at this statement's time.
+# journal row each delivery pointed at), published with them, then those revisions delivered
+# late ($6: LATE_DELIVERY_S) stamped at this statement's time: the journal row, which a
+# republication after a ClickHouse restore finds by its stamp (`restore_backlog`), and the
+# revision, which the payload clearing pass reads.
 _STAMP_LATE = (
     ", unstaged AS (DELETE FROM loom.memory_vector_stage v USING emptied d "
     f"JOIN loom.memory_journal j ON {_POINTED} "
     "WHERE (v.org, v.namespace, v.memory_id, v.version) = "
-    "(j.org, j.namespace, j.memory_id, j.version)) "
+    "(j.org, j.namespace, j.memory_id, j.version)), "
+    "journal_late AS (UPDATE loom.memory_journal j SET delivered_at = statement_timestamp() "
+    f"FROM emptied d WHERE {_POINTED} "
+    "AND d.committed_at < statement_timestamp() - make_interval(secs => $6)) "
     "UPDATE loom.memory_revisions r SET delivered_at = statement_timestamp() FROM emptied e "
     "WHERE (r.org, r.namespace, r.seq) = (e.org, e.namespace, e.seq) "
     "AND r.committed_at < statement_timestamp() - make_interval(secs => $6)"
@@ -2419,9 +2423,7 @@ async def parked_count() -> int:
     """Parked deliveries, every one with an endless lease: those past
     LOOM_PG_DELIVERY_MAX_ATTEMPTS (revisions ClickHouse keeps refusing, or, owing only
     DECISION_RECORD or OLD_VECTORS, a retirement), those parked at their claim with
-    PAYLOAD_CLEARED, and those `loom reconcile` holds until it releases them
-    (HELD_BY_RECONCILE); left out of claims and watermarks; an operator reads
-    `last_error`."""
+    PAYLOAD_CLEARED; left out of claims and watermarks; an operator reads `last_error`."""
     return int(
         await pg.fetchval(
             # Parked is an endless lease (`claim_due`, `record_failure`) on a delivery still
@@ -2608,10 +2610,9 @@ async def parked_audits_count() -> int:
 async def oldest_owed_audit_ts() -> datetime | None:
     """The oldest `ts` of an audit row Postgres owes ClickHouse and will publish, or
     None: those waiting in the outbox, and those of a delivery owing AUDIT_ROW that is
-    leased, held by `loom reconcile` or parked while its last send may still land (the
-    insert bound). One statement, so a row `defer_audits` moves from a delivery to the
-    outbox is read in one place or the other. A migrated revision's audit has no `ts`
-    and is no row."""
+    leased, or parked while its last send may still land (the insert bound). One
+    statement, so a row `defer_audits` moves from a delivery to the outbox is read in one
+    place or the other. A migrated revision's audit has no `ts` and is no row."""
     value = await pg.fetchval(
         "SELECT min((audit->>'ts')::timestamptz) FROM ("
         "  SELECT o.audit FROM loom.audit_outbox o WHERE o.due_at < 'infinity' AND o.audit ? 'ts' "
@@ -2619,9 +2620,8 @@ async def oldest_owed_audit_ts() -> datetime | None:
         "  SELECT j.payload->'audit' FROM loom.memory_deliveries d "
         f"  JOIN loom.memory_journal j ON {_POINTED} "
         f"  WHERE NOT d.settled AND d.targets & {AUDIT_ROW} <> 0 AND j.payload->'audit' ? 'ts' "
-        "    AND (d.lease_until < 'infinity' OR d.last_error = $1 "
-        "      OR d.fenced_until > now() - make_interval(secs => $2))) owed",
-        pg_lease.HELD_BY_RECONCILE,
+        "    AND (d.lease_until < 'infinity' "
+        "      OR d.fenced_until > now() - make_interval(secs => $1))) owed",
         pg.insert_bound_s(),
     )
     return value if isinstance(value, datetime) else None
@@ -2633,8 +2633,8 @@ async def oldest_owed_row_commit(refused: Sequence[str]) -> datetime | None:
     too (an operator's retry sends them), except one parked with PAYLOAD_CLEARED, which
     never sends, and those of the `refused` and deleted orgs, which no claim takes. A row
     lands dated near its commit, so a ClickHouse reader that filters on `updated_at` must
-    start no later than this. A carry-forward or a hold stamps a delivery later than its
-    commit, so each counts the earlier of its stamp and its row's `updated_at`."""
+    start no later than this. A carry-forward stamps a delivery later than its commit, so
+    each counts the earlier of its stamp and its row's `updated_at`."""
     value = await pg.fetchval(
         "SELECT min(least(d.committed_at, "
         "(j.payload->'row'->>'updated_at')::timestamp AT TIME ZONE 'UTC')) "
@@ -4591,20 +4591,6 @@ async def revisions_since(
 # ---- reconcile after a restore ----------------------------------------------------
 
 
-def republish_targets(row: Mapping[str, Any], *, is_head: bool) -> int:
-    """What a revision ClickHouse may have lost owes again (`loom reconcile`): its memory
-    row and audit row; and for the key's head, its search document when it is embedded,
-    else the retirement of whatever vectors ClickHouse holds below it (a delete, a
-    redaction, a sensitivity change), and a deleted decision's record."""
-    targets = MEMORY_ROW | AUDIT_ROW
-    if is_head:
-        live = row.get("tombstoned_at") is None and embedded(row)
-        targets |= SEARCH_DOC if live else OLD_VECTORS
-        if deleted_decision(row):
-            targets |= DECISION_RECORD
-    return targets
-
-
 # A row of `loom.memory_revisions` (`r`), or for one whose payload was cleared the head
 # `c` it still is, as the journal stores it (`slim_row`).
 _REVISION_SOURCE = "coalesce(r.row, c.row)"
@@ -4662,112 +4648,10 @@ async def point_old_deliveries(*, batch: int = 1000) -> int:
     return pointed
 
 
-async def hold_for_republish(after: datetime, *, batch: int = 1000) -> int:
-    """Owe again every revision the journal holds committed after `after`, as deliveries
-    held parked (`lease_until` infinity, `fenced_until` now, so an erasure waits nothing for
-    them) and marked `HELD_BY_RECONCILE`; merged into a delivery the revision still owes.
-    The journal keeps every revision committed after a backup the restore runbook allows
-    (its horizon is twice the backup interval and an hour); a revision copied forward still
-    owes its delivery and is held again too. Returns how many it held."""
-    marked = 0
-    last: tuple[str, str, int] = ("", "", -1)
-    while True:
-        rows = await pg.fetch(
-            f"SELECT DISTINCT ON (j.org, j.namespace, j.seq) j.org, j.namespace, j.seq, {_JOURNAL} "
-            "FROM loom.memory_journal j WHERE j.committed_at > $1 "
-            "AND (j.org, j.namespace, j.seq) > ($2, $3, $4) "
-            "ORDER BY j.org, j.namespace, j.seq, j.committed_at DESC LIMIT $5",
-            after,
-            *last,
-            batch,
-        )
-        if not rows:
-            return marked
-        decoded = [decode_head(r) for r in rows]
-        heads = await heads_by_keys([identity_key(d) for d in decoded], include_tombstoned=True)
-        targets = []
-        for d in decoded:
-            head = heads.get(identity_key(d))
-            is_head = head is not None and int(head["version"]) == int(d["version"])
-            targets.append(republish_targets(d, is_head=is_head))
-        marked += await hold([(r["org"], r["namespace"], int(r["seq"])) for r in rows], targets)
-        tail = rows[-1]
-        last = (tail["org"], tail["namespace"], int(tail["seq"]))
-
-
-async def hold(seqs: Sequence[tuple[str, str, int]], targets: Sequence[int]) -> int:
-    """Owe these revisions `targets` again, as deliveries held parked (`lease_until`
-    infinity, `fenced_until` now, so an erasure waits nothing for them) and marked
-    `HELD_BY_RECONCILE`, merged into a delivery a revision still owes, its attempts
-    counted from none again: one parked out of attempts before the restore is sent in
-    full, not as the last attempt's stub. Each held delivery is stamped with this
-    statement's time and its revision's newest journal row copied at it, so the copy lives
-    in a partition no drop has reached. A revision the journal no longer holds (erased, or
-    older than its horizon) is left out; returns how many were held."""
-    return int(
-        await pg.fetchval(
-            "WITH src AS (SELECT DISTINCT ON (j.org, j.namespace, j.seq) t.targets, j.* "
-            "FROM unnest($1::text[], $2::text[], $3::bigint[], $4::smallint[]) "
-            "AS t(org, namespace, seq, targets) JOIN loom.memory_journal j "
-            "ON (j.org, j.namespace, j.seq) = (t.org, t.namespace, t.seq) "
-            "ORDER BY j.org, j.namespace, j.seq, j.committed_at DESC), "
-            "h AS (INSERT INTO loom.memory_deliveries AS d (org, namespace, seq, targets, "
-            "lease_token, lease_until, fenced_until, last_error, committed_at) "
-            f"SELECT org, namespace, seq, targets, {FIRST_TOKEN}, 'infinity', now(), $5, now() "
-            "FROM src "
-            "ON CONFLICT (org, namespace, seq) DO UPDATE SET "
-            "targets = d.targets | EXCLUDED.targets, lease_until = 'infinity', "
-            "fenced_until = GREATEST(d.fenced_until, now()), last_error = EXCLUDED.last_error, "
-            "attempts = 0, held = false, committed_at = EXCLUDED.committed_at "
-            "RETURNING d.org, d.namespace, d.seq), "
-            f"copied AS (INSERT INTO loom.memory_journal ({JOURNAL_COLUMNS}) "
-            f"SELECT {JOURNAL_COLUMNS.replace('committed_at', 'now()')} "
-            "FROM h JOIN src USING (org, namespace, seq) ON CONFLICT DO NOTHING) "
-            "SELECT count(*) FROM h",
-            [s[0] for s in seqs],
-            [s[1] for s in seqs],
-            [s[2] for s in seqs],
-            list(targets),
-            pg_lease.HELD_BY_RECONCILE,
-        )
-    )
-
-
-async def head_page(after: tuple[str, ...] | None, limit: int) -> list[dict[str, Any]]:
-    """Up to `limit` heads, tombstoned ones included, in key order after `after` (an
-    identity key): each decoded row with its `seq`."""
-    args: list[Any] = [limit]
-    where = ""
-    if after is not None:
-        args += list(after)
-        where = (
-            "WHERE (org, namespace, agent, user_id, session_id, memory_key) "
-            "> ($2, $3, $4, $5, $6, $7)"
-        )
-    rows = await pg.fetch(
-        f"SELECT c.seq, {HEAD_COLUMNS} FROM loom.memory_current c {where} "
-        "ORDER BY org, namespace, agent, user_id, session_id, memory_key LIMIT $1",
-        *args,
-    )
-    return [{**decode_head(r), "seq": int(r["seq"])} for r in rows]
-
-
-async def release_held() -> int:
-    """Make every delivery marked `HELD_BY_RECONCILE` due now (`hold_for_republish`'s and
-    the heads-behind hold's); returns how many."""
-    done = await pg.execute(
-        "UPDATE loom.memory_deliveries SET lease_until = now(), last_error = '' "
-        "WHERE lease_until = 'infinity' AND last_error = $1",
-        pg_lease.HELD_BY_RECONCILE,
-    )
-    return int(done.split()[-1])
-
-
-# The parked deliveries an operator may release ($1, $2: an org and a namespace, each
-# NULL for any): not those `loom reconcile` holds, nor those whose payload was cleared,
-# which have nothing to send.
+# The parked deliveries an operator may release ($1, $2: an org and a namespace, each NULL
+# for any): not those whose payload was cleared ($3), which have nothing to send.
 _RELEASABLE = (
-    "NOT settled AND lease_until = 'infinity' AND last_error NOT IN ($3, $4) "
+    "NOT settled AND lease_until = 'infinity' AND last_error <> $3 "
     "AND org = coalesce($1, org) AND namespace = coalesce($2, namespace)"
 )
 
@@ -4779,7 +4663,6 @@ async def parked_to_release(org: str | None = None, namespace: str | None = None
             f"SELECT count(*) FROM loom.memory_deliveries WHERE {_RELEASABLE}",
             org,
             namespace,
-            pg_lease.HELD_BY_RECONCILE,
             PAYLOAD_CLEARED,
         )
     )
@@ -4795,7 +4678,6 @@ async def release_parked(org: str | None = None, namespace: str | None = None) -
         f"silent_sends = 0, last_error = '' WHERE {_RELEASABLE}",
         org,
         namespace,
-        pg_lease.HELD_BY_RECONCILE,
         PAYLOAD_CLEARED,
     )
     return int(done.split()[-1])

@@ -11,11 +11,13 @@ the same reason, then `DROP TABLE`.
 
 No foreign key points at the journal, so nothing in Postgres stops a drop while a delivery
 still points into the partition. Every statement that writes a delivery points it at a
-journal row written in its own transaction (a commit, `pg_memory.hold`, the carry-forward
-here), and a delivery's unconfirmed marker names the revision of the row its delivery
-points at, so once a partition's hour is past the horizon nothing new points into it. The
-drop carries forward what still does, a marker's revision included, then checks that
-nothing does before it detaches."""
+journal row written in its own transaction (a commit, the carry-forward here), and a
+delivery's unconfirmed marker names the revision of the row its delivery points at, so once
+a partition's hour is past the horizon nothing new points into it. The drop carries
+forward what still does, a marker's revision included, then checks that nothing does
+before it detaches. The drop also carries forward each row stamped delivered late within
+the horizon, which a republication after a ClickHouse restore reads by its stamp
+(`restore_backlog`)."""
 
 from __future__ import annotations
 
@@ -199,6 +201,14 @@ _POINTING = "loom.memory_deliveries d WHERE d.committed_at >= $1 AND d.committed
 _LOCK_POINTING = f"SELECT 1 FROM {_POINTING} ORDER BY d.org, d.namespace, d.seq FOR UPDATE OF d"
 
 
+# A copy's columns: a journal row's, its late stamp kept, committed at this statement's
+# time.
+_COPIED_COLUMNS = f"{JOURNAL_COLUMNS}, delivered_at"
+_COPIED = ", ".join(
+    "now()" if col == "committed_at" else f"j.{col}" for col in _COPIED_COLUMNS.split(", ")
+)
+
+
 def _marked(name: str) -> str:
     """The newest row in partition `name` of each seq an unconfirmed marker names, when no
     hour from the partition's end ($2) on holds a copy of it: the journal keeps a marker's
@@ -218,40 +228,63 @@ def _carry_forward(name: str) -> str:
     """Copy the rows of partition `name` that a delivery points at into the current hour
     and point the deliveries at the copies, which `_LOCK_POINTING` locked; and copy there
     the marked revisions the partition alone holds (`_marked`). The rows are read from the
-    partition's own table."""
-    copied = ", ".join(
-        "now()" if col == "committed_at" else f"j.{col}" for col in JOURNAL_COLUMNS.split(", ")
-    )
+    partition's own table, each copy with its late stamp."""
     return (
         f"WITH owed AS (SELECT d.org, d.namespace, d.seq, d.committed_at FROM {_POINTING}), "
-        f"copied AS (INSERT INTO loom.memory_journal ({JOURNAL_COLUMNS}) SELECT {copied} "
+        f"copied AS (INSERT INTO loom.memory_journal ({_COPIED_COLUMNS}) SELECT {_COPIED} "
         f"FROM loom.{name} j JOIN owed o ON (j.org, j.namespace, j.seq, j.committed_at) "
-        f"= (o.org, o.namespace, o.seq, o.committed_at) UNION ALL SELECT {copied} "
+        f"= (o.org, o.namespace, o.seq, o.committed_at) UNION ALL SELECT {_COPIED} "
         f"FROM ({_marked(name)}) j ON CONFLICT DO NOTHING) "
         "UPDATE loom.memory_deliveries d SET committed_at = now() FROM owed o "
         "WHERE (d.org, d.namespace, d.seq) = (o.org, o.namespace, o.seq)"
     )
 
 
-def _raise_floor(name: str) -> str:
-    """Raise each namespace's floor (`loom.memory_journal_floor`) to the highest seq of
-    partition `name`: run before the rows leave, so a reader that no longer sees them sees
-    the floor that says the journal may lack them (`pg_memory._GAP`)."""
+def _carry_late(name: str) -> str:
+    """Copy the rows of partition `name` stamped delivered late within the horizon ($1)
+    into the current hour, each with its stamp: a republication after a restore to a
+    point the stamp follows finds the row by it (`restore_backlog`). A row with a copy in
+    a later hour (from $2, the partition's end) is left: a pass that keeps the partition
+    attached runs this again, and the carry-forward may have copied it already."""
     return (
-        "INSERT INTO loom.memory_journal_floor AS f (org, namespace, through_seq) "
-        f"SELECT org, namespace, max(seq) FROM loom.{name} GROUP BY org, namespace "
-        "ON CONFLICT (org, namespace) DO UPDATE "
-        "SET through_seq = GREATEST(f.through_seq, EXCLUDED.through_seq)"
+        f"INSERT INTO loom.memory_journal ({_COPIED_COLUMNS}) SELECT {_COPIED} "
+        f"FROM loom.{name} j WHERE j.delivered_at >= now() - $1::interval "
+        "AND NOT EXISTS (SELECT 1 FROM loom.memory_journal c WHERE c.org = j.org "
+        "AND c.namespace = j.namespace AND c.seq = j.seq AND c.committed_at >= $2) "
+        "ON CONFLICT DO NOTHING"
     )
 
 
-async def drop_past(names: Sequence[str]) -> tuple[int, str]:
-    """Drop, in order, each table of `names` (partitions past the horizon), starting with
-    the partition a detach left pending: how many it dropped, and the one whose lock was
-    not taken within LOCK_TIMEOUT ("" for none), which ends the step. A partition a delivery
-    still points at once its rows were carried forward, or that alone holds a marked
-    revision, is kept, attached if it was not.
-    Nothing is done while another session holds the drops."""
+def _raise_floor(name: str) -> str:
+    """Raise each namespace's floor (`loom.memory_journal_floor`) to the highest seq of
+    partition `name`, and its latest commit time the journal may lack to the later of the
+    hour's end ($1) and the horizon's start ($2 ago), where the late carry stopped: run
+    before the rows leave, so a reader that no longer sees them sees the floor that says
+    the journal may lack them (`pg_memory._GAP`, `lacks_through`)."""
+    return (
+        "INSERT INTO loom.memory_journal_floor AS f (org, namespace, through_seq, through_at) "
+        "SELECT org, namespace, max(seq), GREATEST($1, now() - $2::interval) "
+        f"FROM loom.{name} GROUP BY org, namespace "
+        "ON CONFLICT (org, namespace) DO UPDATE "
+        "SET through_seq = GREATEST(f.through_seq, EXCLUDED.through_seq), "
+        "through_at = GREATEST(f.through_at, EXCLUDED.through_at)"
+    )
+
+
+async def lacks_through() -> datetime | None:
+    """The latest commit time the journal may lack a revision of, over every namespace's
+    floor (`memory_journal_floor.through_at`), or None when it lacks none."""
+    value = await pg.fetchval("SELECT max(through_at) FROM loom.memory_journal_floor")
+    return value if isinstance(value, datetime) else None
+
+
+async def drop_past(names: Sequence[str], keep: timedelta) -> tuple[int, str]:
+    """Drop, in order, each table of `names` (partitions past `keep`, the horizon),
+    starting with the partition a detach left pending: how many it dropped, and the one
+    whose lock was not taken within LOCK_TIMEOUT ("" for none), which ends the step. A
+    partition a delivery still points at once its rows were carried forward, or that alone
+    holds a marked revision, is kept, attached if it was not. Nothing is done while another
+    session holds the drops."""
     import asyncpg
 
     dropped = 0
@@ -269,13 +302,13 @@ async def drop_past(names: Sequence[str]) -> tuple[int, str]:
             names = [pending, *(name for name in names if name != pending)]
         for name in names:
             try:
-                dropped += await _drop(conn, name)
+                dropped += await _drop(conn, name, keep)
             except asyncpg.exceptions.LockNotAvailableError:
                 return dropped, name
     return dropped, ""
 
 
-async def _drop(conn: Any, name: str) -> bool:
+async def _drop(conn: Any, name: str, keep: timedelta) -> bool:
     state = await conn.fetchval(_STATE, f"loom.{name}")
     if state is None:
         return False
@@ -287,10 +320,11 @@ async def _drop(conn: Any, name: str) -> bool:
         async with conn.transaction():
             await conn.execute(_LOCK_POINTING, *hour)
             await conn.execute(_carry_forward(name), *hour)
+            await conn.execute(_carry_late(name), keep, hour[1])
         if await conn.fetchval(pointed, *hour):
             log.warning("journal partition %s: a delivery or a marker still needs it; kept", name)
             return False
-        await conn.execute(_raise_floor(name))
+        await conn.execute(_raise_floor(name), hour[1], keep)
         # Waits for every transaction that could still see the partition; a timeout in
         # that wait leaves it pending, finished below by the next pass.
         await conn.execute(_detach(name, "CONCURRENTLY"))
@@ -301,7 +335,7 @@ async def _drop(conn: Any, name: str) -> bool:
             # Pointed at before the detach finished: back in the journal.
             await conn.execute(_attach(name))
             return False
-        await conn.execute(_raise_floor(name))
+        await conn.execute(_raise_floor(name), hour[1], keep)
         await conn.execute(f"DROP TABLE loom.{name}")
     return True
 

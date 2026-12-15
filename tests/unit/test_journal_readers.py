@@ -73,8 +73,8 @@ def test_no_reader_of_a_revision_reads_the_revisions_table() -> None:
 
 def test_every_delivery_pointed_at_a_commit_time_has_its_journal_row() -> None:
     """A delivery is written or repointed at a commit time only by a statement that also
-    writes the journal row at that time: a commit (`_WRITE`), a hold, the carry-forward
-    and the boot's pointing of an older build's deliveries. Nothing else stamps one, so
+    writes the journal row at that time: a commit (`_WRITE`), the carry-forward and the
+    boot's pointing of an older build's deliveries. Nothing else stamps one, so
     nothing new points into a partition once its hour is past the horizon."""
     stamps = re.compile(
         r"INSERT INTO loom\.memory_deliveries(?: AS d)?\s*\([^)]*committed_at"
@@ -93,7 +93,6 @@ def test_every_delivery_pointed_at_a_commit_time_has_its_journal_row() -> None:
         ("server/memory/store/pg_journal.py", "_carry_forward"),
         ("server/memory/store/pg_memory.py", "_POINT_AT_JOURNAL"),
         ("server/memory/store/pg_memory.py", "_WRITE"),
-        ("server/memory/store/pg_memory.py", "hold"),
     ]
     for where, source in found.items():
         assert "INSERT INTO loom.memory_journal" in source, where

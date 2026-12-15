@@ -451,6 +451,35 @@ def _doctor_block_columns_check(settings: Any) -> tuple[str, str, str]:
     )
 
 
+def _doctor_restore_backlog_check(settings: Any) -> tuple[str, str, str]:
+    """The `restore_backlog` doctor line: WARN while `loom.restore_backlog`, the scratch
+    table of a reconcile after a ClickHouse restore, is left: the run stopped before its
+    end, and the table still holds the memory rows it copied
+    (`server/memory/store/restore_backlog.py`). Only the Postgres authority creates it."""
+    from server.core import pg
+
+    if not pg.enabled():
+        return ("restore_backlog", PASS, "no reconcile republishes on this deployment")
+    try:
+        rows = _doctor_ch_query(
+            settings,
+            "SELECT name FROM system.tables WHERE database = {db:String} "
+            "AND name = 'restore_backlog' FORMAT JSONEachRow",
+            {"db": database()},
+        )
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return ("restore_backlog", WARN, f"could not read system.tables: {e}")
+    if not rows:
+        return ("restore_backlog", PASS, "no reconcile's scratch table is left")
+    return (
+        "restore_backlog",
+        WARN,
+        "loom.restore_backlog is left by a `loom reconcile --restored clickhouse` that did "
+        "not finish, and holds the memory rows it copied: run the reconcile again, which "
+        "drops it when it ends (a server's boot drops it too)",
+    )
+
+
 # An `ops.health` check's status as a doctor grade. A probe that cannot read the parts
 # (`fail`) is a WARN, as every other ClickHouse read of the doctor is: session search
 # still answers, and a FAIL makes the doctor's exit code fail a deployment.
@@ -509,6 +538,7 @@ def _doctor_ch_read_checks(settings: Any | None) -> list[tuple[str, str, str]]:
                 "keeper",
                 "replica_consistency",
                 "block_number_columns",
+                "restore_backlog",
                 "session_search",
             )
         ]
@@ -519,6 +549,7 @@ def _doctor_ch_read_checks(settings: Any | None) -> list[tuple[str, str, str]]:
         _doctor_keeper_check(settings),
         _doctor_replica_consistency_check(settings),
         _doctor_block_columns_check(settings),
+        _doctor_restore_backlog_check(settings),
         *_doctor_session_search_checks(),
     ]
 

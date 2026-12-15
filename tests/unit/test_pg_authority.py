@@ -600,11 +600,12 @@ async def test_the_hold_read_is_one_statement_over_both_queues(
     assert "loom.audit_outbox" in sql and "loom.memory_deliveries" in sql
     assert f"JOIN loom.memory_journal j ON {pg_memory._POINTED}" in sql
     assert "o.audit ? 'ts'" in sql and "j.payload->'audit' ? 'ts'" in sql
-    # Owed: leased, held by reconcile, or parked while its last send can still land.
-    assert "d.lease_until < 'infinity' OR d.last_error = $1" in sql
-    assert "d.fenced_until > now() - make_interval(secs => $2)" in sql
+    # Owed: leased, or parked while its last send can still land.
+    assert "d.lease_until < 'infinity' OR d.fenced_until > now() - make_interval(secs => $1)" in (
+        " ".join(sql.split())
+    )
     assert "o.due_at < 'infinity'" in sql
-    assert args[0] == pg_lease.HELD_BY_RECONCILE
+    assert args == (pg.insert_bound_s(),)
 
 
 @pytest.mark.asyncio
@@ -6268,13 +6269,18 @@ async def test_a_boot_without_migrations_lists_the_postgres_files_it_skips(
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_profile, "start", _start)
-    from server.memory.store import pg_journal
+    from server.memory.store import pg_journal, restore_backlog
 
     async def _no_partitions() -> None:
         return None
 
     monkeypatch.setattr(pg_journal, "prepare", _no_partitions)
     monkeypatch.setattr(pg_memory, "point_old_deliveries", _no_partitions)
+
+    async def _no_leftover(ch: object) -> None:
+        return None
+
+    monkeypatch.setattr(restore_backlog, "drop_leftover", _no_leftover)
     monkeypatch.setattr(boot, "SKIPPED_PENDING_MIGRATIONS", ("900_ch.sql",))
     monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
 

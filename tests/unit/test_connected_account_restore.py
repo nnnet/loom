@@ -15,6 +15,7 @@ from server.erasure.app import replay
 from server.knowledge.app import connected_accounts as accounts
 from server.knowledge.app import restore_reconcile as knowledge_restore
 from server.memory.app import restore_reconcile as memory_restore
+from server.memory.store import restore_backlog
 from tests.unit.test_connected_source_authority import _KEY
 from tests.unit.test_connected_source_operations import _World
 
@@ -176,15 +177,18 @@ def _unrelated_restore_participants(monkeypatch, before_publish):
         before_publish()
         return 0
 
+    async def republish(after, ch):
+        before_publish()
+        return restore_backlog.Republished(0, 0)
+
     monkeypatch.setattr(repo_registry, "read_registry", readable)
     monkeypatch.setattr(leases, "forget_rows_after_restore", zero)
     monkeypatch.setattr(replay, "completed_since", empty)
     monkeypatch.setattr(replay, "still_open", empty)
     monkeypatch.setattr(replay, "copy_refusals", zero)
     monkeypatch.setattr(memory_restore, "redactions_lost_by", empty)
-    monkeypatch.setattr(memory_restore, "hold", zero)
-    monkeypatch.setattr(memory_restore, "hold_heads_behind", zero)
-    monkeypatch.setattr(memory_restore, "publish_held", publish)
+    monkeypatch.setattr(memory_restore, "covers", readable)
+    monkeypatch.setattr(memory_restore, "republish", republish)
     monkeypatch.setattr(knowledge_restore, "hold", zero)
     monkeypatch.setattr(knowledge_restore, "hold_documents_behind", zero)
     monkeypatch.setattr(knowledge_restore, "held_sources", empty)
