@@ -80,7 +80,7 @@ vi.mock("../../api/upstream", () => ({
   linkEdge: vi.fn(),
   countDependents: vi.fn(async () => 0),
 }));
-// The count of the skill drafts that wait is shared with the sidebar too: none waits.
+// The queue and sidebar share the skill and document draft counts.
 vi.mock("../../api/reviewDraftCounts", () => ({
   countReviewDrafts: vi.fn(async () => ({ skillDrafts: 0, documentDrafts: 0 })),
 }));
@@ -270,8 +270,8 @@ function seed(namespace: string, role?: MyNamespaceEntry["role"]) {
 }
 
 const page = (rows: AutoResolvedRow[], next_cursor: string | null = null) => ({ rows, next_cursor });
-/** The panel's own page reads, not the probe's one-record ask. */
-const panelReads = () => vi.mocked(listAutoResolved).mock.calls.filter(([, o]) => o?.limit !== 5);
+/** Only the open panel asks for current memory statuses. */
+const panelReads = () => vi.mocked(listAutoResolved).mock.calls.filter(([, o]) => o?.withCurrent !== false);
 
 describe("ReviewQueue", () => {
   beforeEach(() => {
@@ -310,9 +310,10 @@ describe("ReviewQueue", () => {
       pinned: false,
       created_at: null,
     });
-    // Like the real one: the newest record of the same read.
+    // The tab check reads recent retirements without looking up their current status.
     vi.mocked(hasAutoResolved).mockImplementation(
-      async (id) => (await listAutoResolved(id, { limit: 5 })).rows.length > 0,
+      async (id, opts) =>
+        (await listAutoResolved(id, { limit: 50, withCurrent: false, signal: opts?.signal })).rows.length > 0,
     );
   });
 
@@ -2749,7 +2750,7 @@ describe("ReviewQueue", () => {
     vi.mocked(listConflicts).mockResolvedValue({ rows: [], next_before_version: null });
     // The probe saw a record (the tab shows); by the panel's own read it is gone.
     vi.mocked(listAutoResolved).mockImplementation(async (_id, o) =>
-      o?.limit === 5 ? page([retired("user_city")]) : page([]),
+      o?.withCurrent === false ? page([retired("user_city")]) : page([]),
     );
     seed("ns-a", "writer");
     render(<ReviewQueue />);
@@ -3109,9 +3110,7 @@ describe("ReviewQueue", () => {
     expect(panelReads()).toHaveLength(1);
   });
 
-  // The route budget: loading the page asks the audit log one yes/no, shared with the
-  // sidebar; the tab's rows are read when it is opened.
-  it("asks the audit log once on load and reads the rows when the tab opens", async () => {
+  it("checks for retirements once on load and reads current statuses when the tab opens", async () => {
     vi.mocked(listConflicts).mockResolvedValue({ rows: [], next_before_version: null });
     vi.mocked(listAutoResolved).mockResolvedValue(page([retired("user_city")]));
     seed("ns-a", "writer");
@@ -3124,7 +3123,7 @@ describe("ReviewQueue", () => {
     expect(panelReads()).toHaveLength(1);
   });
 
-  it("does not read the audit log while the role is unknown", async () => {
+  it("does not check for retirements while the role is unknown", async () => {
     vi.mocked(listConflicts).mockResolvedValue({ rows: [], next_before_version: null });
     vi.mocked(listAutoResolved).mockResolvedValue(page([retired("user_city")]));
     seed("ns-a");
@@ -3233,7 +3232,7 @@ describe("ReviewQueue", () => {
     vi.mocked(listConflicts).mockResolvedValue({ rows: [], next_before_version: null });
     let fail = true;
     vi.mocked(listAutoResolved).mockImplementation(async (_id, o) => {
-      if (o?.limit !== 5 && fail) throw new Error("boom");
+      if (o?.withCurrent !== false && fail) throw new Error("boom");
       return page([retired("user_city")]);
     });
     seed("ns-a", "writer");
