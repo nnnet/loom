@@ -219,6 +219,7 @@ CACHE_NAMES = frozenset(
         "transport.budget_windows",
         "transport.mcp_agents",
         "transport.mcp_begin_failed",
+        "transport.mcp_claimed_runs",
         "transport.mcp_instructed",
         "transport.mcp_runs",
     }

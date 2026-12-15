@@ -361,19 +361,17 @@ record: the run, the code it changes and its usage counters.
   covers the person's own. A first prompt that names a definition gets the
   recall, which a session with the code plane leaves to the code index.
 - **The MCP entry leaves out the tools of the `coding` toolset whose op a
-  script runs in that mode.** In `both` and `memory`: `loom_context_pack`
+  script runs.** In `both` and `memory`: `loom_context_pack`
   (loom-session-start and loom-prompt-recall load the pack) and
-  `loom_working_memory_set` (loom-working-memory writes the note). In `both`
-  alone: `loom_tracker_duplicate_check` (loom-code-shunt asks the tracker
-  record for an issue search, which needs the code plane, so memory mode
-  keeps the tool). Each op still runs through `loom_op`. The listing follows
-  the entry's URL, not the session's hooks: where a script is switched off
-  by its variable, and for the redirect in a checkout that is not indexed or
-  under `claude --bare`, no script runs the op and `loom_op` is the way to
-  it. The entry also lists no `loom_activate` and declares
-  no MCP resources: the entry's startup instructions carry the profile that
-  tool and the `loom://primer` resource return, and one paragraph in place of
-  their rules.
+  `loom_working_memory_set` (loom-working-memory writes the note). Each op
+  still runs through `loom_op`, as does the duplicate check loom-code-shunt
+  asks for an issue search, which the `coding` toolset does not list. The
+  listing follows the entry's URL, not the session's hooks: where a script is
+  switched off by its variable, or under `claude --bare`, no script runs the
+  op and `loom_op` is the way to it. The entry also lists no `loom_activate`
+  and declares no MCP resources: the entry's startup instructions carry the
+  profile that tool and the `loom://primer` resource return, and one
+  paragraph in place of their rules.
 - **The MCP listing needs a server that reads `?mode=`.** An older one
   ignores it and lists both planes; the hooks follow the mode either way.
   The Codex plugin's entry is fixed and lists what it always did.

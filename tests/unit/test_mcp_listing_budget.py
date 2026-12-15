@@ -687,7 +687,7 @@ def test_roster_sizes_derive_from_the_registry():
 # description adds net on coding: the text that tells a client how to keep a standing fact.
 CODING_CEILING_END = 10_504
 COMPACT_CEILING_END = 4_052
-CODING_CEILING = 10_504
+CODING_CEILING = 10_175
 COMPACT_CEILING = 4_034
 
 
@@ -741,6 +741,9 @@ def test_listing_budget_chars_over_four():
     # sentence, so the compact and plugin listings carry them whole.
     # `loom_code_rename_plan` costs 275 tokens (201 in the compact listing), its size hint
     # included, and the coding impact text's pointer to it 10.
+    # `loom_decision_record` costs 384 tokens with its coding text: a coding session
+    # records its choices without asking. It took the place of the duplicate check (714),
+    # which `tracker` lists and `loom_op` reaches.
     assert _tok({"tools": _listing("coding", False)}) <= CODING_CEILING
     # run.complete's `summary` (53 tokens): the agent that closes a run says what it did and
     # dropped; run.begin's `requirements` and live-state fields are a caller's and stay
@@ -794,7 +797,6 @@ def test_a_plugin_connection_lists_its_tools_in_the_compact_shapes():
     assert {t["name"] for t in _listing("coding", False)} - names == {
         "loom_activate",
         "loom_context_pack",
-        "loom_tracker_duplicate_check",
         "loom_working_memory_set",
     }
     assert {"loom_search", "loom_memory_set", "loom_op"} <= names - code_only
@@ -947,13 +949,11 @@ def test_a_plugin_connection_that_loads_on_demand_lists_the_same_tools_with_none
 
 def test_a_plugin_connection_in_one_mode_lists_that_plane_alone():
     """A plugin installed for one plane adds `?mode=memory` or `?mode=code` to its URL.
-    Memory mode lists the plugin's listing without its code tools and with the
-    duplicate check, which no hook runs there; code mode lists its code tools alone,
-    bound to a repository or not. Each tool is exactly as the listing of both planes
-    describes it, and the duplicate check as the compact `coding` listing does, except
-    `loom_code_callers` and `loom_code_impact` in code mode: with no `loom_op` there,
-    their texts leave out the pointer at code.diagram. Any other mode, and a mode on
-    another profile, changes nothing."""
+    Memory mode lists the plugin's listing without its code tools; code mode lists its
+    code tools alone, bound to a repository or not. Each tool is exactly as the listing
+    of both planes describes it, except `loom_code_callers` and `loom_code_impact` in
+    code mode: with no `loom_op` there, their texts leave out the pointer at
+    code.diagram. Any other mode, and a mode on another profile, changes nothing."""
     from server.transport.mcp import _capabilities, _listing_params
     from server.transport.mcp_schemas import plugin_profile
 
@@ -962,8 +962,7 @@ def test_a_plugin_connection_in_one_mode_lists_that_plane_alone():
 
     both = {t["name"]: t for t in _listing("coding", False, "plugin")}
     code_names = {name for name in both if TOOL_TO_OP.get(name, "").startswith("code.")}
-    assert len(both) == 20 and len(code_names) == 14
-    described = {t["name"]: t for t in _listing("coding", False, "compact")} | both
+    assert len(both) == 21 and len(code_names) == 14
     pointers = {
         "loom_code_callers": "; code.diagram (via loom_op) kind=calls draws them as a Mermaid diagram",
         "loom_code_impact": "; code.diagram (via loom_op) kind=change draws diffs in Mermaid",
@@ -988,9 +987,9 @@ def test_a_plugin_connection_in_one_mode_lists_that_plane_alone():
             if mode == "code" and name in unpointed:
                 assert tool == unpointed[name], name
             else:
-                assert tool == described[name], name
+                assert tool == both[name], name
     assert set(listed["code"]) == code_names
-    assert set(listed["memory"]) == (set(both) - code_names) | {"loom_tracker_duplicate_check"}
+    assert set(listed["memory"]) == set(both) - code_names
     assert {"loom_search", "loom_op", "loom_memory_set"} <= set(listed["memory"])
     # A plugin connection lists no resource, and in code mode no prompt: it declares
     # neither.
@@ -1074,9 +1073,8 @@ def test_tracker_toolset_lists_the_tracker_record_bisect_pr_check_and_impact_wit
     assert "loom_memory_set" not in qa and "loom_code_symbol" not in qa, (
         "QA work, not a coding superset"
     )
-    # The four QA-plane ops a coding session asks for are listed on coding too
+    # The three QA-plane ops a coding session asks for are listed on coding too
     assert (_MCP_TRACKER_OPS & _MCP_CODING_OPS) == {
-        "tracker.duplicate_check",
         "code.bisect_candidates",
         "code.pr_check",
         "code.impact",
@@ -1092,7 +1090,9 @@ def test_tracker_toolset_lists_the_tracker_record_bisect_pr_check_and_impact_wit
     # `loom_code_rename_plan` and the impact text's pointer to it cost the union 286
     # tokens.
     # memory.set's `pinned` field description (12 tokens).
-    assert _tok({"tools": union}) <= 12_570
+    # `loom_decision_record` with its coding text (385 tokens): on coding, it took the
+    # place of the duplicate check, which this union lists from `tracker`.
+    assert _tok({"tools": union}) <= 12_955
     assert "tracker.answer" not in _MCP_CORE_OPS
     assert _tok({"tools": _listing("tracker", False)}) <= 9_000
 

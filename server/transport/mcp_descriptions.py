@@ -2760,6 +2760,14 @@ CODING_TOOL_DESCRIPTIONS: dict[str, str] = {
         "`repo_group` adds `cross_repo`, the group's repositories that consume it. "
         "For a rename, call code.rename_plan."
     ),
+    # A coding session records its choices so the PR that ships them can show them; the
+    # edge and precedent detail stays on `all`.
+    "decision.record": (
+        "Record a choice between options: the outcome, why, and each rejected option as "
+        "'<option>, because <why it was rejected>', with the files it is about. A team "
+        "decision goes in the repository's trunk code namespace; if that write is refused, "
+        "in this session's namespace. Name no run_id: the session's run is used."
+    ),
     # Every save / don't-save / revision / TTL sentence is the core text; the
     # chat confirmation habit goes: the coding client shows the tool result
     # (namespace, memory_key, verdict) inline in the transcript.

@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Iterator
+import json
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import FastAPI
@@ -35,9 +37,9 @@ from server.operations.toolsets import (
     _MCP_HIDDEN_OPS,
     CURATED_TOOLSETS,
     MCP_TOOLSETS,
+    PLUGIN_HOOK_OPS,
     curated_roster,
     op_toolsets,
-    plugin_hook_ops,
     resolve_toolset,
 )
 from server.settings import Settings, settings
@@ -105,6 +107,8 @@ def test_coding_roster_is_the_six_memory_verbs_plus_the_code_tools():
     # Memory.pin, blacklist.add and working_memory.append are not
     # listed (coding clients do not call them); they stay
     # callable by name. memory.update stays — the revision verb.
+    # The duplicate check is on `tracker`, and every coding connection reaches it
+    # through `loom_op`.
     assert _MCP_CODING_OPS == {
         "memory.set",
         "memory.update",
@@ -112,7 +116,7 @@ def test_coding_roster_is_the_six_memory_verbs_plus_the_code_tools():
         "memory.delete",
         "working_memory.set",
         "context.pack",
-        "tracker.duplicate_check",
+        "decision.record",
         "code.bisect_candidates",
         "code.pr_check",
         "code.impact",
@@ -123,7 +127,6 @@ def test_coding_roster_is_the_six_memory_verbs_plus_the_code_tools():
     # The QA-plane ops a coding session asks for are
     # listed on coding without joining core
     tracker_on_coding = {
-        "tracker.duplicate_check",
         "code.bisect_candidates",
         "code.pr_check",
         "code.impact",
@@ -132,7 +135,13 @@ def test_coding_roster_is_the_six_memory_verbs_plus_the_code_tools():
     assert (
         _MCP_CODING_OPS
         - tracker_on_coding
-        - {"working_memory.set", "code.read", "code.edit_context", "code.rename_plan"}
+        - {
+            "working_memory.set",
+            "decision.record",
+            "code.read",
+            "code.edit_context",
+            "code.rename_plan",
+        }
         <= _MCP_CORE_OPS
     )
     assert not (_MCP_CODING_OPS & _MCP_HIDDEN_OPS)
@@ -213,13 +222,15 @@ def test_toolset_is_selectable_per_deployment_and_per_request():
 def test_coding_descriptions_derive_from_the_core_texts():
     # Memory.pin and working_memory.append are not on the coding
     # listing, so they have no coding texts
-    # Blast radius has a coding-tier text (the paging detail stays on qa/all)
+    # Blast radius has a coding-tier text (the paging detail stays on qa/all), and so
+    # has decision.record (the edge and precedent detail stays on `all`)
     assert set(CODING_TOOL_DESCRIPTIONS) == {
         "memory.set",
         "loom_activate",
         "code.impact",
         "code.symbol",
         "code.grep",
+        "decision.record",
     }
     # memory.set names Loom, not native memory, as the home of durable facts
     assert "native memory" not in TOOL_DESCRIPTIONS["memory.set"]
@@ -254,6 +265,10 @@ def test_coding_descriptions_derive_from_the_core_texts():
     assert _shown(listed, "coding", "loom_memory_set", CODING_TOOL_DESCRIPTIONS["memory.set"])
     assert "loom_memory_pin" not in listed
     assert _shown(listed, "coding", "loom_memory_update", TOOL_DESCRIPTIONS["memory.update"])
+    record = CODING_TOOL_DESCRIPTIONS["decision.record"]
+    assert _shown(listed, "coding", "loom_decision_record", record)
+    for must in ("rejected option", "trunk code namespace", "Name no run_id"):
+        assert must in record, must
     # the core tier does not see the coding texts
     core = {t["name"]: t for t in _listing("core", True)}
     assert _shown(core, "core", "loom_memory_set", TOOL_DESCRIPTIONS["memory.set"])
@@ -647,10 +662,7 @@ def test_a_tool_the_listing_of_code_tools_alone_leaves_out_stays_callable(monkey
 
 
 # What a coding-agent plugin's hooks run for the session, so its listing leaves them out.
-# The issue-search redirect, which asks the tracker record, runs in `both` mode alone.
-PLUGIN_HOOK_OPS = {"context.pack", "working_memory.set", "tracker.duplicate_check"}
 PLUGIN_UNLISTED = {"loom_activate"} | {OPS[name].mcp_tool_name for name in PLUGIN_HOOK_OPS}
-MEMORY_MODE_UNLISTED = PLUGIN_UNLISTED - {"loom_tracker_duplicate_check"}
 
 
 def _plugin_names(mode: str, toolset: str = "coding") -> set[str]:
@@ -659,12 +671,12 @@ def _plugin_names(mode: str, toolset: str = "coding") -> set[str]:
 
 
 def test_a_plugin_connection_lists_only_the_memory_tools_its_hooks_do_not_run() -> None:
-    """A coding-agent plugin's hooks hand the session the context pack, write its
-    working-memory note and ask the tracker record for duplicates, and its `initialize`
-    instructions carry the profile `loom_activate` returns, so its listing leaves
-    those four tools out. In memory mode no hook asks the tracker record, so that
-    listing keeps the duplicate check. The tools a hook's text sends the agent to
-    (read, revise and delete a memory) stay listed."""
+    """A coding-agent plugin's hooks hand the session the context pack and write its
+    working-memory note, and its `initialize` instructions carry the profile
+    `loom_activate` returns, so its listing leaves those three tools out in every mode.
+    The tools a hook's text sends the agent to (read, revise and delete a memory) and
+    the decision record stay listed."""
+    assert PLUGIN_HOOK_OPS == {"context.pack", "working_memory.set"}
     coding = _names(_listing("coding", False))
     both = _plugin_names("both")
     assert coding - both == PLUGIN_UNLISTED and both < coding
@@ -676,31 +688,30 @@ def test_a_plugin_connection_lists_only_the_memory_tools_its_hooks_do_not_run() 
         "loom_memory_get",
         "loom_memory_update",
         "loom_memory_delete",
+        "loom_decision_record",
         "loom_op",
     }
-    assert _plugin_names("memory") == (both - code) | {"loom_tracker_duplicate_check"}
+    assert _plugin_names("memory") == both - code
     # the shorter roster is the registry's; the catalogue keeps each op on `coding`
     whole = curated_roster("coding", code_tools=False)
     assert whole is not None
-    assert plugin_hook_ops("") == PLUGIN_HOOK_OPS
-    assert plugin_hook_ops("memory") == PLUGIN_HOOK_OPS - {"tracker.duplicate_check"}
     assert curated_roster("coding", code_tools=False, hook_ops=PLUGIN_HOOK_OPS) == (
         whole - PLUGIN_HOOK_OPS
     )
     for name in PLUGIN_HOOK_OPS:
         assert "coding" in op_toolsets(name), name
     # a roster joined to `coding` that names one of them lists it
-    union = _plugin_names("both", "coding+tracker")
-    assert union & PLUGIN_UNLISTED == {"loom_tracker_duplicate_check"}
+    union = _plugin_names("both", "coding+core")
+    assert union & PLUGIN_UNLISTED == {"loom_context_pack"}
     # a toolset with no `coding` part keeps its own listing under the profile
     assert _plugin_names("both", "core") == _names(_listing("core", False))
 
 
-@pytest.mark.parametrize("mode", ["both", "memory"])
-def test_a_tool_the_plugin_listing_leaves_out_stays_callable(monkeypatch, mode: str) -> None:
-    """On the URL the Claude Code plugin ships, each op its listing leaves out in either
-    mode runs by its tool name and through `loom_op`, and the primer is read by name. The
-    connection declares no resources: its `initialize` instructions carry the profile."""
+def _stubbed_mcp(
+    monkeypatch: pytest.MonkeyPatch, url: str, stubbed: set[str]
+) -> tuple[Callable[[str, dict[str, Any]], dict[str, Any]], list[str]]:
+    """An MCP app on the single-user install at ``url`` whose ``stubbed`` ops answer
+    empty: its JSON-RPC poster, and the list each stubbed call appends its op name to."""
     seen: list[str] = []
 
     def stub(name: str) -> None:
@@ -710,8 +721,9 @@ def test_a_tool_the_plugin_listing_leaves_out_stays_callable(monkeypatch, mode: 
             seen.append(name)
             return op.output_model.model_construct()
 
-        stubbed = dataclasses.replace(op, handler=handler)
-        monkeypatch.setitem(mcp_call.TOOLS_BY_NAME, op.mcp_tool_name, stubbed)
+        monkeypatch.setitem(
+            mcp_call.TOOLS_BY_NAME, op.mcp_tool_name, dataclasses.replace(op, handler=handler)
+        )
 
     async def defaults(auth: Any, client_name: str | None = None) -> dict[str, str]:
         return {"org": "acme", "namespace": "home", "agent": "claude-code"}
@@ -727,7 +739,7 @@ def test_a_tool_the_plugin_listing_leaves_out_stays_callable(monkeypatch, mode: 
     monkeypatch.setattr(mcp_call, "_caller_defaults", defaults)
     monkeypatch.setattr(mcp_call, "_session_content_refusal", admitted)
     monkeypatch.setattr(mcp_call, "session_repo_tag", no_repo_tag)
-    for name in PLUGIN_HOOK_OPS:
+    for name in stubbed:
         stub(name)
     app = FastAPI()
     mcp.attach(app)
@@ -735,11 +747,21 @@ def test_a_tool_the_plugin_listing_leaves_out_stays_callable(monkeypatch, mode: 
 
     def post(method: str, params: dict[str, Any]) -> dict[str, Any]:
         reply = client.post(
-            f"/mcp?toolset=coding&schema_profile=plugin&mode={mode}",
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         )
         result: dict[str, Any] = reply.json()["result"]
         return result
+
+    return post, seen
+
+
+@pytest.mark.parametrize("mode", ["both", "memory"])
+def test_a_tool_the_plugin_listing_leaves_out_stays_callable(monkeypatch, mode: str) -> None:
+    """On the URL the Claude Code plugin ships, each op its listing leaves out in either
+    mode runs by its tool name and through `loom_op`, and the primer is read by name. The
+    connection declares no resources: its `initialize` instructions carry the profile."""
+    url = f"/mcp?toolset=coding&schema_profile=plugin&mode={mode}"
+    post, seen = _stubbed_mcp(monkeypatch, url, set(PLUGIN_HOOK_OPS))
 
     def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = post("tools/call", {"name": name, "arguments": arguments})
@@ -749,13 +771,10 @@ def test_a_tool_the_plugin_listing_leaves_out_stays_callable(monkeypatch, mode: 
     assert post("initialize", {})["capabilities"] == {"tools": {}, "prompts": {}}
     assert post("resources/list", {})["resources"] == []
     assert [prompt["name"] for prompt in post("prompts/list", {})["prompts"]] == ["loom"]
-    unlisted = PLUGIN_UNLISTED if mode == "both" else MEMORY_MODE_UNLISTED
-    assert _names(post("tools/list", {})["tools"]) & PLUGIN_UNLISTED == PLUGIN_UNLISTED - unlisted
+    assert not _names(post("tools/list", {})["tools"]) & PLUGIN_UNLISTED
     arguments = {
         "context.pack": {"query": "the task"},
         "working_memory.set": {"block_key": "plan", "content": "step one"},
-        # A tracker call names its index, as the plugin's hook does: no default fills it.
-        "tracker.duplicate_check": {"title": "a crash", "namespace": "code-loom"},
     }
     for name in sorted(PLUGIN_HOOK_OPS):
         call(OPS[name].mcp_tool_name, arguments[name])
@@ -768,11 +787,36 @@ def test_a_tool_the_plugin_listing_leaves_out_stays_callable(monkeypatch, mode: 
     primer = call("loom_activate", {})["structuredContent"]["primer"]
     assert "`context.pack` (via loom_op)" in primer
     assert "`loom_memory_set`" in primer
-    for absent in unlisted:
+    for absent in PLUGIN_UNLISTED:
         assert absent not in primer, absent
     prompt = post("prompts/get", {"name": "loom"})["messages"][0]["content"]["text"]
     resource = post("resources/read", {"uri": "loom://primer"})["contents"][0]["text"]
     assert prompt == resource == primer
+
+
+def test_the_codex_connection_lists_decision_record(monkeypatch) -> None:
+    """The Codex plugin's entry names `?toolset=coding` and no schema profile, so it lists
+    the whole `coding` roster: the decision record is listed, and the duplicate check,
+    which only the `tracker` roster lists, runs through `loom_op`."""
+    from server.core.paths import REPO_ROOT
+
+    entry = json.loads((REPO_ROOT / "integrations/codex-plugin/.mcp.json").read_text())
+    parts = urlsplit(entry["mcpServers"]["loom"]["url"])
+    assert parse_qs(parts.query) == {"toolset": ["coding"]}
+    post, seen = _stubbed_mcp(
+        monkeypatch, f"{parts.path}?{parts.query}", {"tracker.duplicate_check"}
+    )
+    listed = _names(post("tools/list", {})["tools"])
+    assert "loom_decision_record" in listed
+    assert "loom_tracker_duplicate_check" not in listed
+    # A tracker call names its index, as the plugin's hook does: no default fills it.
+    arguments = {"title": "a crash", "namespace": "code-loom"}
+    result = post(
+        "tools/call",
+        {"name": "loom_op", "arguments": {"op": "tracker.duplicate_check", "arguments": arguments}},
+    )
+    assert not result.get("isError"), result
+    assert seen == ["tracker.duplicate_check"]
 
 
 def test_loom_op_routes_every_op_on_a_plugin_connection() -> None:

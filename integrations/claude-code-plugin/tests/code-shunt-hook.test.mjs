@@ -1065,8 +1065,6 @@ test("a symbol grep whose budget cannot be written passes as budget_unrecorded",
   assert.equal(fs.readFileSync(victim, "utf8"), "keep");
 });
 
-// The plugin's MCP listing leaves the duplicate check out only where this redirect
-// runs (`plugin_hook_ops` in server/operations/toolsets.py).
 test("an issue search is answered by the tracker record where both planes run, and runs unasked in memory or code mode", async () => {
   const { dir } = checkout({ "src/a.cpp": "// x\n" });
   const cmd = {

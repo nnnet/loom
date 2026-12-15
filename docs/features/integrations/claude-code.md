@@ -1238,11 +1238,11 @@ claude plugin install clickhouse-loom@loom \
   --config "server_url=https://loom.example.com/mcp?toolset=coding&schema_profile=plugin&mode=code"
 ```
 
-| Mode             | The hooks                                                                             | The MCP entry lists                                                  |
-| ---------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `both` (default) | capture the session, recall memory and answer from the code index                     | 20 tools: the `coding` toolset without four of its tools             |
-| `memory`         | capture the session and recall memory; no request reaches the code index              | 7 tools: the listing without its code tools, and the duplicate check |
-| `code`           | answer from the code index; nothing of the session is captured, recalled or extracted | 14 tools: the code tools alone                                       |
+| Mode             | The hooks                                                                             | The MCP entry lists                                       |
+| ---------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `both` (default) | capture the session, recall memory and answer from the code index                     | 21 tools: the `coding` toolset without three of its tools |
+| `memory`         | capture the session and recall memory; no request reaches the code index              | 7 tools: the listing without its code tools               |
+| `code`           | answer from the code index; nothing of the session is captured, recalled or extracted | 14 tools: the code tools alone                            |
 
 - **Code mode** captures nothing: no tool observation, chat turn, brief, working-memory
   note or session hand-off. The server has no session to extract facts from, so it makes
@@ -1270,20 +1270,19 @@ claude plugin install clickhouse-loom@loom \
   call that has only memory's scripts to wait for the launcher loads none of them. The
   recording scripts are loaded in every mode, and each checks its plane itself: one whose
   plane is off sends no request and prints nothing.
-- **The entry leaves out the tools of the `coding` toolset whose op a hook runs in that
-  mode.** In `both` and `memory`: `loom_context_pack` (SessionStart and the prompt hook
-  load the pack) and `loom_working_memory_set` (a hook writes the session's note). In
-  `both` alone: `loom_tracker_duplicate_check` (the issue-search redirect asks the tracker
-  record; it needs the code plane, so memory mode keeps the tool). Each op still runs
-  through `loom_op`, for example `{"op": "context.pack", "arguments": {"query": "<task>"}}`.
-  The entry also leaves out `loom_activate`, which returns the Loom-first rules and the
-  authored profile: the entry's startup instructions carry the profile and one paragraph
-  in place of the rules. A client that connects without the plugin's profile lists all
-  four. The listing follows the entry's URL, not the session's hooks: where a hook is
-  switched off (`LOOM_INJECT_CONTEXT=false`, `LOOM_PROMPT_RECALL=off`,
-  `LOOM_WORKING_MEMORY=off`, `LOOM_TRACKER_SHUNT=off`, `LOOM_CODE_SHUNT=off`), and for
-  the redirect in a checkout that is not indexed or under `claude --bare`, no hook runs
-  the op and `loom_op` is the way to it.
+- **The entry leaves out the tools of the `coding` toolset whose op a hook runs.**
+  In `both` and `memory`: `loom_context_pack` (SessionStart and the prompt hook load the
+  pack) and `loom_working_memory_set` (a hook writes the session's note). Each op still
+  runs through `loom_op`, for example
+  `{"op": "context.pack", "arguments": {"query": "<task>"}}`. The entry also leaves out
+  `loom_activate`, which returns the Loom-first rules and the authored profile: the
+  entry's startup instructions carry the profile and one paragraph in place of the
+  rules. A client that connects without the plugin's profile lists all three. The
+  listing follows the entry's URL, not the session's hooks: where a hook is switched off
+  (`LOOM_INJECT_CONTEXT=false`, `LOOM_PROMPT_RECALL=off`, `LOOM_WORKING_MEMORY=off`) or
+  under `claude --bare`, no hook runs the op and `loom_op` is the way to it. The
+  duplicate check that the issue-search redirect asks (`tracker.duplicate_check`) is on
+  the `tracker` toolset and runs through `loom_op` here.
 - **No mode declares the `resources` capability**: the `loom://primer` resource holds
   what `loom_activate` returns, which the startup instructions make redundant in the
   same way, so the entry lists no resource. `both` and `memory`

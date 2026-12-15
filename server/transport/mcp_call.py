@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import BaseModel, ValidationError
 
@@ -38,11 +38,13 @@ from server.core.errors import ValidationError as LoomValidationError
 from server.core.logging_config import log_value
 from server.core.naming import named, present
 from server.core.nesting import MAX_NESTING, nests_past
+from server.core.ttl_cache import TtlCache
 from server.identity.app.caller_home import home_namespace, search_home
 from server.observability import capture_consent, genai, invocation, otel
 from server.observability.budgets import request_time_left_s
 from server.observability.consumer import ASSISTANT_CONSUMER, bind_current_consumer
 from server.observability.ledger import required_call_exit, run_id_of
+from server.observability.run_context import claimed_run
 from server.operations.base import Operation
 from server.operations.toolsets import (
     ASSISTANT_DROPPED_ARGS,
@@ -51,6 +53,8 @@ from server.operations.toolsets import (
     MCP_ASSISTANT_OPS,
     cap_assistant_lists,
 )
+from server.tasks.app.run_resolve import claimed_active_run
+from server.tasks.domain.session_runs import is_reserved_run_id
 from server.transport import access_refusal as ar
 from server.transport import gates
 from server.transport import mcp_runs as _mcp_runs
@@ -391,12 +395,13 @@ async def _call_tool(
     stamp the session run's id → argument refusal + validation → authorization → the
     org's slot for a call whose token names no org → admission (traffic class,
     namespace rate tier, audit row and registration, read scope, policy) → the session
-    run begins → stamp admitted trace identity → idempotency replay (only for an
-    admitted caller) → capture consent (so a replay skips its lookup) → the handler →
-    success telemetry → the response. The early rate charge and an org token's
-    in-flight slot come before all of these (`mcp._charged_call`). Every phase that can
-    end the call returns its response and this function returns it at once, so no gate
-    runs after a refusal and none runs after the handler."""
+    run begins → a decision takes the caller's claimed run in its place → stamp
+    admitted trace identity → idempotency replay (only for an admitted caller) →
+    capture consent (so a replay skips its lookup) → the handler → success telemetry →
+    the response. The early rate charge and an org token's in-flight slot come before
+    all of these (`mcp._charged_call`). Every phase that can end the call returns its
+    response and this function returns it at once, so no gate runs after a refusal and
+    none runs after the handler."""
     name, arguments = params.get("name"), params.get("arguments") or {}
 
     if not name or not isinstance(name, str):
@@ -485,9 +490,7 @@ async def _call_tool(
             # POLICY_FORBIDDEN
             return refused
 
-        await _bind_session_run(op, defaults, mcp_session_id, run_caller)
-        # Names the user a scoped read binds, and a stamped run its handler can read.
-        input_obj = await _input_with_readable_run(call)
+        input_obj = await _begin_session_run(call, defaults, run_caller)
 
         # Set before the replay gate and the handler: a replay's span needs the
         # tenant's tags for erasure, and the handler's provider spans read this identity.
@@ -643,6 +646,18 @@ def _stamp_session_run(
         return None, False
 
 
+async def _begin_session_run(
+    call: _AdmittedCall, defaults: dict[str, str] | None, run_caller: _mcp_runs.Caller | None
+) -> BaseModel:
+    """The session run begins for the admitted call (`_bind_session_run`), and the input
+    takes the run its handler gets: a stamped run the handler reads only once the run's
+    row is written (`_input_with_readable_run`), and a decision's claimed run in place of
+    the session's (`_input_with_claimed_run`)."""
+    await _bind_session_run(call.op, defaults, call.mcp_session_id, run_caller)
+    await _input_with_readable_run(call)
+    return await _input_with_claimed_run(call, defaults)
+
+
 async def _input_with_readable_run(call: _AdmittedCall) -> BaseModel:
     """The admitted input, after `_bind_session_run`. An op whose handler reads its run
     (`_mcp_runs.reads_run`) keeps the session run stamped into it only once the run's
@@ -655,6 +670,46 @@ async def _input_with_readable_run(call: _AdmittedCall) -> BaseModel:
     if not await _mcp_runs.row_written(run_id, request_time_left_s(call.op.name)):
         call.arguments.pop("run_id", None)
         call.input_obj = call.input_obj.model_copy(update={"run_id": ""})
+    return call.input_obj
+
+
+# Ops whose session-run stamp gives way to the run the X-Loom-Run-Id header claims: a
+# decision joins its PR's block only under the plugin's run (decisions_for_runs matches
+# run ids exactly). Every other op keeps the session run.
+CLAIM_FIRST_OPS: Final = frozenset({"decision.record"})
+# (MCP session, token subject, org, namespace, claimed run) → the run was the caller's
+# active run when checked. A session id is the client's choice, so the subject is part
+# of the key: another token sending the same id is checked on its own.
+_CLAIMED: TtlCache[tuple[str, str, str, str, str], bool] = TtlCache(
+    _mcp_runs.CHECK_INTERVAL_S, name="transport.mcp_claimed_runs", maxsize=_mcp_runs.SESSION_RUN_CAP
+)
+
+
+async def _input_with_claimed_run(
+    call: _AdmittedCall, defaults: dict[str, str] | None
+) -> BaseModel:
+    """The admitted input of a CLAIM_FIRST_OPS call that named no run: the session run
+    stamped into it is replaced by the run the header claims, when that run is an active
+    run of the caller in the connection's default namespace. A positive check is kept
+    60 s per MCP session; a negative one is never kept, so a run begun a moment later
+    is found on the next call."""
+    if not (call.stamped_run and call.op.name in CLAIM_FIRST_OPS and defaults):
+        return call.input_obj
+    claimed = claimed_run()
+    if not claimed or is_reserved_run_id(claimed):
+        return call.input_obj
+    org, ns = defaults.get("org", ""), defaults.get("namespace", "")
+    key = (call.mcp_session_id, _mcp_runs.subject_of(call.auth), org, ns, claimed)
+    if key not in _CLAIMED:
+        try:
+            if not await claimed_active_run(org, ns, claimed):
+                return call.input_obj
+        except Exception as e:  # noqa: BLE001 — a failed check keeps the session run, never fails the call
+            log.debug("claimed run check failed for %s: %s", call.op.name, e)
+            return call.input_obj
+        _CLAIMED.put(key, True)
+    call.arguments["run_id"] = claimed
+    call.input_obj = call.input_obj.model_copy(update={"run_id": claimed})
     return call.input_obj
 
 

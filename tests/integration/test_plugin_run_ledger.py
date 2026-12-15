@@ -9,8 +9,12 @@ starts where agents asked that person and a teammate questions: the person is to
 own alone, and under Claude Code the answer they give to the agent's question in the session
 is recorded as their decision on the run.
 
+A decision the agent records through the plugin's MCP entry, which sends the plugin's run
+in `X-Loom-Run-Id`, carries that run when it is the caller's own active run, and the MCP
+session's run otherwise.
+
 Runs against a real Control Plane + ClickHouse (LOOM_BASE_URL, LOOM_CH_*), with node and
-git on PATH.
+git on PATH for the plugin sessions.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import json
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +31,7 @@ import httpx
 import pytest
 
 from server.code.domain.index.remote import repo_id_of
+from tests.integration._eventually import wait_until
 from tests.integration._resources import auth_on_sync, ch_client_from_env, ch_target, unique_org
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -344,3 +350,98 @@ def test_an_answer_in_the_session_is_the_persons_decision_on_the_run(
     assert len(sent) == 1 and "addressed_to" not in sent[0] and "user_id" not in sent[0]
     # A team decision, filed under no session: one live row under its key.
     assert (sent[0]["decision_maker"], sent[0]["session_id"]) == ("", "-")
+
+
+DECISION = {
+    "category": "storage",
+    "scenario": "where the session cache lives",
+    "reasoning": "one process reads it",
+    "outcome": "a process-local TTL cache",
+    "alternatives": ["a shared table, because every read would cross the network"],
+}
+
+
+def _writer(org: str, ns: str, subject: str) -> str:
+    from server.auth.jwt import mint_token
+
+    return mint_token(subject=subject, org=org, namespaces=[ns], roles=["writer"], ttl_seconds=900)
+
+
+def _http(c: httpx.Client, token: str, op: str, **body: Any) -> dict[str, Any]:
+    r = c.post(f"/v1/{op}", json=body, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200, r.text[:400]
+    answer: dict[str, Any] = r.json()
+    return answer
+
+
+def _begun(c: httpx.Client, token: str, org: str, ns: str) -> str:
+    """A run the token's principal begins over HTTP, as the plugin's hook does."""
+    run_id = f"cc-{uuid.uuid4().hex}"
+    _http(
+        c,
+        token,
+        "run.begin",
+        org=org,
+        namespace=ns,
+        agent="claude-code",
+        run_id=run_id,
+        goal="fix f1",
+    )
+    return run_id
+
+
+def _recorded_over_mcp(c: httpx.Client, token: str, claim: str) -> str:
+    """`decision.record` on the plugin's MCP entry, naming no run, with `claim` in the
+    run header. Returns the decision's key."""
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "loom_decision_record", "arguments": DECISION},
+    }
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Mcp-Session-Id": uuid.uuid4().hex,
+        "X-Loom-Run-Id": claim,
+        "Accept": "application/json, text/event-stream",
+    }
+    r = c.post("/mcp?toolset=coding&schema_profile=plugin", json=request, headers=headers)
+    assert r.status_code == 200 and "error" not in r.json(), r.text[:400]
+    result = r.json()["result"]
+    assert result["isError"] is False, result
+    key: str = result["structuredContent"]["memory_key"]
+    return key
+
+
+def test_mcp_decision_record_carries_the_claimed_run(control_plane_url: str) -> None:
+    org, ns = unique_org("claimed-run"), "ledger"
+    token = _writer(org, ns, f"maya-{uuid.uuid4().hex[:6]}")
+    with httpx.Client(base_url=control_plane_url, timeout=30) as c:
+        run_id = _begun(c, token, org, ns)
+        key = _recorded_over_mcp(c, token, run_id)
+
+        def listed() -> list[tuple[str, str]]:
+            got = _http(c, token, "run.get", org=org, namespace=ns, run_id=run_id)
+            return [(d["memory_key"], d["run_id"]) for d in got["decisions"]]
+
+        assert wait_until(listed, description="the run's decisions") == [(key, run_id)]
+
+
+def test_mcp_decision_record_ignores_another_persons_run(control_plane_url: str) -> None:
+    from server.tasks.domain.session_runs import is_reserved_run_id
+
+    org, ns = unique_org("claimed-run"), "ledger"
+    maya = _writer(org, ns, f"maya-{uuid.uuid4().hex[:6]}")
+    omar = _writer(org, ns, f"omar-{uuid.uuid4().hex[:6]}")
+    with httpx.Client(base_url=control_plane_url, timeout=30) as c:
+        omars_run = _begun(c, omar, org, ns)
+        key = _recorded_over_mcp(c, maya, omars_run)
+
+        def recorded() -> list[str]:
+            found = _http(c, maya, "decision.precedents", org=org, namespace=ns, query="cache")
+            return [p["run_id"] for p in found["precedents"] if p["memory_key"] == key]
+
+        (stamped,) = wait_until(recorded, description="the decision reads back")
+        assert is_reserved_run_id(stamped) and stamped.startswith("mcp-")
+        got = _http(c, omar, "run.get", org=org, namespace=ns, run_id=omars_run)
+        assert got["decisions"] == []

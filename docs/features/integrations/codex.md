@@ -24,6 +24,9 @@ The plugin brings its own MCP entry (`.mcp.json`): the server URL with
 `?toolset=coding`, authenticated by the plugin's header helper,
 `bin/loom-mcp-headers.mjs`. Do not add `codex mcp add loom` on top: an entry with the
 same name replaces the plugin's, and one under another name lists every tool twice.
+The entry lists the whole `coding` toolset, `loom_decision_record` included; the
+duplicate check (`tracker.duplicate_check`) is on the `tracker` toolset and runs through
+`loom_op`.
 
 ### Approve the hooks
 

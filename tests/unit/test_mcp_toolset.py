@@ -139,12 +139,7 @@ def test_core_ops_are_a_subset_of_visible_all_ops():
 
 
 # What a coding-agent plugin's connection leaves out of its listing (its hooks run them).
-_PLUGIN_UNLISTED = {
-    "loom_activate",
-    "loom_context_pack",
-    "loom_working_memory_set",
-    "loom_tracker_duplicate_check",
-}
+_PLUGIN_UNLISTED = {"loom_activate", "loom_context_pack", "loom_working_memory_set"}
 
 
 def _connection(toolset: str | None, profile: str | None) -> tuple[set[str], dict, list]:
@@ -193,7 +188,7 @@ def test_the_codex_plugins_entry_keeps_every_tool():
     selectors = mcp._listing_params(request)
     assert selectors["schema_profile"] is None
     names, capabilities, resources = _connection(selectors["toolset"], None)
-    assert _PLUGIN_UNLISTED <= names
+    assert _PLUGIN_UNLISTED | {"loom_decision_record"} <= names
     assert set(capabilities) == {"tools", "prompts", "resources"} and resources
 
 

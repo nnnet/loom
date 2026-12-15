@@ -45,21 +45,19 @@ tools. Operations outside the listing are still callable through
 `loom_op {op, arguments}`. See [MCP
 clients](https://loom.clickhouse.com/docs/features/integrations/mcp-clients/).
 
-`coding` is the coding-agent toolset, and the plugin's entry lists 20 of its 24 tools
-(save / revise / read / delete, the eight code tools, the ranged read and the pre-edit
-context, bisect candidates, PR check, blast radius and rename plan, `loom_search`,
-`loom_op`), about 6k tokens per `tools/list` in the plugin's compact shapes, of which a
-session loads none up front; every other op runs through `loom_op {op, arguments}`. The
-entry leaves out three tools whose op a hook runs for the session: `loom_context_pack`
-(SessionStart and the prompt hook load the pack), `loom_working_memory_set` (a hook
-writes the session's note) and `loom_tracker_duplicate_check` (the issue-search redirect
-asks the tracker record; it needs the code plane, so memory mode keeps the tool). Each
-op still runs through `loom_op`, for example
-`{"op": "working_memory.set", "arguments": {…}}`. The listing follows the entry's URL,
-not the session's hooks: where a hook is switched off (`LOOM_INJECT_CONTEXT=false`,
-`LOOM_PROMPT_RECALL=off`, `LOOM_WORKING_MEMORY=off`, `LOOM_TRACKER_SHUNT=off`,
-`LOOM_CODE_SHUNT=off`), and for the redirect in a checkout that is not indexed or under
-`claude --bare`, no hook runs the op and `loom_op` is the way to it. The entry also
+`coding` is the coding-agent toolset, and the plugin's entry lists 21 of its 24 tools
+(save / revise / read / delete, the decision record, the eight code tools, the ranged
+read and the pre-edit context, bisect candidates, PR check, blast radius and rename
+plan, `loom_search`, `loom_op`), about 7k tokens per `tools/list` in the plugin's
+compact shapes, of which a session loads none up front; every other op runs through
+`loom_op {op, arguments}`, the duplicate check (`tracker.duplicate_check`) included.
+The entry leaves out two tools whose op a hook runs for the session:
+`loom_context_pack` (SessionStart and the prompt hook load the pack) and
+`loom_working_memory_set` (a hook writes the session's note). Each op still runs
+through `loom_op`, for example `{"op": "working_memory.set", "arguments": {…}}`. The
+listing follows the entry's URL, not the session's hooks: where a hook is switched off
+(`LOOM_INJECT_CONTEXT=false`, `LOOM_PROMPT_RECALL=off`, `LOOM_WORKING_MEMORY=off`) or
+under `claude --bare`, no hook runs the op and `loom_op` is the way to it. The entry also
 leaves out `loom_activate` and declares no MCP resources: the tool and the
 `loom://primer` resource return the Loom-first rules and the authored profile, and the
 entry's startup instructions carry the profile and one paragraph in place of the rules.
@@ -77,11 +75,11 @@ claude plugin install clickhouse-loom@loom \
   --config "server_url=https://loom.example.com/mcp?toolset=coding&schema_profile=plugin&mode=code"
 ```
 
-| Mode             | The hooks                                                                             | The MCP entry lists                                                  |
-| ---------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `both` (default) | capture the session, recall memory and answer from the code index                     | 20 tools: the `coding` toolset without four of its tools             |
-| `memory`         | capture the session and recall memory; no request reaches the code index              | 7 tools: the listing without its code tools, and the duplicate check |
-| `code`           | answer from the code index; nothing of the session is captured, recalled or extracted | 14 tools: the code tools alone                                       |
+| Mode             | The hooks                                                                             | The MCP entry lists                                       |
+| ---------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `both` (default) | capture the session, recall memory and answer from the code index                     | 21 tools: the `coding` toolset without three of its tools |
+| `memory`         | capture the session and recall memory; no request reaches the code index              | 7 tools: the listing without its code tools               |
+| `code`           | answer from the code index; nothing of the session is captured, recalled or extracted | 14 tools: the code tools alone                            |
 
 - **`code`** is for a session that wants the index and no memory. The hooks
   record no tool call, chat turn, brief or note and hand the server no session

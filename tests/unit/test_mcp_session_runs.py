@@ -547,22 +547,19 @@ def test_call_tool_stamps_writes_only_and_binds_the_ledger_run() -> None:
     authorized_at = call.index("await _authorize_call(")
     slot_at = call.index("_hold_tenant_slot(call, slots)")
     admitted_at = call.index("await _admission_refusal(call)")
-    begin_at = call.index("await _bind_session_run(op, defaults, mcp_session_id, run_caller)")
-    held_at = call.index("input_obj = await _input_with_readable_run(call)")
+    begin_at = call.index("input_obj = await _begin_session_run(call, defaults, run_caller)")
     handler_at = call.index("result = await op.handler(input_obj)")
     # Stamped before validation; a call whose token names no org takes its org's slot once
-    # authorized and before admission; begun only once the call is admitted; a stamp its
-    # handler reads is settled after the begin and before the handler.
-    assert (
-        stamp_at
-        < validate_at
-        < authorized_at
-        < slot_at
-        < admitted_at
-        < begin_at
-        < held_at
-        < handler_at
-    )
+    # authorized and before admission; begun only once the call is admitted, and before
+    # the handler.
+    assert stamp_at < validate_at < authorized_at < slot_at < admitted_at < begin_at < handler_at
+    # A stamp its handler reads is settled after the begin, and a decision's claimed run
+    # replaces the session's after that.
+    begin = inspect.getsource(mcp_call._begin_session_run)
+    bound_at = begin.index("await _bind_session_run(call.op, defaults, call.mcp_session_id")
+    held_at = begin.index("await _input_with_readable_run(call)")
+    claimed_at = begin.index("await _input_with_claimed_run(call, defaults)")
+    assert bound_at < held_at < claimed_at
     src = inspect.getsource(mcp_call._stamp_session_run)
     assert src.count('arguments["run_id"] =') == 1
     assert "set_ledger_run(session_run_id)" in inspect.getsource(mcp_call._bind_session_run)

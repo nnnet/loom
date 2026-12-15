@@ -141,15 +141,18 @@ async def test_a_claimed_run_outside_a_narrowed_scope_requires_run_id(
         await run_resolve.resolve_run("o", "n", "")
 
 
-def _states(monkeypatch: pytest.MonkeyPatch, actors: dict[str, str]) -> RecordingCH:
-    """The live-state rows of `actors` (run id: actor), each read recording whether it
-    was sequentially consistent."""
+def _states(
+    monkeypatch: pytest.MonkeyPatch, actors: dict[str, str], status: str = "active"
+) -> RecordingCH:
+    """The live-state rows of `actors` (run id: actor), all with `status`, each read
+    recording whether it was sequentially consistent."""
     CONSISTENT.clear()
 
     def answer(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         CONSISTENT.append(sequential_reads_active())
         actor = actors.get(params["rid"])
-        return [] if actor is None else [{"run_id": params["rid"], "actor": actor}]
+        row = {"run_id": params["rid"], "actor": actor, "status": status}
+        return [] if actor is None else [row]
 
     ch = RecordingCH().on("FROM loom.run_state FINAL", answer)
     monkeypatch.setattr(run_resolve, "get_client", lambda: ch)
@@ -181,4 +184,44 @@ async def test_the_servers_own_runs_have_no_person(
 ) -> None:
     ch = _states(monkeypatch, {run_id: "human:maya@example.com"})
     assert await run_resolve.run_person("o", "n", run_id) == ""
+    assert ch.statements() == [], "no read for an id the server reserves"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_id", "status", "actor", "claimed"),
+    [
+        ("cc-1", "active", "human:maya@example.com", True),
+        ("cc-1", "active", "sa:maya-bot", True),
+        ("cc-1", "completed", "human:maya@example.com", False),
+        ("cc-1", "active", "human:omar@example.com", False),
+        ("cc-absent", "active", "human:maya@example.com", False),
+        ("", "active", "human:maya@example.com", False),
+    ],
+    ids=["own", "own-alias", "closed", "another-actor", "none-held", "no-id"],
+)
+async def test_claimed_active_run_rules(
+    monkeypatch: pytest.MonkeyPatch, run_id: str, status: str, actor: str, claimed: bool
+) -> None:
+    """A claim holds for an active run whose live state names one of the caller's
+    spellings, read with sequential consistency; a closed run, another principal's run,
+    a run with no live state and no id hold none."""
+
+    async def spellings(org: str) -> list[str]:
+        return ["human:maya@example.com", "sa:maya-bot"]
+
+    monkeypatch.setattr(run_resolve, "own_actor_spellings", spellings)
+    ch = _states(monkeypatch, {"cc-1": actor}, status)
+    assert await run_resolve.claimed_active_run("o", "n", run_id) is claimed
+    assert CONSISTENT == ([True] if run_id else [])
+    assert len(ch.statements()) == (1 if run_id else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_id", [SESSION_RUN, CURATOR_RUN])
+async def test_a_reserved_id_is_never_a_claimed_run(
+    monkeypatch: pytest.MonkeyPatch, run_id: str
+) -> None:
+    ch = _states(monkeypatch, {run_id: "human:maya@example.com"})
+    assert await run_resolve.claimed_active_run("o", "n", run_id) is False
     assert ch.statements() == [], "no read for an id the server reserves"

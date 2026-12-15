@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import NoReturn
 
+from server.code.app.call_identity import own_actor_spellings
 from server.core.ch import get_client, sequential_reads
 from server.core.errors import NotFoundError, RunRequiredError
 from server.observability.run_context import claimed_run, clean_run_id
@@ -89,3 +90,17 @@ async def run_person(org: str, namespace: str, run_id: str) -> str:
     with sequential_reads():
         row = await state_store.fetch_state(get_client(), org, namespace, run_id)
     return str(row.get("actor") or "") if row else ""
+
+
+async def claimed_active_run(org: str, namespace: str, run_id: str) -> bool:
+    """Whether `run_id` names an active run of the caller in `namespace`: its live-state
+    row says `active` and its actor is one of the caller's spellings. Read with sequential
+    consistency, so a run begun a moment ago on another replica is found. A reserved id
+    is never one."""
+    if not run_id or is_reserved_run_id(run_id):
+        return False
+    with sequential_reads():
+        row = await state_store.fetch_state(get_client(), org, namespace, run_id)
+    if row is None or str(row.get("status") or "") != "active":
+        return False
+    return str(row.get("actor") or "") in await own_actor_spellings(org)
