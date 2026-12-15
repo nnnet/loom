@@ -32,7 +32,7 @@ record.
 
 ```
 loom authority migrate --precopy    # online, repeatable; writes its marker and pass event
-loom authority migrate --apply      # fences writes, copies the changed scopes, switches
+loom authority migrate --apply      # fences writes, copies the changed units, switches
 loom authority migrate --status
 loom authority migrate --abort      # only while Postgres does not record `postgres`
 ```
@@ -57,18 +57,19 @@ The mover runs under a ClickHouse user of its own and the deployment's `LOOM_PG_
 - **Loom's ClickHouse user can be fenced.** It is SQL-managed (not defined in XML),
   holds no access-management privilege, holds its `loom.*` privileges directly rather
   than through a role, and is not the mover's user.
-- **One Postgres primary holds everything the copy fills.** The mover estimates the bytes
-  from ClickHouse's uncompressed bytes of each copied table (`loom.memory`,
-  `loom.memory_versions`, `loom.documents`, `loom.datasets`, `loom.memory_refusals`), each
-  grown by the factor measured for it, with a margin: a jsonb row repeats each column's
-  name, a refusal's primary key indexes seven columns and two more indexes cover them again,
-  `memory_current` keeps a fifth of each page free, and text Postgres cannot store is kept
-  in base64 (`authority_mover.GROWTH`). It refuses when the estimate plus 30% headroom
-  exceeds the free space the operator gives (`--pg-capacity-gb`). The count covers those
-  five source tables and not `loom.chunks`: no Postgres table holds a row per chunk, and the
-  chunks and their vectors stay in ClickHouse under either authority. An integration test
-  pins each table's factor against the measured Postgres size. A deployment too large for
-  one primary has no path.
+- **One Postgres primary holds everything the copy fills.** The mover estimates the
+  bytes from ClickHouse's uncompressed bytes of each copied table (`loom.memory`,
+  `loom.memory_versions`, `loom.documents`, `loom.datasets`, `loom.memory_refusals`),
+  each grown by the factor measured for it, with a margin: a jsonb row repeats each
+  column's name, a refusal's primary key indexes seven columns and two more indexes
+  cover them again, `memory_current` keeps a fifth of each page free, and text Postgres
+  cannot store is kept in base64 (`authority_mover.GROWTH`). It refuses when the
+  estimate plus 30% headroom exceeds the free space the operator gives
+  (`--pg-capacity-gb`). The count covers those five source tables and not `loom.chunks`:
+  no Postgres table holds a row per chunk, and the chunks and their vectors stay in
+  ClickHouse under either authority. An integration test pins each table's factor
+  against the measured Postgres size. A deployment too large for one primary has no
+  path.
 - **No TTL that deletes rows and no retention setting on the memory content tables**
   (`loom.memory`, `loom.memory_versions`, the document heads). The mover reads
   `system.tables.create_table_query`: a table TTL element that only moves parts
@@ -209,8 +210,9 @@ MB: the mover reads the keys and text lengths first, then the rows up to the las
 that fits, at least one. Each probe asks for at most twice the documents the last one
 fitted, and one more, so a scope of large documents is sized a few at a time. A length
 read under `FINAL` reads the text itself, not its size stream, so the probe reads the
-text it sizes: a page of documents reads its text about three times, twice in the probe
-and once in the page. The probe bounds the mover's memory, not its reads, and
+text it sizes: a page of documents reads its text about three times, twice in the probes
+and once in the page, and a scope's first 1,000 documents (`PAGE_ROWS`, the first
+probe's size) about four times. The probe bounds the mover's memory, not its reads, and
 `--apply`'s build measures what those reads cost in the window. One scope is still one
 Postgres transaction, so the largest namespace bounds how long a copy holds its locks
 and how much WAL it writes at once.
@@ -513,6 +515,6 @@ kept serving are served no more ([document heads](#document-heads)).
 changed-unit count per table (scopes, or orgs for the refusals), the last pass's rate
 and the predicted window. A `--precopy` pass prints the scopes and orgs it copied and
 the scopes and orgs left for the next pass, the deleted document heads it left out, the
-rows Postgres cannot store and the refusals it stored with `'-'`, and records an
-`authority.migrate.precopy` event in `loom.agent_events` with those counts, whose copy
-rate `--status` reads.
+rows Postgres cannot store and the refusals it read with such text (stored with `'-'`
+where new), and records an `authority.migrate.precopy` event in `loom.agent_events` with
+those counts, whose copy rate `--status` reads.

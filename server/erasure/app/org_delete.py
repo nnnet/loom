@@ -381,8 +381,8 @@ def _later(record: Deletion, step: str, e: Exception) -> None:
 
 
 async def _marker_failed(batch: list[Deletion], e: Exception) -> None:
-    """Count a round for each org of `batch`, and save it: its step could not read the `loom
-    authority migrate` marker."""
+    """Count a round for each org of `batch`, and save it: its step could not read the
+    `loom authority migrate` marker."""
     log.warning("org_delete: reading the `loom authority migrate` marker failed: %s", e)
     for record in batch:
         await _copy_failed(record, e, then=_MARKER_FIRST)
