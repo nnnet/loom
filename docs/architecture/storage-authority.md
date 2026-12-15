@@ -708,13 +708,11 @@ sequenceDiagram
    committed rows, their audit rows and the search documents built from the staged
    vectors into `loom.memory` (whose materialized view keeps `loom.memory_versions`),
    `loom.audit_log` and `loom.memory_embeddings` together with every other commit due,
-   and clear those targets under each claim's lease token. A `memory.set` that states no
-   relations, is not `high` and neither writes nor replaces a profile section, a revision
-   included, answers once the commit returns ([publication](#publication)); every other
-   writer, `memory.bulk_set` included, waits for the lanes to publish it, so what follows it
-   reads its rows in ClickHouse, and answers 503 `PUBLICATION_PENDING` with
-   `committed: true` when they have not by `LOOM_PG_REQUEST_LEASE_SECONDS` after its commit
-   started.
+   and clear those targets under each claim's lease token. A `memory.set` that answers at
+   its commit ([publication](#publication)) does not wait for them; every other writer,
+   `memory.bulk_set` included, waits for the lanes to publish it, so what follows it reads
+   its rows in ClickHouse, and answers 503 `PUBLICATION_PENDING` with `committed: true` when
+   they have not by `LOOM_PG_REQUEST_LEASE_SECONDS` after its commit started.
 
 The transaction does no inference and no ClickHouse query. A write that failed before
 its commit wrote nothing; one cut off after it is durable and its delivery is finished
@@ -896,23 +894,24 @@ and sent nothing. What the rest of a line tells:
   everything again. An earlier send's `fences left to expire` line names `<id>` and why,
   or a process that stopped left it, which logs no line.
 
-A `memory.set` that states no relations, is not `high` and neither writes nor replaces a
-profile section, a revision included, answers before its publication. Its graph work runs
-beside the answer and waits for that publication itself: the entity projection, then for a
-revision the close of the facts its value dropped and the follow of any rows it retired. A
-revision's graph work is recorded in flight before the answer, so a walk waits for it,
-unless the revision only reinforces its row and so moves no graph. A later write of the key
-in another session finds it all the same: the same-key reads (`newest_wins` supersession,
-the resolver's owed mark for a key held elsewhere, the guard that refuses a proposal over an
-accepted fact, and `memory.delete_version`'s check of the chunks the key's values serve, the
-deleter's own newer head included) take the authority's heads (`pg_memory.live_key_heads`).
-A bulk write's identity dedup finds a keeper of the same bytes under another key among those
-ClickHouse holds and those it is still owed (`pg_memory.unpublished_keepers`, read from the
-index of the deliveries still owed), each checked against its head on the authority. A write
-with relations waits for its own publication, since every edge close judges a pair by the
-rows in `loom.memory`; so does a `high` row, whose fence (`fence_high`) rechecks the head in
-ClickHouse, and a write of a profile section or over one, since `profile.render` and
-`loom_search`'s profile leg read sections from ClickHouse with no barrier.
+A `memory.set` answers at its commit, before its publication, unless it states relations,
+writes a `high` row, or writes a profile section or over one; a revision answers there too.
+Its graph work runs beside the answer and waits for that publication itself: the entity
+projection, then for a revision the close of the facts its value dropped and the follow of
+any rows it retired. A revision's graph work is recorded in flight before the answer, so a
+walk waits for it, unless the revision only reinforces its row and so moves no graph. A
+later write of the key in another session finds it all the same: the same-key reads
+(`newest_wins` supersession, the resolver's owed mark for a key held elsewhere, the guard
+that refuses a proposal over an accepted fact, and `memory.delete_version`'s check of the
+chunks the key's values serve, the deleter's own newer head included) take the authority's
+heads (`pg_memory.live_key_heads`). A bulk write's identity dedup finds a keeper of the same
+bytes under another key among those ClickHouse holds and those it is still owed
+(`pg_memory.unpublished_keepers`, read from the index of the deliveries still owed), each
+checked against its head on the authority. A write with relations waits for its own
+publication, since every edge close judges a pair by the rows in `loom.memory`; so does a
+`high` row, whose fence (`fence_high`) rechecks the head in ClickHouse, and a write of a
+profile section or over one, since `profile.render` and `loom_search`'s profile leg read
+sections from ClickHouse with no barrier.
 
 A lane claims each delivery under a new token and a lease of
 `LOOM_PG_PUBLISH_LEASE_SECONDS` (5), renewed before each send, so a send starts no insert
@@ -948,8 +947,7 @@ while the row holds its value (`graph_holders`):
   its `valid_to`, the close ends the edges at the fence's time, since
   `loom.memory_versions` holds no later version yet.
 - Since every close judges a pair by the rows in `loom.memory`, a `memory.set` projects its
-  edges after its own publication. One that states no relations, is not `high` and neither
-  writes nor replaces a profile section answers at its commit, and its projection, with a
+  edges after its own publication. When one answers at its commit, its projection, with a
   revision's close and any follow after it, waits for its publication up to its lease
   (`pg_publish.own_write_published`); every other `memory.set` waits for its publication
   before it answers. A write whose publication misses its lease, `memory.bulk_set` included,
@@ -1724,17 +1722,16 @@ the authority still holds, a hit whose document carries another content hash tha
 head: ClickHouse's document of a lost rewrite is not served, and the key is found again
 once it is written. The reconcile changes none of these answers.
 
-A `memory.set` that states no relations, is not `high` and neither writes nor replaces a
-profile section, a copy of a head its writer read (`lifecycle.insert_versions_over_heads`: a
-tombstone, a status, a pin, a touch, the supersessions and cascades of any write),
-`memory.reject`, `memory.clear` and a period digest's row are done once committed, even when
-their publication is pending: the publication lanes publish them, a search serves a hit only
-while the authority's head shows its content, and a point read answers from the authority.
-The write goes on as on the ClickHouse authority, where a row once inserted stands: what it
-derived retires, its webhook is sent, and a ClickHouse follow-up that fails answers its own
-error. A by-id write is confirmed by its commit, which keeps the newer version: a row older
-than the head it was read from is overtaken. Every other write answers 503
-`PUBLICATION_PENDING`.
+These writes are done once committed, even when their publication is pending: a `memory.set`
+that answers at its commit ([publication](#publication)), a copy of a head its writer read
+(`lifecycle.insert_versions_over_heads`: a tombstone, a status, a pin, a touch, the
+supersessions and cascades of any write), `memory.reject`, `memory.clear` and a period
+digest's row. The publication lanes publish them, a search serves a hit only while the
+authority's head shows its content, and a point read answers from the authority. The write
+goes on as on the ClickHouse authority, where a row once inserted stands: what it derived
+retires, its webhook is sent, and a ClickHouse follow-up that fails answers its own error. A
+by-id write is confirmed by its commit, which keeps the newer version: a row older than the
+head it was read from is overtaken. Every other write answers 503 `PUBLICATION_PENDING`.
 
 `memory.bulk_get` (and the OKF export, which reads values through it) answers from the
 authority's heads, as `memory.get` does, and so does `erasure.export`'s memory section.

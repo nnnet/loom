@@ -459,9 +459,9 @@ async def test_under_postgres_a_revision_answers_before_its_delivery_clears(
 async def test_under_postgres_relations_or_a_section_make_a_revision_wait(
     owed_delivery, relations: bool, head_type: str, row_type: str
 ) -> None:
-    # Its relations are stated over its row in `loom.memory`, and `profile.render` reads a
-    # section from there with no barrier, the one it replaces included: it answers once its
-    # publication lands.
+    # Its relations are stated over its row in `loom.memory`, and `profile.render` reads
+    # sections there with no barrier, so it would keep serving the section a write replaced:
+    # it answers once its publication lands.
     owed = owed_delivery
     owed.gate.set()
     revision = _revision(relations=relations, memory_type=head_type)
