@@ -274,8 +274,8 @@ class SupervisorLease:
         return lock.token if self.held and lock is not None else None
 
     def term(self) -> Term:
-        """The term a pass or duty starting now runs in: the held term's token, fenced but
-        in `on` mode, which has no election, so its writes are unfenced."""
+        """The term a pass or duty starting now runs in: the held term's token, fenced in
+        every mode but `on`, which has no election, so its writes are unfenced."""
         return Term(self.token, fenced=self.mode != "on")
 
     def release(self) -> None:

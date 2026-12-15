@@ -8,7 +8,8 @@ statement's text shows, so the census holds what text and imports do show:
    `pg.fetchrow` or `pg.fetchval` call;
 2. every `fence_args()` and `election_fence.transaction()` call under server/ sits in a
    listed function, or in a function of the same module that only listed functions reach
-   (by name, and a method by its attribute name), which no other module references;
+   (by name, and a method by its attribute name), and no other module references it, an
+   unlisted function on the way, or a method's class;
 3. every listed function reaches one, or another listed function, but one that takes a
    `conn` and writes only on it;
 4. a listed function, with the helpers it reaches, opens no `pg.transaction(` or
@@ -179,23 +180,25 @@ def _helpers(module: Module, qual: str) -> set[str]:
     return seen
 
 
-def _only_listed_reach(module: Module, qual: str, listed: set[str]) -> bool:
-    """Whether only listed functions of `module` reach `qual`: every unlisted function on
-    a path to it has callers in the module and is not referenced at its top level, and a
-    listed function is among them, since functions that only call each other reach nothing."""
-    seen, todo, from_listed = {qual}, [qual], False
+def _unlisted_on_the_way(module: Module, qual: str, listed: set[str]) -> set[str] | None:
+    """The unlisted functions of `module` on the paths to `qual`, `qual` included, when only
+    listed functions reach it, else None: every unlisted function on a path to it has
+    callers in the module and is not referenced at its top level, and a listed function is
+    among them, since functions that only call each other reach nothing."""
+    seen, todo, unlisted, from_listed = {qual}, [qual], set(), False
     while todo:
         current = todo.pop()
         if f"{module.name}.{current}" in listed:
             from_listed = True
             continue
+        unlisted.add(current)
         simple = current.rpartition(".")[2]
         callers = [q for q, refs in module.refs.items() if q != current and simple in refs]
         if simple in module.top_refs or not callers:
-            return False
+            return None
         todo.extend(q for q in callers if q not in seen)
         seen.update(callers)
-    return from_listed
+    return unlisted if from_listed else None
 
 
 def _references(modules: Mapping[str, Module], dotted: str) -> Iterator[str]:
@@ -267,10 +270,14 @@ def census(
                 sites.setdefault(module.name, set()).add(qual)
                 if f"{module.name}.{qual}" in listed:
                     continue
-                if not _only_listed_reach(module, qual, listed):
+                on_the_way = _unlisted_on_the_way(module, qual, listed)
+                if on_the_way is None:
                     problems.append(f"(2) {module.name}.{qual}: no listed function reaches it")
-                elif "." not in qual and any(_references(modules, f"{module.name}.{qual}")):
-                    problems.append(f"(2) {module.name}.{qual}: another module references it")
+                    continue
+                for f in sorted(on_the_way):
+                    # A module that references a method's class can call the method.
+                    if any(_references(modules, f"{module.name}.{f.partition('.')[0]}")):
+                        problems.append(f"(2) {module.name}.{f}: another module references it")
     for dotted in sorted(listed):
         owner, _, qual = dotted.rpartition(".")
         module = modules.get(owner)
@@ -397,7 +404,7 @@ def test_the_helpers_the_listed_writes_reach_pass() -> None:
         ("server.core.org_registry", "_sweep"),
         ("server.erasure.app.org_delete", "_pg_batches"),
     ):
-        assert _only_listed_reach(tree[owner], qual, listed), f"{owner}.{qual}"
+        assert _unlisted_on_the_way(tree[owner], qual, listed) is not None, f"{owner}.{qual}"
 
 
 # A small tree for the census's refusals: a store, a worker and a CLI.
@@ -486,6 +493,21 @@ def test_a_fence_only_its_own_cycle_reaches_is_refused() -> None:
     reached = store + "\n\nasync def outer() -> None:\n    await _pong(3)\n"
     listed = {**_LISTED, "fake.store.outer": ("fake.worker",)}
     assert _problems(reached, listed=listed) == []
+
+
+def test_a_fence_another_module_can_reach_on_the_way_is_refused() -> None:
+    store = _STORE + (
+        "\n\nasync def tidy() -> None:\n    await _mid()\n"
+        "\n\nasync def _mid() -> None:\n    await _Rows().drop()\n"
+        "\n\nclass _Rows:\n    async def drop(self) -> None:\n"
+        "        await pg.execute('DELETE', *election_fence.fence_args())\n"
+    )
+    listed = {**_LISTED, "fake.store.tidy": ("fake.worker",)}
+    assert _problems(store, listed=listed) == []
+    for call, refused in (("_mid()", "_mid"), ("_Rows().drop()", "_Rows.drop")):
+        cli = f"from fake import store\n\n\nasync def main() -> None:\n    await store.{call}\n"
+        problems = _problems(store, listed=listed, extra={"fake.cli": cli})
+        assert problems == [f"(2) fake.store.{refused}: another module references it"]
 
 
 def test_a_listed_write_that_reaches_no_fence_is_refused() -> None:

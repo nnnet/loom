@@ -318,11 +318,16 @@ def _record_loom_requests() -> Iterator[None]:
 def _writes_run_as_an_on_process() -> Iterator[None]:
     """A pass or a leader write a test runs in this process carries no workers election
     term, as in an `on` process (`server.core.election_fence`); a test of the fence binds
-    its own."""
+    its own. Each test starts with no workers lease set: a pass binds the lease's term over
+    this one, and the `off` lease an in-process lifespan leaves set holds no term, so a
+    later test's fenced writes would match nothing."""
     from server.core import election_fence
+    from server.workers import leader
 
     election_fence.bind(election_fence.UNFENCED)
-    yield
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(leader, "_CURRENT", None)
+        yield
     election_fence.bind(election_fence.NO_TERM)
 
 
