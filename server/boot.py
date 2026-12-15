@@ -449,6 +449,7 @@ MODE_STEPS: dict[str, str] = {
     "queue_carried:knowledge_uploads": "server.knowledge.app.uploads_boot",
     "queue_carried:memory_extraction_queue": "server.memory.app.extraction_boot",
     "queue_carried:memory_projection_failures": "server.memory.app.projection_repair_boot",
+    "queue_carried:memory_webhook_outbox": "server.memory.app.webhook_boot",
 }
 
 

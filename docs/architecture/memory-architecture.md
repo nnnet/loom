@@ -3063,6 +3063,23 @@ its next attempt, or `dead`. Attempt rows hold event ids and counters only, so a
 that deletes an event while a pass is in flight leaves nothing a later pass can send. An
 outbox insert that fails never fails the write. During a rolling upgrade an N-1 replica
 writes no outbox rows ([rule 22](rolling-upgrades.md#the-rules)).
+
+Under the Postgres authority neither table is read or written: `announce` enqueues one job
+of kind `webhook` per (event, webhook) at its event id in one statement
+(`server/memory/store/pg_webhook_jobs.py`), its webhook the fairness and serial key, its
+key, actor and request id under its user, and a `memory.erased` event in namespace `''` with
+the webhook's namespace in its payload, so no erasure of that namespace reaches it. The
+worker fails in one statement each the open events of removed webhooks and those past their
+secret and delivery deadlines, deletes the jobs enqueued 3 days ago, then claims the oldest
+due event of each webhook it can send to (`jobs.claim_keys`, which reads no other webhook's
+events), at most `memory_webhook_max_posts_per_pass`, under the lease above. Each webhook is
+served in turn: its event is renewed when its turn comes (one an erasure took meanwhile is
+not sent), checked, POSTed, and ended in one transaction that saves its counted attempts and
+last HTTP status in the job's summary; then the webhook's next event is claimed, up to
+`memory_webhook_posts_per_webhook`. A cooldown, a check that fails or the budget's end
+counts no attempt. `webhook.deliveries` reads the jobs. The first boot copies the events of
+the last 3 days not delivered, with their newest attempt, and empties both tables
+(`server/memory/app/webhook_boot.py`).
 [Change webhooks](../features/memory/writing.md#change-webhooks) has the caller's view.
 
 ## Invariants

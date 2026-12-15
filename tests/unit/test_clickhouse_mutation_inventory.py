@@ -127,6 +127,11 @@ _EXPECTED_MUTATIONS = Counter(
         # and abandoned failures are jobs, not waited for: no path of that authority
         # reads it.
         ("server/memory/app/projection_failures.py", "memory_projection_failures", "DELETE"): 1,
+        # The first boot under the Postgres authority empties the outbox and its attempts
+        # once the events not delivered are jobs, not waited for: no path of that
+        # authority reads either.
+        ("server/memory/store/webhooks.py", "memory_webhook_outbox", "DELETE"): 1,
+        ("server/memory/store/webhooks.py", "memory_webhook_attempts", "DELETE"): 1,
         # A row's edge links, by link and by the values of rows with the entities each
         # keeps: after the write's response, in the sensitivity sweep and in the replay
         # of an owed drop, where `ops.projection_failures.retry` waits for it in its

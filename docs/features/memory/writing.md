@@ -1845,6 +1845,11 @@ sweep, the `delete_version` check).
   are read for 3 days and leave the disk within about 4: each day's events are dropped
   together once the day's last one is 3 days old. An erasure deletes the events in its scope; their delivery records
   name no key or identity and expire with the rest.
+- **Under the Postgres authority.** Each event and webhook is a job in Postgres instead of
+  an outbox row, sent under the same rules and the same `webhook-id`, and deleted 3 days
+  after it happened. The first boot after the upgrade carries over the events of the last 3
+  days that were not delivered, so `webhook.deliveries` no longer lists an event delivered
+  before it. A `memory.erased` event does not keep the erased namespace's name in use.
 
 ## Settings
 

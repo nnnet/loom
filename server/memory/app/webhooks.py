@@ -20,6 +20,11 @@ An event's id is derived from what it is (`event_id`), so a repeat of one
 event to one webhook shares its id. An announcement never fails the write it
 describes: the row is in, so an outbox insert that fails is logged and noted
 as a degradation, and that event is not sent.
+
+Under the Postgres authority each (event, webhook) is a job of kind `webhook` at
+its event id (`server/memory/store/pg_webhook_jobs.py`), enqueued in one statement
+after the write as the outbox row is inserted, and webhook.deliveries reads the
+jobs; neither outbox table is read or written.
 """
 
 from __future__ import annotations
@@ -32,8 +37,9 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
+from server.core import jobs, pg
 from server.core import webhooks as signed
-from server.core.datetimes import naive_utc_now
+from server.core.datetimes import naive_utc_now, to_naive_utc
 from server.core.errors import ValidationError
 from server.core.logging_config import request_id_var
 from server.core.polled_copy import PolledCopy
@@ -52,6 +58,7 @@ from server.memory.api.models_webhook import (
 )
 from server.memory.app import provenance
 from server.memory.domain.webhook_events import EventType
+from server.memory.store import pg_webhook_jobs
 from server.memory.store import webhooks as store
 from server.memory.store.rows import next_version
 from server.observability import audit, degradations
@@ -189,7 +196,8 @@ async def announce(
     request_id: str | None = None,
 ) -> bool:
     """Leave one outbox row per (event, change) and webhook that takes the event,
-    in one insert; True when a webhook took any change (outbox rows were built),
+    in one insert (under the Postgres authority one job each, in one statement);
+    True when a webhook took any change (outbox rows were built),
     whether or not their insert landed. A change is a mapping with the memory's org,
     namespace, agent, user_id, session_id, memory_key, memory_id and version (a memory
     version row is one). The event's actor and request id come from the call, never
@@ -211,7 +219,10 @@ async def announce(
             for wid, events in hooks.get((str(c["org"]), str(c["namespace"])), ())
             if event in events
         ]
-        await store.insert_outbox(rows)
+        if pg.enabled():
+            await jobs.enqueue_many([pg_webhook_jobs.new_job(r) for r in rows])
+        else:
+            await store.insert_outbox(rows)
     except Exception as e:  # noqa: BLE001 — the write is in; its announcement must not fail it
         degradations.partial("memory.webhook", "not_announced", e)
         log.warning("memory webhooks: %d changes not announced: %s", len(changes), e)
@@ -326,6 +337,8 @@ async def handle_webhook_remove(input: WebhookRemoveInput) -> WebhookRemoveOutpu
 
 
 async def handle_webhook_deliveries(input: WebhookDeliveriesInput) -> WebhookDeliveriesOutput:
+    if pg.enabled():
+        return await _job_deliveries(input)
     rows = await store.namespace_deliveries(
         input.org,
         input.namespace,
@@ -349,6 +362,38 @@ async def handle_webhook_deliveries(input: WebhookDeliveriesInput) -> WebhookDel
                 next_attempt_at=r["next_attempt_at"],
                 last_status=int(r["last_status"]),
                 last_error=str(r["last_error"]),
+            )
+            for r in rows
+        ]
+    )
+
+
+async def _job_deliveries(input: WebhookDeliveriesInput) -> WebhookDeliveriesOutput:
+    """webhook.deliveries under the Postgres authority: the namespace's webhook jobs,
+    `memory.erased` included, kept as long as the outbox keeps its rows."""
+    rows = await pg_webhook_jobs.deliveries(
+        input.org,
+        input.namespace,
+        keep_s=timedelta(days=store.KEEP_DAYS).total_seconds(),
+        webhook_id=input.webhook_id,
+        status=input.status or "",
+        limit=input.limit,
+    )
+    return WebhookDeliveriesOutput(
+        deliveries=[
+            WebhookDelivery(
+                event_id=r["event_id"],
+                webhook_id=r["webhook_id"],
+                event_type=r["event_type"],
+                memory_key=r["memory_key"],
+                memory_id=r["memory_id"],
+                version=r["memory_version"],
+                occurred_at=to_naive_utc(r["occurred_at"]),
+                status=r["status"],
+                attempts=r["attempts"],
+                next_attempt_at=to_naive_utc(r["next_attempt_at"]),
+                last_status=r["last_status"],
+                last_error=r["last_error"],
             )
             for r in rows
         ]

@@ -381,3 +381,76 @@ async def namespace_deliveries(
         """,
         params=params,
     )
+
+
+# The outbox's sort key, the order of the first boot's copy under the Postgres authority.
+KEY = ("org", "namespace", "webhook_id", "occurred_at", "event_id")
+
+
+async def carried_events(
+    ch: _CHClient, after: list[str] | None, limit: int, *, since: datetime
+) -> list[dict[str, Any]]:
+    """Up to `limit` outbox rows since `since` past the key `after`, in the outbox's key
+    order, each with its newest attempt (`status` "" when it has none): a page of the copy
+    the first boot under the Postgres authority makes (`webhook_boot`). Two statements:
+    the page, then the newest attempt of its events."""
+    where = ""
+    params: dict[str, Any] = {"since": since, "lim": int(limit)}
+    if after is not None:
+        # The plain bound is what the key analysis uses; the tuple orders within it.
+        where = (
+            "AND org >= {k0:String} AND (org, namespace, webhook_id, occurred_at, event_id)"
+            " > ({k0:String}, {k1:String}, {k2:String}, {k3:DateTime64(3)}, {k4:String})"
+        )
+        params.update({f"k{n}": value for n, value in enumerate(after)})
+    rows = await ch.query_all(
+        f"SELECT {', '.join(OUTBOX_COLS)} FROM {OUTBOX} "
+        f"WHERE occurred_at >= {{since:DateTime64(3)}} {where} "
+        f"ORDER BY {', '.join(KEY)} LIMIT {{lim:UInt32}}",
+        params=params,
+    )
+    if not rows:
+        return []
+    tried = await ch.query_all(
+        "SELECT event_id, argMax(status, version) AS status, "
+        "argMax(attempts, version) AS attempts, "
+        "argMax(next_attempt_at, version) AS next_attempt_at, "
+        "argMax(last_status, version) AS last_status, "
+        f"argMax(last_error, version) AS last_error FROM {ATTEMPTS} "
+        "WHERE recorded_at >= {since:DateTime64(3)} AND event_id IN {ids:Array(String)} "
+        "GROUP BY event_id",
+        params={"since": since, "ids": sorted({str(r["event_id"]) for r in rows})},
+    )
+    untried = {
+        "status": "",
+        "attempts": 0,
+        "next_attempt_at": None,
+        "last_status": 0,
+        "last_error": "",
+    }
+    state = {str(t["event_id"]): t for t in tried}
+    return [{**r, **{k: state.get(str(r["event_id"]), untried)[k] for k in untried}} for r in rows]
+
+
+def carried_key(row: dict[str, Any]) -> list[str]:
+    """A copied row's key as the step's cursor keeps it: JSON, in the read's spelling."""
+    at = row["occurred_at"].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    return [
+        str(row["org"]),
+        str(row["namespace"]),
+        str(row["webhook_id"]),
+        at,
+        str(row["event_id"]),
+    ]
+
+
+async def clear_outbox(ch: _CHClient) -> None:
+    """Submit the delete of every outbox and attempt row, not waited for: under the
+    Postgres authority no path reads either table once the first boot copied the events
+    not delivered."""
+    await ch.execute(
+        "ALTER TABLE loom.memory_webhook_outbox DELETE WHERE 1 SETTINGS mutations_sync = 0"
+    )
+    await ch.execute(
+        "ALTER TABLE loom.memory_webhook_attempts DELETE WHERE 1 SETTINGS mutations_sync = 0"
+    )
