@@ -28,9 +28,9 @@ after the slot's newest row, so the resets of a namespace order as they were wri
 whatever the replicas' clocks, where the statement's sequentially consistent read sees
 every acknowledged insert (ClickHouse Cloud and a single server). Rows of two slots
 written on two replicas order by those replicas' clocks. Under the Postgres authority
-the document index's state is one Postgres row per slot, whose version Postgres decides
-under the row's lock (`pg_state`); the functions at the end of this module compute from
-its rows what ClickHouse's statements compute in SQL.
+the document index's state is one Postgres row per slot, written as `pg_state` says; the
+functions at the end of this module compute from its rows what ClickHouse's statements
+compute in SQL.
 
 Pure: no I/O.
 """
@@ -38,11 +38,9 @@ Pure: no I/O.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from typing import Any, Final, NamedTuple
 
 
@@ -479,9 +477,6 @@ def build_targets(rows: Iterable[Mapping[str, Any]]) -> dict[str, tuple[str, int
 EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 # The detail of an erasure's reset whose partition drop is still to come.
 PENDING_DETAIL: Final = {"reason": RESET_ERASURE, "drop": DROP_PENDING}
-# A number as ClickHouse's JSONExtractUInt reads one from a string.
-_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?")
-_UINT64_END = 2**64
 
 
 def json_text(detail: Any, key: str) -> str:
@@ -519,9 +514,9 @@ def stamp_age_ms(detail: Any, key: str, now_ms: int) -> int | None:
     return None if at is None else now_ms - at
 
 
-def written_at(written_ms: int) -> datetime:
-    """A row's version as a time, exactly."""
-    return EPOCH + timedelta(milliseconds=written_ms)
+def from_epoch_ms(ms: int) -> datetime:
+    """Epoch milliseconds as a time, exactly."""
+    return EPOCH + timedelta(milliseconds=ms)
 
 
 def build_rows(rows: Iterable[Mapping[str, Any]], now_ms: int) -> list[dict[str, Any]]:
@@ -565,7 +560,7 @@ def build_rows(rows: Iterable[Mapping[str, Any]], now_ms: int) -> list[dict[str,
                 build=str(r["value"]),
                 build_detail=json.dumps(detail),
                 build_age_ms=now_ms - ms,
-                build_written_at=written_at(ms),
+                build_written_at=from_epoch_ms(ms),
             )
             row.update({f"{t}_age_ms": stamp_age_ms(detail, t, now_ms) for t in BUILD_TIMES})
     return list(out.values())
@@ -584,14 +579,8 @@ def fill_wait_ms(stamps: Iterable[Any], now_ms: int, limit_s: int) -> int:
 
 
 def graph_bytes(val: Any) -> int:
-    """The graph bytes a build row's detail holds, as ClickHouse's JSONExtractUInt reads
-    them: a number, or a string that is one, without its fraction; 0 for anything else,
-    a negative number or one past an unsigned 64-bit integer."""
-    if isinstance(val, str) and _NUMBER.fullmatch(val):
-        val = Decimal(val)
-    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
-        return 0
-    if not isinstance(val, int) and not val < _UINT64_END:
-        return 0  # past the range, or not a number
-    n = int(val)
-    return n if 0 <= n < _UINT64_END else 0
+    """The graph bytes a build row's detail holds: the whole number the build wrote from
+    ClickHouse's sum, read as JSONExtractUInt reads it. Anything else reads as 0, where
+    JSONExtractUInt would also parse a numeric string or cut a fraction; no writer
+    writes either."""
+    return val if type(val) is int and 0 <= val < 2**64 else 0

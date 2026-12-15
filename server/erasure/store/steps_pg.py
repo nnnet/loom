@@ -1016,8 +1016,7 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     "loom.chunk_vector_state": (
         "the state of a namespace's document vector index and of its postings: names, a "
         "method or state word, counters, version ids, and a cursor and sampled keys that "
-        "copy a `loom.chunks` key; no chunk text and no vector; deleted with its namespace "
-        "and with its org."
+        "copy a `loom.chunks` key; no chunk text and no vector; deleted with its org."
     ),
     "loom.chunk_vector_state_copy": (
         "the boot's copy of the ClickHouse vector index state rows: the last key its walk "

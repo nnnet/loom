@@ -346,11 +346,14 @@ ENCODED = "$loom_base64"
 
 
 def keep_text(val: Any) -> Any:
-    """`val` as JSON Postgres can store: text it cannot goes in base64 (`ENCODED`)."""
+    """`val` as JSON Postgres can store: text it cannot, in a list or an object's values
+    at any depth, goes in base64 (`ENCODED`). An object's keys are left as they are."""
     if isinstance(val, str) and unstorable(val):
         return {ENCODED: base64.b64encode(val.encode("utf-8", "surrogatepass")).decode()}
     if isinstance(val, list):
         return [keep_text(v) for v in val]
+    if isinstance(val, dict):
+        return {k: keep_text(v) for k, v in val.items()}
     return val
 
 
@@ -360,6 +363,8 @@ def restore_text(val: Any) -> Any:
         return base64.b64decode(val[ENCODED]).decode("utf-8", "surrogatepass")
     if isinstance(val, list):
         return [restore_text(v) for v in val]
+    if isinstance(val, dict):
+        return {k: restore_text(v) for k, v in val.items()}
     return val
 
 

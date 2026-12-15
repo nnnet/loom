@@ -1,5 +1,5 @@
 """The document vector index's state under the Postgres authority: every statement on
-`loom.chunk_vector_state` in Postgres (schemas/pg_migrations/050_chunk_vector_state.sql),
+`loom.chunk_vector_state` in Postgres (schemas/pg_migrations/051_chunk_vector_state.sql),
 for the index's slots and the postings' slots. The memory index's state stays in
 ClickHouse in both modes.
 
@@ -82,23 +82,33 @@ WRITE_RESET_EVERY_INDEX = (
     + _REPLACE
     + _UNLESS_PENDING
 )
-# A `build`, `terms` or `terms_reset` row in three layers, the later over the earlier: the
-# held row's non-empty times named in `keep` ($6), read under its lock, the writer's detail
-# ($5), and Postgres's clock under each key of `stamp` ($7), in the form ClickHouse's
-# `toString(now64(3, 'UTC'))` gives. One clock read gives the stamps and a new row's
-# version.
-WRITE_LAYERED = (
-    _INSERT
-    + "SELECT $1, $2, $3, $4, $5::jsonb || coalesce((SELECT jsonb_object_agg(k, "
-    + "to_char(c.at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.MS')) "
-    + "FROM unnest($7::text[]) AS k), '{}'), $8, date_trunc('milliseconds', c.at) "
-    + "FROM (SELECT clock_timestamp() AS at) AS c "
-    + "ON CONFLICT (org, namespace, slot) DO UPDATE SET value = EXCLUDED.value, "
-    + "detail = coalesce((SELECT jsonb_object_agg(k, t.detail -> k) "
-    + "FROM unnest($6::text[]) AS k "
-    + "WHERE jsonb_typeof(t.detail -> k) = 'string' AND t.detail ->> k <> ''), '{}') "
-    + f"|| EXCLUDED.detail, actor = EXCLUDED.actor, written_at = {_VERSION}"
-)
+
+
+def _layered(slot: str) -> str:
+    """The namespace's `slot` row in three layers, the later over the earlier: the held
+    row's non-empty times named in `keep` ($5), read under its lock, the writer's detail
+    ($4), and Postgres's clock under each key of `stamp` ($6), in the form ClickHouse's
+    `toString(now64(3, 'UTC'))` gives. One clock read gives the stamps and a new row's
+    version."""
+    return (
+        _INSERT
+        + f"SELECT $1, $2, '{slot}', $3, $4::jsonb || coalesce((SELECT jsonb_object_agg(k, "
+        + "to_char(c.at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.MS')) "
+        + "FROM unnest($6::text[]) AS k), '{}'), $7, date_trunc('milliseconds', c.at) "
+        + "FROM (SELECT clock_timestamp() AS at) AS c "
+        + "ON CONFLICT (org, namespace, slot) DO UPDATE SET value = EXCLUDED.value, "
+        + "detail = coalesce((SELECT jsonb_object_agg(k, t.detail -> k) "
+        + "FROM unnest($5::text[]) AS k "
+        + "WHERE jsonb_typeof(t.detail -> k) = 'string' AND t.detail ->> k <> ''), '{}') "
+        + f"|| EXCLUDED.detail, actor = EXCLUDED.actor, written_at = {_VERSION}"
+    )
+
+
+# Each layered slot has its own statement, with the slot a literal of it. The postings'
+# slots are named in server.knowledge.domain.chunk_terms, which core does not import.
+WRITE_BUILD = _layered(BUILD)
+WRITE_TERMS = _layered("terms")
+WRITE_TERMS_RESET = _layered("terms_reset")
 
 # The value of every slot of the org's namespaces: what the cached state holds.
 STATE = "SELECT namespace, slot, value FROM loom.chunk_vector_state WHERE org = $1"
@@ -146,8 +156,7 @@ _SAMPLED = (
 )
 _SLOT_ROWS = (
     f"SELECT org, namespace, slot, value, {_SAMPLED} AS detail, {_WRITTEN_MS}, {_NOW_MS} "
-    "FROM loom.chunk_vector_state WHERE slot = ANY($1::text[])<of> "
-    "ORDER BY org, namespace, slot"
+    "FROM loom.chunk_vector_state WHERE slot = ANY($1::text[])<of>"
 )
 SLOT_ROWS = _SLOT_ROWS.replace("<of>", "")
 ORG_SLOT_ROWS = _SLOT_ROWS.replace("<of>", " AND org = $3")
@@ -165,22 +174,6 @@ def _unstorable_key(val: Any) -> bool:
     return False
 
 
-def _keep(val: Any) -> Any:
-    if isinstance(val, dict):
-        return {k: _keep(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_keep(v) for v in val]
-    return pg.keep_text(val)
-
-
-def _restore(val: Any) -> Any:
-    if isinstance(val, dict) and set(val) != {pg.ENCODED}:
-        return {k: _restore(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_restore(v) for v in val]
-    return pg.restore_text(val)
-
-
 def encoded(detail: str) -> dict[str, Any]:
     """A writer's detail (JSON text) as the column keeps it. ValueError for one that is
     not a JSON object, or has a key Postgres cannot store."""
@@ -189,7 +182,7 @@ def encoded(detail: str) -> dict[str, Any]:
         raise ValueError("a vector index state detail is a JSON object")
     if _unstorable_key(parsed):
         raise ValueError("a vector index state detail has a key Postgres cannot store")
-    return {k: _keep(v) for k, v in parsed.items()}
+    return {k: pg.keep_text(v) for k, v in parsed.items()}
 
 
 def _actor(actor: str) -> str:
@@ -204,7 +197,7 @@ def _raw(records: Sequence[Any]) -> tuple[list[dict[str, Any]], int]:
             "namespace": r["namespace"],
             "slot": r["slot"],
             "value": r["value"],
-            "detail": _restore(r["detail"]),
+            "detail": pg.restore_text(r["detail"]),
             "written_ms": int(r["written_ms"]),
         }
         for r in records
@@ -271,7 +264,7 @@ async def fill_wait_seconds(
     if not records:
         return 0.0
     now_ms = int(records[0]["now_ms"])
-    return fill_wait_ms((_restore(r["started"]) for r in records), now_ms, limit_s) / 1000
+    return fill_wait_ms((pg.restore_text(r["started"]) for r in records), now_ms, limit_s) / 1000
 
 
 async def graph_bytes_held(*, leave_out: tuple[str, str] | None = None) -> int:
@@ -279,7 +272,7 @@ async def graph_bytes_held(*, leave_out: tuple[str, str] | None = None) -> int:
     one catching up, whose method is `hnsw`: the room they take in ClickHouse's index
     cache. `leave_out` is an (org, namespace) not counted."""
     return sum(
-        graph_bytes(_restore(r["graph_bytes"]))
+        graph_bytes(pg.restore_text(r["graph_bytes"]))
         for r in await pg.fetch(GRAPH_BYTES)
         if (r["org"], r["namespace"]) != leave_out
     )
@@ -293,10 +286,12 @@ async def read_slots(
     sample: str = "",
 ) -> tuple[list[dict[str, Any]], int]:
     """Raw rows of these slots, of the deployment, of one org or of one of its
-    namespaces, and Postgres's clock, in key order. A list a detail holds under
-    `sample` comes back cut to its first element, so a read of many rows says whether
-    it is empty without reading it."""
+    namespaces, in no order, and Postgres's clock. A list a detail holds under `sample`
+    comes back cut to its first element, so a read of many rows says whether it is
+    empty without reading it."""
     if org is None:
+        if namespace is not None:
+            raise ValueError("a namespace is read within its org")
         return _raw(await pg.fetch(SLOT_ROWS, list(slots), sample))
     if pg.unstorable(org) or (namespace is not None and pg.unstorable(namespace)):
         return [], 0
@@ -327,10 +322,27 @@ async def write_reset_every_index(*, detail: str, actor: str) -> None:
     await pg.execute(WRITE_RESET_EVERY_INDEX, encoded(detail), _actor(actor))
 
 
-async def write_layered(
+async def _write_layered(
+    statement: str,
     org: str,
     namespace: str,
-    slot: str,
+    value: str,
+    *,
+    detail: str,
+    keep: Sequence[str],
+    stamp: Sequence[str],
+    actor: str,
+) -> None:
+    if pg.unstorable(org) or pg.unstorable(namespace):
+        return
+    await pg.execute(
+        statement, org, namespace, value, encoded(detail), list(keep), list(stamp), _actor(actor)
+    )
+
+
+async def write_build(
+    org: str,
+    namespace: str,
     value: str,
     *,
     detail: str,
@@ -338,19 +350,31 @@ async def write_layered(
     stamp: Sequence[str] = (),
     actor: str,
 ) -> None:
-    """The namespace's `slot` row (`build`, `terms` or `terms_reset`): `detail`, over the
-    times of the held row named in `keep`, with Postgres's clock under each key of
-    `stamp`."""
-    if pg.unstorable(org) or pg.unstorable(namespace):
-        return
-    await pg.execute(
-        WRITE_LAYERED,
-        org,
-        namespace,
-        slot,
-        value,
-        encoded(detail),
-        list(keep),
-        list(stamp),
-        _actor(actor),
+    """The namespace's `build` row: `detail`, over the times of the held row named in
+    `keep`, with Postgres's clock under each key of `stamp`."""
+    await _write_layered(
+        WRITE_BUILD, org, namespace, value, detail=detail, keep=keep, stamp=stamp, actor=actor
+    )
+
+
+async def write_terms(
+    org: str,
+    namespace: str,
+    value: str,
+    *,
+    detail: str,
+    keep: Sequence[str] = (),
+    stamp: Sequence[str] = (),
+    actor: str,
+) -> None:
+    """The namespace's `terms` row, in the same layers."""
+    await _write_layered(
+        WRITE_TERMS, org, namespace, value, detail=detail, keep=keep, stamp=stamp, actor=actor
+    )
+
+
+async def write_terms_reset(org: str, namespace: str, *, actor: str) -> None:
+    """The namespace's `terms_reset` row: a request to write its postings again."""
+    await _write_layered(
+        WRITE_TERMS_RESET, org, namespace, "", detail="{}", keep=(), stamp=(), actor=actor
     )

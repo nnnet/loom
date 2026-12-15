@@ -29,6 +29,7 @@ import pytest
 
 from server.core.ch import DEADLINE_MESSAGE, LateSendError, statement_timeout_var
 from server.core.vectors.index import domain as vi
+from server.core.vectors.index import pg_state
 from server.core.vectors.index import state as index_state
 from server.erasure.app import saga_steps
 from server.knowledge.domain import chunk_terms as terms
@@ -554,7 +555,8 @@ def test_the_worker_writes_only_the_terms_slot() -> None:
     of the slot, on a worker that writes another slot of the table (it would overwrite
     a method or a build row), on a row written with the process's clock, on a copy of
     the statement outside core's module, and on a fill start recorded under another key
-    than the one an erasure's wait reads."""
+    than the one an erasure's wait reads. Under the Postgres authority each of the two
+    slots has its own statement in core's Postgres module, with its slot a literal."""
     sources = _sources()
     insert = re.compile(r"INSERT\s+INTO\s+loom\.chunk_vector_state\b")
     # The Postgres authority's statements on its table.
@@ -588,6 +590,21 @@ def test_the_worker_writes_only_the_terms_slot() -> None:
         )
     }
     assert callers == {"server/knowledge/workers/chunk_terms.py"}
+    for statement, slot in (
+        (pg_state.WRITE_TERMS, terms.TERMS),
+        (pg_state.WRITE_TERMS_RESET, terms.TERMS_RESET),
+    ):
+        written = statement.split(" FROM ")[0]
+        assert f", '{slot}', " in written and "clock_timestamp()" in statement
+        others = (*vi.SLOTS, terms.TERMS, terms.TERMS_RESET)
+        assert not any(f"'{other}'" in written for other in others if other != slot)
+    # Postgres's `terms_reset` writer has no caller yet.
+    reset = re.compile(r"(?<![\w.])(?:\w+\.)*write_terms_reset\(")
+    assert not any(
+        reset.search(line) and not line.lstrip().startswith(("async def ", "def "))
+        for text in sources.values()
+        for line in text.splitlines()
+    )
     # The reset's writer is the operator's command
     # (tests/unit/test_cli_lexical_postings.py); the worker's module does not name the slot.
     assert "TERMS_RESET" not in sources["server/knowledge/workers/chunk_terms.py"]
@@ -742,7 +759,7 @@ def test_the_postgres_rows_read_as_the_terms_state() -> None:
     of both slots and Postgres's clock (`terms_rows`), with ClickHouse's columns: the
     `terms` row's value, detail, age and stamp ages, and the `terms_reset` version."""
     now = 1_800_000_000_000
-    checked = vi.written_at(now - 7_000).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    checked = vi.from_epoch_ms(now - 7_000).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     detail = {"reset": now - 9_000, terms.CHECKED_AT: checked, "suspects": [4], "cursor": ["a", 3]}
     rows = [
         {"slot": terms.TERMS, "value": terms.COMPLETE, "detail": detail, "written_ms": now - 2_000},
