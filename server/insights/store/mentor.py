@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.core import pg
 from server.core.grant_sql import LIVE_GRANT
 from server.core.repo_base import _CHClient, _default_client
+from server.insights.store import pg_service_accounts
 from server.memory.domain.memory_types import NON_SEARCHABLE_TYPES
 from server.memory.domain.namespace_shapes import HOOK_READ_KEYS, STRUCTURED_TYPES
 from server.memory.domain.temporal_sql import served_status_sql
@@ -66,6 +68,13 @@ _CREDITED_KEYS = (
     "SELECT arrayJoin(memories_used) AS k FROM loom.agent_runs FINAL "
     f"WHERE {_SCOPE} AND agent = {{agent:String}} "
     "AND started_at >= now() - INTERVAL {win:UInt32} SECOND"
+)
+
+# Under the Postgres authority, the namespaces live grants give the subjects, their
+# inheriting tokens' creators read from Postgres first (`ProfileReads.granted_namespaces`).
+GRANTED_NAMESPACES = (
+    "SELECT DISTINCT namespace FROM loom.namespace_grants FINAL "
+    f"WHERE org = {{org:String}} AND {LIVE_GRANT} AND subject IN {{subjects:Array(String)}}"
 )
 
 
@@ -369,6 +378,11 @@ class ProfileReads:
     async def granted_namespaces(self, subjects: list[str]) -> set[str]:
         """The namespaces live grants give these subjects; a service account
         inherits its creator's grants when it was minted to."""
+        if pg.enabled():
+            # The creators from Postgres, where the accounts live: at most one a subject.
+            creators = await pg_service_accounts.inheriting_creators(self.params["org"], subjects)
+            rows = await self._rows(GRANTED_NAMESPACES, subjects=[*subjects, *creators])
+            return {str(r["namespace"]) for r in rows if r.get("namespace")}
         rows = await self._rows(
             """
             SELECT DISTINCT namespace FROM loom.namespace_grants FINAL

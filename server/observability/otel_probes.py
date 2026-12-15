@@ -14,6 +14,7 @@ from collections.abc import Callable
 from datetime import UTC
 from typing import Any
 
+from server.core import pg
 from server.core.ch_errors import error_code
 from server.core.event_source import ALL_EVENTS
 from server.core.naming import not_reserved_sql
@@ -463,6 +464,79 @@ _AGENT_TRUSTS_SQL = f"""
 """
 
 
+# Under the Postgres authority the trusts live in Postgres and the namespaces in
+# ClickHouse: the auth retention worker reads the active agent trusts from Postgres and has
+# ClickHouse count the live namespaces each machine mark tags, binding no list (one row
+# per mark that tags a live namespace), then joins the two here (`read_agent_trusts`). A
+# gauge thread has no event loop to read Postgres on, so the probe exports that reading.
+_AGENT_MARKS_SQL = f"""
+        SELECT org, mark, count() AS made,
+               countIf(created_at >= now() - INTERVAL {{window:UInt32}} SECOND) AS recent
+        FROM loom.namespaces FINAL
+        ARRAY JOIN tags AS mark
+        WHERE startsWith(mark, 'machine:') AND active = 1
+        GROUP BY org, mark
+        SETTINGS {integrity_census.FINAL_SINGLE_PASS}
+"""
+# not a setting: the agent trust gauges' cache period (metrics_gauges), which it matches
+AGENT_TRUSTS_PERIOD_S = 300.0
+_Series = dict[str, list[tuple[float, dict[str, str]]]]
+# The worker's last reading and the monotonic time it was taken, and when it last tried.
+_agent_trusts: tuple[_Series, float] | None = None
+_agent_trusts_tried = 0.0
+
+
+def _agent_trust_series(
+    trusts: list[tuple[str, str, int]], marks: dict[tuple[str, str], tuple[int, int]]
+) -> _Series:
+    """The four totals of `_AGENT_TRUSTS_SQL` from the trusts (org, name, max_agents) and
+    the live namespaces (made, recent) each (org, mark) tags."""
+    surge = int(settings.otel_trust_surge_agents)
+    counts = [(*marks.get((org, f"machine:{name}"), (0, 0)), cap) for org, name, cap in trusts]
+    return {
+        "agent_trust_agents": [(float(sum(made for made, _, _ in counts)), {})],
+        "agent_trusts_at_cap": [(float(sum(made >= cap for made, _, cap in counts)), {})],
+        "agent_trusts": [(float(len(counts)), {})],
+        "agent_trusts_surging": [(float(sum(recent >= surge for _, recent, _ in counts)), {})],
+    }
+
+
+async def read_agent_trusts(ch: Any) -> None:
+    """Under the Postgres authority, read the agent trusts' totals for the probe to export,
+    at most once every `AGENT_TRUSTS_PERIOD_S`, a failed try included."""
+    from server.auth import pg_machines
+
+    global _agent_trusts, _agent_trusts_tried
+    if _agent_trusts_tried and time.monotonic() - _agent_trusts_tried < AGENT_TRUSTS_PERIOD_S:
+        return
+    _agent_trusts_tried = time.monotonic()
+    trusts = [
+        (str(t["org"]), str(t["name"]), int(t["max_agents"]))
+        for t in await pg_machines.agent_trusts()
+    ]
+    rows = await ch.query_all(
+        _AGENT_MARKS_SQL, params={"window": settings.otel_trust_surge_window_s}
+    )
+    marks = {(str(r["org"]), str(r["mark"])): (int(r["made"]), int(r["recent"])) for r in rows}
+    _agent_trusts = (_agent_trust_series(trusts, marks), time.monotonic())
+
+
+def _agent_trusts_fresh() -> bool:
+    """Whether this process holds a reading younger than two probe periods: only the
+    process that runs the worker does."""
+    held = _agent_trusts
+    return held is not None and time.monotonic() - held[1] <= 2 * AGENT_TRUSTS_PERIOD_S
+
+
+def _agent_trusts_read() -> _Series | None:
+    """The worker's reading while it is fresh; None (no observation) otherwise."""
+    held = _agent_trusts
+    return held[0] if held is not None and _agent_trusts_fresh() else None
+
+
+setattr(_agent_trusts_read, "reads_here", _agent_trusts_fresh)  # noqa: B010 — a function declares no field
+
+
 def _probe_agent_trusts() -> dict[str, list[tuple[float, dict[str, str]]]]:
     """The agent trusts' deployment totals; cached five minutes."""
     params = {
@@ -525,7 +599,11 @@ def _state_gauge_probes() -> dict[str, Any]:
         "ch_probe": _probe_state,
         "code_probe": _census_only(_probe_code_state),
         "storage_probe": _census_only(_probe_storage),
-        "agent_trusts_probe": _census_only(_probe_agent_trusts),
+        # Under the Postgres authority the auth retention worker's reading, exported where
+        # that worker runs.
+        "agent_trusts_probe": (
+            _agent_trusts_read if pg.enabled() else _census_only(_probe_agent_trusts)
+        ),
         "index_cache_probe": _census_only(_probe_index_cache),
     }
 

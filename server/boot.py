@@ -434,10 +434,11 @@ async def copy_tables(ch: Any) -> int:
     """Under the Postgres authority, copy each ClickHouse table this release moves to
     Postgres (`server.core.pg_copy`) that an earlier boot or `loom migrate` did not,
     before this process or a worker it leads serves it."""
-    from server.auth import attempts, claims, keyring
+    from server.auth import attempts, claims, keyring, machines, service_accounts
     from server.core import pg_copy
 
-    return await pg_copy.copy_at_boot(ch, [attempts.COPY, claims.COPY, keyring.COPY])
+    copies = [attempts.COPY, claims.COPY, keyring.COPY, machines.COPY, service_accounts.COPY]
+    return await pg_copy.copy_at_boot(ch, copies)
 
 
 async def copy_to_postgres(ch: Any) -> None:

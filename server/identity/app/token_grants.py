@@ -26,7 +26,9 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from server.auth import pg_service_accounts
 from server.auth.aliases import lowered
+from server.core import pg
 from server.core.datetimes import naive_utc_now_seconds
 from server.identity.app import me_callers, namespace_classification
 from server.identity.store import grants as grants_repo
@@ -209,6 +211,23 @@ async def revoke_token_grants(
     return len(rows)
 
 
+async def _unrevoked_tokens_of(org: str, creators: list[str], *, ch: Any) -> list[str]:
+    """The subjects of the unrevoked tokens any of `creators` made in `org`, matched in
+    any case, as the token list matches its maker."""
+    if pg.enabled():
+        return await pg_service_accounts.unrevoked_of(org, lowered(creators))
+    sa_rows = await ch.query_all(
+        """
+        SELECT DISTINCT sa_subject FROM loom.service_accounts FINAL
+        WHERE org = {org:String} AND lower(created_by) IN {subs:Array(String)}
+          AND revoked_at IS NULL
+        """,
+        # Any case, as the token list matches its maker.
+        params={"org": org, "subs": lowered(creators)},
+    )
+    return [str(r.get("sa_subject") or "") for r in sa_rows]
+
+
 async def cascade_revoke_to_created_tokens(
     org: str,
     namespace: str,
@@ -255,18 +274,8 @@ async def cascade_revoke_to_created_tokens(
         log.warning("token grant cascade: spellings of %r unread: %s", subject, e)
         creators = [subject]
     creators = list(dict.fromkeys([*taken, *creators]))
-    sa_rows = await ch.query_all(
-        """
-        SELECT DISTINCT sa_subject FROM loom.service_accounts FINAL
-        WHERE org = {org:String} AND lower(created_by) IN {subs:Array(String)}
-          AND revoked_at IS NULL
-        """,
-        # Any case, as the token list matches its maker.
-        params={"org": org, "subs": lowered(creators)},
-    )
     touched = 0
-    for r in sa_rows:
-        sa = str(r.get("sa_subject") or "")
+    for sa in await _unrevoked_tokens_of(org, creators, ch=ch):
         if sa and await revoke_token_grants(org, sa, namespace=namespace, ch=ch):
             touched += 1
     return touched

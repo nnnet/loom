@@ -902,7 +902,8 @@ upgrade to v1.4.2 first with the [upgrade procedure](#upgrade-procedure), which 
    again, so a copy longer than the budget still ends, after a restart. To copy with no
    probe and no restart, run the new build's `loom migrate` with the new build's settings
    before the start: it applies the migrations and makes the copy, and leaves the boot
-   nothing to copy.
+   nothing to copy. Until the bots are copied, `loom bot create` and `loom bot disable`
+   refuse, since either could miss a bot not yet copied.
 
    The full stop publishes nothing: keep `LOOM_JWT_SECRET` as it is, run no
    `loom deployment publish`, and on Helm leave `mustMatchChange.publish` unchanged. Under

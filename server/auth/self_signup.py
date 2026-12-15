@@ -33,7 +33,7 @@ import idna
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from server.auth import tenancy
+from server.auth import pg_service_accounts, tenancy
 from server.auth.attempts import Attempts, client_address
 from server.auth.claim_codes import hash_claim_code_off_loop
 from server.auth.directory import directory
@@ -44,7 +44,7 @@ from server.auth.passwords import (
     PASSWORD_MIN_LENGTH,
     hash_password_off_loop,
 )
-from server.core import grant_cache, leases, write_deadline
+from server.core import grant_cache, leases, pg, write_deadline
 from server.core.ch import get_client, sequential_reads, set_query_tag
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import GrantBusyError
@@ -402,6 +402,45 @@ def claimable_namespace(name: str) -> str:
     return namespace
 
 
+# The legs of the name-in-use read (`refuse_empowered`): an unrevoked grant or a namespace,
+# an unrevoked token (read in Postgres under the Postgres authority, where the tokens live),
+# and the task plane's names.
+_HELD_ACCOUNTS = """
+        SELECT 1 AS held
+        FROM loom.namespace_grants FINAL
+        WHERE org = {org:String} AND lower(subject) = {name:String} AND revoked_at IS NULL
+        LIMIT 1
+        UNION ALL
+        SELECT 1 AS held
+        FROM loom.namespaces FINAL
+        WHERE org = {org:String} AND lower(owner_email) = {name:String}
+        LIMIT 1
+"""
+_HELD_TOKENS = """        UNION ALL
+        SELECT 1 AS held
+        FROM loom.service_accounts FINAL
+        WHERE org = {org:String} AND lower(created_by) = {name:String} AND revoked_at IS NULL
+        LIMIT 1
+"""
+_HELD_TASKS = """        UNION ALL
+        SELECT 1 AS held
+        FROM loom.task_inboxes FINAL
+        WHERE org = {org:String} AND is_deleted = 0
+          AND (has(arrayMap(p -> lower(p), posters), {name:String})
+               OR lower(created_by) IN ('human:' || {name:String}, 'process:' || {name:String}))
+        LIMIT 1
+        UNION ALL
+        SELECT 1 AS held
+        FROM loom.task_poster_policies FINAL
+        WHERE org = {org:String} AND is_deleted = 0 AND lower(poster) = {name:String}
+        LIMIT 1
+        UNION ALL
+        SELECT 1 AS held
+        FROM loom.tasks
+        WHERE org = {org:String} AND lower(from_subject) = {name:String}
+        LIMIT 1
+        """
+
 _LIVE_ORG_ADMIN = """
         UNION ALL
         SELECT 1 AS held
@@ -426,43 +465,14 @@ async def refuse_empowered(ch: Any, org: str, name: str) -> None:
     if settings.cell and await org_admins.is_admin(org, name):
         raise _name_claimed(name)
     admins = _LIVE_ORG_ADMIN if org_admins.local() else ""
-    reserved = await ch.query_one(
-        """
-        SELECT 1 AS held
-        FROM loom.namespace_grants FINAL
-        WHERE org = {org:String} AND lower(subject) = {name:String} AND revoked_at IS NULL
-        LIMIT 1
-        UNION ALL
-        SELECT 1 AS held
-        FROM loom.namespaces FINAL
-        WHERE org = {org:String} AND lower(owner_email) = {name:String}
-        LIMIT 1
-        UNION ALL
-        SELECT 1 AS held
-        FROM loom.service_accounts FINAL
-        WHERE org = {org:String} AND lower(created_by) = {name:String} AND revoked_at IS NULL
-        LIMIT 1
-        UNION ALL
-        SELECT 1 AS held
-        FROM loom.task_inboxes FINAL
-        WHERE org = {org:String} AND is_deleted = 0
-          AND (has(arrayMap(p -> lower(p), posters), {name:String})
-               OR lower(created_by) IN ('human:' || {name:String}, 'process:' || {name:String}))
-        LIMIT 1
-        UNION ALL
-        SELECT 1 AS held
-        FROM loom.task_poster_policies FINAL
-        WHERE org = {org:String} AND is_deleted = 0 AND lower(poster) = {name:String}
-        LIMIT 1
-        UNION ALL
-        SELECT 1 AS held
-        FROM loom.tasks
-        WHERE org = {org:String} AND lower(from_subject) = {name:String}
-        LIMIT 1
-        """
-        + admins,
-        params={"org": org, "name": name},
-    )
+    if pg.enabled():
+        # The tokens live in Postgres: any leg that holds answers reserved.
+        if await pg_service_accounts.made_by_person(org, name):
+            raise _name_claimed(name)
+        sql = _HELD_ACCOUNTS + _HELD_TASKS
+    else:
+        sql = _HELD_ACCOUNTS + _HELD_TOKENS + _HELD_TASKS
+    reserved = await ch.query_one(sql + admins, params={"org": org, "name": name})
     if reserved is not None:
         raise _name_claimed(name)
 
@@ -739,30 +749,28 @@ async def _provision_agent(
         settings={"async_insert": 0, "wait_for_async_insert": 1},
     )
     await grant_cache.changed(org, [sa_subject])
+    token_row = {
+        "org": org,
+        "name": f"{AGENT_NAME_PREFIX}{input.name.strip()}",
+        "sa_subject": sa_subject,
+        "namespaces": [namespace],
+        "roles": ["writer"],
+        "ttl_days": int(input.ttl_days or 0),
+        "created_by": namespace,
+        "created_at": now,
+        "expires_at": expires_at,
+        "revoked_at": None,
+        "revoked_by": "",
+        "kind": "agent",
+        "client": AGENT_CLIENT,
+        "inherit_creator_grants": False,
+        "ns_roles": json.dumps({namespace: "writer"}),
+    }
     with identity_write(org):
-        await ch.insert(
-            "loom.service_accounts",
-            [
-                {
-                    "org": org,
-                    "name": f"{AGENT_NAME_PREFIX}{input.name.strip()}",
-                    "sa_subject": sa_subject,
-                    "namespaces": [namespace],
-                    "roles": ["writer"],
-                    "ttl_days": int(input.ttl_days or 0),
-                    "created_by": namespace,
-                    "created_at": now,
-                    "expires_at": expires_at,
-                    "revoked_at": None,
-                    "revoked_by": "",
-                    "version": time.time_ns(),
-                    "kind": "agent",
-                    "client": AGENT_CLIENT,
-                    "inherit_creator_grants": False,
-                    "ns_roles": json.dumps({namespace: "writer"}),
-                }
-            ],
-        )
+        if pg.enabled():
+            await pg_service_accounts.upsert(token_row)
+        else:
+            await ch.insert("loom.service_accounts", [{**token_row, "version": time.time_ns()}])
     return AgentSignupOutput(
         token=token,
         namespace=namespace,

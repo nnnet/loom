@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from server.auth import pg_machines, pg_service_accounts
 from server.auth.revocation import SCIM_PREFIX
 from server.cli.instance_bundle import BundleWriter, TransferRefused
 from server.core.ch import sequential_reads
@@ -247,6 +248,8 @@ async def _identity_sections(
 ) -> set[tuple[str, str]]:
     """The deployment's identity and settings rows of the orgs; returns each (org, subject)
     that wrote a policy, a guide revision or an identity decision the bundle carries."""
+    from server.core import pg
+
     p: dict[str, Any] = {"orgs": orgs}
     in_orgs = "org IN {orgs:Array(String)}"
     # The namespaces of the orgs, kept here: a list of them could pass what one parameter
@@ -322,23 +325,32 @@ async def _identity_sections(
     )
     # Listed for their owners to set up again: credentials the source issued or encrypted,
     # and trust it placed in an outside issuer, never move.
-    await _table(
-        w,
-        ch,
-        "service_accounts",
-        "SELECT org, name, sa_subject, kind, created_by, namespaces, roles "
-        f"FROM loom.service_accounts FINAL WHERE {in_orgs} AND revoked_at IS NULL "
-        "AND (expires_at IS NULL OR expires_at > now())",
-        p,
-    )
-    await _table(
-        w,
-        ch,
-        "bots",
-        "SELECT org, name, issuer, ns_roles, updated_by FROM loom.machine_identities FINAL "
-        f"WHERE {in_orgs} AND active",
-        p,
-    )
+    if pg.enabled():
+        for section, rows in (
+            ("service_accounts", pg_service_accounts.export_rows(orgs)),
+            ("bots", pg_machines.export_rows(orgs)),
+        ):
+            with w.section(section) as sink:
+                async for r in rows:
+                    sink.write(r)
+    else:
+        await _table(
+            w,
+            ch,
+            "service_accounts",
+            "SELECT org, name, sa_subject, kind, created_by, namespaces, roles "
+            f"FROM loom.service_accounts FINAL WHERE {in_orgs} AND revoked_at IS NULL "
+            "AND (expires_at IS NULL OR expires_at > now())",
+            p,
+        )
+        await _table(
+            w,
+            ch,
+            "bots",
+            "SELECT org, name, issuer, ns_roles, updated_by FROM loom.machine_identities FINAL "
+            f"WHERE {in_orgs} AND active",
+            p,
+        )
     await _table(
         w,
         ch,

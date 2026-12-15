@@ -9,7 +9,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.core import cell, ch
+from server.auth import pg_machines
+from server.core import cell, ch, pg
 from server.core.datetimes import as_aware_utc
 from server.core.grant_sql import VERIFIED_EMAIL_SQL
 from server.core.scim_tokens import tokens
@@ -169,12 +170,17 @@ class _Decision:
         name = subject.lower().removeprefix("sa:").partition(":")[0]
         if not name:
             raise _Refused
-        bot = await self.query(
-            "SELECT active FROM loom.machine_identities FINAL WHERE name = {name:String} LIMIT 1",
-            {"name": name},
-        )
-        if bot is not None:
-            if not bot["active"]:
+        if pg.enabled():
+            active = await pg_machines.active(name)
+        else:
+            bot = await self.query(
+                "SELECT active FROM loom.machine_identities FINAL WHERE name = {name:String} "
+                "LIMIT 1",
+                {"name": name},
+            )
+            active = None if bot is None else bool(bot["active"])
+        if active is not None:
+            if not active:
                 raise _Refused
             return []
         row = await service_accounts._creator_row(

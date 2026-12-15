@@ -29,11 +29,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
-from server.core import org_registry
+from server.core import org_registry, pg
 from server.core.grant_sql import LIVE_GRANT
 from server.core.repo_base import _CHClient, _default_client
 from server.identity.domain.read_scope import ReadFilters, scope_where
 from server.tasks.domain.cursors import BACKFILLED
+from server.tasks.store import pg_service_accounts
 from server.tasks.store.rows import (
     GrantSubjectRow,
     InboxCountRow,
@@ -212,6 +213,8 @@ async def list_service_accounts(
     org: str, *, ch: _CHClient | None = None
 ) -> list[ServiceAccountRow]:
     """Live service accounts of the org: the bots a poster picker can name."""
+    if pg.enabled():
+        return cast("list[ServiceAccountRow]", await pg_service_accounts.live(org))
     ch = ch or _default_client()
     return cast(
         "list[ServiceAccountRow]",
@@ -229,6 +232,8 @@ async def service_account_creator(org: str, sa_subject: str, *, ch: _CHClient | 
     """Who created a live service account: the one-hop link
     from a bot's subject to the principal that minted it. "" when unknown,
     revoked or expired."""
+    if pg.enabled():
+        return await pg_service_accounts.creator(org, sa_subject)
     ch = ch or _default_client()
     row = await ch.query_one(
         "SELECT created_by FROM loom.service_accounts FINAL "
