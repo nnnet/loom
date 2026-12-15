@@ -27,12 +27,16 @@ CREATE TABLE IF NOT EXISTS loom.task_outbox (
     CHECK (lease_until <> 'infinity' OR fenced_until IS NOT NULL)
 ) WITH (fillfactor = 45, autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 10000);
 
--- The pass's claim, oldest seq first across orgs. No index holds lease_until,
--- fenced_until or attempts, so a claim and a counted refusal are HOT updates where the
--- row's page has room for its new version: fillfactor 45 keeps room for one more version
--- of each row a page holds, and every row is claimed about once, within a second of its
--- insert.
+-- The pass's claim, oldest seq first across orgs. No index holds lease_until or attempts,
+-- and only outbox_fenced's predicate reads fenced_until, which only parking sets, so a
+-- claim and a counted refusal that does not park are HOT updates where the row's page has
+-- room for its new version: fillfactor 45 keeps room for one more version of each row a
+-- page holds, and every row is claimed about once, within a second of its insert.
 CREATE INDEX IF NOT EXISTS outbox_seq ON loom.task_outbox (seq);
+-- The parked rows, for the backlog's count without reading the whole table: a parked row
+-- always has a fence, and few rows do.
+CREATE INDEX IF NOT EXISTS outbox_fenced ON loom.task_outbox (seq)
+    WHERE fenced_until IS NOT NULL;
 -- Each cursor scope's bound, its oldest unsent seq: an inbox's, and a poster's.
 CREATE INDEX IF NOT EXISTS outbox_inbox ON loom.task_outbox (org, inbox, seq);
 CREATE INDEX IF NOT EXISTS outbox_poster ON loom.task_outbox (org, from_subject, seq);

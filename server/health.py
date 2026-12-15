@@ -580,6 +580,7 @@ async def _backlog() -> dict[str, dict[str, Any]]:
     workers' readings live in the process that runs them, by default not this one).
     Its counts stop at LOOM_PG_BACKLOG_COUNT_CAP (`capped`); the block's `parked_*`
     fields count in full."""
+    from server.core import org_registry
     from server.knowledge.store import pg_documents
     from server.memory.store import pg_memory
     from server.tasks.store import pg_task_outbox
@@ -592,7 +593,10 @@ async def _backlog() -> dict[str, dict[str, Any]]:
             "memory": await pg_memory.backlog(cap),
             "audit_outbox": await pg_memory.outbox_backlog(cap),
             "knowledge": await pg_documents.backlog(cap),
-            "task_outbox": await pg_task_outbox.backlog(cap),
+            # Without the orgs no claim takes, as the send worker's own reading.
+            "task_outbox": await pg_task_outbox.backlog(
+                cap, await org_registry.work_refused() or []
+            ),
         }
         _backlog_cache["at"] = now
     age = round(now - _backlog_cache["at"], 1)

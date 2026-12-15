@@ -3,8 +3,9 @@
 event comes back from a claim whole, a claim takes a row again only once no earlier send
 of it can land, a delete and a refusal change nothing a later claim holds, a parked row
 holds no cursor and keeps its send's fence, which a retry and an erasure wait out, a
-scope's bound and a task's history probe read one index entry beside 10,000 waiting rows,
-a claim of 5,000 rows is HOT, and the erasure step and an org's deletion leave no row."""
+scope's bound and a task's history probe read one index entry beside 10,000 waiting rows
+and the backlog reading little more than its count's cap, a claim of 5,000 rows is HOT,
+and the erasure step and an org's deletion leave no row."""
 
 from __future__ import annotations
 
@@ -202,7 +203,7 @@ async def _bulk(n: int, first_seq: int) -> None:
     )
 
 
-async def test_a_bound_and_a_history_probe_read_one_entry_beside_the_backlog(
+async def test_the_probes_and_the_backlog_reading_stay_small_beside_waiting_rows(
     dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _bulk(10_000, 1_000)
@@ -220,6 +221,10 @@ async def test_a_bound_and_a_history_probe_read_one_entry_beside_the_backlog(
         monkeypatch, lambda: pg_task_outbox.history(ORG, str(uuid.UUID(int=1_000)), limit=1)
     )
     assert _rows_read(plan) == 1
+    # The backlog reading: the waiting count stops one past its cap, the parked count
+    # reads the fenced rows' index (none here) and the oldest one entry.
+    [plan] = await _plans(monkeypatch, lambda: pg_task_outbox.backlog(5, ["other"]))
+    assert _rows_read(plan) == 6 + 1
 
 
 async def test_a_claim_of_a_round_is_hot(dsn: str) -> None:

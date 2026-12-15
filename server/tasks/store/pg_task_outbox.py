@@ -224,11 +224,13 @@ async def backlog(cap: int, refused: Sequence[str]) -> pg_pipeline.Backlog:
     row = await pg.fetchrow(
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM loom.task_outbox "
         "  WHERE lease_until IS DISTINCT FROM 'infinity' LIMIT $1) p) AS pending, "
+        # A parked row has a fence: the count reads the fenced rows' index alone.
         "(SELECT count(*) FROM (SELECT 1 FROM loom.task_outbox "
-        "  WHERE lease_until = 'infinity' LIMIT $1) k) AS parked, "
-        "(SELECT extract(epoch FROM clock_timestamp()) - min(t.seq) / 1000000.0 "
+        "  WHERE fenced_until IS NOT NULL AND lease_until = 'infinity' LIMIT $1) k) AS parked, "
+        # An ordered walk of outbox_seq: min(seq) under the anti-join reads every row.
+        "(SELECT extract(epoch FROM clock_timestamp()) - t.seq / 1000000.0 "
         "  FROM loom.task_outbox t WHERE t.lease_until IS DISTINCT FROM 'infinity' "
-        f"  AND {org_registry.pg_refused_sql('t.org', 2)}) AS oldest",
+        f"  AND {org_registry.pg_refused_sql('t.org', 2)} ORDER BY t.seq LIMIT 1) AS oldest",
         cap + 1,  # one past the cap says the count stopped
         list(refused),
     )

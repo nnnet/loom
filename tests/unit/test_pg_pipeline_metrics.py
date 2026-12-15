@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -169,13 +170,15 @@ def test_the_error_code_goes_on_the_error_counter_only(monkeypatch: pytest.Monke
     assert "loom.error_code" not in duration.points[0][1]
 
 
-def _readings_of(source_reads: list[str]) -> Any:
-    def reading(source: str) -> Any:
-        async def read(cap: int) -> pg_pipeline.Backlog:
-            source_reads.append(source)
+def _readings_of(source_reads: list[tuple[str, tuple[Any, ...]]]) -> Any:
+    def reading(source: str, real: Any) -> Any:
+        """A fake of `real` with its signature: a call `real` would refuse fails here."""
+
+        def read(*args: Any) -> pg_pipeline.Backlog:
+            source_reads.append((source, args))
             return pg_pipeline.Backlog(1, 4, 2.0)
 
-        return read
+        return create_autospec(real, side_effect=read)
 
     return reading
 
@@ -184,16 +187,25 @@ def test_health_reads_the_backlog_itself_once_per_cache_period(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from server import health
+    from server.core import org_registry
     from server.knowledge.store import pg_documents
     from server.memory.store import pg_memory
     from server.tasks.store import pg_task_outbox
 
-    reads: list[str] = []
+    reads: list[tuple[str, tuple[Any, ...]]] = []
     reading = _readings_of(reads)
-    monkeypatch.setattr(pg_memory, "backlog", reading("memory"))
-    monkeypatch.setattr(pg_memory, "outbox_backlog", reading("audit_outbox"))
-    monkeypatch.setattr(pg_documents, "backlog", reading("knowledge"))
-    monkeypatch.setattr(pg_task_outbox, "backlog", reading("task_outbox"))
+    monkeypatch.setattr(pg_memory, "backlog", reading("memory", pg_memory.backlog))
+    monkeypatch.setattr(
+        pg_memory, "outbox_backlog", reading("audit_outbox", pg_memory.outbox_backlog)
+    )
+    monkeypatch.setattr(pg_documents, "backlog", reading("knowledge", pg_documents.backlog))
+    monkeypatch.setattr(pg_task_outbox, "backlog", reading("task_outbox", pg_task_outbox.backlog))
+
+    async def work_refused() -> list[str]:
+        return ["suspended-org"]
+
+    monkeypatch.setattr(org_registry, "work_refused", work_refused)
+    monkeypatch.setattr(settings, "pg_backlog_count_cap", 7)
     monkeypatch.setattr(health, "_backlog_cache", {"at": None, "value": None})
     clock = ManualClock(t=50.0)
     monkeypatch.setattr(health, "time", clock)
@@ -206,7 +218,13 @@ def test_health_reads_the_backlog_itself_once_per_cache_period(
         "pending": 1, "parked": 4, "oldest_age_s": 2.0, "capped": False, "reading_age_s": 0.0,
     }  # fmt: skip
     assert cached["memory"]["reading_age_s"] == 9.0
-    assert reads == ["memory", "audit_outbox", "knowledge", "task_outbox"]
+    # The task outbox's oldest leaves out the orgs no claim takes, as the worker's does.
+    assert reads == [
+        ("memory", (7,)),
+        ("audit_outbox", (7,)),
+        ("knowledge", (7,)),
+        ("task_outbox", (7, ["suspended-org"])),
+    ]
     clock.advance(1)  # the period is over: read again
     asyncio.run(health._backlog())
     assert len(reads) == 8

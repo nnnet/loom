@@ -103,6 +103,8 @@ def test_the_table_leads_its_keys_with_org_and_keeps_the_claim_walk_on_seq() -> 
     assert "CHECK (lease_until <> 'infinity' OR fenced_until IS NOT NULL)" in ddl
     for index in ("(org, inbox, seq)", "(org, from_subject, seq)", "(org, task_id, seq)"):
         assert index in ddl
+    # The backlog counts the parked rows by this index, which a claim leaves out.
+    assert re.search(r"\(seq\)\s+WHERE fenced_until IS NOT NULL;", ddl)
 
 
 def test_an_event_round_trips_whole_with_the_defaults_task_events_fills() -> None:
@@ -267,8 +269,11 @@ async def test_the_backlog_counts_waiting_and_parked_and_ages_the_oldest_waiting
     )
     [(sql, args)] = fake.sent
     assert sql.count("lease_until IS DISTINCT FROM 'infinity'") == 2 and args == (6, ["held"])
-    # The oldest leaves out what no claim takes: a suspended, deleting or deleted org's.
-    assert org_registry.pg_refused_sql("t.org", 2) in sql
+    # The parked count reads the fenced rows' index alone.
+    assert "fenced_until IS NOT NULL AND lease_until = 'infinity'" in sql
+    # The oldest leaves out what no claim takes: a suspended, deleting or deleted org's,
+    # by an ordered walk of outbox_seq.
+    assert f"{org_registry.pg_refused_sql('t.org', 2)} ORDER BY t.seq LIMIT 1" in sql
 
 
 # ---------------------------------------------------------------- the send worker
