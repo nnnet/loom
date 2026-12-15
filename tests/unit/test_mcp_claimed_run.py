@@ -66,14 +66,17 @@ def _call(
     claim: str = CLAIM,
     session: str = "s",
     auth: Any = MAYA,
+    session_stamps: bool = True,
 ) -> mcp_call._AdmittedCall:
     """One admitted `tools/call` of `op_name` in MCP session `session`, whose request
-    claims `claim`: the session stamp, then the claim step, as `_call_tool` runs them.
-    Returns the call as the handler gets it."""
+    claims `claim`: the session stamp, which must fill `run_id` exactly when
+    `session_stamps`, then the claim step, as `_call_tool` runs them. Returns the call
+    as the handler gets it."""
     op = OPERATIONS_BY_NAME[op_name]
     arguments = {**DEFAULTS, **arguments}
     run_context.set_claimed_run(claim)
     _, stamped = mcp_call._stamp_session_run(op, arguments, DEFAULTS, session)
+    assert stamped is session_stamps
     admitted = mcp_call._AdmittedCall(
         req_id=1,
         op=op,
@@ -126,7 +129,7 @@ def test_an_unstamped_call_still_takes_the_claim(
         mcp_runs._BEGIN_FAILED_AT.put(run_id, time.monotonic())
     else:
         session = ""
-    call = _call("decision.record", DECISION, session=session)
+    call = _call("decision.record", DECISION, session=session, session_stamps=False)
     assert call.input_obj.run_id == call.arguments["run_id"] == CLAIM
     assert call.stamped_run
     assert checks.asked == [("acme", "home", CLAIM)]
@@ -158,7 +161,7 @@ def test_no_claim_reads_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_named_run_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
     checks = _checks(monkeypatch, True)
-    call = _call("decision.record", {**DECISION, "run_id": "cx-7"})
+    call = _call("decision.record", {**DECISION, "run_id": "cx-7"}, session_stamps=False)
     assert call.input_obj.run_id == call.arguments["run_id"] == "cx-7"
     assert not call.stamped_run
     assert checks.asked == []

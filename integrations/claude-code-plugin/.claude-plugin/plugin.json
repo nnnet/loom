@@ -104,6 +104,12 @@
       "description": "On by default. The server's setting decides who sees the presence of your active Loom runs, maintainers of the repository by default: you, the agent, client and namespace, the branch, files and symbols, the state (working, waiting, stuck), check results, the number of open questions and PR numbers; for runs linked to your PRs, also their start, outcome and requirement ids. Never goals, summaries, replies or commands. Off shares none, for runs you start from then on (LOOM_RUN_PRESENCE=off does the same).",
       "default": true
     },
+    "capture_asked_decisions": {
+      "type": "boolean",
+      "title": "Record answers to the agent's questions",
+      "description": "On by default. When the agent asks you a question in the session and you answer it, Loom records the question, your answer and the other options as a decision every reader of the namespace sees, also while conversation recording is off; deleting your data does not remove it, deleting the namespace's does. Never off the record. While recording is off, nothing is recorded until a session start told you once. Off records none (LOOM_CAPTURE_ASKED_DECISIONS=off does the same).",
+      "default": true
+    },
     "code_repo": {
       "type": "string",
       "title": "Code index repository",
