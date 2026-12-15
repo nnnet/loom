@@ -2564,9 +2564,12 @@ The terminal row carries `residue_count`, `residue` (per table, and the object c
 store). A resumed saga re-runs the owning step of any table the last census found rows in,
 and always re-runs `verify.residue`. Every step deletes, none tombstones: lightweight
 `DELETE FROM` on the tables in `LIGHTWEIGHT_PURGE_TABLES`, `ALTER TABLE … DELETE` on the
-rest, each mutation tagged and polled to completion, and the census counts every row of
-the scope. `tests/unit/test_every_table_is_classified.py` fails on a
-table in none of the four lists.
+rest, each mutation tagged and polled to completion, and the census counts every row of the
+scope. `tests/unit/test_every_table_is_classified.py` fails on a table in none of the four
+lists. A lightweight delete leaves its rows masked in their parts until the compaction pass
+rewrites them. The first pass that started after the saga completed and left no table of its
+scope masked stamps its `storage_clear_at` ([the compaction
+pass](../features/memory/retention-and-erasure.md#the-compaction-pass)).
 
 A user-scope step reaches a table with no `user_id` column through a predicate that holds
 a subquery: the user's memory keys, record ids or shared keys, or the graph keys and

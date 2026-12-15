@@ -60,6 +60,12 @@ _code_mirror_bytes: dict[str, int] = {}
 _code_mirror_disk: int | None = None
 _code_mirror_lock = threading.Lock()
 
+# When a compaction pass that rewrites every masked table is due (Unix seconds), from the
+# pass's last look (`server/erasure/workers/reclaim.py`), and the monotonic time that
+# reading stops being reported.
+_compaction_due = 0.0
+_compaction_due_until = 0.0
+
 
 class _TTLCache:
     """Single-value cache so gauge callbacks don't hammer — or wait on — ClickHouse.
@@ -965,6 +971,16 @@ def _register_worker_gauges(meter: Any) -> None:
         unit="s",
     )
 
+    # Set by the compaction pass in the lease holder; past two hours, masked rows, erased
+    # ones among them, outlive the interval and the pass in the parts.
+    meter.create_observable_gauge(
+        name="loom.erasure.compaction_overdue_seconds",
+        callbacks=[_compaction_overdue],
+        description="Seconds past erasure_compaction_interval_hours since the start of the "
+        "last compaction pass that rewrote every masked table; 0 while on time",
+        unit="s",
+    )
+
     # Breaker state needs no CH round-trip, so it gets its own callback.
     def _breaker(_options: Any) -> Any:
         from opentelemetry.metrics import Observation
@@ -1484,6 +1500,18 @@ def set_purge_lag(lag_s: float) -> None:
         pass
 
 
+def set_compaction_due(due: float, *, fresh_for: float) -> None:
+    """Record when the next compaction pass that must rewrite every masked table is due
+    (Unix seconds), reported for `fresh_for` seconds. Never raises."""
+    global _compaction_due, _compaction_due_until
+    try:
+        with _worker_failure_lock:
+            _compaction_due = float(due)
+            _compaction_due_until = time.monotonic() + float(fresh_for)
+    except Exception:  # noqa: BLE001 — telemetry must never fail the caller
+        pass
+
+
 def _purge_lag_age(_options: Any) -> Any:
     from opentelemetry.metrics import Observation
 
@@ -1522,6 +1550,23 @@ def _lineage_lag(gauge: str) -> Any:
         return [Observation(lag + max(0.0, now - at) if lag > 0 else 0.0)]
 
     return observe
+
+
+def _compaction_overdue(_options: Any) -> Any:
+    from opentelemetry.metrics import Observation
+
+    from server.workers import leader
+
+    # A process that lost the workers' lease no longer runs the pass, and the holder's
+    # reading is the one that counts.
+    lease = leader.current()
+    if lease is not None and not lease.held:
+        return []
+    with _worker_failure_lock:
+        if time.monotonic() >= _compaction_due_until:
+            return []
+        due = _compaction_due
+    return [Observation(max(0.0, time.time() - due))]
 
 
 def _repair_walk_ages(_options: Any) -> Any:

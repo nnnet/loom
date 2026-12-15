@@ -31269,6 +31269,8 @@ pub struct ErasureStatusOutput {
     pub verified_at: Option<String>,
     #[serde(default = "default_erasure_status_output_census")]
     pub census: Option<std::collections::HashMap<String, Integer>>,
+    #[serde(default = "default_erasure_status_output_storage_clear_at")]
+    pub storage_clear_at: Option<String>,
     #[serde(default = "default_erasure_status_output_purge")]
     pub purge: bool,
     #[serde(default = "default_erasure_status_output_sources_without_reader")]
@@ -100602,6 +100604,9 @@ fn default_erasure_status_output_verified_at() -> Option<String> {
     serde_json::from_str("null").expect("schema default")
 }
 fn default_erasure_status_output_census() -> Option<std::collections::HashMap<String, Integer>> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_erasure_status_output_storage_clear_at() -> Option<String> {
     serde_json::from_str("null").expect("schema default")
 }
 fn default_erasure_status_output_purge() -> bool {

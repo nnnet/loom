@@ -50,6 +50,9 @@ settingsFile:
   # which read with no time bound, see only the rows kept. Cost history stays in
   # agent_cost_rollup_daily, which no retention reaches.
   retention_agent_events_days: 90
+  # A compaction pass every 12 hours rather than 24, so a lightweight delete's rows, erased
+  # ones among them, leave the parts and the next backups sooner.
+  erasure_compaction_interval_hours: 12
 
 # Under the Postgres authority only; a ClickHouse-only deployment keeps the defaults.
 settingsFileWithPostgres:

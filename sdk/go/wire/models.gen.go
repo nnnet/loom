@@ -6646,6 +6646,7 @@ type ErasureStatusOutput struct {
 	Residue                       *map[string]int64               `json:"residue,omitempty"`
 	VerifiedAt                    Optional[string]                `json:"verified_at,omitempty"`
 	Census                        Optional[map[string]int64]      `json:"census,omitempty"`
+	StorageClearAt                Optional[string]                `json:"storage_clear_at,omitempty"`
 	Purge                         *bool                           `json:"purge,omitempty"`
 	SourcesWithoutReader          Optional[[]SourceWithoutReader] `json:"sources_without_reader,omitempty"`
 	SourcesWithoutReaderTruncated *bool                           `json:"sources_without_reader_truncated,omitempty"`

@@ -2236,11 +2236,9 @@ versions.
   under `turn_maps_purged`.
 
   The deletes mask rows: every read stops returning them at once, and their bytes leave
-  when a merge rewrites the part or when `erasure_reclaim` applies the deleted mask of
-  `loom.chunks`, which it does once the table's masked rows pass
-  `LOOM_ERASURE_RECLAIM_MIN_DEAD_FRACTION` (0.3) and
-  `LOOM_ERASURE_RECLAIM_MIN_DEAD_BYTES` (1 GiB). A build that does not run the worker
-  reads the tables as the worker left them. In a namespace whose vector search method is
+  when a merge rewrites the part or when the next compaction pass (`erasure_reclaim`)
+  applies the deleted mask of `loom.chunks`, which it does once every
+  `LOOM_ERASURE_COMPACTION_INTERVAL_HOURS`. In a namespace whose vector search method is
   `hnsw`, the `chunk_vectors` rows of a purged version stay: the candidate statement no
   longer flags them retired, the keyed read of `chunks` finds no row for them, and each
   costs a spare key or a fallback to the scan until the index's audit, which counts
@@ -2286,7 +2284,7 @@ versions.
   user the chunk rows that carry their `user_id`, as term rows carry none. A row the
   step kept, or a run that stopped between the two deletes, fails the saga with the
   table in its residue and runs the step again, and the table is in
-  `LIGHTWEIGHT_PURGE_TABLES`, so `erasure_reclaim` applies its deleted mask.
+  `LIGHTWEIGHT_PURGE_TABLES`, and the compaction pass applies its deleted mask.
   `knowledge.delete` retires a version without removing its chunk rows, and the
   version's postings stay with them. The retired-version purge deletes the postings of
   its versions by the same statements, after their chunks and before their supersession
@@ -2457,15 +2455,17 @@ versions.
 
 - **Erasure deletes** remove rows. On `erasure/store/mutations.py::LIGHTWEIGHT_PURGE_TABLES`
   an erasure uses lightweight `DELETE FROM`, which writes only the row mask: rows vanish
-  from every read at once, and their bytes stay in the part until a merge rewrites it or
-  `erasure_reclaim` applies the mask, past `LOOM_ERASURE_RECLAIM_MIN_DEAD_FRACTION` and
-  `LOOM_ERASURE_RECLAIM_MIN_DEAD_BYTES`. Those tables are wide, hold large rows (a vector, a
-  document, a message, an offloaded blob), are narrow but large (`loom.read_receipts`), or
-  hold one user's rows in every monthly part (`loom.code_hook_events`), so an
-  `ALTER TABLE … DELETE`, which rewrites every column of each part it touches, would
-  rewrite much of the table for one erasure. The other tables are narrow and keep
-  `ALTER TABLE … DELETE`: its rewrite is cheap, and the bytes leave when it finishes. The
-  saga polls each mutation by an embedded tag, and a residue census checks the result.
+  from every read at once, and their bytes stay in the part until a merge rewrites it or the
+  compaction pass (`erasure_reclaim`) applies the mask, which it does on every table with
+  masked parts once every `LOOM_ERASURE_COMPACTION_INTERVAL_HOURS` ([the compaction
+  pass](../features/memory/retention-and-erasure.md#the-compaction-pass)). Those tables are
+  wide, hold large rows (a vector, a document, a message, an offloaded blob), are narrow but
+  large (`loom.read_receipts`), or hold one user's rows in every monthly part
+  (`loom.code_hook_events`, `loom.memory_exposures`), so an `ALTER TABLE … DELETE`, which
+  rewrites every column of each part it touches, would rewrite much of the table for one
+  erasure. The other tables are narrow and keep `ALTER TABLE … DELETE`: its rewrite is
+  cheap, and the bytes leave when it finishes. The saga polls each mutation by an embedded
+  tag, and a residue census checks the result.
 - **A refused knowledge write's own chunks**: under the Postgres authority, a write
   refused because an erasure removed the document it was built from deletes the chunk
   rows it inserted (lightweight `DELETE FROM loom.chunks` by source and version,

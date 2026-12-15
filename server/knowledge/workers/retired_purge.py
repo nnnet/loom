@@ -48,8 +48,8 @@ The chunks' delete and the retirement rows' name the embedding model, so a versi
 stored under another model at the same address stays. A posting names no model: the
 postings of such a version go with the first model's rows, and the postings fill
 writes those of a chunk the serving model still holds again at its next check. The
-deletes mask rows: their bytes leave at a merge, or when `erasure_reclaim` applies the
-table's deleted mask.
+deletes mask rows: their bytes leave at a merge, or when the compaction pass
+(`erasure_reclaim`) applies the table's deleted mask.
 
 **Bounds.** A batch is 5,000 versions, sent as lists: a list is the versions of one
 namespace that one bound parameter carries. Before it deletes any of a batch the pass

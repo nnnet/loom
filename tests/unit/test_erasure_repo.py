@@ -501,7 +501,9 @@ async def test_the_delete_of_a_wide_table_is_a_lightweight_delete() -> None:
     assert "ALTER TABLE loom.memory_code_links DELETE" in " ".join(ch.execute_calls[0][0].split())
 
 
-@pytest.mark.parametrize("table", ["loom.memory", "loom.documents", "loom.conversations"])
+@pytest.mark.parametrize(
+    "table", ["loom.memory", "loom.documents", "loom.conversations", "loom.memory_exposures"]
+)
 def test_a_table_partitioned_by_month_takes_a_lightweight_delete(table: str) -> None:
     """A user's rows sit in every monthly part of these tables: an `ALTER … DELETE`
     would rewrite every column of each part, where the mask writes one column."""

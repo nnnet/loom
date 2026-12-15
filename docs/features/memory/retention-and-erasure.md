@@ -534,19 +534,18 @@ flowchart TD
   tombstone would keep the content in its part, in every merge and backup. On a table that
   is wide or holds large rows (`loom.memory`, `loom.documents`, `loom.conversations`,
   `loom.context_blobs`, and the tables of vectors and chunks), and on the large
-  `loom.read_receipts`, the delete is a lightweight `DELETE FROM`: the rows leave every read
-  at once, and their bytes stay in the part, and in every backup taken meanwhile, until a
-  merge rewrites the part or the reclaim worker applies the mask, which it does on a table
-  once its masked rows pass `LOOM_ERASURE_RECLAIM_MIN_DEAD_FRACTION` (0.3) and
-  `LOOM_ERASURE_RECLAIM_MIN_DEAD_BYTES` (1 GiB). A part no merge picks keeps them until
-  then. Every other table is narrow and takes an `ALTER TABLE … DELETE`: its rewrite is
-  cheap, and the bytes leave when it finishes. A user erasure finds what the user's memories
-  fed through their keys, so its `loom.memory` rows, and the consolidated summaries built
-  from them, are tombstoned first, so no read serves them, and deleted in `memory.retire`,
-  after every step that reads those keys. Refusal fingerprints are recorded before this
-  content is removed and survive the erasure. An erasure an older build completed may have
-  tombstoned its rows instead: `loom erasure-re-verify --purge` counts the rows of each
-  one's scope stamped at or before its census and, with `--resume`, deletes them
+  `loom.read_receipts` and `loom.memory_exposures`, the delete is a lightweight
+  `DELETE FROM`: the rows leave every read at once, and their bytes stay in the part, and in
+  every backup taken meanwhile, until a merge rewrites the part or the next [compaction
+  pass](#the-compaction-pass) does. Every other table is narrow and takes an
+  `ALTER TABLE … DELETE`: its rewrite is cheap, and the bytes leave when it finishes. A user
+  erasure finds what the user's memories fed through their keys, so its `loom.memory` rows,
+  and the consolidated summaries built from them, are tombstoned first, so no read serves
+  them, and deleted in `memory.retire`, after every step that reads those keys. Refusal
+  fingerprints are recorded before this content is removed and survive the erasure. An
+  erasure an older build completed may have tombstoned its rows instead:
+  `loom erasure-re-verify --purge` counts the rows of each one's scope stamped at or before
+  its census and, with `--resume`, deletes them
   ([maintenance](../../operations/maintenance.md#erasure)).
 - **The history of shared copies** (`loom.shared_versions`, every row written to
   `loom.shared`): a namespace erasure deletes the namespace's rows, and a user erasure
@@ -731,10 +730,15 @@ written by a build that keeps no census. The receipt's fields:
   rules](../../architecture/memory-architecture.md#erasure-saga)).
   `objects.document_originals` counts a first listing page, so it reads as "at least".
 - `purge`: true, as every saga deletes its scope's rows; a lightweight delete's bytes stay
-  on disk until a merge or the reclaim worker removes them (see "Deleted, never tombstoned"
+  on disk until a merge or the compaction pass removes them (see "Deleted, never tombstoned"
   above). False on a row an older build wrote, whose saga may have tombstoned them.
-- The subject and the time are the status's `org`, `scope_type`, `scope_value` and
-  `verified_at`.
+- `storage_clear_at`: when the rows the saga deleted had left every active ClickHouse part:
+  the time the first [compaction pass](#the-compaction-pass) that started after the saga
+  completed, and left no table of its scope masked, went through its tables. Null until
+  then, and always null where `purge` is false. Backups taken before it may still hold the
+  rows, until they expire.
+- The subject is the status's `org`, `scope_type` and `scope_value`; the times are its
+  `completed_at`, `verified_at` and `storage_clear_at`.
 
 The receipt is Loom's count. Keep the answer: `erasure.status` serves the ledger row for 89
 days after the request, and the `erasure.completed` audit row, which carries the census too,
@@ -833,6 +837,34 @@ default trace level; and Postgres statement logs with `log_statement` or
 `log_min_duration_statement` on). The bundled ClickHouse and the Helm chart's dev
 ClickHouse keep `system.query_log` and `system.text_log` for 30 days, `system.text_log`
 from Information up ([log retention](../../operations/deployment.md#log-retention)).
+
+### The compaction pass
+
+A lightweight delete masks its rows, and a part keeps the masked rows until it is rewritten;
+a large, settled part is rarely picked for a merge. The `erasure_reclaim` worker rewrites
+them, in both storage modes and on Loom Lite alike. A pass starts
+`LOOM_ERASURE_COMPACTION_INTERVAL_HOURS` (24; 12 in the cell overlay) after the start of the
+last one. It lists the tables with masked parts, and on each in turn, the fewest masked
+bytes first, waits out any mutation running there, runs `ALTER TABLE … APPLY DELETED MASK`
+and waits for it; the tables with a mutation running when the pass starts go last. A table
+with no masked part when its turn comes gets no statement. A table whose mask fails or is
+killed, or that still waits on a mutation or on its mask 90 minutes into the pass, is left
+masked for the next pass, and the pass goes on to the next table. A pass cut before the end
+of its tables starts again ten minutes later from the tables still masked.
+
+Once it has gone through its tables, the pass stamps `storage_clear_at` on the receipt of
+each erasure completed before it started, unless it left masked a table the erasure's saga
+deletes: a census table of its scope, or another table of one of its steps, such as a
+transfer bundle's parts. That receipt waits for a later pass, and so does the receipt of an
+org that takes no work (suspended on its cell). A saga an older build may have tombstoned
+(`purge` false) never gets one: its tombstones are live rows, which no rewrite removes. A
+backup taken after the stamp holds none of the saga's rows; ClickHouse deletes the parts the
+pass replaced after their `old_parts_lifetime` (8 minutes by default). The pass also removes
+the rows the retired-version purge masked.
+
+`loom.erasure.compaction_overdue_seconds` reports the seconds past the interval since the
+start of the last pass that left no table masked, and `LoomErasureCompactionBehind` fires
+past two hours ([alerts](../../operations/alerts.md#loomerasurecompactionbehind)).
 
 ### Abandoned sagas
 

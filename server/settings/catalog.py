@@ -2457,19 +2457,13 @@ class ErasureSettings(BaseModel):
     erasure_recovery_enabled: bool = True
     # Seconds between passes of the erasure recovery worker.
     erasure_recovery_interval_seconds: int = 60
-    # Physically remove purged rows: a purge of a wide table only masks its
-    # rows (lightweight DELETE), and large settled parts rarely merge, so the
-    # bytes stay. The erasure reclaim worker gives the purge table with the
-    # most dead bytes one `APPLY DELETED MASK` per pass. False = the masked
-    # rows wait for merges.
+    # The compaction pass (the erasure_reclaim worker): a lightweight delete only masks
+    # its rows, and their bytes stay in the part until a rewrite. False = the masked
+    # rows wait for merges, and no erasure receipt gets `storage_clear_at`.
     erasure_reclaim_enabled: bool = True
-    # Seconds between passes of the erasure reclaim worker.
-    erasure_reclaim_interval_seconds: int = 3600
-    # A table is reclaimed once this share of its rows on disk are purged rows.
-    erasure_reclaim_min_dead_fraction: float = 0.3
-    # Least bytes the deleted rows must hold before the erasure reclaim compacts a
-    # table (default 1 GiB).
-    erasure_reclaim_min_dead_bytes: int = 1073741824
+    # Hours from the start of one compaction pass to the start of the next; each pass
+    # applies the deleted mask of every table with masked parts.
+    erasure_compaction_interval_hours: Annotated[int, LIVE] = Field(default=24, ge=1)
     # Seconds one erasure step waits for its mutation (submitted with
     # mutations_sync=0, polled in system.mutations); past it the saga fails
     # naming the mutation.

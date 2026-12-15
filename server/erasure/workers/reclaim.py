@@ -1,95 +1,188 @@
-"""Erasure reclaim worker: the bytes of rows an erasure or the retired-version purge
-deleted leave the disk.
+"""Erasure compaction pass: the bytes of rows a lightweight delete masked leave the active
+parts, and each erasure's receipt records when its rows had gone (`storage_clear_at`).
 
 An erasure's delete of a wide table is a lightweight `DELETE FROM`
 (`LIGHTWEIGHT_PURGE_TABLES`), and so is the delete of a retired chunk version
-(`server/knowledge/workers/retired_purge.py`), on one of those tables: the rows
-leave every read at once through the `_row_exists` mask, and their bytes leave at
-the part's next merge. Large, settled parts are rarely picked for a merge, so on
-a deployment that erases bench namespaces often the masked rows stay: purged rows
-can be most of the rows on disk of `memory_embeddings`, `memory_chunks` and
-`entity_vectors`.
+(`server/knowledge/workers/retired_purge.py`): the rows leave every read at once through the
+`_row_exists` mask, and their bytes stay in the part, and in every backup of it, until the
+part is rewritten. Large, settled parts are rarely picked for a merge.
 
-Each pass reads, per purge table, the rows its active parts hold and the rows
-a read sees; a table whose dead share and dead bytes both pass the thresholds
-gets one `ALTER TABLE … APPLY DELETED MASK`, which rewrites only its masked
-parts without those rows. One table per pass, the one with the most dead
-bytes, and never a table that already has a mutation running, so the worker
-adds at most one background rewrite at a time. It removes only rows an
-erasure or that purge already deleted: what a read sees does not change.
+A pass starts once `erasure_compaction_interval_hours` after the start of the last one (the
+worker looks every 10 minutes). It lists the tables of Loom's databases with masked parts
+and, one table at a time, waits out any mutation running there, runs
+`ALTER TABLE … APPLY DELETED MASK`, which rewrites only the masked parts without their
+masked rows, and waits for it. The tables go in order of their masked bytes, smallest
+first, and those with a mutation running at the start go last: a mask that outlasts the
+pass holds back only the tables with more masked bytes, and by the next pass it has
+finished or its table goes last. A table with no masked part when its turn comes gets no
+statement: a mutation or a merge may have rewritten its masked parts since the listing. A
+table whose mask fails or is killed, or whose mutations still run 90 minutes into the pass,
+is left masked: a failed leg of the pass, which goes on to the next table.
+
+Once it has gone through the tables, the pass leaves its start as the cursor on its status
+row, so the next pass starts an interval later even when a table was left. Then it stamps
+the receipts of the erasures completed before it started whose saga deletes no table it
+left (`server/erasure/app/storage_clear.py`). A pass cut before the end of its tables
+leaves the cursor as it was, so the next look starts a pass again, which finds only the
+tables still masked. Every pass changes no row a read sees.
+
+Each look publishes the seconds past the interval since the start of the last pass that left
+no table masked (`loom.erasure.compaction_overdue_seconds`).
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-from dataclasses import dataclass
+import time
+from datetime import UTC, datetime
 from typing import Any
 
+from server.core.ch_errors import UNKNOWN_TABLE_CODE, error_code
+from server.core.datetimes import naive_utc_now
+from server.core.error_summary import error_summary
+from server.erasure.app import storage_clear
 from server.erasure.store import reclaim as reclaim_store
-from server.erasure.store.mutations import LIGHTWEIGHT_PURGE_TABLES
+from server.observability import metrics_gauges
 from server.settings import settings
+from server.workers import pass_context
 from server.workers.status import record_pass
 
 log = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True)
-class TableDead:
-    table: str
-    on_disk: int
-    visible: int
-    bytes: int
-
-    @property
-    def dead_fraction(self) -> float:
-        return (self.on_disk - self.visible) / self.on_disk if self.on_disk else 0.0
-
-    @property
-    def dead_bytes(self) -> int:
-        return int(self.bytes * self.dead_fraction)
+WORKER = "erasure_reclaim"
+# The supervisor cuts a pass here. The alert allows two hours past the interval, which
+# covers a look's 10 minutes and the tables' 90.
+MAX_PASS_SECONDS = 7200.0  # not a setting: the alert's margin
+# Seconds into a pass after which a table is left for the next one, so the cursor and the
+# receipts are written before the pass is cut.
+_TABLES_DEADLINE_S = 5400.0  # not a setting: inside MAX_PASS_SECONDS, which the alert fixes
+# Seconds between two reads of a table's running mutations.
+_POLL_S = 5.0  # not a setting: one read of system.mutations
 
 
-@dataclass(frozen=True)
-class ReclaimResult:
-    reclaimed: str  # the table given APPLY DELETED MASK, "" when none
-    candidates: int  # tables past both thresholds
-
-
-def pick(
-    tables: list[TableDead], *, min_fraction: float, min_bytes: int
-) -> tuple[TableDead | None, int]:
-    """(the table with the most dead bytes among those past both thresholds,
-    how many are past them). Pure."""
-    over = [t for t in tables if t.dead_fraction >= min_fraction and t.dead_bytes >= min_bytes]
-    return max(over, key=lambda t: t.dead_bytes, default=None), len(over)
-
-
-async def _dead(ch: Any, table: str) -> TableDead | None:
-    rows = await reclaim_store.masked_rows(ch, table)
-    if rows is None:
-        return None
-    on_disk, visible, size = rows
-    return TableDead(table=table, on_disk=on_disk, visible=visible, bytes=size)
-
-
-async def run_pass() -> ReclaimResult:
+async def run_pass() -> dict[str, Any]:
     from server.core.ch import get_client
 
     ch = get_client()
-    with record_pass("erasure_reclaim") as rec:
-        tables = [d for t in sorted(LIGHTWEIGHT_PURGE_TABLES) if (d := await _dead(ch, t))]
-        best, over = pick(
-            tables,
-            min_fraction=settings.erasure_reclaim_min_dead_fraction,
-            min_bytes=settings.erasure_reclaim_min_dead_bytes,
+    with record_pass(WORKER) as rec:
+        cursor = _cursor()
+        now = int(time.time())
+        interval = settings.erasure_compaction_interval_hours * 3600
+        if cursor is not None:
+            last, clean = cursor
+            _publish(clean + interval)
+            if now - last < interval:
+                rec.outcome = {"items_done": 0, "last_pass_started": _iso(last)}
+                return rec.outcome
+        # Taken before the listing: a saga completed before it has its masks listed.
+        started = naive_utc_now()
+        masked = await reclaim_store.masked_tables(ch)
+        deadline = time.monotonic() + _TABLES_DEADLINE_S
+        # The tables with a mutation running go last, so a slow one holds back no other.
+        busy = [t for t in masked if await reclaim_store.mutations_running(ch, t)]
+        applied = 0
+        left: set[str] = set()
+        for table in [t for t in masked if t not in busy] + busy:
+            try:
+                if await _compact(ch, table, deadline):
+                    applied += 1
+            except Exception as e:  # noqa: BLE001 — one table must not hold back the others
+                log.warning("erasure compaction: %s left masked: %s", table, error_summary(e))
+                pass_context.note_failure(e, f"mask of {table}")
+                left.add(table)
+        # The start of the last pass that left no table masked: this one, else the last.
+        clean = cursor[1] if left and cursor is not None else now
+        pass_context.set_cursor(json.dumps([now, clean]))
+        _publish(clean + interval)
+        ended = naive_utc_now()
+        try:
+            stamped = await storage_clear.stamp(started, ended, left, ch=ch)
+        except Exception as e:  # noqa: BLE001 — the receipts wait for the next pass
+            log.warning("erasure compaction: receipts not stamped: %s", error_summary(e))
+            pass_context.note_failure(e, "storage clear")
+            stamped = 0
+        log.info(
+            "erasure compaction: pass from %s to %s applied the deleted mask of %d tables "
+            "and left %d masked; %d erasure receipts storage-clear",
+            started.isoformat(timespec="seconds"),
+            ended.isoformat(timespec="seconds"),
+            applied,
+            len(left),
+            stamped,
         )
-        if best is not None:
-            await reclaim_store.apply_deleted_mask(ch, best.table)
-            log.info(
-                "erasure_reclaim: %s holds %.0f%% purged rows (~%d MiB); applying its deleted mask",
-                best.table,
-                100 * best.dead_fraction,
-                best.dead_bytes >> 20,
-            )
-        rec.outcome = {"reclaimed": best.table if best else "", "candidates": over}
-    return ReclaimResult(reclaimed=best.table if best else "", candidates=over)
+        rec.outcome = {"tables": applied, "left": len(left), "stamped": stamped}
+    return rec.outcome
+
+
+def _cursor() -> tuple[int, int] | None:
+    """(when the last pass that went through its tables started, when the last one that
+    left no table masked started), Unix seconds, from the cursor they left; None before
+    the first."""
+    try:
+        last, clean = json.loads(pass_context.resume_cursor())
+        return int(last), int(clean)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _compact(ch: Any, table: str, deadline: float) -> bool:
+    """Apply `table`'s deleted mask after the mutations running there, and wait for it.
+    False when it needed none: dropped, or no part left masked. Raises TimeoutError past
+    `deadline` (monotonic)."""
+    if time.monotonic() > deadline:
+        raise TimeoutError("the pass ran out of time before this table")
+    await _wait_out(ch, table, deadline)
+    # A mutation or a merge may have rewritten the masked parts since the listing.
+    if not await reclaim_store.is_masked(ch, table):
+        return False
+    earlier = await reclaim_store.masks(ch, table)
+    try:
+        await reclaim_store.apply_deleted_mask(ch, table)
+    except Exception as e:
+        # A table dropped since the listing, such as a provider rebuild's copy, is skipped.
+        if error_code(e) != UNKNOWN_TABLE_CODE:
+            raise
+        return False
+    await _wait_for_mask(ch, table, earlier, deadline)
+    return True
+
+
+async def _wait_out(ch: Any, table: str, deadline: float) -> None:
+    """Wait until no mutation runs on `table`."""
+    while await reclaim_store.mutations_running(ch, table):
+        if time.monotonic() > deadline:
+            raise TimeoutError("a mutation still runs on this table")
+        pass_context.check_stop()
+        await asyncio.sleep(_POLL_S)
+
+
+async def _wait_for_mask(ch: Any, table: str, earlier: dict[str, bool], deadline: float) -> None:
+    """Wait until the mask sent after `earlier` was read is done. A killed mask leaves
+    system.mutations unfinished, and its parts may still hold the masked rows: that raises,
+    and so does a mask still running past `deadline`."""
+    seen = False
+    while True:
+        masks = await reclaim_store.masks(ch, table)
+        mine = [done for mask, done in masks.items() if mask not in earlier]
+        if any(mine):
+            return
+        if seen and not mine:
+            raise RuntimeError("the mask stopped before it finished")
+        # A replicated table may list the mask a moment after the statement returns.
+        seen = seen or bool(mine)
+        if time.monotonic() > deadline:
+            raise TimeoutError("the mask still runs on this table")
+        pass_context.check_stop()
+        await asyncio.sleep(_POLL_S)
+
+
+def _iso(unix: int) -> str:
+    return datetime.fromtimestamp(unix, UTC).isoformat(timespec="seconds")
+
+
+def _publish(due: int) -> None:
+    # A running worker sets it again within a pass and a look; a worker that stopped stops
+    # reporting after that (and at once off the workers' lease).
+    metrics_gauges.set_compaction_due(due, fresh_for=2 * MAX_PASS_SECONDS)

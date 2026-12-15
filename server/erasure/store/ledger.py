@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from typing import Any, cast
 
+from server.core import org_registry
 from server.core.ch import sequential_reads
 from server.core.datetimes import as_aware_utc
 from server.core.naming import reserved_name_sql
@@ -197,7 +198,8 @@ async def fetch_request_status(
         """
         SELECT id, org, scope_type, scope_value, requester, status,
                current_step, failure_reason, requested_at, completed_at,
-               residue_count, verified_at, residue, census, purge, mirror_marked
+               residue_count, verified_at, residue, census, purge, mirror_marked,
+               storage_clear_at
         FROM loom.erasure_requests FINAL
         WHERE id = {id:UUID} AND """
         + LIVE_LEDGER
@@ -460,6 +462,63 @@ async def promote_mirror_mark(org: str, erasure_id: str, *, ch: _CHClient | None
             "org": org,
             "id": erasure_id,
             "version": receipt_version(time.time_ns(), mirror_marked=True),
+        },
+    )
+
+
+async def unstamped_completed(
+    *,
+    before: datetime,
+    refused: list[str],
+    after: str | None,
+    limit: int,
+    ch: _CHClient | None = None,
+) -> list[dict[str, Any]]:
+    """A page of up to `limit` completed sagas with no `storage_clear_at` whose terminal row
+    was written before `before` (naive UTC), of no org in `refused`, by id from past
+    `after`: what the compaction pass that started then may stamp. `completed_at` keeps
+    whole seconds, so one completed in `before`'s second waits for the next pass."""
+    ch = ch or _default_client()
+    params: dict[str, Any] = {"before": before.replace(microsecond=0), "limit": limit}
+    since = ""
+    if after is not None:
+        params["after"] = after
+        since = "AND id > {after:UUID} "
+    rows = await ch.query_all(
+        "SELECT id, org, scope_type, purge, census "
+        "FROM loom.erasure_requests FINAL "
+        "WHERE status = 'completed' AND storage_clear_at IS NULL "
+        "AND completed_at < {before:DateTime} "
+        + since
+        + "AND "
+        + LIVE_LEDGER
+        + org_registry.ch_refused_sql("org", refused, params)
+        + " ORDER BY id LIMIT {limit:UInt32}",
+        params=params,
+    )
+    return [dict(r) for r in rows]
+
+
+async def stamp_storage_clear(
+    ids: list[str], at: datetime, *, before: datetime, ch: _CHClient | None = None
+) -> None:
+    """Record `at` as the `storage_clear_at` of the sagas `ids` that completed before
+    `before`, as `unstamped_completed` read them: a run of the saga that completed since
+    keeps its row. The row's version goes up by one, so a checkpoint a run of the saga
+    writes later, which a later clock stamps, still wins and clears it."""
+    if not ids:
+        return
+    ch = ch or _default_client()
+    await ch.execute(
+        "INSERT INTO loom.erasure_requests "
+        "SELECT * REPLACE ({at:DateTime} AS storage_clear_at, version + 1 AS version) FROM ("
+        "SELECT * FROM loom.erasure_requests FINAL WHERE id IN {ids:Array(UUID)} "
+        "AND status = 'completed' AND storage_clear_at IS NULL "
+        "AND completed_at < {before:DateTime} AND " + LIVE_LEDGER + ")",
+        params={
+            "ids": ids,
+            "at": at.replace(microsecond=0),
+            "before": before.replace(microsecond=0),
         },
     )
 

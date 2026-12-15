@@ -98,6 +98,7 @@
  "entity_extract_call_concurrency",
  "entity_extract_call_rows",
  "entity_extract_pass_rows",
+ "erasure_compaction_interval_hours",
  "erasure_export_conversation_max_bytes",
  "erasure_ledger_days",
  "extraction_defer_agents",

@@ -209,7 +209,7 @@ async def _census_and_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     from server.erasure.store import health as erasure_health
     from server.erasure.store import ledger as erasure_ledger
     from server.erasure.store import mutations as erasure_mutations
-    from server.erasure.store import stamped, steps_graph, steps_ledgers
+    from server.erasure.store import reclaim, stamped, steps_graph, steps_ledgers
 
     scope_value: Any = (
         ["n", "n2"]
@@ -263,6 +263,18 @@ async def _census_and_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     await erasure_ledger.fetch_request_status("erasure-1", ch=ch)
     await erasure_ledger.mirror_mark(ORG, _ID, ch=ch)
     await erasure_ledger.promote_mirror_mark(ORG, _ID, ch=ch)
+    # The compaction pass: its listing, a table's masked parts and mutations, its mask, and
+    # the receipts it reads by page and stamps.
+    await reclaim.masked_tables(ch)
+    await reclaim.is_masked(ch, "loom.memory")
+    await reclaim.mutations_running(ch, "loom.memory")
+    await reclaim.masks(ch, "loom.memory")
+    await reclaim.apply_deleted_mask(ch, "loom.memory")
+    for after in (None, _ID):
+        await erasure_ledger.unstamped_completed(
+            before=cut, refused=["held"], after=after, limit=1000, ch=ch
+        )
+    await erasure_ledger.stamp_storage_clear([_ID], cut, before=cut, ch=ch)
     await erasure_mutations.find_pending_mutation("loom.memory", "tag", ch=ch)
 
 

@@ -94,6 +94,7 @@ class RequestStatusRow(TypedDict):
     census: str
     purge: bool
     mirror_marked: bool
+    storage_clear_at: datetime | None
 
 
 class OrphanGraphRow(TypedDict):

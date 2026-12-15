@@ -292,7 +292,7 @@ adding its row.
 | `entity_communities` | Entity-communities worker (default-off). | `LOOM_ENTITY_COMMUNITIES_ENABLED` | False | `LOOM_ENTITY_COMMUNITIES_INTERVAL_SECONDS` | 21600 |
 | `entity_extractor` | Entity extraction worker. | `LOOM_ENTITY_EXTRACT_ENABLED` | True | `LOOM_ENTITY_EXTRACT_INTERVAL_SECONDS` | 60 |
 | `entity_redecide` | The one-time identity pass (`server.memory.app.entity_redecide`): keys every stored name, repairs graph rows written under joins the map no longer agrees with, then flattens the map, heals the joins… | always on |  | fixed | 60 |
-| `erasure_reclaim` | Erasure reclaim worker: the bytes of rows an erasure or the retired-version purge deleted leave the disk. | `LOOM_ERASURE_RECLAIM_ENABLED` | True | `LOOM_ERASURE_RECLAIM_INTERVAL_SECONDS` | 3600 |
+| `erasure_reclaim` | Erasure compaction pass: the bytes of rows a lightweight delete masked leave the active parts, and each erasure's receipt records when its rows had gone (`storage_clear_at`). | `LOOM_ERASURE_RECLAIM_ENABLED` | True | fixed | 600 |
 | `erasure_recovery` | Erasure Saga recovery worker. | `LOOM_ERASURE_RECOVERY_ENABLED` | True | `LOOM_ERASURE_RECOVERY_INTERVAL_SECONDS` | 60 |
 | `extraction_queue` | Replays deferred `memory.set_from_messages` requests. | `LOOM_EXTRACTION_QUEUE_ENABLED` | True | `LOOM_EXTRACTION_QUEUE_INTERVAL_SECONDS` | 15 |
 | `graph_relink` | Relink worker: row links for the facts rows hold by their key's link alone, and their row's sort key for the row links stored without one. | always on |  | fixed | 60 |

@@ -904,10 +904,8 @@ Erasure: saga recovery, reclaim, purge and the external backends it cascades to.
 | --- | --- | --- | --- | --- |
 | `LOOM_ERASURE_RECOVERY_ENABLED` | `bool` | `True` |  | Replay erasure sagas stuck `in_progress` past a heartbeat from `steps_completed`. |
 | `LOOM_ERASURE_RECOVERY_INTERVAL_SECONDS` | `int` | `60` |  | Seconds between passes of the erasure recovery worker. |
-| `LOOM_ERASURE_RECLAIM_ENABLED` | `bool` | `True` |  | Physically remove purged rows: a purge of a wide table only masks its rows (lightweight DELETE), and large settled parts rarely merge, so the bytes stay. The erasure reclaim worker gives the purge table with the most dead bytes one `APPLY DELETED MASK` per pass. False = the masked rows wait for merges. |
-| `LOOM_ERASURE_RECLAIM_INTERVAL_SECONDS` | `int` | `3600` |  | Seconds between passes of the erasure reclaim worker. |
-| `LOOM_ERASURE_RECLAIM_MIN_DEAD_FRACTION` | `float` | `0.3` |  | A table is reclaimed once this share of its rows on disk are purged rows. |
-| `LOOM_ERASURE_RECLAIM_MIN_DEAD_BYTES` | `int` | `1073741824` |  | Least bytes the deleted rows must hold before the erasure reclaim compacts a table (default 1 GiB). |
+| `LOOM_ERASURE_RECLAIM_ENABLED` | `bool` | `True` |  | The compaction pass (the erasure_reclaim worker): a lightweight delete only masks its rows, and their bytes stay in the part until a rewrite. False = the masked rows wait for merges, and no erasure receipt gets `storage_clear_at`. |
+| `LOOM_ERASURE_COMPACTION_INTERVAL_HOURS` | `int` | `24` | live | Hours from the start of one compaction pass to the start of the next; each pass applies the deleted mask of every table with masked parts. |
 | `LOOM_ERASURE_MUTATION_WAIT_S` | `int` | `3600` |  | Seconds one erasure step waits for its mutation (submitted with mutations_sync=0, polled in system.mutations); past it the saga fails naming the mutation. |
 | `LOOM_ERASURE_EVENT_DRAIN_TIMEOUT_S` | `float` | `5.0` |  | Seconds erasure waits for this replica's buffered events before deleting them; a timeout leaves the saga retryable. Must be positive and finite. |
 | `LOOM_ERASURE_EXPORT_CONVERSATION_MAX_BYTES` | `int` | `67108864` | live | Bytes of conversation text after which `erasure.export` stops its `conversations` section, marked `truncated`; a page holds up to this plus the turn that crosses it. |

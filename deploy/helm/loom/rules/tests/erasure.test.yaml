@@ -1,0 +1,38 @@
+# promtool tests for rules/erasure.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: no pass rewrote every masked table for two hours past the interval, and growing
+    interval: 1m
+    input_series:
+      - series: loom_erasure_compaction_overdue_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 6000+60x120
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomErasureCompactionBehind
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: LoomErasureCompactionBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "Masked rows outlive the compaction pass"
+              description: No compaction pass has rewritten every masked table for 3h 20m 0s past erasure_compaction_interval_hours, so rows a lightweight delete masked, erased ones among them, are still in their parts and in every backup taken of them.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomerasurecompactionbehind
+  - name: a lease holder that lost the lease still reads the pass as overdue
+    interval: 1m
+    input_series:
+      - series: loom_erasure_compaction_overdue_seconds{job="loom/loom.loom",instance="web-1"}
+        values: 10000+60x120
+      - series: loom_erasure_compaction_overdue_seconds{job="loom/loom.loom",instance="web-2"}
+        values: 0x120
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: LoomErasureCompactionBehind
+        exp_alerts: []

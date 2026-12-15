@@ -1309,7 +1309,7 @@ flowchart LR
   (`LIGHTWEIGHT_PURGE_TABLES` in `server/erasure/store/mutations.py`). A namespace's or a
   reader's rows sit in every monthly part, so an `ALTER TABLE … DELETE` would rewrite the
   whole table for one erasure. The rows leave every read at once; their bytes leave at
-  the part's next merge, when the reclaim worker applies the mask, or with the part.
+  the part's next merge, when the compaction pass applies the mask, or with the part.
 - A user erasure reads `user_id` and `actor` of every receipt of the org, which no key
   or index narrows to one reader: for the step's count, for its delete when the count is
   not zero, and for the census count. The step's count and a user census's counts run

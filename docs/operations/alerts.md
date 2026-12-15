@@ -425,6 +425,29 @@ A privacy removal has waited more than 12 hours for its purge, for 30 minutes: h
 the 24-hour bound is gone and the vector copies still have to leave. The causes and
 first steps are those of LoomDocumentPurgeBehind.
 
+## LoomErasureCompactionBehind
+
+No compaction pass has rewritten every masked table for more than two hours past
+`LOOM_ERASURE_COMPACTION_INTERVAL_HOURS`, so rows a lightweight delete masked, erased ones
+among them, are still in a table's parts and in every backup taken of them, and the receipts
+of the erasures whose saga deletes from that table wait for `storage_clear_at`. The gauge
+reads the interval each time the worker looks, so a changed interval needs no change to the
+alert.
+
+The `erasure_reclaim` worker runs the compaction pass on the process that holds the workers'
+lease, which alone reports the gauge ([the compaction
+pass](../features/memory/retention-and-erasure.md#the-compaction-pass)). Read its passes in
+`workers.status`:
+
+- Partial passes: the pass left a table masked, and its first failed leg names the table
+  (`mask of <table>`). A ClickHouse error there is the mask's own, and "the mask stopped
+  before it finished" means it was killed. A `TimeoutError` means a mutation on that table,
+  the mask among them, still ran 90 minutes into the pass: find it in `system.mutations`
+  (`is_done = 0` and its `latest_fail_reason`) and fix its cause, or kill it. The next pass
+  masks the table again.
+- Passes that fail or time out before the end of their tables: the error is on the pass's
+  row and in the worker's log.
+
 ## LoomPostgresPoolSaturated
 
 A process uses 90% or more of its pooled Postgres connections for 10 minutes. Requests

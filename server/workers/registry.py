@@ -281,11 +281,14 @@ _WORKERS: tuple[_Worker, ...] = (
         None,
         "org_delete_interval_seconds",
     ),
+    # The compaction pass: a look every 600 s; a pass starts once an
+    # `erasure_compaction_interval_hours`.
     _Worker(
         "erasure_reclaim",
         "server.erasure.workers.reclaim",
         "erasure_reclaim_enabled",
-        "erasure_reclaim_interval_seconds",
+        600,
+        max_pass_attr="MAX_PASS_SECONDS",
     ),
     _Worker(
         "retention_reconcile",
@@ -1159,7 +1162,6 @@ ORG_FREE_WORKERS: dict[str, str] = {
     "adoption_telemetry": "sends the deployment's adoption counts; writes no org's rows",
     "recalibration": "probes the embedder for one deployment-wide row",
     "audit_verifier": "checks the audit log's hashes; its alarm rows are its own findings",
-    "erasure_reclaim": "rewrites parts without the rows an erasure already deleted",
     "retention_reconcile": "sets table TTLs, which delete by age",
     "retention_recalc": "recalculates the expiry parts record, so TTLs delete by age",
     "retention_backfill": "writes each row's retention stamps, so TTLs delete by age",
@@ -1200,6 +1202,11 @@ ORG_PICKS: dict[str, OrgPicks] = {
     "identity_index_reconcile": _picks(
         "server.identity.workers.identity_index_reconcile.run_pass",
         "server.identity.workers.identity_index_reconcile._round",
+    ),
+    # Its masks are deletions; the receipts it stamps are each org's rows.
+    "erasure_reclaim": _picks(
+        "server.erasure.store.ledger.unstamped_completed",
+        "server.erasure.app.storage_clear.stamp",
     ),
     "embedding_worker": _picks(
         "server.memory.store.sweeps.find_embedding_stubs",

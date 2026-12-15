@@ -22,6 +22,7 @@ def codes_only(receipt: dict[str, Any]) -> dict[str, Any]:
         "residue": {},
         "census": None,
         "verified_at": None,
+        "storage_clear_at": None,
     }.items():
         if name in result:
             result[name] = value

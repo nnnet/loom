@@ -74,9 +74,15 @@ def test_running_work_checks_match_the_qualified_statements() -> None:
 def test_reclaim_reads_the_configured_database() -> None:
     from server.erasure.store import reclaim
 
-    ch = _Capture(answer={"masked_parts": 0})
-    assert asyncio.run(reclaim.masked_rows(ch, "loom.memory")) is None
-    assert ch.calls[0][1] == {"db": "acme-loom", "t": "memory"}
+    ch = _Capture(answer={"n": 0}, rows=[{"database": "acme-loom", "table": "memory"}])
+    assert asyncio.run(reclaim.masked_tables(ch)) == ["loom.memory"]
+    assert asyncio.run(reclaim.is_masked(ch, "loom.memory")) is False
+    assert asyncio.run(reclaim.mutations_running(ch, "loom.memory")) == 0
+    assert [params for _, params in ch.calls] == [
+        {"dbs": ["acme-loom", "acme_telemetry"]},
+        {"db": "acme-loom", "t": "memory"},
+        {"db": "acme-loom", "t": "memory"},
+    ]
 
 
 def test_the_reader_holds_select_on_the_configured_database(

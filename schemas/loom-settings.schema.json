@@ -3244,6 +3244,12 @@
           "type": "integer",
           "description": "Seconds between the entity extractor's mirror divergence heal, a FINAL-to-FINAL join of loom.memory and loom.memory_embeddings (343 GB/day if run every pass). Divergence arrives a few rows a day."
         },
+        "erasure_compaction_interval_hours": {
+          "default": 24,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Hours from the start of one compaction pass to the start of the next; each pass applies the deleted mask of every table with masked parts."
+        },
         "erasure_event_drain_timeout_s": {
           "default": 5.0,
           "exclusiveMinimum": 0,
@@ -3271,22 +3277,7 @@
         "erasure_reclaim_enabled": {
           "default": true,
           "type": "boolean",
-          "description": "Physically remove purged rows: a purge of a wide table only masks its rows (lightweight DELETE), and large settled parts rarely merge, so the bytes stay. The erasure reclaim worker gives the purge table with the most dead bytes one `APPLY DELETED MASK` per pass. False = the masked rows wait for merges."
-        },
-        "erasure_reclaim_interval_seconds": {
-          "default": 3600,
-          "type": "integer",
-          "description": "Seconds between passes of the erasure reclaim worker."
-        },
-        "erasure_reclaim_min_dead_bytes": {
-          "default": 1073741824,
-          "type": "integer",
-          "description": "Least bytes the deleted rows must hold before the erasure reclaim compacts a table (default 1 GiB)."
-        },
-        "erasure_reclaim_min_dead_fraction": {
-          "default": 0.3,
-          "type": "number",
-          "description": "A table is reclaimed once this share of its rows on disk are purged rows."
+          "description": "The compaction pass (the erasure_reclaim worker): a lightweight delete only masks its rows, and their bytes stay in the part until a rewrite. False = the masked rows wait for merges, and no erasure receipt gets `storage_clear_at`."
         },
         "erasure_recovery_enabled": {
           "default": true,

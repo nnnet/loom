@@ -166,6 +166,16 @@ async def test_the_status_serves_the_receipt(monkeypatch: pytest.MonkeyPatch) ->
     assert out.census == {"loom.memory": 0} and out.purge is False
 
 
+async def test_the_status_serves_when_storage_was_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NULL until a compaction pass stamps the row; a withheld receipt hides it."""
+    from server.erasure.domain.receipts import codes_only
+
+    assert (await _status(monkeypatch, _status_row(storage_clear_at=None))).storage_clear_at is None
+    out = await _status(monkeypatch, _status_row(storage_clear_at=_AT))
+    assert out.storage_clear_at == _AT
+    assert codes_only(out.model_dump())["storage_clear_at"] is None
+
+
 async def test_a_row_an_older_build_wrote_has_no_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
     """N-1 writes no census; the column's default reads as no receipt."""
     out = await _status(monkeypatch, _status_row(census=""))

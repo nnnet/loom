@@ -8352,6 +8352,11 @@ fn erasure_status() {
         "erasure.status:census"
     );
     assert_eq!(
+        encoded["storage_clear_at"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "erasure.status:storage_clear_at"
+    );
+    assert_eq!(
         encoded["purge"],
         serde_json::from_str::<serde_json::Value>("false").unwrap(),
         "erasure.status:purge"

@@ -253,7 +253,7 @@ NS_TRACE: list[tuple[str, tuple[tuple[str, str], ...]]] = [
     ),
     ("context_blobs.tombstone", ((L, "loom.context_blobs"),)),
     ("session_briefs.delete", ((D, "loom.session_briefs"), (D, "loom.session_brief_revisions"))),
-    ("memory_exposures.delete", ((D, "loom.memory_exposures"),)),
+    ("memory_exposures.delete", ((L, "loom.memory_exposures"),)),
     ("read_receipts.delete", ((L, "loom.read_receipts"),)),
     _usage_events("memory_usage_events.delete", (D, "loom.memory_usage_events")),
     ("search_trace_log.delete", ((D, "loom.search_trace_log"),)),
@@ -555,7 +555,7 @@ USER_TRACE: list[tuple[str, tuple[tuple[str, str], ...]]] = [
             (D, "loom.session_brief_revisions"),
         ),
     ),
-    ("memory_exposures.delete", ((D, "loom.memory_exposures"),)),
+    ("memory_exposures.delete", ((L, "loom.memory_exposures"),)),
     ("read_receipts.delete", ((L, "loom.read_receipts"),)),
     (
         "code_search_trace.delete",

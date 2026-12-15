@@ -2940,6 +2940,7 @@ CREATE TABLE IF NOT EXISTS loom.erasure_requests
     `actor` String DEFAULT '',
     `census` String DEFAULT '',
     `mirror_marked` Bool DEFAULT false,
+    `storage_clear_at` Nullable(DateTime) DEFAULT NULL,
     PROJECTION by_scope
     (
         SELECT

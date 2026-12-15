@@ -554,6 +554,7 @@ async def handle_erasure_status(input: ErasureStatusInput) -> ErasureStatusOutpu
         residue=_parse_counts(row.get("residue")) or {},
         verified_at=row.get("verified_at"),
         census=_parse_counts(row.get("census")),
+        storage_clear_at=row.get("storage_clear_at"),
         purge=not may_have_tombstoned(row, completed=row["status"] == "completed"),
     )
     if str(row["scope_type"]) == "user_id":
