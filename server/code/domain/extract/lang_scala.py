@@ -168,6 +168,8 @@ class _ScalaWalk(LaneWalk):
     def __init__(self, pf: ParsedFile) -> None:
         super().__init__(pf)
         self.nodes: list[Any] = []  # the node of each symbol, in `symbols` order
+        # the class parameters of each type, by its index in `symbols`: locals of its `def`s
+        self._class_params: dict[int, set[str]] = {}
 
     def declare(self, node: Any, name: str, kind: str, frame: Frame, **kw: Any) -> Frame:
         self.nodes.append(node)
@@ -202,6 +204,11 @@ class _ScalaWalk(LaneWalk):
             return SKIP
         elif t == "parameter":
             self._local(node.child_by_field_name("name"), frame)
+        elif t == "class_parameter":
+            name = node.child_by_field_name("name")
+            if name is not None and frame.owner >= 0:
+                params = self._class_params.setdefault(frame.owner, set())
+                params.add(self.text(name).strip("`"))
         elif t in _VALUES:
             self._local(node.child_by_field_name("pattern"), frame)
         elif t == "lambda_expression":
@@ -244,8 +251,8 @@ class _ScalaWalk(LaneWalk):
 
     def _local(self, node: Any, frame: Frame) -> None:
         """Every identifier a parameter, a pattern or a lambda's parameters bind joins the
-        locals of the function it is read in; a member is no local."""
-        if node is None or frame.owner < 0 or self.symbols[frame.owner].kind != KIND_FUNCTION:
+        locals of the function or the top-level code it is read in; a member is no local."""
+        if node is None or not self.in_body(frame):
             return
         stack = [node]
         while stack:
@@ -311,6 +318,8 @@ class _ScalaWalk(LaneWalk):
             return_type=squash(self.text(returns)) if returns is not None else "",
             doc=self.doc_above(),
         )
+        # the class's parameters are in scope in its methods
+        inner.locals.update(self._class_params.get(frame.owner, ()))
         parent = node.parent
         if parent is not None and parent.type == "extension_definition":
             # the extension's parameters (its receiver) are the function's own

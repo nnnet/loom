@@ -175,6 +175,26 @@ def test_noise_paramless_and_symbolic_give_no_site() -> None:
     assert [s.name for s in pf.symbols] == ["N", "f", "N", "map"]
 
 
+def test_parameters_and_top_level_values_are_no_site() -> None:
+    src = b"""class Retry(op: () => Int, val label: String)(implicit ec: Ec) {
+  def run(): Int = op() + render()
+  def nested(): Int = { def inner() = op(); inner() }
+}
+val fmt = (x: Int) => x
+fmt(1)
+List(1).foreach { g => g() }
+build()
+"""
+    # a class parameter is in scope in the class's methods, and a value or a lambda
+    # parameter of the top-level code in the code after it
+    assert reference_sites(parse_scala("src/R.scala", src)) == [
+        (2, "render", "bare", 1),
+        (3, "inner", "bare", 2),
+        (7, "List", "new", -1),
+        (8, "build", "bare", -1),
+    ]
+
+
 def test_test_framework_words_bind_nothing() -> None:
     src = b"""class FolioSuite extends AnyFunSuite {
   test("blank") { assertEquals(1, 1) }
