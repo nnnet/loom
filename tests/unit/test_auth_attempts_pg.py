@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import traceback
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -243,15 +244,20 @@ def test_calls_waiting_on_a_failed_take_fail_with_it(postgres: _Postgres, monkey
             return_exceptions=True,
         )
 
-    assert all(isinstance(r, TimeoutError) for r in _run(burst()))
+    errors = _run(burst())
+    assert all(isinstance(e, TimeoutError) for e in errors)
+    # Each call raises it on the take's traceback, without the frames of the calls before.
+    assert [f.name for f in traceback.extract_tb(errors[-1].__traceback__)].count("admit_new") == 1
     assert started == ["oidc.start"]
     monkeypatch.setattr(pg_attempts, "take", take)
     assert _run(attempts.admit_new("oidc.start", 900, 100_000))
 
 
-def test_a_waiter_takes_when_the_take_it_waits_on_is_cancelled(
+def test_a_cancelled_call_leaves_its_take_to_the_call_waiting_on_it(
     postgres: _Postgres, monkeypatch
 ) -> None:
+    """The take runs on when the call that started it is cancelled, and the waiter spends
+    what it gave: one take, no admission left unused."""
     take = postgres.take
     started = []
 
@@ -271,7 +277,7 @@ def test_a_waiter_takes_when_the_take_it_waits_on_is_cancelled(
         return await second
 
     assert _run(run())
-    assert started == ["oidc.start", "oidc.start"]
+    assert started == ["oidc.start"]
 
 
 def test_health_names_the_refused_kinds() -> None:
