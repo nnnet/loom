@@ -532,8 +532,10 @@ SAGA_ENTRIES = {
 UNGATED = {
     "restore.py:_cmd_reconcile": (
         "an erasure it runs again was completed by a build that already deleted the rows "
-        "in the ClickHouse tables, and a step that runs again after a Postgres-only "
-        "restore copies nothing, since its clear emptied the live ClickHouse tables"
+        "in the ClickHouse tables, a step that runs again after a Postgres-only restore "
+        "copies nothing, since its clear emptied the live ClickHouse tables, and a step "
+        "without a clear carries again, ordered against the replay by its own locks "
+        "(`pg_delete_checks`)"
     ),
 }
 

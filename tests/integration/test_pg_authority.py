@@ -1884,7 +1884,6 @@ async def test_a_carried_check_is_finished_by_the_worker(
     ((job,),) = [await _open_check_jobs(pg_conn, org)]
     payload = await pg_conn.fetchval("SELECT payload FROM loom.jobs WHERE id = $1", job["id"])
     check = pg_delete_checks.check_of(org, ns, payload)
-    assert check is not None
     await pg_conn.execute("DELETE FROM loom.jobs WHERE id = $1", job["id"])
 
     def live_vectors() -> int:

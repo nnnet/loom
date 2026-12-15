@@ -448,7 +448,7 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await carry_moved_queues(ch)
 
 
-def _delete_version_checks(ch: Any, unfinished: Unfinished) -> Step:
+def _carry_delete_version_checks(ch: Any, unfinished: Unfinished) -> Step:
     from server.memory.app import delete_checks_boot
 
     return delete_checks_boot.mode_step(ch, unfinished)
@@ -459,7 +459,7 @@ def _delete_version_checks(ch: Any, unfinished: Unfinished) -> Step:
 # client and the scopes it leaves out, importing its plane's module itself. The CLI refuses
 # to run a saga until each has passed (`server.cli._ch.check_mode_steps`).
 MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {
-    "queue_carried:delete_version_checks": _delete_version_checks,
+    "queue_carried:delete_version_checks": _carry_delete_version_checks,
 }
 
 
