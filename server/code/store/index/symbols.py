@@ -971,9 +971,9 @@ class SymbolsMixin(CodeRepoBase):
         (`_DOT_MEMBER_KINDS`). The key starts `(org, namespace, tier, qualified_name)`,
         and the key analysis reads no bound inside `arrayExists`: `lo` and `hi` hold every
         seed's members (`q::…` and `q.…` sort from `q` to below `q;`), so the read is one
-        range per tier, from the least seed to the greatest. Each arm tests the prefix first and the path pattern
-        last. The pattern is bound, never interpolated (ClickHouse string literals eat
-        backslashes)."""
+        range per tier, from the least seed to the greatest. Each arm tests the prefix
+        first and the path pattern last. The pattern is bound, never interpolated
+        (ClickHouse string literals eat backslashes)."""
         if not qualified_names:
             return []
         seeds = qualified_names[:8]

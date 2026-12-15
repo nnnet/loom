@@ -238,28 +238,56 @@ _ANALYTICS = [
 ]
 
 
+def _one_file(path: str, rows: list[tuple[str, str, str, str]]) -> LocalCH:
+    """A ClickHouse holding the (tier, qualified name, kind, signature) rows of one file."""
+    values = ", ".join(
+        f"('o', 'ns', '{tier}', '{qn}', 'id:{tier}:{qn}', '{qn.rpartition('.')[2]}', "
+        f"'{kind}', '{sig}', '{path}', {line})"
+        for line, (tier, qn, kind, sig) in enumerate(rows, start=3)
+    )
+    return LocalCH(
+        ddl("code_symbols"),
+        "INSERT INTO loom.code_symbols (org, namespace, tier, qualified_name, symbol_id, name,"
+        f" kind, signature, path, start_line) VALUES {values}",
+    )
+
+
 @pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
 @pytest.mark.asyncio
 async def test_a_java_files_sql_is_no_member_of_its_class() -> None:
     """Fails when the `.` arm of `members_of` takes a table, a column or a SQL function the
     file's SQL creates for a member of the same-named class, or drops a Java type or
     method of either tier."""
-    path = "src/main/java/com/acme/Analytics.java"
-    values = ", ".join(
-        f"('o', 'ns', '{tier}', '{qn}', 'id:{tier}:{qn}', '{qn.rpartition('.')[2]}', "
-        f"'{kind}', '{sig}', '{path}', {line})"
-        for line, (tier, qn, kind, sig) in enumerate(_ANALYTICS, start=3)
-    )
-    ch = LocalCH(
-        ddl("code_symbols"),
-        "INSERT INTO loom.code_symbols (org, namespace, tier, qualified_name, symbol_id, name,"
-        f" kind, signature, path, start_line) VALUES {values}",
-    )
+    ch = _one_file("src/main/java/com/acme/Analytics.java", _ANALYTICS)
     rows = await CodeRepo(ch).members_of("o", "ns", ["m::Analytics"])  # type: ignore[arg-type]
     assert sorted(r["qualified_name"] for r in rows) == [
         "m::Analytics.Inner",
         "m::Analytics.main",
         "m::Analytics.run",
+    ]
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
+@pytest.mark.asyncio
+async def test_a_scala_method_is_a_member_whatever_its_parameter_lists() -> None:
+    """Fails when the `.` arm of `members_of` drops a Scala method whose signature does not
+    open with `(`: one with no parameter list, or with type parameters first."""
+    ch = _one_file(
+        "src/main/scala/com/acme/Folio.scala",
+        [
+            ("treesitter", "m::Folio", "class", "case class Folio"),
+            ("treesitter", "m::Folio.amountDue", "function", ""),
+            ("treesitter", "m::Folio.mapLines", "function", "[B](f: FolioLine => B)"),
+            ("treesitter", "m::Folio.postTo", "function", "(book: Daybook)"),
+            ("treesitter", "m::Folio.Status", "enum", "enum Status"),
+        ],
+    )
+    rows = await CodeRepo(ch).members_of("o", "ns", ["m::Folio"])  # type: ignore[arg-type]
+    assert sorted(r["qualified_name"] for r in rows) == [
+        "m::Folio.Status",
+        "m::Folio.amountDue",
+        "m::Folio.mapLines",
+        "m::Folio.postTo",
     ]
 
 
