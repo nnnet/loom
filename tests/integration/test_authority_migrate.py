@@ -1403,7 +1403,8 @@ async def test_the_command_copies_and_reports_against_real_stores(
 
 
 async def _held() -> int:
-    """The bytes Postgres holds in the five tables the copy fills."""
+    """The bytes Postgres holds in the tables the copy fills (`SCOPE_TABLES` and
+    `ORG_TABLES`)."""
     return int(
         await pg.fetchval(
             "SELECT sum(pg_total_relation_size(('loom.' || t)::regclass)) "
