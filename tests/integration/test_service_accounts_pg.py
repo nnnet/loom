@@ -19,8 +19,10 @@ import pytest
 
 from server.auth import (
     machines,
+    oauth_store,
     pg_machines,
     pg_service_accounts,
+    revocation,
     scim_people,
     self_signup,
     service_accounts,
@@ -179,6 +181,9 @@ async def test_the_copy_moves_every_token_and_bot_revoked_and_disabled_too(
             "active": bool(b["active"]),
             "platform_admin": False,
         }
+    # A bot command also waits for the revocations, among which a disable writes a cutoff.
+    assert "loom.revoked_tokens" in (await bot_cli._copy_pending() or "")
+    await pg_copy.copy_at_boot(ch, [revocation.COPY, oauth_store.COPY])
     assert await bot_cli._copy_pending() is None
     assert await pg_copy.copy_at_boot(ch, [service_accounts.COPY, machines.COPY]) == 0
 
@@ -374,7 +379,7 @@ async def test_cell_scim_and_the_export_read_postgres(admin: Any) -> None:
         (org, "live", live["sa_subject"])
     ]
     assert [r["name"] async for r in pg_machines.export_rows([org])] == [bot["name"]]
-    page = await cell_scim._services_page((org, ""), time.monotonic() + 30)
+    page = await cell_scim._pg_page("services", (org, ""), time.monotonic() + 30)
     ours = [i for i in page["identities"] if i[0] == org]
     assert ours == [
         (

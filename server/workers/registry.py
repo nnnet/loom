@@ -1282,6 +1282,9 @@ ORG_PICKS: dict[str, OrgPicks] = {
 NOT_PICKS: dict[str, str] = {
     "server.auth.pg_attempts._expire_sql": "deletes attempt counts past their window",
     "server.auth.pg_claims.EXPIRE_SQL": "deletes expired sign-in keys",
+    "server.auth.pg_oauth_store.expire": "deletes OAuth state past its expiry",
+    "server.auth.pg_oauth_store.expire_used_clients": "deletes used clients after 90 days",
+    "server.auth.pg_revocation.expire": "deletes revocations 10 days past expiry",
     "server.core.idempotency.sweep_expired": "deletes expired keys",
     "server.core.jobs._SWEEP_ENQUEUED": "deletes jobs enqueued before their retention",
     "server.core.jobs._SWEEP_EXPIRED": "deletes jobs a retention past their expiry",

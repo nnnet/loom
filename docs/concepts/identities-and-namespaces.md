@@ -204,10 +204,10 @@ claim and grants and nothing more
   row's namespace, they answer as for a missing row, so a refusal never confirms that
   the id exists ([row-scoped operations](../architecture/security.md#row-scoped-operations)).
 
-Why tokens plus grants: the token is verified locally on every call without a lookup,
-which keeps the hot path cheap; grants let an admin give and take access without
-re-issuing tokens. Revocations are shared through ClickHouse and reach every replica
-within the revocation cache interval.
+Why tokens plus grants: the token is verified locally on every call without a lookup, which
+keeps the hot path cheap; grants let an admin give and take access without re-issuing
+tokens. Revocations are shared through ClickHouse, or Postgres under the Postgres authority,
+and reach every replica within the revocation cache interval.
 
 ## Reading several namespaces
 

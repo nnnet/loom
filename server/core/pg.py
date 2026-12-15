@@ -339,6 +339,42 @@ def unstorable(val: Any) -> bool:
     return False
 
 
+# What `escape_text` rewrites, and what `unescape_text` reads back.
+_UNSTORABLE_CHAR = re.compile("[\x00\x01\ud800-\udfff]")
+_ESCAPE = re.compile("\x01(\x01|0|u[0-9a-f]{4})")
+
+
+def _escaped(m: re.Match[str]) -> str:
+    c = m.group(0)
+    if c == "\x01":
+        return "\x01\x01"
+    if c == "\x00":
+        return "\x010"
+    return f"\x01u{ord(c):04x}"
+
+
+def _unescaped(m: re.Match[str]) -> str:
+    code = m.group(1)
+    if code == "\x01":
+        return "\x01"
+    if code == "0":
+        return "\x00"
+    return chr(int(code[1:], 16))
+
+
+def escape_text(val: str) -> str:
+    """`val` as Postgres can store it, for a table that must keep any text: \\x01 doubled, a
+    NUL as \\x01 then `0`, a lone surrogate as \\x01 then `u` and its four lowercase hex
+    digits. Text holding none of the three, all real text, is returned as it is, and lower()
+    of an escaped value is the escape of the lowered value. `unescape_text` reverses it."""
+    return _UNSTORABLE_CHAR.sub(_escaped, val)
+
+
+def unescape_text(val: str) -> str:
+    """The text `escape_text` stored as `val`."""
+    return _ESCAPE.sub(_unescaped, val) if "\x01" in val else val
+
+
 async def init_connection(conn: Any) -> None:
     for typ in ("json", "jsonb"):
         await conn.set_type_codec(typ, encoder=json.dumps, decoder=json.loads, schema="pg_catalog")

@@ -227,7 +227,7 @@ GENERIC_SQL_EXCLUSIONS = {
     # Each namespace's Postgres write stamp, only ever raised.
     "server/core/write_stamps.py": {("", "INSERT INTO", "{TABLE}"): 1},
     # The secret reseal over its fixed list of sealed Postgres columns.
-    "server/cli/secrets.py": {("reseal_postgres", "UPDATE", "{table}"): 1},
+    "server/cli/secrets.py": {("_reseal_pg_table", "UPDATE", "{table}"): 1},
     # Each index table, emptied when a re-embedding publishes.
     "server/insights/store/provider_index.py": {("truncate", "TRUNCATE TABLE", "loom.{table}"): 1},
     "server/core/schema/table_rebuild.py": {

@@ -363,7 +363,8 @@ def _revocation_problems(settings: Any, state: HealthState) -> list[Problem]:
     age = state.revocation_age_s
     if age is None or not settings.auth_actually_required():
         return []
-    fix = "Check this process can reach ClickHouse; the snapshot reloads on the next refresh."
+    store = "Postgres (LOOM_PG_DSN)" if pg.enabled() else "ClickHouse"
+    fix = f"Check this process can reach {store}; the snapshot reloads on the next refresh."
     if age == float("inf"):
         return [
             Problem(
@@ -1028,7 +1029,8 @@ def _assistant_problems(settings: Any, state: HealthState) -> list[Problem]:
             "(local_requires_gateway_host while it is not) and a price for that billed route "
             "(LOOM_ASSISTANT_PRICE_MODEL), to answer through the gateway. "
             "With auth off, revocation_list_unready clears once this process next reads "
-            "loom.revoked_tokens from ClickHouse, and signing_keyring_unready once it reads "
+            f"loom.revoked_tokens from {'Postgres' if pg.enabled() else 'ClickHouse'}, and "
+            "signing_keyring_unready once it reads "
             f"loom.signing_keys{' from Postgres' if pg.enabled() else ''}. No database "
             "deletion or service restart is needed to inspect configuration.",
             source="runtime",
@@ -1120,8 +1122,10 @@ def _auth_attempt_problems(state: HealthState) -> list[Problem]:
             f"attempts from new addresses or identifiers reached their bound for {kinds} "
             "(seen by this process within 15 minutes), so such attempts answer 429 until "
             "older ones leave the window; keys that already made an attempt are let in.",
-            "Rate-limit the sign-in, sign-up and token routes by network at the proxy, or "
-            "raise LOOM_AUTH_ATTEMPTS_NEW_KEYS_PER_WINDOW when the traffic is real.",
+            "Rate-limit the sign-in, sign-up, token and client registration routes by "
+            "network at the proxy, or raise LOOM_AUTH_ATTEMPTS_NEW_KEYS_PER_WINDOW (for "
+            "oauth.register.all, the client registrations, "
+            "LOOM_OAUTH_REGISTRATIONS_PER_WINDOW) when the traffic is real.",
             source="runtime",
         )
     ]

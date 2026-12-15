@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from server.auth import pg_machines, pg_service_accounts
+from server.auth import pg_machines, pg_revocation, pg_service_accounts
 from server.auth.revocation import SCIM_PREFIX
 from server.cli.instance_bundle import BundleWriter, TransferRefused
 from server.core.ch import sequential_reads
@@ -231,9 +231,17 @@ async def revocations(ch: Any, keys: list[str]) -> list[dict[str, Any]]:
 
 
 async def revoked_among(ch: Any, lowered: Sequence[str]) -> list[dict[str, Any]]:
-    """`REVOKED` over `lowered`, in parts one form field carries (`ch_params.chunks`)."""
+    """`REVOKED` over `lowered`, in parts one form field carries (`ch_params.chunks`); from
+    Postgres under the Postgres authority, `PG_PAGE` subjects a statement."""
+    from server.core import pg
     from server.core.ch_params import chunks
 
+    if pg.enabled():
+        return [
+            r
+            for start in range(0, len(lowered), PG_PAGE)
+            for r in await pg_revocation.outright_among(lowered[start : start + PG_PAGE])
+        ]
     return [
         r for part in chunks(lowered) for r in await ch.query_all(REVOKED, params={"lowered": part})
     ]

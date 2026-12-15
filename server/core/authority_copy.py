@@ -56,6 +56,8 @@ TABLE_CLASSES: Mapping[str, str] = {
     "service_accounts": "empty by design",
     "machine_identities": "empty by design",
     "namespace_invites": "empty by design",
+    "revoked_tokens": "empty by design",
+    "oauth_state": "empty by design",
     "idempotency": "copied in the window",
     "idempotency_fences": "empty by design",
     "erased_memories": "empty by design",

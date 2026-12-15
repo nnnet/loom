@@ -884,22 +884,38 @@ upgrade to v1.4.2 first with the [upgrade procedure](#upgrade-procedure), which 
    cause is fixed, or roll back (below).
 
    Under the Postgres authority the first boot also copies, before it is ready, every
-   ClickHouse table this release moves to Postgres
-   ([rolling upgrades](../architecture/rolling-upgrades.md#the-first-release-after-14-needs-a-full-stop)),
-   in the startup budget with every other step of every boot. A process stopped mid-copy,
-   by its startup probe or a timeout, goes on from the last page copied when it starts
-   again, so a copy longer than the budget still ends, after a restart. To copy with no
-   probe and no restart, run the new build's `loom migrate` with the new build's settings
-   before the start: it applies the migrations and makes the copy, and leaves the boot
-   nothing to copy. Until the bots are copied, `loom bot create` and `loom bot disable`
-   refuse, since either could miss a bot not yet copied.
+   ClickHouse table this release moves to Postgres ([rolling
+   upgrades](../architecture/rolling-upgrades.md#the-first-release-after-14-needs-a-full-stop)),
+   in the startup budget with every other step of every boot. A process stopped mid-copy, by
+   its startup probe or a timeout, goes on from the last page copied when it starts again,
+   so a copy longer than the budget still ends, after a restart. To copy with no probe and
+   no restart, run the new build's `loom migrate` with the new build's settings before the
+   start: it applies the migrations and makes the copy, and leaves the boot nothing to copy.
+   Until the bots are copied, `loom bot create` and `loom bot disable` refuse, since either
+   could miss a bot not yet copied. Until the token revocations are copied,
+   `loom bot create`, `loom bot disable`, `loom access revoke-token` and
+   `loom cell scim check` refuse, since each reads or writes a revocation.
+
+   The largest copy is usually the live session refresh grants of `loom.oauth_state`. Count
+   them on ClickHouse before the stop to size the startup budget:
+
+   ```sql
+   SELECT count() FROM loom.oauth_state FINAL
+   WHERE record_type = 'session_refresh' AND expires_at > toUnixTimestamp(now())
+   ```
+
+   The copy reads them 5,000 a page and checks each page landed in Postgres: 400,000 took 24
+   seconds, about a minute a million, on one RAM-backed Postgres and ClickHouse, so allow
+   several times that on disks under load. Once Postgres holds them the boot drops their
+   ClickHouse partition, so they are not left there.
 
    The full stop publishes nothing: keep `LOOM_JWT_SECRET` as it is, run no
    `loom deployment publish`, and on Helm leave `mustMatchChange.publish` unchanged. Under
-   the Postgres authority `loom secrets reseal` (with `--dry-run` and `--check`) and
-   `loom signing-key record-root` refuse until the first boot has copied the signing keys,
-   so a publish run before the start fails. Publish a root change with a later upgrade, once
-   the new build serves ([the root secret](./deployment.md#identity-and-authentication)).
+   the Postgres authority `loom secrets reseal` (with `--dry-run` and `--check`) refuses
+   until the first boot has copied the signing keys and the sessions' refresh grants, and
+   `loom signing-key record-root` until it has copied the signing keys, so a publish run
+   before the start fails. Publish a root change with a later upgrade, once the new build
+   serves ([the root secret](./deployment.md#identity-and-authentication)).
    - **Helm**: `helm upgrade` with the new `image.tag`, `--wait` and a `--timeout` above the
      startup budget (15 minutes) plus `minReadySeconds` (the grace period, with
      `postgres.connectionBudget` set), and never with `--atomic` or a deploy tool's

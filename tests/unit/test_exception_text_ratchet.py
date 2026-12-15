@@ -33,9 +33,11 @@ _LOGGERS = frozenset({"log", "logger", "_log", "logging"})
 BASELINE = {
     "server/auth/bearer.py": 2,
     "server/auth/jwt.py": 6,
+    "server/auth/keyring.py": 1,
     "server/auth/login.py": 1,
     "server/auth/machines.py": 3,
     "server/auth/oidc.py": 1,
+    "server/auth/revocation.py": 1,
     "server/auth/routes.py": 2,
     "server/auth/scim_routes.py": 1,
     "server/auth/self_signup.py": 1,

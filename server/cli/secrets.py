@@ -58,6 +58,14 @@ SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
 # key columns, column, purpose, extra filter).
 PG_SEALED: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
     ("loom.signing_keys", ("kid",), "sealed_key", "signing_key", "kid <> 'default'"),
+    # A live session's identity-provider refresh token.
+    (
+        "loom.oauth_state",
+        ("org", "record_type", "id"),
+        "upstream_refresh",
+        "oidc refresh token",
+        "record_type = 'session_refresh' AND expires_at > extract(epoch FROM clock_timestamp())",
+    ),
     (
         "loom.org_oidc_connections",
         ("org", "connection_id"),
@@ -67,7 +75,7 @@ PG_SEALED: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
     ),
 )
 # SEALED's tables that the Postgres authority holds in Postgres alone.
-_IN_POSTGRES = frozenset({"loom.signing_keys"})
+_IN_POSTGRES = frozenset({"loom.signing_keys", "loom.oauth_state"})
 # not a setting: rows per transaction of a one-off operator command
 _PG_BATCH = 500
 # Each table's key, to name a row whose value opens with neither root.
@@ -236,10 +244,11 @@ async def reseal_all(
 
 async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, list[str]]]:
     """`PG_SEALED`'s values that open only with the previous root, sealed again (unless
-    `dry_run`), up to `_PG_BATCH` rows a transaction: per table and column how many, and
-    the keys of the rows neither root opens. A row is written only while it still holds
-    the value read, so an edit made meanwhile, sealed under the new root, stands. Nothing
-    without the Postgres authority."""
+    `dry_run`): per table and column how many, and the keys of the rows neither root opens.
+    Each table is walked in pages of `_PG_BATCH` rows in key order, each page read and its
+    changes written in one transaction, so a run holds one page and one cut short redoes at
+    most one. A row is written only while it still holds the value read, so an edit made
+    meanwhile, sealed under the new root, stands. Nothing without the Postgres authority."""
     from server.core import pg
 
     counts: dict[str, int] = {}
@@ -247,33 +256,51 @@ async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, l
     if not pg.enabled():
         return counts, lost
     for table, keys, column, purpose, where in PG_SEALED:
-        named = ", ".join(f"{k}::text AS {k}" for k in keys)
-        rows = await pg.fetch(
-            f"SELECT {named}, {column} FROM {table} WHERE {column} != ''"
-            + (f" AND {where}" if where else "")
-            + f" ORDER BY {', '.join(keys)}"
-        )
-        changes: list[tuple[str, ...]] = []
-        unopened: list[str] = []
-        for row in rows:
-            key = tuple(str(row[k]) for k in keys)
-            new, opens = _resealed_value(str(row[column]), (), purpose)
-            if not opens:
-                unopened.append("/".join(key))
-            if new is not None:
-                changes.append((*key, new, str(row[column])))
-        counts[f"{table}.{column}"] = len(changes)
+        n, unopened = await _reseal_pg_table(table, keys, column, purpose, where, dry_run)
+        counts[f"{table}.{column}"] = n
         if unopened:
             lost[f"{table}.{column}"] = unopened
-        if dry_run or not changes:
-            continue
-        where = " AND ".join(f"{k}::text = ${i}" for i, k in enumerate(keys, start=1))
-        n = len(keys)
-        update = f"UPDATE {table} SET {column} = ${n + 1} WHERE {where} AND {column} = ${n + 2}"
-        for start in range(0, len(changes), _PG_BATCH):
-            async with pg.transaction() as conn:
-                await conn.executemany(update, changes[start : start + _PG_BATCH])
     return counts, lost
+
+
+async def _reseal_pg_table(
+    table: str, keys: tuple[str, ...], column: str, purpose: str, where: str, dry_run: bool
+) -> tuple[int, list[str]]:
+    from server.core import pg
+
+    named = ", ".join(f"{k}::text AS {k}" for k in keys)
+    # Each key as text, so '' is below every key (a uuid's text sorts as the uuid does).
+    texts = ", ".join(f"{k}::text" for k in keys)
+    cursor = ", ".join(f"${i}" for i in range(1, len(keys) + 1))
+    page_sql = (
+        f"SELECT {named}, {column} FROM {table} WHERE ({texts}) > ({cursor}) "
+        f"AND {column} <> ''"
+        + (f" AND {where}" if where else "")
+        + f" ORDER BY {texts} LIMIT {_PG_BATCH}"
+    )
+    match = " AND ".join(f"{k}::text = ${i}" for i, k in enumerate(keys, start=1))
+    n = len(keys)
+    update = f"UPDATE {table} SET {column} = ${n + 1} WHERE {match} AND {column} = ${n + 2}"
+    count = 0
+    unopened: list[str] = []
+    after: tuple[str, ...] = ("",) * len(keys)
+    while True:
+        async with pg.transaction() as conn:
+            rows = await conn.fetch(page_sql, *after)
+            changes: list[tuple[str, ...]] = []
+            for row in rows:
+                key = tuple(str(row[k]) for k in keys)
+                new, opens = _resealed_value(str(row[column]), (), purpose)
+                if not opens:
+                    unopened.append("/".join(key))
+                if new is not None:
+                    changes.append((*key, new, str(row[column])))
+            if changes and not dry_run:
+                await conn.executemany(update, changes)
+        count += len(changes)
+        if len(rows) < _PG_BATCH:
+            return count, unopened
+        after = tuple(str(rows[-1][k]) for k in keys)
 
 
 async def _reseal_registry(
@@ -408,6 +435,22 @@ def _sealed_under_previous(value: str) -> bool:
     return isinstance(sealed, str) and resealed(UPSTREAM_PURPOSE, sealed) is not None
 
 
+async def _copy_pending() -> str | None:
+    """Under the Postgres authority, why a reseal refuses while the upgrade's copy of the
+    keyring or of the sessions' refresh grants is pending: it would miss what ClickHouse
+    still holds. None once both are done, and under ClickHouse-only."""
+    from server.auth import keyring, oauth_store
+    from server.core import pg, pg_copy
+
+    refusal = await keyring.copy_pending()
+    if refusal is None and pg.enabled():
+        try:
+            await pg_copy.require_copied(oauth_store.COPY.name)
+        except pg_copy.CopyPending as e:
+            return str(e)
+    return refusal
+
+
 def _cmd_reseal(args: argparse.Namespace) -> int:
     from server.settings import settings
 
@@ -421,7 +464,7 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
         from server.auth import keyring
 
         try:
-            refusal = await keyring.copy_pending()
+            refusal = await _copy_pending()
         except Exception as e:  # noqa: BLE001 — reported with a failing exit
             print(f"✗ reseal failed: {e}", file=sys.stderr)
             return 1

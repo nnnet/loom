@@ -28386,7 +28386,7 @@
     },
     {
      "dest": "revoke-token",
-     "help": "Revoke one token by jti or subject (writes loom.revoked_tokens through the revocation module; needs the configured ClickHouse).",
+     "help": "Revoke one token by jti or subject (writes loom.revoked_tokens through the revocation module; needs the configured ClickHouse, or Postgres under the Postgres authority).",
      "metavar": "revoke-token"
     },
     {

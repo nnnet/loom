@@ -281,4 +281,14 @@ def test_the_boot_copies_the_suites_then_the_moved_tables(
     monkeypatch.setattr(pg_copy, "copy_at_boot", tables)
     ch = object()
     asyncio.run(boot.copy_to_postgres(ch))
-    assert ran == [("suites", ch), ("tables", ch, ["auth_attempts", "oauth_signin_state"])]
+    moved = [
+        "auth_attempts",
+        "oauth_signin_state",
+        "signing_keys",
+        "machine_identities",
+        "service_accounts",
+        "namespace_invites",
+        "revoked_tokens",
+        "oauth_state",
+    ]
+    assert ran == [("suites", ch), ("tables", ch, moved)]

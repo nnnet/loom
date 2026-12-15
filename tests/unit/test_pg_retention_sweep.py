@@ -21,7 +21,7 @@ import asyncpg
 import pytest
 from pydantic import ValidationError
 
-from server.auth import pg_attempts, pg_claims
+from server.auth import pg_attempts, pg_claims, pg_oauth_store, pg_revocation
 from server.core import idempotency, pg
 from server.identity.store import pg_invites
 from server.knowledge.store import pg_documents, pg_jobs
@@ -546,6 +546,9 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         (pg_jobs, "expire", "expired_age"),
         (pg_attempts, "expire", "expired_age"),
         (pg_claims, "expire", "expired_age"),
+        (pg_revocation, "expire", "expired_age"),
+        (pg_oauth_store, "expire", "expired_age"),
+        (pg_oauth_store, "expire_used_clients", "used_clients_age"),
         (pg_invites, "expire", "expired_age"),
     ):
         d, a = fake(f"{module.__name__}.{delete}", rows)
@@ -574,7 +577,14 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         ),
         (
             "server.auth.pg_retention_sweep",
-            ["expired_attempts", "expired_day_attempts", "expired_signin_state"],
+            [
+                "expired_attempts",
+                "expired_day_attempts",
+                "expired_signin_state",
+                "expired_revocations",
+                "expired_oauth_state",
+                "used_clients",
+            ],
         ),
         ("server.identity.workers.pg_retention_sweep", ["expired_invites"]),
     ],
@@ -908,7 +918,7 @@ async def test_each_attempt_kind_is_swept_past_its_own_window(
     from server.auth.attempts import DAY_KINDS
 
     seen = _fetchrow(monkeypatch, (0, None))
-    hour, day, _ = pg_retention_sweep.sweeps()
+    hour, day, *_ = pg_retention_sweep.sweeps()
     await hour.delete(50, None)
     await day.delete(50, None)
     (hour_sql, hour_args), (day_sql, day_args) = seen

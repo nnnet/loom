@@ -132,6 +132,9 @@ _EXPECTED_MUTATIONS = Counter(
         ("server/erasure/store/steps_index_vectors.py", "chunk_vectors", "DROP PARTITION"): 1,
         # The same for the memory index table.
         ("server/erasure/store/steps_index_vectors.py", "memory_vectors", "DROP PARTITION"): 1,
+        # Not a mutation: under the Postgres authority the upgrade's copy drops the refresh
+        # grants' partition once Postgres holds them, metadata only.
+        ("server/auth/oauth_store.py", "oauth_state", "DROP PARTITION"): 1,
     }
 )
 

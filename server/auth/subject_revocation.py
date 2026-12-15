@@ -7,7 +7,7 @@ descends from one of its tokens (their `creator` and `parent_subjects`), and
 every refresh of its sign-in sessions. Up to an instant, a cutoff does the same
 for what was issued before it, so a later sign-in works; it is written beside
 the subject's own row (`revocation.cut_off`), so whatever that row says stays
-in force. Every mint and refresh reads revocations from ClickHouse, so neither
+in force. Every mint and refresh reads revocations from their store, so neither
 makes the subject a token it refuses. The tokens it ends are then marked
 revoked in their token lists, freeing their names, as a SCIM deactivation does
 (`service_accounts.revoke_created_by`).

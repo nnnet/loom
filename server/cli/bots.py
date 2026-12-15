@@ -122,9 +122,10 @@ def _fail(message: str, code: int = 2) -> int:
 
 async def _copy_pending() -> str | None:
     """Under the Postgres authority, why a bot command refuses while the upgrade's copy of
-    the bots is pending: it would miss, or leave a second row beside, a bot not yet copied.
-    None once it is done, and under ClickHouse-only."""
-    from server.auth import machines
+    the bots is pending: it would miss, or leave a second row beside, a bot not yet copied;
+    or of the revocations, which a disable or a replace writes a cutoff among. None once
+    they are done, and under ClickHouse-only."""
+    from server.auth import machines, revocation
     from server.core import pg, pg_copy
 
     if not pg.enabled():
@@ -133,7 +134,7 @@ async def _copy_pending() -> str | None:
         await pg_copy.require_copied(machines.COPY_NAME)
     except pg_copy.CopyPending as e:
         return str(e)
-    return None
+    return await revocation.copy_pending()
 
 
 def _cmd_create(args: argparse.Namespace) -> int:

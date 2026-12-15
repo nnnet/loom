@@ -6517,11 +6517,23 @@
           "type": "string",
           "description": "How people sign in (dashboard, `loom login`, MCP connect): \"password\" (Loom's own form) or \"oidc\" (the external IdP; loom maps the verified email to an account and still mints its own token). \"oidc\" closes password sign-in and self-signup, and requires `oauth_issuer` and the three oidc_* values."
         },
+        "oauth_registrations_per_window": {
+          "default": 10000,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Under the Postgres authority, the OAuth client registrations (/oauth/register) the deployment admits per 15 minutes, beside the 60 per address. Past it a registration answers 429 and /v1/health reports `auth_attempts_full`; ClickHouse-only has no such bound."
+        },
         "oauth_signin_state_sweep_interval_seconds": {
           "default": 300,
           "minimum": 1,
           "type": "integer",
           "description": "Seconds between passes of the always-on sweep that drops sign-in state (loom.oauth_signin_state keys) past its credential's expiry."
+        },
+        "oauth_unused_client_seconds": {
+          "default": 86400,
+          "minimum": 60,
+          "type": "integer",
+          "description": "Under the Postgres authority, seconds a registered OAuth client is kept while no sign-in has used it; one a sign-in used is kept 90 days after its registration."
         },
         "observe_extract_buffer_chars": {
           "default": 0,

@@ -34,6 +34,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from server.auth import (
     agents,
+    attempts,
     claims,
     machines,
     org_connections,
@@ -309,6 +310,27 @@ def valid_redirect_uri(uri: str) -> bool:
 # --------------------------------------------------------------------------
 # Dynamic client registration — public clients, no secret
 # --------------------------------------------------------------------------
+# Under the Postgres authority: registrations per address (an IPv6 /64) in 15 minutes, and
+# the slots-only kind every registration also takes one admission of, bounded
+# deployment-wide by `oauth_registrations_per_window`.
+_registrations_by_address = Attempts("oauth.register", 60, 900)
+REGISTRATIONS = "oauth.register.all"
+
+
+async def _registration_admitted(request: Request) -> bool:
+    """Under the Postgres authority, whether a registration from this address may write
+    its client row: within its address's limit, then within the deployment's. A client row
+    is kept a day unless a sign-in uses it, so these bound the rows nobody signed in
+    through. ClickHouse-only admits every registration."""
+    if not pg.enabled():
+        return True
+    if not await _registrations_by_address.allow(address_key(client_address(request))):
+        return False
+    return await attempts.admit_new(
+        REGISTRATIONS, _registrations_by_address.window_s, settings.oauth_registrations_per_window
+    )
+
+
 @connect_router.post("/oauth/register")
 async def register(request: Request) -> JSONResponse:
     try:
@@ -327,6 +349,13 @@ async def register(request: Request) -> JSONResponse:
             "invalid_redirect_uri",
             description="redirect_uris: 1-10 absolute URIs without a fragment; "
             "https, http to a loopback host, or an app scheme",
+        )
+    if not await _registration_admitted(request):
+        raise OAuthError(
+            "temporarily_unavailable",
+            429,
+            description="too many client registrations; try again in 15 minutes",
+            headers={"Retry-After": "900"},
         )
     client_id = "loom-" + secrets.token_urlsafe(16)
     uris = list(redirect_uris)

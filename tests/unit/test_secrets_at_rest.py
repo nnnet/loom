@@ -135,7 +135,7 @@ def test_every_sealing_purpose_is_resealed() -> None:
 def test_every_sealed_postgres_column_is_resealed() -> None:
     """A Postgres column named `*_sealed` or `sealed_*` holds a sealed value:
     `loom secrets reseal` lists it, or a rotation leaves it opening only with the
-    previous root."""
+    previous root. `oauth_state.upstream_refresh` keeps its ClickHouse name."""
     import re
     from pathlib import Path
 
@@ -152,7 +152,9 @@ def test_every_sealed_postgres_column_is_resealed() -> None:
             r"ALTER TABLE (\S+)\s+ADD COLUMN (?:IF NOT EXISTS )?(\w+_sealed)\b", sql
         ):
             found.add((table, column))
-    assert found == {(table, column) for table, _, column, *_ in PG_SEALED}
+    listed = {(table, column) for table, _, column, *_ in PG_SEALED}
+    assert listed - found == {("loom.oauth_state", "upstream_refresh")}
+    assert found <= listed
 
 
 async def test_a_postgres_secret_is_resealed_only_where_it_still_holds_the_value_read(
@@ -178,6 +180,20 @@ async def test_a_postgres_secret_is_resealed_only_where_it_still_holds_the_value
     written: list[list[tuple[str, ...]]] = []
 
     class _Conn:
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            if "FROM loom.signing_keys" in sql:
+                # No signing key here; the root's record is never read as one.
+                assert "AND kid <> 'default'" in sql
+                return []
+            if "FROM loom.oauth_state" in sql:
+                # Live sessions' refresh grants alone; none here.
+                assert "record_type = 'session_refresh' AND expires_at >" in sql
+                return []
+            assert "FROM loom.org_oidc_connections" in sql
+            # Read in key order from past the cursor: one page holds every row.
+            assert args == ("", "") and f"LIMIT {secrets._PG_BATCH}" in sql
+            return rows
+
         async def executemany(self, sql: str, args: list[tuple[str, ...]]) -> None:
             assert sql.endswith("AND client_secret_sealed = $4")
             written.append(list(args))
@@ -186,20 +202,12 @@ async def test_a_postgres_secret_is_resealed_only_where_it_still_holds_the_value
     async def transaction() -> Any:
         yield _Conn()
 
-    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
-        if "FROM loom.signing_keys" in sql:
-            # No signing key here; the root's record is never read as one.
-            assert "AND kid <> 'default'" in sql
-            return []
-        assert "FROM loom.org_oidc_connections" in sql
-        return rows
-
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(pg, "fetch", fetch)
     monkeypatch.setattr(pg, "transaction", transaction)
     key = "loom.org_oidc_connections.client_secret_sealed"
     keys = "loom.signing_keys.sealed_key"
-    resealed = {keys: 0, key: 1}
+    grants = "loom.oauth_state.upstream_refresh"
+    resealed = {keys: 0, grants: 0, key: 1}
     assert await secrets.reseal_postgres(dry_run=True) == (resealed, {key: ["beta/c-2"]})
     assert written == []
     counts, unopened = await secrets.reseal_postgres(dry_run=False)

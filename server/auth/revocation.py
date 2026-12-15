@@ -21,9 +21,14 @@ The table is ReplacingMergeTree ORDER BY jti: the newest row per key governs.
 Failure semantics: until the first successful read `loaded()` is False and
 `verify_token` refuses every token (503, retryable) — an empty set would let
 revoked tokens through. After it, a failed refresh keeps the last good
-snapshot for up to `jwt_revocation_max_stale_seconds`, so a short ClickHouse
-outage does not take authentication down with it; past that bound every
+snapshot for up to `jwt_revocation_max_stale_seconds`, so a short outage of the
+store does not take authentication down with it; past that bound every
 token is refused again (503) until a refresh lands.
+
+Under the Postgres authority the revocations are rows of `loom.revoked_tokens` in
+Postgres, and owed revocations rows of its `loom.oauth_state` (`server.auth.pg_revocation`),
+copied from ClickHouse at the upgrade's boot (`COPY`); a Postgres outage then stales the
+snapshot as a ClickHouse one does under ClickHouse-only, which keeps its tables.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from server.core import readiness
+from server.core import pg, pg_copy, readiness
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +132,7 @@ _loaded_at = 0.0
 
 
 def loaded() -> bool:
-    """True once this process holds a revocation snapshot read from CH."""
+    """True once this process holds a revocation snapshot read from its store."""
     return _loaded
 
 
@@ -212,6 +217,10 @@ async def revoked_outright(jti: str) -> bool:
 
     if is_revoked(jti):
         return True
+    if pg.enabled():
+        from server.auth import pg_revocation
+
+        return await pg_revocation.revoked_outright([jti, SCIM_PREFIX + jti], jti)
     with own_write_reads():  # written a moment ago, maybe through another replica
         row = await get_client().query_one(
             """
@@ -228,25 +237,10 @@ async def revoked_outright(jti: str) -> bool:
 
 
 async def refresh() -> None:
-    """Re-read the revocation set from CH and replace the in-memory copy."""
-    from server.core.ch import get_client
-
+    """Re-read the revocation set from its store and replace the in-memory copy."""
     global _revoked_jtis, _revoked_folded, _revoked_before, _cut_off, _loaded, _loaded_at
     try:
-        ch = get_client()
-        # A session whose revocation could not be written gets a
-        # revocation_owed row instead (oauth_store.owe_revocation), which
-        # stands in for it for 30 days, the longest a session revocation lasts.
-        rows = await ch.query_all(
-            """
-            SELECT jti, issued_before, version FROM loom.revoked_tokens FINAL
-            WHERE expires_at > now()
-            UNION ALL
-            SELECT id AS jti, NULL AS issued_before, toUInt64(0) AS version
-            FROM loom.oauth_state FINAL
-            WHERE record_type = 'revocation_owed' AND expires_at > toUInt32(now())
-            """,
-        )
+        rows = await _read_snapshot()
         full: set[str] = set()
         before: dict[str, int] = {}
         operator: dict[str, int] = {}
@@ -279,12 +273,35 @@ async def refresh() -> None:
         _revoked_before, _cut_off = before, operator
         _loaded = True
         _loaded_at = time.monotonic()
-    except Exception as e:  # noqa: BLE001 — keep the last revocation set on a CH glitch
+    except Exception as e:  # noqa: BLE001 — keep the last revocation set on a store glitch
         log.warning(
             "revocation list fetch failed: %s — keeping last set of %d entries.",
             e,
             len(_revoked_jtis),
         )
+
+
+async def _read_snapshot() -> list[dict[str, Any]]:
+    """Every unexpired revocation and owed revocation: each key, its cutoff and version.
+    A session whose revocation could not be written gets a revocation_owed row instead
+    (oauth_store.owe_revocation), which stands in for it for 30 days, the longest a session
+    revocation lasts."""
+    from server.core.ch import get_client
+
+    if pg.enabled():
+        from server.auth import pg_revocation
+
+        return await pg_revocation.snapshot()
+    return await get_client().query_all(
+        """
+        SELECT jti, issued_before, version FROM loom.revoked_tokens FINAL
+        WHERE expires_at > now()
+        UNION ALL
+        SELECT id AS jti, NULL AS issued_before, toUInt64(0) AS version
+        FROM loom.oauth_state FINAL
+        WHERE record_type = 'revocation_owed' AND expires_at > toUInt32(now())
+        """,
+    )
 
 
 def _cutoff_seconds(raw: Any) -> int | None:
@@ -319,7 +336,7 @@ async def revoke(
     token leaked, the re-mint from an hour ago stays". `expires_at` is when
     the revocation may lapse — the token's own `exp`; None (a token without
     `exp`) keeps the row as long as the table can. Returns the row as
-    written. Raises on a CH failure (the caller decides how to report it; a
+    written. Raises on a store failure (the caller decides how to report it; a
     revocation that did not land must not look landed).
     """
     token_id = str(token_id or "").strip()
@@ -373,6 +390,20 @@ async def _write(
     expires_at = revocation_expiry(expires_at)
     if issued_before is not None and issued_before.tzinfo is not None:
         issued_before = issued_before.astimezone(UTC).replace(tzinfo=None)
+    if pg.enabled():
+        from server.auth import pg_revocation
+
+        written = await pg_revocation.write(
+            key,
+            expires_at=expires_at,
+            reason=reason or "",
+            revoked_by=revoked_by or "",
+            issued_before=issued_before,
+        )
+        remember_row(written)
+        if reread:
+            await refresh()
+        return written
     row: dict[str, Any] = {
         "jti": key,
         "revoked_at": now,
@@ -424,8 +455,20 @@ async def record_cutoff(
         if current is not None and as_aware_utc(current["issued_before"]) >= issued_before:
             remember_row(current)
             return current, True
-        now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
         cutoff = issued_before.astimezone(UTC).replace(tzinfo=None)
+        if pg.enabled():
+            from server.auth import pg_revocation
+
+            written = await pg_revocation.write(
+                CUTOFF_PREFIX + subject,
+                expires_at=revocation_expiry(None),
+                reason=reason,
+                revoked_by=revoked_by,
+                issued_before=cutoff,
+            )
+            remember_row(written)
+            return written, False
+        now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
         version = await _next_version(CUTOFF_PREFIX + subject)
         row: dict[str, Any] = {
             "jti": CUTOFF_PREFIX + subject,
@@ -462,6 +505,10 @@ async def stored(key: str) -> dict[str, Any] | None:
     `CUTOFF_PREFIX` or `SCIM_PREFIX`), read as of every write that landed."""
     from server.core.ch import get_client, own_write_reads
 
+    if pg.enabled():
+        from server.auth import pg_revocation
+
+        return await pg_revocation.stored(key)
     with own_write_reads():
         row = await get_client().query_one(
             """
@@ -537,14 +584,14 @@ def kills(cutoff: int | None, issued_at: int) -> bool:
 
 
 async def subjects_revoked(subjects: list[str], *, issued_at: int) -> bool:
-    """`is_revoked` for any of `subjects`, read from ClickHouse in one query:
+    """`is_revoked` for any of `subjects`, read from the store in one query:
     a token minting path cannot wait for this process's snapshot to see a
     `revoke-token`."""
     return any(kills(c, issued_at) for c in (await cutoffs(subjects)).values())
 
 
 async def cutoffs(subjects: list[str], *, permanent: bool = False) -> dict[str, int | None]:
-    """Each of `subjects` that is revoked, read from ClickHouse as `refresh`
+    """Each of `subjects` that is revoked, read from the store as `refresh`
     reads it: None when outright, else the cutoff (unix seconds) a token must
     be issued at or after to live. `permanent` excludes temporary suspensions."""
     found: dict[str, int | None] = {}
@@ -563,8 +610,8 @@ async def cutoffs(subjects: list[str], *, permanent: bool = False) -> dict[str, 
 
 
 async def scim_revocations(subjects: list[str]) -> dict[str, dict[str, Any]]:
-    """SCIM's revocation of each of `subjects` that has one, read from
-    ClickHouse: its `issued_before` (None when outright), `revoked_by` and
+    """SCIM's revocation of each of `subjects` that has one, read from the
+    store: its `issued_before` (None when outright), `revoked_by` and
     `revoked_at`."""
     if not subjects:
         return {}
@@ -579,9 +626,14 @@ def _keys_of(subjects: list[str]) -> list[str]:
 
 async def _read_revocations(keys: list[str]) -> list[dict[str, Any]]:
     """The unexpired revocation rows for `keys`, read as of every write that
-    landed, on whichever replica the read reaches."""
+    landed, on whichever replica the read reaches (Postgres's primary under the
+    Postgres authority)."""
     from server.core.ch import get_client, own_write_reads
 
+    if pg.enabled():
+        from server.auth import pg_revocation
+
+        return await pg_revocation.rows_of(keys)
     with own_write_reads():
         return await get_client().query_all(
             """
@@ -605,8 +657,35 @@ async def list_active(
     `subject`, only the rows of that subject (its own, an operator cutoff's, SCIM's and
     its org admin removals in every org); with `since`, only those written since; at most
     `limit`."""
+    rows = await _active_rows(subject, since, limit)
+    out = []
+    for r in rows:
+        key = str(r["jti"])
+        if key.startswith(CUTOFF_PREFIX + ORG_ADMIN_PREFIX):
+            org, _, subject = key.removeprefix(CUTOFF_PREFIX + ORG_ADMIN_PREFIX).partition("/")
+            out.append({**r, "jti": subject, "kind": "org_admin", "org": org})
+            continue
+        kind = "revocation"
+        if key.startswith(CUTOFF_PREFIX):
+            kind = "cutoff"
+        elif key.startswith(SCIM_PREFIX):
+            kind = "scim"
+        subject = key.removeprefix(CUTOFF_PREFIX).removeprefix(SCIM_PREFIX)
+        out.append({**r, "jti": subject, "kind": kind})
+    return out
+
+
+async def _active_rows(
+    subject: str | None, since: datetime | None, limit: int | None
+) -> list[dict[str, Any]]:
+    """`list_active`'s rows as stored, each `jti` its revocation key."""
     from server.core.ch import get_client
 
+    if pg.enabled():
+        from server.auth import pg_revocation
+
+        keys = None if subject is None else _keys_of([subject])
+        return await pg_revocation.active(keys, subject, since, limit)
     where = "expires_at > now()"
     params: dict[str, Any] = {}
     if subject is not None:
@@ -625,7 +704,7 @@ async def list_active(
     bound = ""
     if limit is not None:
         bound, params["lim"] = "LIMIT {lim:UInt32}", int(limit)
-    rows = await get_client().query_all(
+    return await get_client().query_all(
         f"""
         SELECT jti, revoked_at, expires_at, reason, revoked_by, issued_before
         FROM loom.revoked_tokens FINAL
@@ -635,21 +714,6 @@ async def list_active(
         """,
         params=params,
     )
-    out = []
-    for r in rows:
-        key = str(r["jti"])
-        if key.startswith(CUTOFF_PREFIX + ORG_ADMIN_PREFIX):
-            org, _, subject = key.removeprefix(CUTOFF_PREFIX + ORG_ADMIN_PREFIX).partition("/")
-            out.append({**r, "jti": subject, "kind": "org_admin", "org": org})
-            continue
-        kind = "revocation"
-        if key.startswith(CUTOFF_PREFIX):
-            kind = "cutoff"
-        elif key.startswith(SCIM_PREFIX):
-            kind = "scim"
-        subject = key.removeprefix(CUTOFF_PREFIX).removeprefix(SCIM_PREFIX)
-        out.append({**r, "jti": subject, "kind": kind})
-    return out
 
 
 async def load_at_boot() -> None:
@@ -663,7 +727,7 @@ def start_refresh_loop(
     interval_s: float, *, name: str = "loom-revocation-refresh"
 ) -> asyncio.Task[None]:
     """Refresh this process's snapshot every `interval_s` seconds until the
-    task is cancelled. `refresh` swallows CH errors, so the loop only ends on
+    task is cancelled. `refresh` swallows the store's errors, so the loop only ends on
     cancellation."""
     period = max(1.0, float(interval_s))
 
@@ -679,3 +743,50 @@ def start_refresh_loop(
                 log.exception("revocation refresh loop: unexpected error; continuing")
 
     return asyncio.get_running_loop().create_task(_run(), name=name)
+
+
+# -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
+
+
+async def _copy_page(ch: Any, after: str | None, limit: int) -> list[dict[str, Any]]:
+    """The next `limit` unexpired revocations after the key whose hex is `after`, in key
+    order. The cursor is the key's bytes: a key starting with a NUL binds as no string."""
+    from server.core.ch import sequential_reads
+
+    with sequential_reads():
+        rows: list[dict[str, Any]] = await ch.query_all(
+            "SELECT jti, revoked_at, expires_at, reason, revoked_by, issued_before, version, "
+            "hex(jti) AS cursor FROM loom.revoked_tokens FINAL "
+            "WHERE jti > unhex({after:String}) AND expires_at > now() "
+            "ORDER BY jti LIMIT {limit:UInt32}",
+            params={"after": after or "", "limit": limit},
+        )
+    return rows
+
+
+def _copy_rows(conn: Any, page: Any) -> Any:
+    from server.auth import pg_revocation
+
+    return pg_revocation.copy_rows(conn, page)
+
+
+COPY = pg_copy.Copy(
+    name="revoked_tokens", page=_copy_page, insert=_copy_rows, key=lambda r: r["cursor"]
+)
+
+
+async def copy_pending() -> str | None:
+    """Under the Postgres authority, why a command that reads or writes revocations refuses
+    while the upgrade's copy of them, or of `loom.oauth_state` (owed revocations, sessions),
+    is pending: it would miss, or write under, a revocation not yet copied. None once both
+    are done, and under ClickHouse-only."""
+    from server.auth import oauth_store
+
+    if not pg.enabled():
+        return None
+    for name in (COPY.name, oauth_store.COPY.name):
+        try:
+            await pg_copy.require_copied(name)
+        except pg_copy.CopyPending as e:
+            return str(e)
+    return None

@@ -15,6 +15,7 @@ from server.auth import (
     claims,
     oauth_store,
     pg_machines,
+    pg_oauth_store,
     pg_service_accounts,
     revocation,
     scim,
@@ -153,23 +154,38 @@ def _page_sql(kind: str) -> str:
     )
 
 
-async def _services_page(after: tuple[str, str] | None, deadline: float) -> dict[str, Any]:
-    """Under the Postgres authority, the services page from Postgres, where the tokens
-    live, shaped as `_page_sql`'s: each field bounded, and no identity past the bytes."""
+async def _pg_page(kind: str, after: tuple[str, str] | None, deadline: float) -> dict[str, Any]:
+    """Under the Postgres authority, a services or sessions page from Postgres, where the
+    tokens and refresh grants live, shaped as `_page_sql`'s: each field bounded, and no
+    identity past the bytes."""
     left = deadline - time.monotonic()
     if left <= 0:
         raise TimeoutError("SCIM provisioning census exhausted its scan budget")
     async with asyncio.timeout(min(left, scim_people._decision_seconds())):
-        rows = await pg_service_accounts.live_page(after, _PAGE)
+        if kind == "services":
+            rows = await pg_service_accounts.live_page(after, _PAGE)
+            found = [
+                ((r["org"], r["name"], r["org"], r["sa_subject"], "", ""), 0, r["created_at"])
+                for r in rows
+            ]
+        else:
+            rows = await pg_oauth_store.live_sessions(after[1] if after else None, _PAGE)
+            found = [
+                (
+                    ("", r["id"], r["org"], r["subject"], r["verified_email"], r["family"]),
+                    int(r["generation"]),
+                    r["created_at"],
+                )
+                for r in rows
+            ]
     most = scim_people.MAX_BYTES
     identities, size = [], 0
-    for r in rows:
-        fields = (r["org"], r["name"], r["org"], r["sa_subject"], "", "")
+    for fields, generation, created_at in found:
         size += sum(len(f.encode()) for f in fields)
-        created = int(as_aware_utc(r["created_at"]).timestamp())
+        created = int(as_aware_utc(created_at).timestamp())
         bounded = tuple(f if len(f.encode()) <= most else "" for f in fields)
-        identities.append((*bounded, 0, created))
-    return {"n": len(rows), "bytes": size, "identities": identities if size <= most else []}
+        identities.append((*bounded, generation, created))
+    return {"n": len(found), "bytes": size, "identities": identities if size <= most else []}
 
 
 async def _query(client: Any, sql: str, params: dict[str, Any], deadline: float) -> Any:
@@ -311,6 +327,8 @@ async def check(
         "deployment_id"
     ):
         raise _refuse("the intended configuration names another deployment")
+    if refusal := await revocation.copy_pending():
+        raise _refuse(refusal)
     status = report if report is not None else {}
     status.update(checked=0, revoked=0, unprovisioned=0, complete=False)
     deadline = time.monotonic() + seconds
@@ -363,8 +381,8 @@ async def _source(
     cursor = ("", "")
     started = False
     while True:
-        if kind == "services" and pg.enabled():
-            page = await _services_page(cursor if started else None, deadline)
+        if kind != "accounts" and pg.enabled():
+            page = await _pg_page(kind, cursor if started else None, deadline)
         else:
             page = await _query(
                 client,

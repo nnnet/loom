@@ -9,10 +9,12 @@ from uuid import UUID
 from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server import __version__
+from server.core import pg
 from server.core.ch import CHClient, sequential_reads
 from server.core.ch_errors import error_code
 from server.core.errors import BackendTimeoutError
 from server.core.naming import not_reserved_sql
+from server.insights.store import pg_revocations
 
 _REQUEST_SCOPE = f"""
 ts >= {{start:DateTime('UTC')}} AND ts < {{end:DateTime('UTC')}}
@@ -178,6 +180,16 @@ WHERE active = 1 AND contact_email != '' AND owner_email != '' AND {not_reserved
   )
 SETTINGS optimize_move_to_prewhere_if_final = 0
 """
+# Under the Postgres authority SCIM's revocations are in Postgres: the registered pairs are
+# counted once here, and those whose owner is among a page of the revoked subjects taken off.
+_REGISTERED_PAIRS = (
+    "SELECT uniqExact(org, owner_email) AS registered_users FROM loom.namespaces FINAL "
+    f"WHERE active = 1 AND contact_email != '' AND owner_email != '' AND {not_reserved_sql()}"
+)
+_REGISTERED_PAIRS_OF = _REGISTERED_PAIRS + " AND owner_email IN {owners:Array(String)}"
+_PAIRS_SETTINGS = " SETTINGS optimize_move_to_prewhere_if_final = 0"
+# not a setting: SCIM-revoked subjects a Postgres page reads
+_REVOKED_PAGE = 10_000
 _REGISTERED_USERS_LIMITS = {
     "max_execution_time": 20,
     "max_memory_usage": 256 * 1024**2,
@@ -194,6 +206,8 @@ _REGISTERED_USERS_LIMIT_CODES = (
 async def _registered_users(scim_prefix: str, ch: CHClient) -> dict[str, Any]:
     """The signed-up user count, or none when the read exceeds its limits."""
     try:
+        if pg.enabled():
+            return {"registered_users": await _registered_users_pg(ch)}
         rows = await ch.query_all(
             _REGISTERED_USERS_SQL,
             {"scim_hex": scim_prefix.encode().hex()},
@@ -206,6 +220,34 @@ async def _registered_users(scim_prefix: str, ch: CHClient) -> dict[str, Any]:
             return {}
         raise
     return rows[0] if rows else {}
+
+
+async def _registered_users_pg(ch: CHClient) -> int:
+    """The registered pairs less those whose owner SCIM revoked outright, the revoked
+    subjects read from Postgres a page at a time and bound in lists one form field carries
+    (`ch_params.chunks`); the subjects are distinct, so their counts add."""
+    from server.core.ch_params import chunks
+
+    async def pairs(owners: list[str] | None) -> int:
+        """The registered pairs, or those whose owner is among `owners`."""
+        sql = _REGISTERED_PAIRS if owners is None else _REGISTERED_PAIRS_OF
+        rows = await ch.query_all(
+            sql + _PAIRS_SETTINGS,
+            {} if owners is None else {"owners": owners},
+            settings=_REGISTERED_USERS_LIMITS,
+        )
+        return int(rows[0]["registered_users"]) if rows else 0
+
+    total = await pairs(None)
+    after = None
+    while True:
+        page = await pg_revocations.scim_revoked_page(after, _REVOKED_PAGE)
+        # No owner email holds a NUL or a lone surrogate, and ClickHouse binds neither.
+        for part in chunks([s for s in page if not pg.unstorable(s)]):
+            total -= await pairs(part)
+        if len(page) < _REVOKED_PAGE:
+            return total
+        after = page[-1]
 
 
 async def domain_snapshot(

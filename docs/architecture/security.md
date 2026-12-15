@@ -224,8 +224,8 @@ credential is spent exactly once" below. A read that fails answers a retryable 5
 leaves the credential usable.
 
 Every token an OAuth exchange mints takes its issue time before it reads the subject's
-revocations from ClickHouse, so a `revoke-token --subject` that landed while it ran still
-postdates the token.
+revocations from their store (ClickHouse, or Postgres under the Postgres authority), so a
+`revoke-token --subject` that landed while it ran still postdates the token.
 
 ## Authorization
 
@@ -1341,19 +1341,20 @@ the next token, so none was handed out) is taken over by the next presenter of t
 one of them by compare-and-set. The guarantee is the store's, Keeper's or Postgres's, not a
 lease's: no timing or replica lag can let two requests through. Codes and device grants are
 the key's value itself; a refresh token's grant is a `loom.oauth_state` row written before
-the token is handed out and read with sequential consistency. Each key carries its
-credential's expiry and is swept once it passes. Starting a sign-in writes nothing on the
-server, so every key is created by a credential (an authenticated callback, a device sign-in
-start, a code) or by a sign-out, and expires with it. Sign-in starts are limited per address
-(an IPv6 /64 counts as one), and the table's key limit is the backstop: past it new sign-ins
-answer 503 and `/v1/health` reports `oauth_signin_state_full` ([the
-limit](../operations/sso.md#in-clickhouse-keeper)). Under the Postgres authority the table
-has no key limit: the device sign-in start, the one key written before anyone has vouched
-for the person, is bounded across the deployment instead, and past the bound answers 429
-([the bound](../operations/sso.md#under-the-postgres-authority)). When Keeper fails
-mid-change, the change is undone before the client is told to retry, so its retry is not
-taken for a replay; a session's end is kept, since another request may already have acted on
-it. A refresh token without a family is refused, so its owner signs in again.
+the token is handed out and read with sequential consistency (from Postgres under the
+Postgres authority). Each key carries its credential's expiry and is swept once it passes.
+Starting a sign-in writes nothing on the server, so every key is created by a credential (an
+authenticated callback, a device sign-in start, a code) or by a sign-out, and expires with
+it. Sign-in starts are limited per address (an IPv6 /64 counts as one), and the table's key
+limit is the backstop: past it new sign-ins answer 503 and `/v1/health` reports
+`oauth_signin_state_full` ([the limit](../operations/sso.md#in-clickhouse-keeper)). Under
+the Postgres authority the table has no key limit: the device sign-in start, the one key
+written before anyone has vouched for the person, is bounded across the deployment instead,
+and past the bound answers 429 ([the
+bound](../operations/sso.md#under-the-postgres-authority)). When Keeper fails mid-change,
+the change is undone before the client is told to retry, so its retry is not taken for a
+replay; a session's end is kept, since another request may already have acted on it. A
+refresh token without a family is refused, so its owner signs in again.
 
 The OIDC-verified email is carried explicitly through resolved sign-in, consent, codes,
 device approval and refresh grants. `verified_email` is optional session metadata in the

@@ -895,6 +895,16 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "erasure takes the user off the ones they made; swept a week past expiry, no "
         "memory content."
     ),
+    "loom.revoked_tokens": (
+        "token ids and subjects revoked, with who revoked them and why; swept 10 days past "
+        "expiry, no memory content."
+    ),
+    "loom.oauth_state": (
+        "registered OAuth clients, sessions' refresh grants (who signed in, to which "
+        "namespaces, an identity provider token sealed with the root secret, optional "
+        "verified sign-in email metadata) and owed revocations; swept past expiry, no "
+        "memory content."
+    ),
     "loom.signing_keys": (
         "token signing keys sealed with the root secret, and the root secret's own record; "
         "no tenant data."

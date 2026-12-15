@@ -158,6 +158,7 @@ PG_EXEMPT: dict[str, str] = {
     "loom.machine_identities": "a bot's roles, written only for a registered name, whose row stays",
     "loom.service_accounts": "its authority on a name is its creator's or its own live grant",
     "loom.namespace_invites": "made only on an active name, whose registry row keeps it",
+    "loom.oauth_state": "clients and refresh grants for names a registered row holds",
 }
 
 

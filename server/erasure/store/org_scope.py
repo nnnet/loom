@@ -206,6 +206,8 @@ PG_ORG_BATCHES: tuple[Batch, ...] = (
     # The org's tokens and bots: no token of a deleted org verifies, as its writes are refused.
     Batch("loom.service_accounts", (("name", "text"),)),
     Batch("loom.machine_identities", (("name", "text"),)),
+    # The org's sessions' refresh grants: a deleted org's session refreshes nothing.
+    Batch("loom.oauth_state", (("record_type", "text"), ("id", "text"))),
     # The org's invitations: no link of a deleted org admits anyone.
     Batch("loom.namespace_invites", (("namespace", "text"), ("invite_id", "text"))),
     Batch("loom.namespace_write_stamps", (("namespace", "text"),)),

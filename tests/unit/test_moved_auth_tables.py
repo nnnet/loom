@@ -109,7 +109,7 @@ MOVED: dict[str, dict[str, str]] = {
         ),
         "server/auth/service_accounts.py:_revoke_all": "pg:server.auth.pg_service_accounts.revoke",
         "server/auth/service_accounts.py:_copy_page": "copy",
-        # `_SOURCES`'s services, read by `_services_page` under Postgres.
+        # `_SOURCES`'s services, read by `_pg_page` under Postgres.
         "server/cli/cell_scim.py:<module>": "pg:server.auth.pg_service_accounts.live_page",
         "server/cli/instance_export.py:_identity_sections": (
             "pg:server.auth.pg_service_accounts.export_rows"
@@ -168,6 +168,61 @@ MOVED: dict[str, dict[str, str]] = {
         "server/identity/store/invites.py:open_on": "pg:server.identity.store.pg_invites.open_on",
         "server/identity/store/invites.py:made_by": "pg:server.identity.store.pg_invites.made_by",
         "server/identity/store/invites.py:_copy_page": "copy",
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+    },
+    "revoked_tokens": {
+        "server/auth/revocation.py:_read_snapshot": "pg:server.auth.pg_revocation.snapshot",
+        "server/auth/revocation.py:revoked_outright": (
+            "pg:server.auth.pg_revocation.revoked_outright"
+        ),
+        "server/auth/revocation.py:_write": "pg:server.auth.pg_revocation.write",
+        "server/auth/revocation.py:record_cutoff": "pg:server.auth.pg_revocation.write",
+        "server/auth/revocation.py:_next_version": "ch_only",
+        "server/auth/revocation.py:stored": "pg:server.auth.pg_revocation.stored",
+        "server/auth/revocation.py:_read_revocations": "pg:server.auth.pg_revocation.rows_of",
+        "server/auth/revocation.py:_active_rows": "pg:server.auth.pg_revocation.active",
+        "server/auth/revocation.py:_copy_page": "copy",
+        # REVOKED, which `revoked_among` reads under ClickHouse-only.
+        "server/cli/instance_export.py:<module>": "pg:server.auth.pg_revocation.outright_among",
+        "server/erasure/store/census.py:<module>": "classification",
+        "server/erasure/store/org_scope.py:<module>": "classification",
+        # _REGISTERED_USERS_SQL; under Postgres the count is split.
+        "server/insights/store/adoption_telemetry.py:<module>": (
+            "pg:server.insights.store.adoption_telemetry._registered_users_pg"
+        ),
+    },
+    "oauth_state": {
+        # _T, which only the ClickHouse statements and the copy load, and the copy's
+        # partition drop.
+        "server/auth/oauth_store.py:<module>": "ch_only",
+        "server/auth/oauth_store.py:session_families": (
+            "pg:server.auth.pg_oauth_store.session_families"
+        ),
+        "server/auth/oauth_store.py:ClickHouseStore.save_client": (
+            "pg:server.auth.pg_oauth_store.save_client"
+        ),
+        "server/auth/oauth_store.py:ClickHouseStore.get_client": (
+            "pg:server.auth.pg_oauth_store.get_client"
+        ),
+        "server/auth/oauth_store.py:ClickHouseStore._save_refresh_grant": (
+            "pg:server.auth.pg_oauth_store.save_refresh_grant"
+        ),
+        "server/auth/oauth_store.py:ClickHouseStore.refresh_grant": (
+            "pg:server.auth.pg_oauth_store.refresh_grant"
+        ),
+        "server/auth/oauth_store.py:ClickHouseStore.owe_revocation": (
+            "pg:server.auth.pg_oauth_store.owe_revocation"
+        ),
+        "server/auth/oauth_store.py:_copy_page": "copy",
+        "server/auth/revocation.py:_read_snapshot": "pg:server.auth.pg_revocation.snapshot",
+        "server/auth/revocation.py:revoked_outright": (
+            "pg:server.auth.pg_revocation.revoked_outright"
+        ),
+        # `_SOURCES`'s sessions, read by `_pg_page` under Postgres.
+        "server/cli/cell_scim.py:<module>": "pg:server.auth.pg_oauth_store.live_sessions",
+        # SEALED's entry, which reseal_all skips under Postgres (`_lapsing_grants` counts).
+        "server/cli/secrets.py:<module>": "ch_only",
         "server/erasure/store/census.py:<module>": "classification",
         "server/erasure/store/org_scope.py:<module>": "classification",
     },

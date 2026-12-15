@@ -433,7 +433,15 @@ async def require_storage_authority(ch: Any) -> None:
 def table_copies() -> list[Any]:
     """The ClickHouse tables whose rows the upgrade's boot copies into the Postgres tables
     that replace them under the Postgres authority (`server.core.pg_copy`)."""
-    from server.auth import attempts, claims, keyring, machines, service_accounts
+    from server.auth import (
+        attempts,
+        claims,
+        keyring,
+        machines,
+        oauth_store,
+        revocation,
+        service_accounts,
+    )
     from server.identity.store import invites
 
     return [
@@ -443,6 +451,8 @@ def table_copies() -> list[Any]:
         machines.COPY,
         service_accounts.COPY,
         invites.COPY,
+        revocation.COPY,
+        oauth_store.COPY,
     ]
 
 
