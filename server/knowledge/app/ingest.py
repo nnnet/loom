@@ -136,6 +136,7 @@ def _server_format(input: KnowledgeIngestInput, upload: dict[str, Any]) -> str:
 
 async def handle_knowledge_ingest(input: KnowledgeIngestInput) -> KnowledgeIngestOutput:
     # not served: a write's prior row; the write serves no text
+    from server.core.ch import own_write_reads
     from server.knowledge.app.writes import authorship, folded_metadata
     from server.knowledge.store import documents as documents_repo
 
@@ -185,7 +186,9 @@ async def handle_knowledge_ingest(input: KnowledgeIngestInput) -> KnowledgeInges
     if upload_id and pg.enabled():
         upload = await pg_uploads.get(input.org, input.namespace, upload_id)
     elif upload_id:
-        upload = await ingestions.get_upload(input.org, input.namespace, upload_id)
+        # The upload's replica wrote the row; this call may land on another one.
+        with own_write_reads():
+            upload = await ingestions.get_upload(input.org, input.namespace, upload_id)
     # Another writer's upload is not found either: an upload is its uploader's to ingest.
     if upload is None or upload["actor"] != author["actor"]:
         raise NotFoundError("no upload of this id in the namespace")

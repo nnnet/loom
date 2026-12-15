@@ -176,7 +176,6 @@ async def _store(
     author = authorship_of(
         agent="", session_id="", source_class=None, actor=document_rules.review_actor()
     )
-    await blobs.put(org, namespace, data, uploader=author["user_id"])
     row = ingestions.upload_row(
         org=org,
         namespace=namespace,
@@ -188,6 +187,14 @@ async def _store(
         author=author,
         ttl_s=settings.knowledge_upload_ttl_seconds,
     )
+    # Refused before the bytes are stored, so a refused upload writes nothing.
+    if pg.enabled() and not pg_uploads.storable(row):
+        raise _refuse(
+            422,
+            "VALIDATION_FAILED",
+            "the file name, media type or author holds a NUL or a lone surrogate",
+        )
+    await blobs.put(org, namespace, data, uploader=author["user_id"])
     if pg.enabled():
         await pg_uploads.insert(row)
     else:

@@ -22,7 +22,7 @@ from server.knowledge.store import ingestions, pg_uploads
 
 log = logging.getLogger("loom.knowledge.uploads_boot")
 
-# Uploads read a page: small rows, one ClickHouse read and one Postgres insert each.
+# Uploads per page: small rows; a page is one ClickHouse read and one Postgres insert.
 _PAGE = 1000  # not a setting: a one-time copy's page
 
 

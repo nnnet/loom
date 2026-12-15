@@ -1080,8 +1080,8 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
 # The Postgres tables a namespace's memory, knowledge documents, ingestion jobs, uploads,
 # datasets, source worker metadata or jobs live in, which the in-use check reads. A
 # redaction's row is not among them: it would hold the namespace in use for the journal's
-# horizon after its last memory went. Nor is the journal: each of its rows has its
-# revision, and a statement on it plans and locks every hourly partition.
+# horizon after its last memory went. Nor is the journal: each of its rows has its revision,
+# and a statement on it plans and locks every hourly partition.
 PG_IN_USE_TABLES = (
     "loom.memory_current",
     "loom.memory_revisions",

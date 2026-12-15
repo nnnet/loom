@@ -1602,8 +1602,8 @@ async def delete_documents_by_user(
 # from the record of their uploads (`loom.blob_uploads`: a document version that
 # named one may since have been replaced and merged away) and from their
 # documents, originals and extraction artifacts alike, so bytes whose catalog
-# row never landed are found too.
-_USERS_ORIGINALS = (
+# row never landed are found too. `_users_own_originals` closes the statement.
+_USERS_ORIGINALS_HEAD = (
     "SELECT DISTINCT namespace, sha FROM ("
     " SELECT namespace, toString(sha256) AS sha FROM loom.blob_uploads"
     " WHERE org = {org:String} AND user_id = {uid:String}"
@@ -1628,18 +1628,18 @@ _OTHERS_UPLOADS_HOLD = (
 _OTHERS_INGESTIONS_HOLD = (
     " UNION ALL SELECT namespace, toString(sha256) FROM loom.knowledge_ingestions FINAL"
     " WHERE org = {org:String} AND user_id != {uid:String}"
-    " AND state IN ('pending', 'processing'))"
+    " AND state IN ('pending', 'processing')"
 )
-_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + _OTHERS_UPLOADS_HOLD + _OTHERS_INGESTIONS_HOLD
-# Under the Postgres authority the uploads are Postgres's: `_others_owed_originals` reads
-# other users' for the pairs of a batch, so none of theirs is bound into ClickHouse.
-_PG_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + _OTHERS_INGESTIONS_HOLD
 
 
 def _users_own_originals() -> str:
+    """The statement above. Under the Postgres authority it leaves out the uploads, which
+    are Postgres's: `_others_owed_originals` reads other users' for the pairs of a batch, so
+    none of theirs is bound into ClickHouse."""
     from server.core import pg
 
-    return _PG_USERS_OWN_ORIGINALS if pg.enabled() else _USERS_OWN_ORIGINALS
+    uploads = "" if pg.enabled() else _OTHERS_UPLOADS_HOLD
+    return _USERS_ORIGINALS_HEAD + uploads + _OTHERS_INGESTIONS_HOLD + ")"
 
 
 # The catalog rows of those originals, by the pairs bound: reading the subquery

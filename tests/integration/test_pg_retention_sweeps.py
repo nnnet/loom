@@ -517,13 +517,20 @@ async def test_the_swept_tables_vacuum_as_queues_with_no_cost_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queue = {"autovacuum_vacuum_scale_factor=0", "autovacuum_vacuum_threshold=1000"}
+    tables = (
+        "idempotency",
+        "erased_memories",
+        "erased_documents",
+        "knowledge_uploads",
+        "audit_outbox",
+    )
     async with _authority(monkeypatch) as (_, admin):
-        for table in ("idempotency", "erased_memories", "erased_documents", "audit_outbox"):
+        for table in tables:
             assert queue <= await _reloptions(admin, table), table
         assert await _reloptions(admin, "idempotency") == queue | {"fillfactor=90"}
         assert await _reloptions(admin, "idempotency", toast=True) == queue
         assert await _reloptions(admin, "knowledge_jobs") == queue | {"fillfactor=80"}
-        for table in ("idempotency", "erased_memories", "erased_documents", "audit_outbox"):
+        for table in tables:
             for toast in (False, True):
                 options = " ".join(await _reloptions(admin, table, toast=toast))
                 assert "cost_limit" not in options and "cost_delay" not in options

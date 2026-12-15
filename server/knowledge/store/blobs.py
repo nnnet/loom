@@ -552,9 +552,9 @@ async def owed_originals(org: str, namespace: str) -> set[str]:
 
 
 async def uploads_holding(org: str, namespace: str, shas: list[str]) -> set[str]:
-    """Under the Postgres authority, which of `shas` the namespace's unexpired uploads
-    hold: the ClickHouse reads above leave the uploads out there, and a page's shas are
-    bound into Postgres, never the uploads' into ClickHouse."""
+    """Under the Postgres authority, which of `shas` the namespace's unexpired uploads hold:
+    there `unreferenced` and `needed` leave the uploads out, and a page's shas are bound
+    into Postgres, never the uploads' into ClickHouse."""
     from server.core import pg
 
     if not pg.enabled():

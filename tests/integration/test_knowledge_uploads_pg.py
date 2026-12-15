@@ -208,8 +208,8 @@ async def test_the_first_boot_copies_the_unexpired_uploads_once_page_by_page(
     left_out = Unfinished(namespaces=frozenset({("o", "c")}))
     step = uploads_boot.mode_step(None, left_out)
 
-    copied = await mode_steps.run_once("queue_carried:knowledge_uploads", step.page, step.clear)
-    again = await mode_steps.run_once("queue_carried:knowledge_uploads", step.page, step.clear)
+    copied = await mode_steps.run_once("queue_carried:knowledge_uploads", step)
+    again = await mode_steps.run_once("queue_carried:knowledge_uploads", step)
 
     assert (copied, again, clears) == (3, 0, [True])
     expected = [r["upload_id"] for r in rows if r["namespace"] != "c"]

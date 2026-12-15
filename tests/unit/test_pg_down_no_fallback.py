@@ -185,6 +185,8 @@ BODIES: dict[str, tuple[str, dict[str, Any]]] = {
         "knowledge.dataset_approve",
         {**_DOC, "dataset_id": "d", "snapshot_id": "s"},
     ),
+    # Its upload row is Postgres's under the Postgres authority.
+    "knowledge.ingest": ("knowledge.ingest", {**_DOC, "upload_id": _ID}),
     "knowledge.ingest_status": ("knowledge.ingest_status", _JOB),
     "knowledge.ingest_cancel": ("knowledge.ingest_cancel", _JOB),
     "knowledge.source.remove": (
@@ -310,7 +312,6 @@ EXEMPT: dict[str, str] = {
     **dict.fromkeys(
         (
             "knowledge.citations.check",
-            "knowledge.ingest",
             "knowledge.query",
             "knowledge.synthesize",
             "memory.assign_category",

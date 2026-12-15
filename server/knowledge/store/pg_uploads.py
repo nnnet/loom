@@ -13,12 +13,12 @@ the Postgres authority copies the unexpired ClickHouse rows (`copy`,
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 from server.core import pg
-from server.core.errors import ValidationError
+from server.core.datetimes import as_aware_utc, to_naive_utc
 
 # A row is deleted this long after it expires, as loom.knowledge_uploads' TTL drops it.
 KEPT_AFTER_EXPIRY = timedelta(days=7)  # not a setting: the ClickHouse table's TTL
@@ -41,16 +41,14 @@ COLUMNS = (
     "created_at",
     "expires_at",
 )
-# Every column but the id, the size and the times is text.
-TEXT_COLUMNS = tuple(
-    c for c in COLUMNS if c not in ("upload_id", "size", "created_at", "expires_at")
-)
+# The Postgres type of each column that is not text.
 _TYPES = {
     "upload_id": "uuid",
     "size": "bigint",
     "created_at": "timestamptz",
     "expires_at": "timestamptz",
 }
+TEXT_COLUMNS = tuple(c for c in COLUMNS if c not in _TYPES)
 
 _INSERT = (
     f"INSERT INTO loom.knowledge_uploads ({', '.join(COLUMNS)}) "
@@ -77,15 +75,6 @@ _EXPIRE = (
 )
 
 
-def _naive(at: datetime) -> datetime:
-    """A time as the upload's ClickHouse row reads it: naive UTC."""
-    return at.astimezone(UTC).replace(tzinfo=None)
-
-
-def _aware(at: datetime) -> datetime:
-    return at.replace(tzinfo=UTC) if at.tzinfo is None else at
-
-
 def storable(row: dict[str, Any]) -> bool:
     """Whether Postgres can hold the upload `row`: none of its text holds a NUL or a lone
     surrogate."""
@@ -93,12 +82,13 @@ def storable(row: dict[str, Any]) -> bool:
 
 
 def _value(column: str, value: Any) -> Any:
-    if column == "upload_id":
+    kind = _TYPES.get(column, "text")
+    if kind == "uuid":
         return UUID(str(value))
-    if column == "size":
+    if kind == "bigint":
         return int(value)
-    if column in ("created_at", "expires_at"):
-        return _aware(value)
+    if kind == "timestamptz":
+        return as_aware_utc(value)
     return str(value)
 
 
@@ -107,16 +97,14 @@ def _args(row: dict[str, Any]) -> list[Any]:
 
 
 async def insert(row: dict[str, Any]) -> None:
-    """A new upload (`ingestions.upload_row`). One Postgres cannot store is refused: its
-    original, stored already, is then an upload never ingested, which the sweep deletes."""
-    if not storable(row):
-        raise ValidationError("the upload's file name or author holds a NUL or a lone surrogate")
+    """A new upload (`ingestions.upload_row`) that is `storable`: the upload route refuses
+    one that is not before it stores the bytes."""
     async with pg.transaction() as conn:
         await conn.execute(_INSERT, *_args(row))
 
 
 async def get(org: str, namespace: str, upload_id: str) -> dict[str, Any] | None:
-    """The upload as `ingestions.get_upload` answers it, or None."""
+    """The upload as `ingestions.get_upload` answers it, with naive UTC times, or None."""
     if pg.unstorable([org, namespace]):
         return None
     row = await pg.fetchrow(_GET, org, namespace, UUID(upload_id))
@@ -125,8 +113,8 @@ async def get(org: str, namespace: str, upload_id: str) -> dict[str, Any] | None
     return {
         **dict(row),
         "upload_id": str(row["upload_id"]),
-        "created_at": _naive(row["created_at"]),
-        "expires_at": _naive(row["expires_at"]),
+        "created_at": to_naive_utc(row["created_at"]),
+        "expires_at": to_naive_utc(row["expires_at"]),
     }
 
 

@@ -19,9 +19,14 @@ pytestmark = pytest.mark.usefixtures("ch_target_required")
 
 
 def _own(ch_client: Any, org: str, uid: str) -> set[str]:
-    from server.erasure.store.steps_memory import _USERS_OWN_ORIGINALS
+    from server.core import pg
+    from server.erasure.store import steps_memory
 
-    rows = ch_client.query(_USERS_OWN_ORIGINALS, parameters={"org": org, "uid": uid}).result_rows
+    # The ClickHouse authority's statement: there the uploads are ClickHouse's.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pg, "enabled", lambda: False)
+        sql = steps_memory._users_own_originals()
+    rows = ch_client.query(sql, parameters={"org": org, "uid": uid}).result_rows
     return {str(sha) for _ns, sha in rows}
 
 

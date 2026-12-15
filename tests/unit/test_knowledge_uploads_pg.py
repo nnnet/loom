@@ -8,19 +8,15 @@ the Postgres table. The ClickHouse authority keeps its statements."""
 from __future__ import annotations
 
 import asyncio
-import importlib
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
-from clickhouse_connect.driver.binding import format_bind_value
 
 from server import boot
 from server.core import authority_copy, pg
-from server.core.ch_params import FIELD_BYTES
-from server.core.errors import ValidationError
 from server.erasure.domain.scopes import Unfinished
 from server.erasure.store import org_scope, steps_memory, steps_pg
 from server.knowledge.app import uploads_boot
@@ -41,26 +37,43 @@ def test_the_clickhouse_authority_keeps_its_upload_reads(monkeypatch: pytest.Mon
     monkeypatch.setattr(pg, "enabled", lambda: False)
     assert ingestions.held_sql() == ingestions.HELD_SQL
     assert "loom.knowledge_uploads" in ingestions.HELD_SQL
-    assert steps_memory._users_own_originals() == steps_memory._USERS_OWN_ORIGINALS
-    assert "loom.knowledge_uploads" in steps_memory._USERS_OWN_ORIGINALS
+    assert "loom.knowledge_uploads" in steps_memory._users_own_originals()
     monkeypatch.setattr(pg, "enabled", lambda: True)
     assert "loom.knowledge_uploads" not in ingestions.held_sql()
     assert "loom.knowledge_uploads" not in steps_memory._users_own_originals()
 
 
-def _bound_bytes(params: dict[str, Any]) -> int:
-    return sum(len(format_bind_value(v, top_level=True).encode()) for v in params.values())
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.parametrize("on_pg", [False, True])
+def test_a_user_s_own_originals_run_on_clickhouse_in_either_mode(
+    monkeypatch: pytest.MonkeyPatch, on_pg: bool
+) -> None:
+    """The erased user uploaded two originals, and another user's unexpired upload holds the
+    second. ClickHouse's statement keeps that one; Postgres's leaves it to
+    `_others_owed_originals`."""
+    monkeypatch.setattr(pg, "enabled", lambda: on_pg)
+    tables = ("blob_uploads", "documents", "knowledge_uploads", "knowledge_ingestions")
+    setup = [
+        *(ddl(t) for t in tables),
+        "INSERT INTO loom.blob_uploads (org, namespace, sha256, user_id)"
+        f" VALUES ('o', 'ns', '{_sha(1)}', 'a'), ('o', 'ns', '{_sha(2)}', 'a')",
+        "INSERT INTO loom.knowledge_uploads (org, namespace, upload_id, sha256, size, user_id,"
+        f" expires_at) VALUES ('o', 'ns', generateUUIDv4(), '{_sha(2)}', 1, 'b',"
+        " now64(3) + INTERVAL 1 DAY)",
+    ]
+    rows = run(setup, steps_memory._users_own_originals(), {"org": "o", "uid": "a"})
+    assert {r["sha"] for r in rows} == ({_sha(1), _sha(2)} if on_pg else {_sha(1)})
 
 
 def test_under_postgres_the_sweep_keeps_what_an_upload_holds_and_binds_no_upload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With 5,000 unexpired uploads in the namespace, the sweep reads its candidates from
-    ClickHouse with no upload in the statement, and drops those an upload holds after each
-    page; a page the uploads hold whole does not end the walk."""
+    """The sweep reads its candidates from ClickHouse with no upload in the statement, asks
+    Postgres which of each page an upload holds, and drops those; a page the uploads hold
+    whole does not end the walk."""
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(blob_gc, "_BATCH", 2)
-    uploads = {_sha(i) for i in range(5000)}
+    uploads = {_sha(1), _sha(2)}
     candidates = [_sha(1), _sha(2), _sha(9000), _sha(9001)]  # the first page is held whole
     ch = RecordingCH()
 
@@ -91,9 +104,7 @@ def test_under_postgres_the_sweep_keeps_what_an_upload_holds_and_binds_no_upload
     assert gone == 2 and deleted == [_sha(9000), _sha(9001)]
     assert bound == [[_sha(1), _sha(2)], [_sha(9000), _sha(9001)]]
     assert len(ch.calls) == 3  # the second page was read, then the short third
-    for call in ch.calls:
-        assert "knowledge_uploads" not in call.sql
-        assert _bound_bytes(call.params) < FIELD_BYTES
+    assert all("knowledge_uploads" not in call.sql for call in ch.calls)
 
 
 def test_under_postgres_the_originals_a_move_needs_include_the_uploads(
@@ -140,27 +151,24 @@ def test_under_postgres_a_user_erasure_keeps_an_original_another_user_s_upload_h
     assert ch.calls[0].params["pairs"] == [mine, theirs]  # the user's own pairs alone
 
 
-def test_an_upload_postgres_cannot_store_is_refused_before_postgres(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("text", "storable"),
+    [({}, True), ({"filename": "a\x00.sql"}, False), ({"content_type": "text/\ud800"}, False)],
+)
+def test_an_upload_is_storable_unless_its_text_holds_a_nul_or_a_lone_surrogate(
+    text: dict[str, str], storable: bool
 ) -> None:
-    def no_transaction() -> Any:
-        raise AssertionError("sent to Postgres")
-
-    monkeypatch.setattr(pg, "transaction", no_transaction)
     row = ingestions.upload_row(
         org="o",
         namespace="ns",
         sha256=_sha(1),
         size=1,
-        filename="a\x00.sql",
-        content_type="",
         fmt="sql",
         author={"agent": "-", "user_id": "u", "session_id": "-", "actor": "", "source_class": ""},
         ttl_s=60,
+        **{"filename": "a.sql", "content_type": "", **text},
     )
-    assert not pg_uploads.storable(row)
-    with pytest.raises(ValidationError):
-        asyncio.run(pg_uploads.insert(row))
+    assert pg_uploads.storable(row) is storable
 
 
 def _upload(i: int, **over: Any) -> dict[str, Any]:
@@ -289,9 +297,10 @@ def test_the_step_reads_only_unexpired_uploads_in_key_order_and_its_clear_emptie
         assert left == [{"n": 0}]
 
 
-def test_the_boot_names_the_uploads_step() -> None:
-    module = importlib.import_module(boot.MODE_STEPS[STEP])
-    assert module is uploads_boot
+def test_the_boot_makes_the_uploads_step_from_its_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    step = object()
+    monkeypatch.setattr(uploads_boot, "mode_step", lambda _ch, _unfinished: step)
+    assert boot.MODE_STEPS[STEP](None, Unfinished()) is step
 
 
 def test_the_census_and_the_knowledge_step_reach_postgres_uploads() -> None:

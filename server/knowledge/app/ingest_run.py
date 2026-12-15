@@ -445,8 +445,11 @@ async def _original(job: dict[str, Any]) -> bytes:
     from server.knowledge.store import blobs
 
     org, ns, sha = job["org"], job["namespace"], job["sha256"]
-    stored = await blobs.locate(org, ns, sha)
-    data = await blobs.read(org, ns, sha, stored=stored) if stored is not None else None
+    # The upload's replica wrote the original's row, and a worker on any replica may take
+    # the job as soon as it is queued.
+    with sequential_reads():
+        stored = await blobs.locate(org, ns, sha)
+        data = await blobs.read(org, ns, sha, stored=stored) if stored is not None else None
     if data is None:
         raise JobFailed("original_gone", "the uploaded original is no longer stored")
     return data

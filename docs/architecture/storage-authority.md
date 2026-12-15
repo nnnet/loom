@@ -346,15 +346,16 @@ folded from the memory matches on `row`, which the partial index
 
 Every commit sets a revision's payload; only the payload clearing pass clears it.
 
-Fourteen maintenance indexes do not lead with `org`: `memory_deliveries (lease_until)` and
+Fifteen maintenance indexes do not lead with `org`: `memory_deliveries (lease_until)` and
 `knowledge_deliveries (lease_until)` `WHERE NOT settled` (the lanes' and the knowledge
 delivery worker's queues across tenants), the same two `WHERE settled`,
 `jobs (kind, org, lease_until)` (the claim's scan of a kind's orgs),
 `audit_outbox (due_at)`, `idempotency (expires_at)`, `erased_memories (erased_at)`,
-`erased_documents (erased_at)`, `knowledge_jobs (updated_at)`, `jobs (kind, finished_at)`,
-`jobs (kind, created_at)` and `erasure_ledger (requested_at)` (the sweeps), and
-`memory_revisions_payload` (the payload clearing pass across tenants). All fourteen are
-local to a Postgres database, and a tenant's rows are still found by their primary keys.
+`erased_documents (erased_at)`, `knowledge_jobs (updated_at)`,
+`knowledge_uploads (expires_at)`, `jobs (kind, finished_at)`, `jobs (kind, created_at)`
+and `erasure_ledger (requested_at)` (the sweeps), and `memory_revisions_payload` (the
+payload clearing pass across tenants). All fifteen are local to a Postgres database, and a
+tenant's rows are still found by their primary keys.
 
 ### Payload clearing
 
@@ -1575,16 +1576,17 @@ other reasons first (the request path's commits and the transaction ids they use
 a cell shows a growing `loom.pg.sweep_backlog_age_s` and is closed to new orgs
 ([monitoring](../operations/monitoring.md#retention-sweeps)).
 
-The swept tables (`idempotency`, its TOAST table, `erased_memories`, `erased_documents`)
-and `audit_outbox` are vacuumed as queues, by 1000 dead rows rather than a fraction of
-the table, with no cost settings of their own, so they stay in the shared autovacuum
-cost balance at the cell's rate (`023` to `026` in `schemas/pg_migrations/`, one file
-per table); `knowledge_jobs` and `memory_deliveries` already were. Postgres 16 skips the
-index pass of a vacuum that finds dead items on under 2% of the heap's pages, so a small
-threshold does not cost a full index scan per cycle. `idempotency` has `fillfactor` 90.
-Partitioning is declined: `idempotency`'s primary key `(org, key_hash)` is what replay
-relies on, and a takeover moves a key's expiry, so a key could exist in two daily
-partitions.
+The swept tables (`idempotency`, its TOAST table, `erased_memories`, `erased_documents`,
+`knowledge_uploads`) and `audit_outbox` are vacuumed as queues, by 1000 dead rows rather
+than a fraction of the table, with no cost settings of their own, so they stay in the
+shared autovacuum cost balance at the cell's rate (`023` to `026` in
+`schemas/pg_migrations/`, one file per table, and the file that creates
+`knowledge_uploads`); `knowledge_jobs` and `memory_deliveries` already were. Postgres 16
+skips the index pass of a vacuum that finds dead items on under 2% of the heap's pages, so
+a small threshold does not cost a full index scan per cycle. `idempotency` has
+`fillfactor` 90. Partitioning is declined: `idempotency`'s primary key `(org, key_hash)`
+is what replay relies on, and a takeover moves a key's expiry, so a key could exist in
+two daily partitions.
 
 ## Idempotency
 
