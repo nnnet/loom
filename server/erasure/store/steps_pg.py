@@ -748,12 +748,16 @@ async def delete_pg_knowledge_by_user(org: str, user_id: str) -> int:
 
 
 async def _erase_cell_jobs(org: str, namespaces: list[str] | None, user_id: str | None) -> int:
-    """The scope's jobs out of `loom.jobs` (`server/core/jobs.py`) in two transactions. The
+    """The scope's jobs out of `loom.jobs` (`server/core/jobs.py`). First the finished jobs
+    the step deletes whole and no run can still send under go, in batches
+    (`jobs.erase_finished`), so the fence's transaction locks only what is left, however
+    many finished jobs the scope keeps for its status reads. Then two transactions. The
     first cancels the jobs the step deletes and scrubs the scope's part from the others,
     raising each token, so no run starts on what the step erases and a run in flight writes
     nothing more. Once those runs' leases have passed, the second deletes the cancelled jobs
     and the scrubbed jobs' index rows of what their payloads no longer hold. A run of the
-    step after a crash between the two finds the same jobs and waits again."""
+    step after a crash between any two finds the rest and waits again."""
+    finished = await jobs.erase_finished(org, namespaces=namespaces, user_id=user_id)
     async with pg.dedicated(session_class="long") as conn, conn.transaction():
         if user_id is None:
             fenced = await jobs.fence_namespaces(conn, org, namespaces or [])
@@ -763,7 +767,7 @@ async def _erase_cell_jobs(org: str, namespaces: list[str] | None, user_id: str 
     async with pg.dedicated(session_class="long") as conn, conn.transaction():
         removed = await jobs.erase_fenced(conn, org, fenced, namespaces=namespaces, user_id=user_id)
         await _mark_step(conn, org)
-    return removed
+    return finished + removed
 
 
 async def delete_pg_cell_jobs_by_namespace(org: str, namespace: str | Sequence[str]) -> int:

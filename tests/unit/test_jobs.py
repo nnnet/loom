@@ -15,6 +15,7 @@ from uuid import UUID
 import pytest
 
 from server.core import jobs, pg
+from server.core.errors import ValidationError
 from server.erasure.app import saga_steps
 from server.erasure.store import steps_pg
 
@@ -57,6 +58,76 @@ def test_a_payload_is_indexed_by_its_users_and_its_memories() -> None:
 def test_a_payload_of_another_shape_is_refused(payload: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         jobs._indexed(payload)
+
+
+def test_storable_replaces_what_jsonb_refuses_in_content_and_never_in_identity() -> None:
+    lone = "\ud800"
+    payload = {
+        "note": f"a{lone}b\x00",
+        "nested": [{f"k\x00{lone}": ["x\x00"]}],
+        "users": {"u1": {"messages": [f"hi\x00{lone}"], f"key{lone}": "v"}},
+        "memories": {"ns": {"u1": {str(MEMORY_ID): "text\x00"}}},
+    }
+    assert jobs.storable(payload) == {
+        "note": "a?b?",
+        "nested": [{"k??": ["x?"]}],
+        "users": {"u1": {"messages": ["hi??"], "key?": "v"}},
+        "memories": {"ns": {"u1": {str(MEMORY_ID): "text?"}}},
+    }
+    assert jobs.storable({"delivery": {"last_error": "bad\x00"}}) == {
+        "delivery": {"last_error": "bad?"}
+    }
+    # A user or namespace key is identity: left as it is, for the enqueue to refuse.
+    named = {"users": {"u\x00": {}}, "memories": {f"n{lone}": {"u\x00": {}}}}
+    assert jobs.storable(named) == named
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"user_id": "u\x00"},
+        {"session_id": "s\x00"},
+        {"agent": "a\ud800"},
+        {"namespace": "n\x00"},
+        {"payload": {"users": {"u\x00": {"messages": []}}}},
+        {"payload": {"memories": {"n\x00": {"u": {str(MEMORY_ID): "v"}}}}},
+        {"payload": {"memories": {"n": {"u\ud800": {str(MEMORY_ID): "v"}}}}},
+    ],
+)
+def test_a_job_whose_identity_postgres_cannot_store_is_refused(
+    identity: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rewritten to `?`, its content would run and stay outside that user's erasure. Refused
+    before any statement, by each way a job is written."""
+
+    def no_postgres() -> None:
+        raise AssertionError("no statement is sent")
+
+    monkeypatch.setattr(pg, "transaction", no_postgres)
+    payload = identity.pop("payload", {"users": {"u": {}}})
+    with pytest.raises(ValidationError):
+        asyncio.run(jobs.enqueue("o", "k", payload, **identity))
+    with pytest.raises(ValidationError):
+        asyncio.run(jobs.enqueue("o", "k", payload, job_id=MEMORY_ID, **identity))
+    new = jobs.NewJob("o", MEMORY_ID, "k", payload, **identity)
+    with pytest.raises(ValidationError):
+        asyncio.run(jobs.enqueue_many([new]))
+    with pytest.raises(ValidationError):
+        asyncio.run(jobs.copy(object(), [jobs.Carried(new, "ready")]))
+
+
+def test_a_copied_row_is_never_running() -> None:
+    """No run survives the move, and two running rows of one serial key would fail every
+    boot on `jobs_serial`."""
+    new = jobs.NewJob("o", MEMORY_ID, "k", {}, serial_key="s")
+    for state in ("running", "cancelled"):
+        with pytest.raises(ValueError):
+            asyncio.run(jobs.copy(object(), [jobs.Carried(new, state)]))
+
+
+def test_a_job_of_a_given_id_takes_no_dedup_key() -> None:
+    with pytest.raises(ValueError):
+        asyncio.run(jobs.enqueue("o", "k", {}, job_id=MEMORY_ID, dedup_key="d"))
 
 
 def test_the_finished_sweep_refuses_an_unfinished_state() -> None:
@@ -109,7 +180,12 @@ def _record(monkeypatch: pytest.MonkeyPatch, fenced: jobs.Fenced) -> list[Any]:
     async def _mark(conn: Any, org: str) -> None:
         done.append("mark")
 
+    async def _finished(org: str, **scope: Any) -> int:
+        done.append(("finished", scope))
+        return 2
+
     monkeypatch.setattr(pg, "dedicated", _dedicated)
+    monkeypatch.setattr(jobs, "erase_finished", _finished)
     monkeypatch.setattr(pg, "wait_out", _wait)
     monkeypatch.setattr(jobs, "fence_user", _fence)
     monkeypatch.setattr(jobs, "fence_namespaces", _fence)
@@ -121,12 +197,15 @@ def _record(monkeypatch: pytest.MonkeyPatch, fenced: jobs.Fenced) -> list[Any]:
 def test_the_step_fences_waits_out_the_runs_then_erases_and_marks_itself(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fence commits before the wait, and the step is marked only in the transaction
-    that erases: a run of the step after a crash between the two fences and waits again."""
+    """The scope's quiet finished jobs go first, in batches of their own, so the fence locks
+    only what is left. The fence commits before the wait, and the step is marked only in
+    the transaction that erases: a run of the step after a crash between the two fences
+    and waits again."""
     fenced = jobs.Fenced(dropped=[UUID(int=1)], kept=[UUID(int=2)], leases=[12.5])
     done = _record(monkeypatch, fenced)
-    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_user("o", "u1")) == 3
+    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_user("o", "u1")) == 5
     assert done == [
+        ("finished", {"namespaces": None, "user_id": "u1"}),
         "begin",
         ("fence", "u1"),
         "commit",
@@ -137,9 +216,10 @@ def test_the_step_fences_waits_out_the_runs_then_erases_and_marks_itself(
         "commit",
     ]
     done.clear()
-    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_namespace("o", ["b", "a", "b"])) == 3
-    assert done[1] == ("fence", ["a", "b"])
-    assert done[5] == ("erase", {"namespaces": ["a", "b"], "user_id": None})
+    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_namespace("o", ["b", "a", "b"])) == 5
+    assert done[0] == ("finished", {"namespaces": ["a", "b"], "user_id": None})
+    assert done[2] == ("fence", ["a", "b"])
+    assert done[6] == ("erase", {"namespaces": ["a", "b"], "user_id": None})
 
 
 def _job(deadline: float) -> jobs.Job:
