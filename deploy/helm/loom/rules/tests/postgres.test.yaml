@@ -442,3 +442,34 @@ tests:
       - eval_time: 10m
         alertname: LoomXminHorizonHeld
         exp_alerts: []
+  - name: a task event visible after the cursor lag
+    interval: 1m
+    input_series:
+      - series: loom_task_events_late_commits_total{job="loom/loom.loom",instance="web-1"}
+        values: 0 0 0 1 1 1 1 1
+      - series: loom_task_events_late_commits_total{job="loom/loom.loom",instance="web-2"}
+        values: "0x7"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomTaskEventLateCommit
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LoomTaskEventLateCommit
+        exp_alerts:
+          - exp_labels:
+              severity: high
+              job: loom/loom.loom
+              instance: web-1
+            exp_annotations:
+              summary: "web-1: a task event became visible after the cursor lag"
+              description: A task write's COMMIT returned more than 3 s after its stamp, so a cursor may have passed the event; the process's log names the task and its seq.
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtaskeventlatecommit
+  - name: task commits within the cursor lag
+    interval: 1m
+    input_series:
+      - series: loom_task_events_late_commits_total{job="loom/loom.loom",instance="web-1"}
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomTaskEventLateCommit
+        exp_alerts: []

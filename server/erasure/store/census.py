@@ -1334,7 +1334,7 @@ async def residue_census(
     verify and `evidence_census` add. A session's raw turns are only in ClickHouse."""
     out = await table_residue(org, scope_type, scope_value, ch=ch, spellings=spellings)
     if scope_type != "session":
-        out.update(await pg_residue(org, scope_type, scope_value))
+        out.update(await pg_residue(org, scope_type, scope_value, spellings=spellings))
         out.update(await authority_copy.residue(org, scope_type, scope_value, ch=ch))
     return out
 
@@ -1420,7 +1420,7 @@ async def evidence_census(
     if scope_type == "session":  # a session's raw turns are only in ClickHouse
         return out, errors
     try:
-        out.update(await pg_residue(org, scope_type, scope_value))
+        out.update(await pg_residue(org, scope_type, scope_value, spellings=spellings))
         out.update(await authority_copy.residue(org, scope_type, scope_value, ch=ch))
     except pg.AuthorityMismatch:
         raise  # another deployment's database: a refusal, not a store that failed

@@ -1,5 +1,5 @@
-# The Postgres authority: connections, the retention sweeps and vacuum
-# (docs/operations/monitoring.md, Retention sweeps). The pool gauges are per process.
+# The Postgres authority: connections, the retention sweeps, vacuum and the task events'
+# late commits (docs/operations/monitoring.md, Retention sweeps). The pool gauges are per process.
 # The sweep, table and database gauges are dropped two export periods after their
 # reading, so the rules read them through max_over_time over 5 minutes, and every
 # process that holds them exports the same reading, so they take the max. A process that
@@ -122,3 +122,12 @@ groups:
           summary: "A {{ $labels.holder }} holds the Postgres vacuum horizon"
           description: "While it does, vacuum removes no dead row in any table of the database."
           runbook_url: __RUNBOOK_URL__#loomxminhorizonheld
+      - alert: LoomTaskEventLateCommit
+        expr: sum by (instance) (increase(loom_task_events_late_commits_total{job="__JOB__"}[15m])) > 0
+        labels:
+          severity: high
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.instance }}: a task event became visible after the cursor lag"
+          description: "A task write's COMMIT returned more than 3 s after its stamp, so a cursor may have passed the event; the process's log names the task and its seq."
+          runbook_url: __RUNBOOK_URL__#loomtaskeventlatecommit

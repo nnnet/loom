@@ -457,6 +457,18 @@ First step, by `holder`: `pg_stat_activity` (`backend_xmin`, `xact_start`, `stat
 `backend`, `pg_replication_slots` (`xmin`, `active`) for `replication_slot`, or
 `pg_prepared_xacts` for `prepared_xact`.
 
+## LoomTaskEventLateCommit
+
+Under the Postgres authority a task write's COMMIT returned more than `LAG_SECONDS` (3 s)
+after the stamp of an event it wrote, so a cursor reading 3 s behind the clock may have
+passed the event's seq before the event became visible, and skipped it. The write checks
+its oldest stamp before its COMMIT, so the time went to the COMMIT itself, most often a
+synchronous standby's acknowledgement.
+
+First step: the process's `a task event became visible` warning, which names the org,
+inbox, task and seq of each such event, then the standby's replication lag
+(`pg_stat_replication`).
+
 ## LoomSearchWaitDeadline
 
 Reads that found earlier writes not yet in ClickHouse waited past

@@ -161,6 +161,7 @@ def init_domain_metrics(meter: Any) -> None:
         _init_org_usage_instruments(meter)
         _init_org_delete_instruments(meter)
         _init_org_identity_instruments(meter)
+        _init_task_instruments(meter)
         from server.observability import pg_pipeline
 
         pg_pipeline.register(meter)
@@ -1451,6 +1452,30 @@ def _init_org_usage_instruments(meter: Any) -> None:
         description="Org recounts stopped at org_usage_recount_timeout_s, by unit",
         unit="1",
     )
+
+
+_task_late_commits: Any = None
+
+
+# Under the Postgres authority, task writes whose commit became visible past the cursor
+# lag after their stamp (server/tasks/store/pg_tasks.py); each is named in a log line.
+def _init_task_instruments(meter: Any) -> None:
+    global _task_late_commits
+    _task_late_commits = meter.create_counter(
+        name="loom.task_events.late_commits_total",
+        description=(
+            "Task events whose commit became visible more than the cursor lag after their"
+            " stamp, so a cursor may have passed them; each is named in a log line"
+        ),
+        unit="1",
+    )
+    # A zero, so the first increase after a start moves increase().
+    _task_late_commits.add(0)
+
+
+def record_task_event_late_commit() -> None:
+    if _task_late_commits is not None:
+        _task_late_commits.add(1)
 
 
 _org_delete_waiting: Any = None
