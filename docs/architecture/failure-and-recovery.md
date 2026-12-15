@@ -521,10 +521,12 @@ read of the holder use the pool; the holder renews and releases on a session of 
 per deployment ([connection budget](../operations/postgres.md#connection-budget)), so a pool
 every request holds cannot cost it the lease. A renewal that finds no row (a `loom reconcile
 --restored postgres` emptied the table) ends the term, and the round that ends it takes no
-new one, so the workers stop before a later round takes a new term. Each call is cut at
-T/12, and a renewal stays a synchronous commit, so a synchronous standby whose flush lags
-more than T/12 stops the workers in every process until it catches up: the holder's cut
-renewals still commit on the primary, so the row stays live and no other process can take it
+new one, so the workers stop before a later round takes a new term. Each call runs on the
+serving event loop and is cut at T/12, its wait for that loop included, so a holder that
+serves requests and whose loop stalls past T/12 at two renewals in a row loses the lease. A
+renewal stays a synchronous commit, so a synchronous standby whose flush lags more than T/12
+stops the workers in every process until it catches up: the holder's cut renewals still
+commit on the primary, so the row stays live and no other process can take it
 ([durability](../operations/postgres.md#what-the-boot-checks)). One holder at a time holds
 under `LOOM_PG_DURABILITY=synchronous` with an HA manager that keeps the synchronous set
 ([self-hosted Postgres](../operations/postgres.md#self-hosted-postgres)). Under `local`, or

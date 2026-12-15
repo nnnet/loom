@@ -90,7 +90,8 @@ connection is bounded apart, by the statement timeout, and a connect that fails 
 503 `POSTGRES_UNAVAILABLE`, never `OVERLOADED`. Boot refuses a pool of fewer than 2, which
 one request can hold at once.
 
-Sessions outside the pool take a place of their class first, waiting as above:
+Sessions outside the pool take a place of their class first, waiting as above (the
+election's without a wait: a renewal that finds its place held fails at once):
 
 | Class    | Cap                                   | Sessions                                                                                                                                                                                                                                             |
 | -------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -104,8 +105,11 @@ renewal that fails (the next one opens another) and at one that finds the row ta
 gone. A holder that lost its lease by time had its renewals fail, so its session is closed
 before another process can take the election; only a process whose event loop stalled keeps
 its idle session until it resumes and its next renewal finds the row taken over. So a pool
-every request holds cannot cost the holder its lease. Its takes, and every process's read of
-the holder, use the pool.
+every request holds cannot cost the holder its lease. Its calls still run on the process's
+event loop, and each one's bound ([what the boot checks](#what-the-boot-checks)) includes
+its wait for that loop: a holder that serves requests and whose loop stalls past the bound
+at two renewals in a row loses its lease. Its takes, and every process's read of the holder,
+use the pool.
 
 Work with no statement timeout takes the long class, except in a CLI process: nothing
 else in it competes for its short places, so the reads and copies of a `loom authority

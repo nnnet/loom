@@ -1245,6 +1245,20 @@ async def test_a_renewal_that_finds_no_row_ends_the_term_and_takes_none_that_rou
     assert lease.token > first
 
 
+async def test_a_term_ended_in_a_round_that_stood_aside_leaves_the_next_round_its_take(
+    postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease = postgres.lease()
+    await postgres.step(lease)
+    postgres.rows.rows.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(leader, "_stand_aside_reason", lambda: "this process is draining")
+        await postgres.step(lease, TTL / 6)  # its renewal finds no row
+    assert not lease.held and postgres.pooled == ["take"]
+    await postgres.step(lease, TTL / 6)
+    assert lease.held and postgres.pooled == ["take", "take"]
+
+
 async def test_the_lease_loop_stops_the_workers_when_a_restore_ends_the_term(
     postgres: _Postgres, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1376,13 +1390,17 @@ async def test_an_absent_table_and_an_unreachable_postgres_name_postgres(
     assert broken.reason == "workers_supervisor: Postgres unreachable (RuntimeError)"
 
 
-def test_a_row_call_cut_at_its_bound_still_leaves_a_retry_before_lose_after() -> None:
-    """A renewal due at T/6 is sent by the next step (T/12 later) and cut T/12 after; its
+def test_a_row_call_cut_at_its_bound_still_leaves_a_retry_before_lose_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A renewal due at T/6 is sent by the holder's next step and cut a bound later; its
     retry is sent by the step after that and cut by T/2."""
+    from server.settings import settings
+
     for ttl in (24, 30, 60, 600):
+        monkeypatch.setattr(settings, "supervisor_lease_ttl_s", ttl)
         cfg, bound = leader.lease_config(ttl), leader.row_call_timeout_s(ttl)
-        step = ttl / 12
-        assert cfg.renew_after + 2 * (step + bound) <= cfg.lose_after
+        assert cfg.renew_after + 2 * (leader._period_s(True) + bound) <= cfg.lose_after
 
 
 def test_under_clickhouse_the_lease_keeps_its_keeper_key_and_no_token() -> None:

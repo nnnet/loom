@@ -25,30 +25,14 @@ the lease after T. Under ClickHouse-only there are no fencing tokens: a statemen
 a stopped worker already sent still lands; its pass stops at its next
 `pass_context.check_stop()`.
 
-Under the Postgres authority each take draws a token from `loom.lease_tokens`, larger
-for every later term; `SupervisorLease.token` is the held term's, and a workers child
-gets it beside its deadline. No write checks it: a statement a stopped worker already
-sent still lands there too. A renewal that finds no row (a restore emptied the table)
-ends the term, and the round that ends it takes no new one, so the workers stop before a
-later round takes a larger token. A holder that counted the lease lost while its nonce
-still owns the row takes it back by renewing it, keeping its token; a take whose answer
-was lost is released by nonce at once. Takes and the holder read are pooled; a term's
-renewals and its release go on a session of its own (one per deployment,
-`pg.open_election`), opened by its first renewal, so a pool every request holds cannot
-cost the holder its lease. Each call is cut at T/12 (`row_call_timeout_s`), and a
-renewal stays a synchronous commit: one acknowledged on the primary alone could be lost
-in a failover while this holder still counts its lease. So while a synchronous standby's
-flush lags more than T/12 no process runs the workers: a cut renewal or retake still
-commits on the primary, keeping the row live for no one, and a take of a lapsed row is
-cut and released the same way. They run again once the lag drops; a larger
-`supervisor_lease_ttl_s` widens the bound and delays a takeover. One holder at a time
-holds under `LOOM_PG_DURABILITY=synchronous` with an HA manager that keeps the
-synchronous set: under `local`, or a manager that empties `synchronous_standby_names`
-when its standby drops, a failover can lose an acknowledged take and the token it drew,
-and two processes run the workers until the old holder's next renewal finds no row, at
-most 2T/3 after its last acknowledged one. So can `loom reconcile --restored postgres
---allow-live`, which empties the table under live processes, for up to T/6 plus the
-drain.
+Under the Postgres authority each take draws a token from `loom.lease_tokens`, larger for
+every later term (`SupervisorLease.token`, which a workers child gets beside its deadline);
+no write checks it. The round whose renewal finds no row ends the term and takes none, so
+the workers stop before a later round takes a larger token. A term's renewals and release
+run on a session of its own (`pg.open_election`), takes and the holder read on the pool.
+Every call runs on the serving loop and is cut at T/12 (`row_call_timeout_s`), its wait for
+that loop included. One holder at a time needs `LOOM_PG_DURABILITY=synchronous`; the rest
+is in docs/architecture/failure-and-recovery.md ("Background workers").
 
 A process stands aside (a holder stops its workers, then gives the key up; a
 contender does not ask) while it drains after SIGTERM, while its configuration
@@ -114,7 +98,7 @@ class WorkersLease(Protocol):
     def fresh(self) -> bool: ...
 
 
-class ElectionLock(Protocol):
+class _ElectionLock(Protocol):
     """What `SupervisorLease` reads of the election, stepped from a thread: a `KeeperLock`
     under ClickHouse-only, a `RowElection` under Postgres."""
 
@@ -133,7 +117,8 @@ class ElectionLock(Protocol):
 
     def acquire(self) -> object: ...
 
-    def renew_if_due(self) -> None: ...
+    def renew_if_due(self) -> bool | None:
+        """True when the renewal ended the term (a `RowElection`'s): no take this round."""
 
     def release(self) -> None: ...
 
@@ -161,7 +146,7 @@ def _mode_reason(mode: str) -> str:
 
 class SupervisorLease:
     """Whether this process runs the supervisor (`held`) and why (`reason`),
-    for /v1/health. In `auto` mode it contends for the election (`ElectionLock`).
+    for /v1/health. In `auto` mode it contends for the election (`_ElectionLock`).
     `error`: why the last round could not ask ('' when it could).
     `given_up`: why this process stopped contending ('' while it contends).
     `loop`: the serving loop, where a `RowElection` runs its calls (`decide_supervisor`
@@ -171,7 +156,7 @@ class SupervisorLease:
         self.mode = mode
         self.name = LEASE_NAME
         self.loop: asyncio.AbstractEventLoop | None = None
-        self._lock: ElectionLock | None = None
+        self._lock: _ElectionLock | None = None
         # A step still running in its thread when shutdown releases.
         self._mutex = threading.Lock()
         # Decided by the first step (`decide_supervisor`): the lease in `auto`, the cell
@@ -202,7 +187,7 @@ class SupervisorLease:
                 self._step()
             except Exception as e:
                 if pg.enabled():
-                    self.error = describe_row_error(e)
+                    self.error = _describe_row_error(e)
                     store = "Postgres"
                 else:
                     self.error, store = describe_error(e), "ClickHouse"
@@ -214,8 +199,8 @@ class SupervisorLease:
         if self._lock is None:
             self._lock = _election(self.name, self.loop)
         lock = self._lock
-        if lock.held:
-            lock.renew_if_due()
+        # A round whose renewal ended the term takes none: its workers stop first.
+        ended = bool(lock.renew_if_due()) if lock.held else False
         aside = _stand_aside_reason()
         if not aside and (newer := newer_build(self.name)):
             aside = f"left to a newer build (schema {newer})"
@@ -226,7 +211,7 @@ class SupervisorLease:
             self.held, self.error = False, ""
             self.reason = f"{self.name}: {aside}"
             return
-        if not lock.held:
+        if not lock.held and not ended:
             lock.acquire()
         self.held = bool(lock.held)
         self.error = "" if self.held else lock.error
@@ -237,7 +222,7 @@ class SupervisorLease:
         else:
             self.reason = f"{self.name} held by another process ({lock.kind})"
 
-    def _hand_over(self, lock: ElectionLock, why: str) -> None:
+    def _hand_over(self, lock: _ElectionLock, why: str) -> None:
         """A holder that stands aside: this round stops the workers (`held`
         False, the lease loop drains them); the next, once they stopped, gives
         the key up."""
@@ -324,13 +309,14 @@ def call_timeout_s(ttl_s: int) -> int:
 
 def row_call_timeout_s(ttl_s: int) -> float:
     """The bound of one call of a `RowElection` (Postgres): T/12, the attempt a row lease
-    gives each renewal. It covers a synchronously replicated commit and, after a cut
-    renewal, a new session's connect; a holder steps every T/12, so a renewal due at T/6
-    and cut still leaves a retry before `lose_after`."""
+    gives each renewal. It covers a synchronously replicated commit, after a cut renewal a
+    new session's connect, and the call's wait for the serving loop, so a loop that stalls
+    past it at two renewals in a row costs the holder its lease. A holder steps every T/12,
+    so a renewal due at T/6 and cut still leaves a retry before `lose_after`."""
     return ttl_s / 12
 
 
-def _election(name: str, loop: asyncio.AbstractEventLoop | None) -> ElectionLock:
+def _election(name: str, loop: asyncio.AbstractEventLoop | None) -> _ElectionLock:
     """The election's lock: a row of `loom.leases` under Postgres, else the Keeper key."""
     if not pg.enabled():
         return _lock(name)
@@ -353,7 +339,7 @@ def _lock(name: str) -> KeeperLock:
         raise
 
 
-def describe_row_error(e: BaseException) -> str:
+def _describe_row_error(e: BaseException) -> str:
     """A `RowElection`'s error as `error` keeps it, which `/v1/health` shows without a
     token: the absent table, or `error_kind(e)`."""
     if any(getattr(x, "sqlstate", None) == "42P01" for x in (e, e.__cause__)):
@@ -392,8 +378,6 @@ class RowElection:
         self.error = ""
         self.last_renew = 0.0
         self._term: RowLease | None = None
-        # A renewal of this round found no row: the round's acquire sends nothing.
-        self._ended = False
 
     @property
     def token(self) -> int | None:
@@ -402,11 +386,8 @@ class RowElection:
 
     def acquire(self) -> str:
         """Take the row when it is absent or expired, or take a lapsed term back while its
-        nonce owns the row. A round whose renewal ended the term sends nothing: the
-        workers stop before a later round takes a new one."""
-        if self._ended:
-            self._ended = False
-        elif self._term is not None:
+        nonce owns the row."""
+        if self._term is not None:
             self._retake(self._term)
         else:
             self._take()
@@ -440,13 +421,14 @@ class RowElection:
         else:
             self._term = None  # taken over, or a restore emptied the table
 
-    def renew_if_due(self) -> None:
-        """Re-stamp the row once `renew_after` has passed, on the term's session. A renewal
-        that finds no row ends the term; failed ones count the lease lost at
-        `lose_after`, the term kept for a retake."""
+    def renew_if_due(self) -> bool:
+        """Re-stamp the row once `renew_after` has passed, on the term's session. True when
+        the renewal found no row: the term ended, and the round takes no new one, so the
+        workers stop before a later round takes a larger token. Failed renewals count the
+        lease lost at `lose_after`, the term kept for a retake."""
         term = self._term
         if not self.held or term is None or self.clock() - self.last_renew < self.cfg.renew_after:
-            return
+            return False
         sent = self.clock()
         try:
             ours = self._call(self._renew(term))
@@ -455,12 +437,13 @@ class RowElection:
             if self.clock() - self.last_renew >= self.cfg.lose_after:
                 self.held = False
                 log.warning("supervisor lease: lost (no renewal in time)")
-            return
+            return False
         if ours:
             self.last_renew = sent
-            return
-        self.held, self._term, self._ended = False, None, True
+            return False
+        self.held, self._term = False, None
         log.warning("supervisor lease: lost (its row is gone: taken over, or a restore)")
+        return True
 
     async def _renew(self, term: RowLease) -> bool:
         try:
@@ -478,13 +461,13 @@ class RowElection:
         """Give the row up by nonce, on the term's session while one is open, else on the
         pool, and end the term; a call cut at the bound leaves the row to expire at T."""
         term, self._term = self._term, None
-        self.held = self._ended = False
+        self.held = False
         if term is not None:
             self._give_back(term)
 
     def _give_back(self, term: RowLease) -> None:
         try:
-            self._call(_release(term))
+            self._call(_release_term(term))
         except Exception as e:  # noqa: BLE001 — the row expires by its TTL
             log.warning("supervisor lease: release failed (%s); the row expires", self._describe(e))
 
@@ -492,7 +475,8 @@ class RowElection:
         """Nothing stays open: a term's session ends with the term (`release`)."""
 
     def _call[T](self, coro: Coroutine[Any, Any, T]) -> T:
-        """`coro` run on the serving loop, cut at the bound (TimeoutError)."""
+        """`coro` run on the serving loop, cut at the bound (TimeoutError), its wait for
+        that loop included."""
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         try:
             return future.result(timeout=self.bound_s)
@@ -503,10 +487,10 @@ class RowElection:
     def _describe(self, e: BaseException) -> str:
         if _cut(e):
             return f"call cut at its {self.bound_s:g} s bound"
-        return describe_row_error(e)
+        return _describe_row_error(e)
 
 
-async def _release(term: RowLease) -> None:
+async def _release_term(term: RowLease) -> None:
     """The term's release (it never raises), then the end of its session."""
     try:
         await term.release()
@@ -681,7 +665,6 @@ def advertised_lease() -> str:
 __all__ = [
     "GIVE_UP_COOLDOWN_S",
     "LEASE_NAME",
-    "ElectionLock",
     "RowElection",
     "SupervisorLease",
     "WorkersLease",
@@ -689,7 +672,6 @@ __all__ = [
     "call_timeout_s",
     "current",
     "decide_supervisor",
-    "describe_row_error",
     "drain_timeout_s",
     "holder_live",
     "keep_lease",
