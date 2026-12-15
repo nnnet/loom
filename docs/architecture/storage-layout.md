@@ -1662,9 +1662,10 @@ keeps the unmerged tables.
 
 A release whose upgrade is a full stop moves a table without a flip, by a one-time step
 of its first boot under the Postgres authority. Only such a release adds a step, since
-no process of the build before it then runs a saga beside the step. The step copies the
-rows still owed from the ClickHouse table into Postgres once, a page at a time, before
-the process serves, then empties the ClickHouse table (`run_once` in
+no process of the build before it then runs a saga beside the step. A step carries the
+rows still owed from the ClickHouse table into Postgres once, before the process serves:
+it copies them a page at a time, then empties the ClickHouse table, unless it carries
+them its own way, as the step for `delete_version_checks` below does (`run_once` in
 `server/core/mode_steps.py`, each step named in `MODE_STEPS` in `server/boot.py`).
 `mode_step_passes` records each step: while it runs, the last key it committed, from
 which a boot cut short goes on; once it passed, its name and time, the key cleared in
@@ -1675,7 +1676,7 @@ Each page is read from ClickHouse with sequential reads, since a replica behind 
 lose the last rows for good, and before the Postgres transaction that inserts it and
 advances the key, so no transaction stays open across a ClickHouse read. Once a page
 returns no key, the step submits its clear and only then records the pass: a boot
-stopped between the two submits the clear again. A step leaves out the rows of each saga
+stopped between the two submits the clear again. A copy leaves out the rows of each saga
 the Postgres erasure ledger has not completed, abandoned ones included, and its clear
 deletes them with the rest, so a saga resumed later finds none brought back.
 

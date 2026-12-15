@@ -20,9 +20,11 @@ import pytest
 from server import boot
 from server.core import jobs, mode_steps, pg
 from server.core.ch import current_query_tag, sequential_reads_active
+from server.erasure.domain.scopes import Unfinished
 from server.erasure.store import pg_ledger
 from server.memory.app import delete_checks_boot
 from server.memory.store import delete_checks, pg_delete_checks
+from server.settings import settings
 
 pytestmark = pytest.mark.asyncio
 
@@ -60,7 +62,8 @@ class _ClickHouse:
 
     async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         assert "FROM loom.delete_version_checks FINAL" in sql and "done = 0" in sql
-        assert "select_sequential_consistency = 1" in sql  # outside a step's scope too
+        # Sequential with read-your-writes off and outside a step's scope too.
+        assert "select_sequential_consistency = 1" in sql
         self.reads.append(
             {"params": params, "tag": current_query_tag(), "seq": sequential_reads_active()}
         )
@@ -130,8 +133,8 @@ class _Conn:
 
 @pytest.fixture
 def stores(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The Postgres authority on fakes, two checks a page, and an unfinished erasure of
-    the checks' user in the ledger."""
+    """The Postgres authority on fakes, two checks a page, read-your-writes off, and an
+    unfinished erasure of the checks' user in the ledger."""
 
     def make(owed: list[dict[str, Any]], heads: list[dict[str, Any]]) -> Any:
         ch, db = _ClickHouse(owed), _Postgres(heads)
@@ -148,6 +151,7 @@ def stores(monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(mode_steps, "open_steps", open_steps)
         monkeypatch.setattr(pg_ledger, "uncompleted_scopes", scopes)
         monkeypatch.setattr(delete_checks_boot, "_PAGE", 2)
+        monkeypatch.setattr(settings, "ch_read_your_writes", False)
         return ch, db
 
     return make
@@ -198,10 +202,9 @@ async def test_a_carry_counts_what_it_skipped(stores: Any) -> None:
     assert found == delete_checks_boot.Carried(carried=1, unstorable=2, no_head=2)
 
 
-async def test_the_step_is_one_page_call_with_no_clear(stores: Any) -> None:
-    assert boot.MODE_STEPS[delete_checks_boot.STEP] == delete_checks_boot.__name__
+async def test_the_registered_step_is_one_page_call_with_no_clear(stores: Any) -> None:
     ch, db = stores([_check(1), _check(2), _check(3)], heads=[_check(1), _check(2), _check(3)])
-    step = delete_checks_boot.mode_step(ch, None)  # type: ignore[arg-type]
+    step = boot.MODE_STEPS[delete_checks_boot.STEP](ch, Unfinished())
     assert step.clear is None
     assert await step.page(None) == mode_steps.Page(None, None)
     assert len(ch.reads) == 2 and len(db.jobs()) == 3

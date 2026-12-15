@@ -1,8 +1,8 @@
-"""The one-time steps of a deployment's first boot under the Postgres authority: each carries
-the rows still owed of a table a full-stop release moved from ClickHouse to Postgres, a page
-at a time and then emptying the ClickHouse table, or its own way in one page call, and
-`loom.mode_step_passes` records it (`boot.carry_moved_queues` runs them). Why a step is
-sound and what holds the erasure sagas back while one runs:
+"""The one-time steps of a deployment's first boot under the Postgres authority: each
+carries the rows still owed of a table a full-stop release moved from ClickHouse to
+Postgres, a page at a time and then emptying the ClickHouse table, or its own way in one
+page call, and `loom.mode_step_passes` records it (`boot.carry_moved_queues` runs them). Why
+a step is sound and what holds the erasure sagas back while one runs:
 docs/architecture/storage-layout.md, "How a table moves".
 """
 

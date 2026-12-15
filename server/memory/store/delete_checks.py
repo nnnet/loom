@@ -21,8 +21,19 @@ from server.memory.store.rows import MemoryRow, memory_head_state
 from server.memory.store.sql import _SEQUENTIAL, read_your_writes_enabled
 
 TABLE = "loom.delete_version_checks"
-# The table's sort key, the order the boot's carry walks the owed checks in.
-SORT_KEY = ("org", "namespace", "agent", "user_id", "session_id", "memory_key", "tombstone")
+# The table's sort key, each column with its parameter type: the order the boot's carry
+# walks the owed checks in.
+SORT_KEY = {
+    "org": "String",
+    "namespace": "String",
+    "agent": "String",
+    "user_id": "String",
+    "session_id": "String",
+    "memory_key": "String",
+    "tombstone": "UInt64",
+}
+# The bound a page reads past, the last key of the page before: `{org:String}, ...`.
+_PAST = ", ".join("{" + column + ":" + kind + "}" for column, kind in SORT_KEY.items())
 
 
 # A check's identity, key and versions: what `record_delete_check` writes besides `done`.
@@ -127,10 +138,7 @@ async def owed_after(
     past = ""
     if after is not None:
         params.update(zip(SORT_KEY, after, strict=True))
-        past = (
-            f"AND ({sort_key}) > ({{org:String}}, {{namespace:String}}, {{agent:String}}, "
-            "{user_id:String}, {session_id:String}, {memory_key:String}, {tombstone:UInt64})"
-        )
+        past = f"AND ({sort_key}) > ({_PAST})"
     # Always sequential: a replica behind would leave out checks no later read carries.
     return await ch.query_all(
         f"""
