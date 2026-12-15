@@ -311,6 +311,12 @@ async def _step_scrub_stewardship_by_user(org: str, user_id: str) -> int:
     return await ledger_steps.scrub_stewardship_by_user(org, await folded_spellings(org, user_id))
 
 
+async def _step_delete_pg_tasks_by_user(org: str, user_id: str) -> int:
+    """Under the Postgres authority, the reminder tasks whose brief names the user, under
+    every spelling the directory ties to them."""
+    return await pg_steps.delete_pg_tasks_by_user(org, await folded_spellings(org, user_id))
+
+
 async def _step_delete_reminder_tasks_by_user(org: str, user_id: str) -> int:
     """The reminder tasks whose brief names the user, under every spelling the directory
     ties to them."""
@@ -743,7 +749,13 @@ _LATE_STEPS_USER: tuple[UserStep, ...] = (
 
 # The Postgres authority's own steps, each marking itself in `erasure_ledger.pg_steps`.
 PG_ONLY_STEPS = frozenset(
-    {"pg_memory.delete", "pg_knowledge.delete", "pg_cell_jobs.delete", "pg_run_claims.delete"}
+    {
+        "pg_memory.delete",
+        "pg_knowledge.delete",
+        "pg_cell_jobs.delete",
+        "pg_run_claims.delete",
+        "pg_tasks.delete",
+    }
 )
 
 # The steps only a Postgres-authority saga runs: those, the capture of what the
@@ -780,6 +792,9 @@ USER_STEPS: tuple[UserStep, ...] = (
     # The jobs carrying the user's content, before any ClickHouse step: it waits out the
     # leases of the runs it fences.
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_user),
+    # The reminder tasks whose brief names the user, before `tasks.reminder_delete`
+    # deletes ClickHouse's.
+    ("pg_tasks.delete", _step_delete_pg_tasks_by_user),
     ("memory.tombstone", memory_steps.tombstone_memory_by_user),
     # The summaries built from the user's memories, under another identity: retired
     # with the user's rows, before the steps that remove what was derived from either.
@@ -895,6 +910,7 @@ NAMESPACE_STEPS: tuple[NamespaceStep, ...] = (
     ("worker_credentials.revoke", _step_revoke_worker_credentials_by_ns),
     ("pg_knowledge.delete", pg_steps.delete_pg_knowledge_by_namespace),
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_namespace),
+    ("pg_tasks.delete", pg_steps.delete_pg_tasks_by_namespace),
     ("query_history_sources.delete", ledger_steps.delete_query_history_by_namespace),
     ("memory.tombstone", memory_steps.delete_memory_by_namespace),
     ("memory_embeddings.tombstone", memory_steps.delete_embeddings_by_namespace),

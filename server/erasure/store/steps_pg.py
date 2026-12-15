@@ -38,6 +38,8 @@ publishers.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -53,6 +55,7 @@ from server.knowledge.domain.suites import PG_TABLES
 from server.memory.domain.content_keys import key_sql, open_row
 from server.memory.domain.head_row import TYPED_HEAD_FIELDS, head_row
 from server.settings import settings
+from server.tasks.domain.reminders import REMINDER_KIND, REMINDER_SUBJECT
 
 log = logging.getLogger(__name__)
 
@@ -879,6 +882,117 @@ async def delete_pg_run_claims_by_user(org: str, user_id: str) -> int:
     return await _erase_run_claims(org, None, user_id)
 
 
+# The task inbox's tasks under the Postgres authority (server/tasks/store/pg_tasks.py):
+# a namespace's in pages of task ids through tasks_namespace, each read with no
+# transaction open and deleted by key in a transaction of its own.
+_TASK_PAGE = (
+    "SELECT task_id FROM loom.tasks WHERE org = $1 AND namespace = $2 ORDER BY task_id LIMIT $3"
+)
+_TASK_NEXT_PAGE = (
+    "SELECT task_id FROM loom.tasks WHERE org = $1 AND namespace = $2 AND task_id > $4 "
+    "ORDER BY task_id LIMIT $3"
+)
+_DELETE_TASKS = (
+    "DELETE FROM loom.tasks WHERE org = $1 AND task_id = ANY($2::uuid[]) "
+    "RETURNING status = 'in_progress' AS leased"
+)
+# A reminder task names the accounts that should act in its brief, which the store keeps
+# as JSON text: read through tasks_poster's prefix for the reminder's poster, a page at a
+# time, and matched here as `predicates.REMINDER_ACCOUNTS` matches them.
+_REMINDER_PAGE = (
+    "SELECT task_id, brief FROM loom.tasks WHERE org = $1 AND lower(from_subject) = $2 "
+    "AND from_subject = $2 AND kind = $3 AND ($4::uuid IS NULL OR task_id > $4) "
+    "ORDER BY task_id LIMIT $5"
+)
+
+
+def _names_an_account(brief: str, spellings: frozenset[str]) -> bool:
+    try:
+        accounts = json.loads(brief).get("accounts")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(accounts, list) and any(
+        a in spellings for a in accounts if isinstance(a, str)
+    )
+
+
+async def _reminders_naming(conn: Any, org: str, spellings: Sequence[str]) -> list[UUID]:
+    """The reminder tasks of the org whose brief names one of the user's `spellings`."""
+    wanted = frozenset(spellings)
+    found: list[UUID] = []
+    after = None
+    limit = settings.pg_erasure_page_rows
+    while True:
+        page = await conn.fetch(_REMINDER_PAGE, org, REMINDER_SUBJECT, REMINDER_KIND, after, limit)
+        found += [r["task_id"] for r in page if _names_an_account(r["brief"], wanted)]
+        if len(page) < limit:
+            return found
+        after = page[-1]["task_id"]
+
+
+async def _delete_tasks(conn: Any, org: str, ids: Sequence[UUID]) -> tuple[int, bool]:
+    """Delete tasks by id in one transaction; how many, and whether one was in progress."""
+    async with conn.transaction():
+        await pg.bound_lock_waits(conn)
+        gone = await conn.fetch(_DELETE_TASKS, org, list(ids))
+    return len(gone), any(r["leased"] for r in gone)
+
+
+async def delete_pg_tasks_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
+    """The namespaces' tasks, page by page, then their counter rows, which the trigger left
+    at 0, in the transaction that marks the step. A task deleted in progress may still
+    have its last heartbeat's event on the way to ClickHouse, which sends it unawaited:
+    the step waits the insert bound before its mark then, so the ClickHouse step after it
+    finds the event."""
+    names = sorted(
+        {
+            n
+            for n in ([namespace] if isinstance(namespace, str) else namespace)
+            if not pg.unstorable(n)
+        }
+    )
+    if pg.unstorable(org) or not names:
+        return 0
+    limit = settings.pg_erasure_page_rows
+    removed, leased = 0, False
+    async with pg.dedicated(session_class="long") as conn:
+        for name in names:
+            page = await conn.fetch(_TASK_PAGE, org, name, limit)
+            while page:
+                n, was_leased = await _delete_tasks(conn, org, [r["task_id"] for r in page])
+                removed, leased = removed + n, leased or was_leased
+                if len(page) < limit:
+                    break
+                page = await conn.fetch(_TASK_NEXT_PAGE, org, name, limit, page[-1]["task_id"])
+    if leased:
+        log.info("erasure pg step: waiting the insert bound for deleted tasks' heartbeats")
+        await asyncio.sleep(pg.insert_bound_s())
+    async with pg.transaction() as conn:
+        await conn.execute(
+            "DELETE FROM loom.task_counts WHERE org = $1 AND namespace = ANY($2::text[])",
+            org,
+            names,
+        )
+        await _mark_step(conn, org)
+    return removed
+
+
+async def delete_pg_tasks_by_user(org: str, spellings: Sequence[str]) -> int:
+    """The reminder tasks whose brief names the user under any of their `spellings`, in
+    every namespace of the org, page by page; a reminder's events name no account."""
+    if pg.unstorable(org):
+        return 0
+    removed = 0
+    limit = settings.pg_erasure_page_rows
+    async with pg.dedicated(session_class="long") as conn:
+        found = await _reminders_naming(conn, org, [s for s in spellings if not pg.unstorable(s)])
+        for start in range(0, len(found), limit):
+            removed += (await _delete_tasks(conn, org, found[start : start + limit]))[0]
+        async with conn.transaction():
+            await _mark_step(conn, org)
+    return removed
+
+
 async def delete_pg_idempotency(org: str) -> int:
     """The org's replay answers: as loom.idempotency's step, the scope is the org (no
     column names the namespace or the end user). A claim a request in flight holds is
@@ -939,6 +1053,10 @@ PG_CENSUS: dict[str, str] = {
     # `instance_transfers.drop` deletes it, found and counted through
     # `loom.instance_transfer_orgs` as a ledger transfer is.
     "pg:loom.jobs": "pg_cell_jobs.delete",
+    # Briefs, notes and outcomes quote code and issue text: a namespace's tasks, and a
+    # user's reminder tasks, whose brief names the accounts that should act. Counted
+    # below, since a task has no user column.
+    "pg:loom.tasks": "pg_tasks.delete",
     **{f"pg:{table}": "knowledge_suites.delete" for table in _PG_SUITES},
 }
 # Substrates of PG_CENSUS a user scope holds no row of, so counts only in a namespace's.
@@ -1100,6 +1218,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "content; deleted with its job (ON DELETE CASCADE) or by the namespace's or the "
         "user's erasure that scrubs them (`pg_cell_jobs.delete`)."
     ),
+    "loom.task_counts": (
+        "the count of tasks per (inbox, namespace, status, blocked_on) and shard; no "
+        "content. The namespace's erasure deletes its rows (`pg_tasks.delete`), and the org's "
+        "go with it, after its tasks."
+    ),
 }
 
 
@@ -1119,6 +1242,7 @@ PG_IN_USE_TABLES = (
     "loom.knowledge_datasets",
     *_PG_SUITES,
     "loom.jobs",
+    "loom.tasks",
 )
 
 
@@ -1141,7 +1265,9 @@ async def pg_residue(
     """Rows still in scope per Postgres substrate; no substrate without the Postgres
     authority. A user's document heads and owed rows include those of any writer that
     name the user (`spellings`, lower-cased) as their publisher, protector or
-    hidden-passage reviewer (`PERSON_COLUMNS`)."""
+    hidden-passage reviewer (`PERSON_COLUMNS`), and its reminder tasks are those whose
+    brief names one of them (the user id alone when there are none), as
+    `pg_tasks.delete` matches them."""
     if not pg.enabled():
         return {}
     arg: Any
@@ -1166,9 +1292,9 @@ async def pg_residue(
     names = [s for s in spellings if not pg.unstorable(s)]
     async with pg.dedicated(session_class="long") as conn:
         # The journal's and the redactions' rows count though neither holds a namespace in
-        # use. A job has no user column: it is counted below.
+        # use. A job and a task have no user column: they are counted below.
         for table in (*PG_IN_USE_TABLES, "loom.memory_journal", "loom.memory_redactions"):
-            if "pg:" + table not in census or table == "loom.jobs":
+            if "pg:" + table not in census or table in ("loom.jobs", "loom.tasks"):
                 continue
             if scope_type != "namespace" and table in _PG_DOCUMENT_TABLES:
                 in_scope = await conn.fetchval(
@@ -1185,6 +1311,15 @@ async def pg_residue(
             out["pg:" + table] = int(in_scope or 0)
         jobs_residue = jobs.NAMESPACE_RESIDUE if scope_type == "namespace" else jobs.USER_RESIDUE
         out["pg:loom.jobs"] = int(await conn.fetchval(jobs_residue, org, arg) or 0)
+        if scope_type == "namespace":
+            tasks = await conn.fetchval(
+                "SELECT count(*) FROM loom.tasks WHERE org = $1 AND namespace = ANY($2::text[])",
+                org,
+                arg,
+            )
+        else:
+            tasks = len(await _reminders_naming(conn, org, names or [str(scope_value).lower()]))
+        out["pg:loom.tasks"] = int(tasks or 0)
         out["pg:loom.idempotency"] = int(
             await conn.fetchval(
                 # Answers claimed before the step last ran (a takeover restarts
