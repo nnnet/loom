@@ -579,33 +579,32 @@ export function Documents() {
     setDraftAsked(false);
     toast(docsText("ui.review.has_draft_ignored"), "info");
   };
-  const draftButton = (className: string) =>
-    listsDrafts && (
-      <span className={className}>
-        <IconButton
-          icon="pencil"
-          type={draftOnly ? "secondary" : "ghost"}
-          label={docsText("ui.review.has_draft")}
-          tooltip={docsText("ui.review.has_draft_hint")}
-          aria-pressed={draftOnly}
-          onClick={() => {
-            setDraftAsked((v) => !v);
-            setViewParam("has_draft", null);
-          }}
-        />
-      </span>
-    );
-  const protectedButton = (className: string) => (
-    <span className={className}>
-      <IconButton
-        icon="lock"
-        type={protectedOnly ? "secondary" : "ghost"}
-        label={docsText("ui.review.protected_only")}
-        tooltip={docsText("ui.review.protected_only_hint")}
-        aria-pressed={protectedOnly}
-        onClick={() => setProtectedOnly((v) => !v)}
-      />
-    </span>
+  const draftFilter = listsDrafts && (
+    <IconButton
+      icon="pencil"
+      size="xs"
+      minTarget
+      type={draftOnly ? "secondary" : "ghost"}
+      label={docsText("ui.review.has_draft")}
+      tooltip={docsText("ui.review.has_draft_hint")}
+      aria-pressed={draftOnly}
+      onClick={() => {
+        setDraftAsked((v) => !v);
+        setViewParam("has_draft", null);
+      }}
+    />
+  );
+  const protectionFilter = (
+    <IconButton
+      icon="lock"
+      size="xs"
+      minTarget
+      type={protectedOnly ? "secondary" : "ghost"}
+      label={docsText("ui.review.protected_only")}
+      tooltip={docsText("ui.review.protected_only_hint")}
+      aria-pressed={protectedOnly}
+      onClick={() => setProtectedOnly((v) => !v)}
+    />
   );
   // The record time and the date range wait behind the Dates button, so the first document
   // keeps its place. Either one coming into force (a link, Back) opens them; the person
@@ -1618,19 +1617,11 @@ export function Documents() {
   useEffect(() => {
     if (!canFindPassages) setPassagesOpen(false);
   }, [canFindPassages]);
-  const passagesToggle = (className: string) => (
-    <Button
-      type="secondary"
-      htmlType="button"
-      iconLeft={passagesOpen ? "chevron-down" : "search"}
-      className={className}
-      aria-expanded={passagesOpen}
-      aria-controls={passagesOpen ? PASSAGES_PANEL_ID : undefined}
-      onClick={() => setPassagesOpen((v) => !v)}
-    >
-      Find a passage
-    </Button>
-  );
+  const passageDisclosure = {
+    "aria-expanded": passagesOpen,
+    "aria-controls": passagesOpen ? PASSAGES_PANEL_ID : undefined,
+    onClick: () => setPassagesOpen((v) => !v),
+  };
   useEffect(() => {
     const onFocusIn = (e: FocusEvent) => {
       const at = e.target instanceof Node ? e.target : null;
@@ -2352,8 +2343,6 @@ export function Documents() {
             {/* In the header from the `sm` width up, where the toolbar beside the tree has no
                 room for it; a phone has it under the toolbar. */}
             {datesButton("hidden sm:inline-flex")}
-            {protectedButton("hidden sm:inline-flex")}
-            {draftButton("hidden sm:inline-flex")}
             {share.button}
             {/* The empty state's own Add is the one primary while it shows. */}
             {!emptyLibrary && !resolving && (
@@ -2389,7 +2378,13 @@ export function Documents() {
       >
         {share.line}
         {sessions && <InYourSessions entry={sessions.entry} kind={sessions.kind} onTakeUp={sessions.takeUp} />}
-        {!phone && hiddenFilter}
+        {!phone && (
+          <div className="flex items-center gap-2">
+            {hiddenFilter}
+            {protectionFilter}
+            {draftFilter}
+          </div>
+        )}
         <span className={`min-w-0 items-center gap-1 ${headerCollection ? "hidden shrink-0 sm:flex" : "flex"}`}>
           <span className="min-w-0 truncate">
             {docCount && aggregateStats && rows && rows.length > 0
@@ -2471,11 +2466,13 @@ export function Documents() {
                   {
                     label: docsText("ui.review.protect_selected"),
                     icon: "lock",
+                    iconOnly: true,
                     onClick: () => setProtecting(selectedRows()),
                   },
                   {
                     label: docsText("ui.review.remove_protection"),
                     icon: "cross",
+                    iconOnly: true,
                     loading: unprotecting,
                     reason: selectedRows().some((r) => r.protected_by) ? null : docsText("ui.review.none_protected"),
                     onClick: () => void onRemoveProtection(selectedRows()),
@@ -2513,19 +2510,36 @@ export function Documents() {
             Clear filters
           </Button>
         )}
-        {canFindPassages && passagesToggle("hidden shrink-0 sm:inline-flex")}
+        {canFindPassages && (
+          <Button
+            type="secondary"
+            htmlType="button"
+            iconLeft={passagesOpen ? "chevron-down" : "search"}
+            className="hidden shrink-0 sm:inline-flex"
+            {...passageDisclosure}
+          >
+            Find a passage
+          </Button>
+        )}
         {sortSelect("hidden w-40 shrink-0 sm:block")}
       </ListToolbar>
-      {/* A phone's toolbar has room for the search only; the passage toggle, the sort and
-          the Dates button sit under it. */}
-      <div className="-mt-1 mb-3 flex items-center justify-end gap-2 sm:hidden">
-        {canFindPassages && passagesToggle("mr-auto")}
-        {sortSelect("w-32 shrink sm:w-40")}
+      {/* On a phone the search keeps its own row. The controls below it use icons so the
+          sort and all the toggles fit at touch size. */}
+      <div className="-mt-1 mb-2 flex items-center justify-end gap-2 sm:hidden">
+        {canFindPassages && (
+          <IconButton
+            icon={passagesOpen ? "chevron-down" : "search"}
+            type="secondary"
+            label="Find a passage"
+            {...passageDisclosure}
+          />
+        )}
+        {sortSelect("min-w-0 max-w-32 flex-1")}
         {datesButton("inline-flex shrink-0")}
-        {protectedButton("inline-flex shrink-0")}
-        {draftButton("inline-flex shrink-0")}
+        {protectionFilter}
+        {draftFilter}
       </div>
-      {phone && hiddenFilter && <div className="-mt-1 mb-3">{hiddenFilter}</div>}
+      {phone && hiddenFilter && <div className="-mt-1 mb-1">{hiddenFilter}</div>}
       {!emptyLibrary && !resolving && livingShown && <LivingFilters filter={living} onChange={setLiving} />}
       {!emptyLibrary && !resolving && propertiesShown && (
         <LibraryPropertyFilters filter={living} values={values} onChange={(f) => setLiving({ ...living, ...f })} />

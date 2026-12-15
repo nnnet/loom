@@ -11,6 +11,7 @@ export interface ListToolbarAction {
   label: string;
   icon: IconName;
   onClick: () => void;
+  iconOnly?: boolean;
   danger?: boolean;
   disabled?: boolean;
   loading?: boolean;
@@ -103,16 +104,18 @@ export function ListToolbar({ label, search = true, children, count, selection }
             </Button>
             <div className="ml-auto hidden items-center gap-2 @min-[680px]:flex">
               {selection.actions.map((a) => (
-                <Unavailable key={a.label} reason={a.reason}>
+                <Unavailable key={a.label} reason={a.reason} tip={a.iconOnly ? a.label : undefined}>
                   <Button
                     type={a.danger ? "danger" : "secondary"}
                     htmlType="button"
                     iconLeft={a.icon}
+                    aria-label={a.iconOnly ? a.label : undefined}
+                    className={a.iconOnly ? "px-2" : undefined}
                     disabled={a.disabled}
                     loading={a.loading}
                     onClick={a.onClick}
                   >
-                    {a.label}
+                    {a.iconOnly ? null : a.label}
                   </Button>
                 </Unavailable>
               ))}

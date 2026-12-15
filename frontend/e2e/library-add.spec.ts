@@ -244,9 +244,13 @@ test("bulk actions fit the toolbar beside the sidebar and Ask AI", async ({ page
         await expect(inline).toBeHidden();
         await bar.getByRole("button", { name: "Actions", exact: true }).click();
         await expect(page.getByRole("menuitem", { name: "Add to collection…" })).toBeVisible();
+        await expect(page.getByRole("menuitem", { name: "Protect…" })).toBeVisible();
+        await expect(page.getByRole("menuitem", { name: "Remove protection" })).toBeVisible();
         await page.keyboard.press("Escape");
       } else {
         await expect(inline).toBeVisible();
+        await expect(bar.getByRole("button", { name: "Protect…" })).toBeVisible();
+        await expect(bar.getByRole("button", { name: "Remove protection" })).toBeVisible();
         await expect(bar.getByRole("button", { name: "Actions", exact: true })).toBeHidden();
       }
       expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
