@@ -2246,7 +2246,7 @@ UNMARK_WAIT_S = 60.0
 # copy (a dump, an open query), while every erasure step, redaction and org deletion waits
 # on the record it holds.
 # not a setting: a bound on one command-line run, not on serving
-EMPTY_LOCK_WAIT = "5s"
+EMPTY_LOCK_WAIT_S = 5
 
 # What a ClickHouse statement of `--abort` that is not answered raises: ClickHouse's error,
 # or the client's own when the statement runs past its deadline, the server is gone, or the
@@ -2333,13 +2333,13 @@ async def abort(ch: Any, ch_authority: Mapping[str, Any]) -> str | None:
             # which hold nothing to undo. No migration runs here, which could build an index
             # on a full copy, or fail on a full disk, before the copy empties.
             tables = await conn.fetchval(_EXISTING, list(ABORT_TABLES))
-            await conn.execute(f"SET LOCAL lock_timeout = '{EMPTY_LOCK_WAIT}'")
+            await conn.execute(f"SET LOCAL lock_timeout = '{EMPTY_LOCK_WAIT_S}s'")
             await conn.execute("TRUNCATE " + ", ".join(f"loom.{t}" for t in tables))
             await conn.execute(f"UPDATE loom.authority SET authority = '{authority_copy.ABORTING}'")
     except asyncpg.exceptions.LockNotAvailableError as e:
         raise Refused(
             f"another session (a dump, an open query) held a table of the pre-copy "
-            f"{held_copy} past {EMPTY_LOCK_WAIT} ({error_line(e)}), and nothing was changed: "
+            f"{held_copy} past {EMPTY_LOCK_WAIT_S} s ({error_line(e)}), and nothing was changed: "
             "end it and run --abort again"
         ) from e
     # Whether or not the read above saw it: a pass that lost its lock may have marked the

@@ -751,7 +751,7 @@ async def test_an_abort_refuses_a_table_another_session_holds_past_its_wait(
     with pytest.raises(
         mover.Refused,
         match=r"^another session \(a dump, an open query\) held a table of the pre-copy c1 "
-        r"past 5s \(.+\), and nothing was changed: end it and run --abort again$",
+        r"past 5 s \(.+\), and nothing was changed: end it and run --abort again$",
     ):
         await mover.abort(ch, _RECORD)
     # The bound comes after the record's lock, which waits for a removal from the copy (an

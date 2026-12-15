@@ -749,7 +749,6 @@ class _MoverRows:
 
 
 def _recording(monkeypatch: pytest.MonkeyPatch, rows: list[tuple[str, str, str, str, str]]) -> None:
-
     @asynccontextmanager
     async def dedicated(**_: Any) -> Any:
         yield _MoverRows(rows)
@@ -1178,7 +1177,6 @@ class _PG:
 
 
 def _bound(monkeypatch: pytest.MonkeyPatch, store: _PG) -> None:
-
     from server.core.schema import pg_migrate
 
     async def migrate(**_: Any) -> None:
@@ -1435,7 +1433,7 @@ async def test_a_copy_with_memory_that_no_marker_names_is_refused(
     ("copy", "reason"),
     [(None, "no pre-copy pass has run"), ("c1", "an `--abort` of the pre-copy c1 on this")],
 )
-async def test_status_refuses_before_any_pre_copy(
+async def test_status_refuses_a_postgres_with_no_pass_or_an_unfinished_abort(
     monkeypatch: pytest.MonkeyPatch, copy: str | None, reason: str
 ) -> None:
     """Fails when `--status` on the Postgres a stopped `--abort` left (the copy's id, a

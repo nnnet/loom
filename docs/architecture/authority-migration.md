@@ -13,19 +13,19 @@ cannot be undone.
 
 ## Status
 
-| Part                                                                      | In this build |
-| ------------------------------------------------------------------------- | ------------- |
-| Preconditions, scope fingerprint, `--precopy`, `--status`                 | yes           |
-| The copy of the memory heads and revisions                                | yes           |
-| The copy of `knowledge_heads`, `knowledge_datasets` and `memory_refusals` | yes           |
-| `--abort` before `--apply`, `loom ch-setup` refusing during the move      | yes           |
-| `--apply` (freeze, fence, delta, switch) and `--abort` after a freeze     | no            |
+| Part                                                                         | In this build |
+| ---------------------------------------------------------------------------- | ------------- |
+| Preconditions, scope fingerprint, `--precopy`, `--status`                    | yes           |
+| The copy of the memory heads and revisions                                   | yes           |
+| The copy of `knowledge_heads`, `knowledge_datasets` and `memory_refusals`    | yes           |
+| `--abort` before `--apply`, `loom ch-setup` refusing on a `migrating` record | yes           |
+| `--apply` (freeze, fence, delta, switch) and `--abort` after a freeze        | no            |
 
-A build refuses to boot, and a CLI command that connects to the stores for the org it
-writes refuses to run, on a ClickHouse record of an authority other than the configured
-one. On a `migrating` record, every refusal says to finish with `--apply`. Every other
-mismatch says to set `LOOM_STORAGE_AUTHORITY` to match, and a process configured for the
-Postgres authority also names this command on a `clickhouse` record.
+A build refuses to boot, and a CLI command that connects to the stores for the org it writes
+refuses to run, on a ClickHouse record of an authority other than the configured one. On a
+`migrating` record, every refusal says to finish with `--apply`. Every other mismatch says
+to set `LOOM_STORAGE_AUTHORITY` to match, and a process configured for the Postgres
+authority also names this command on a `clickhouse` record.
 
 ## Command
 
@@ -40,8 +40,8 @@ The mover runs under a ClickHouse user of its own and the deployment's `LOOM_PG_
 `--abort` also deletes the marker's row, which takes `ALTER DELETE` on
 `loom.authority_copy`, and on several replicas reads each of them, which takes
 `READ ON REMOTE`; it checks both before it changes anything. `loom instance export` and
-`import` are not a mover: they rewrite `source_class` and `actor`, and they admit
-through `memory.bulk_set`.
+`import` are not a mover: they rewrite `source_class` and `actor`, and they admit through
+`memory.bulk_set`.
 
 ## Preconditions
 
@@ -297,14 +297,14 @@ deployment sharing the database runs one, every replica runs this build with
 `LOOM_PG_DSN` set to the mover's Postgres before the first pass, and no command of an
 earlier build (an erasure resumed from an older install, say) runs until the move ends.
 
-Two first passes started at once, each on its own Postgres, both mark. Each reads the
-marker again after writing it: the one that reads both rows refuses, and the other may
-finish its current pass. While two rows stand, every later pass, erasure step, redaction
-and org deletion fails closed. The operator keeps one and undoes the other with
-`--abort`, its `LOOM_PG_DSN` naming the other's Postgres, which empties that copy before
-its marker row goes; only when that Postgres is gone does the operator delete the row by
-hand. A changed scope whose org or namespace holds text Postgres cannot store refuses
-the pass before any copy, naming it; `--status` lists such scopes.
+Two first passes started at once, each on its own Postgres, both mark. Each reads the marker
+again after writing it: the one that reads both rows refuses, and the other may finish its
+current pass. While two rows stand, every later pass, erasure step, redaction and org
+deletion fails closed. The operator keeps one and undoes the other with `--abort`, its
+`LOOM_PG_DSN` naming the other's Postgres, which empties that copy before its marker row
+goes; only when that Postgres is gone does the operator delete the row by hand. A changed
+scope whose org or namespace holds text Postgres cannot store refuses the pass before any
+copy, naming it; `--status` lists such scopes.
 
 An erasure or an org's deletion on another replica waits for its own mutation, then
 removes the rows from the copy, so a copy after that must not read rows its server has
@@ -450,13 +450,15 @@ written since the last pass.
    rolling upgrade already refuse to boot on an authority other than the configured one,
    and a CLI command that connects to the stores for the org it writes refuses to run, so
    no new memory writer starts.
-2. **Fence.** Revoke `INSERT` and `ALTER` on every copied ClickHouse table from Loom's
-   user. Record in Postgres the privileges that user held on those tables and its host
-   list, then lock it (`ALTER USER … HOST NONE`) on every server. ClickHouse
-   authenticates every HTTP request, so from then on no statement of the old user runs,
-   whatever is granted to it later: an admin who runs `loom ch-setup --print-sql`'s
-   grants during the move changes nothing. The mover checks the revoke and the lock on
-   every replica through `system.grants` and `system.users`. Then:
+2. **Fence.** Revoke `INSERT` and `ALTER` on every copied ClickHouse table from Loom's user.
+   Record in Postgres the privileges that user held on those tables and its host list, then
+   lock it (`ALTER USER … HOST NONE`) on every server. ClickHouse authenticates every HTTP
+   request, so from then on no statement of the old user runs, whatever is granted to it
+   later: an admin who runs `loom ch-setup --print-sql`'s grants during the move changes
+   nothing, and `loom ch-setup` itself refuses while ClickHouse records `migrating`, as it
+   would change users and grants under the lock; a pre-copy writes no record, so
+   `loom ch-setup` still runs during one. The mover checks the revoke and the lock on every
+   replica through `system.grants` and `system.users`. Then:
    - wait out a write lease;
    - require `system.asynchronous_inserts` to be empty on every replica;
    - sync the replicated copied tables on the server the mover reads.
@@ -464,8 +466,8 @@ written since the last pass.
    per table. Copy again and verify every unit that changed since its last verification.
    Copy the window-only tables, then run the answer check.
 4. **Switch.** Check that the old user is still locked on every replica. Then, in one
-   Postgres transaction, write `loom.authority` as `postgres` at the epoch after the
-   freeze, seed `scope_generations`, and truncate the mover's table. After that:
+   Postgres transaction, write `loom.authority` as `postgres` at the epoch after the freeze,
+   seed `scope_generations`, and truncate the mover's table. After that:
    - write ClickHouse's record as `postgres` at the same epoch;
    - drop the old user once `--status` shows no query from it since the lock. A process
      the operator missed then fails on every statement instead of writing through the
@@ -477,70 +479,69 @@ written since the last pass.
 reads `loom.authority` first. If that already says `postgres`, it only writes ClickHouse's
 record.
 
-**An idempotent write in flight at the fence.** A write whose memory insert landed
-before the fence and whose idempotency row the fence refused answers as stored, and a
-retry runs it again on the Postgres authority. This is the ClickHouse authority's own
-rule for any idempotency row whose insert fails.
+**An idempotent write in flight at the fence.** A write whose memory insert landed before
+the fence and whose idempotency row the fence refused answers as stored, and a retry runs it
+again on the Postgres authority. This is the ClickHouse authority's own rule for any
+idempotency row whose insert fails.
 
-**`--abort`** undoes a move that has not switched. It refuses when ClickHouse or
-Postgres records `postgres`, when `loom.authority` names another deployment, and when
-the ClickHouse marker names a copy this Postgres does not hold, or several copies none
-of them its own; of several, it undoes its own and leaves the others. A Postgres without
-Loom's tables holds nothing to undo. It checks only the settings it needs (the
-ClickHouse authority configured and `LOOM_PG_DSN`), and holds the pass lock, so no
-`--precopy` or `--apply` runs beside it on this Postgres. Before it changes anything, it
-reads which replicas step 2 waits for, checks the mover's grants and runs step 2's read
-once, so a replica down or a login the replicas refuse stops it there, and runs step 2's
-delete once for a copy id no row holds, so a profile or a replica that would refuse it
-(read-only, or without its Keeper session, which still answers reads) stops it there
-too; a missing grant, or a statement that ClickHouse refuses or does not answer, refuses
-with nothing changed. It applies no Postgres migration, which could build an index on a
-full copy, or fail on a full disk, before the copy empties. Then:
+**`--abort`** undoes a move that has not switched. It refuses when ClickHouse or Postgres
+records `postgres`, when `loom.authority` names another deployment, and when the ClickHouse
+marker names a copy this Postgres does not hold, or several copies none of them its own; of
+several, it undoes its own and leaves the others. A Postgres without Loom's tables holds
+nothing to undo. It checks only the settings it needs (the ClickHouse authority configured
+and `LOOM_PG_DSN`), and holds the pass lock, so no `--precopy` or `--apply` runs beside it
+on this Postgres. Before it changes anything, it reads which replicas step 2 waits for,
+checks the mover's grants and runs step 2's read once, so a replica down or a login the
+replicas refuse stops it there, and runs step 2's delete once for a copy id no row holds, so
+a profile or a replica that would refuse it (read-only, or without its Keeper session, which
+still answers reads) stops it there too; a missing grant, or a statement that ClickHouse
+refuses or does not answer, refuses with nothing changed. It applies no Postgres migration,
+which could build an index on a full copy, or fail on a full disk, before the copy empties.
+Then:
 
 1. in one Postgres transaction, it truncates every copied table, the derived ones, the
-   mover's scope rows and `memory_deliveries` (empty before the switch, its rows
-   reference the revisions), each that exists (a Postgres an earlier build bound lacks
-   the later ones, which hold nothing to undo), and records `aborting` in
-   `loom.authority`, which keeps the deployment's id, refusing if this Postgres holds
-   another copy than the one it read first. It waits for the record's lock without a
-   bound, until no removal from the copy holds it: one that starts while it waits goes
-   ahead of it, so removals that keep overlapping hold it back. It waits at most 5 s for
-   another session holding a table, such as a dump, as every erasure step, redaction and
-   org deletion waits on the record meanwhile: past that it refuses with nothing
-   changed. An erasure step, a redaction or an org deletion that meets the copy from
-   then on fails closed, saying the abort has not finished, and the erasure's step and
-   the org deletion retry: an org deletion that fails three passes in a row goes stuck,
-   and `loom org erase` runs it again once the abort has finished;
+   mover's scope rows and `memory_deliveries` (empty before the switch, its rows reference
+   the revisions), each that exists (a Postgres an earlier build bound lacks the later ones,
+   which hold nothing to undo), and records `aborting` in `loom.authority`, which keeps the
+   deployment's id, refusing if this Postgres holds another copy than the one it read first.
+   It waits for the record's lock without a bound, until no removal from the copy holds it:
+   one that starts while it waits goes ahead of it, so removals that keep overlapping hold
+   it back. It waits at most 5 s for another session holding a table, such as a dump, as
+   every erasure step, redaction and org deletion waits on the record meanwhile: past that
+   it refuses with nothing changed. An erasure step, a redaction or an org deletion that
+   meets the copy from then on fails closed, saying the abort has not finished, and the
+   erasure's step and the org deletion retry: an org deletion that fails three passes in a
+   row goes stuck, and `loom org erase` runs it again once the abort has finished;
 2. it deletes the copy's marker row on every replica, whether or not it read one (a pass
-   that lost its lock may have written it since, and on several replicas a row short of
-   its quorum is one the wait reads and an erasure, a redaction or an org deletion does
-   not), leaving a marker another Postgres's first pass wrote meanwhile, and waits until
-   no replica reads it, through the configured cluster when it lists several servers,
-   else the one a Replicated database is named after, which logs in with the database's
-   cluster credentials as the view cutover does. Otherwise, on one server or on
-   ClickHouse Cloud's `Shared` database with no cluster configured, it reads the
-   connected server with sequential consistency, which loads the parts the delete left.
-   A run again waits again. The delete waits for a row short of its quorum to reach it.
-   A replica still reading it past the wait is named; a delete or a read that a replica
-   does not answer, or that times out, refuses with the error, and the run again goes
-   on. Erasures, redactions and org deletions then leave the copy alone;
+   that lost its lock may have written it since, and on several replicas a row short of its
+   quorum is one the wait reads and an erasure, a redaction or an org deletion does not),
+   leaving a marker another Postgres's first pass wrote meanwhile, and waits until no
+   replica reads it, through the configured cluster when it lists several servers, else the
+   one a Replicated database is named after, which logs in with the database's cluster
+   credentials as the view cutover does. Otherwise, on one server or on ClickHouse Cloud's
+   `Shared` database with no cluster configured, it reads the connected server with
+   sequential consistency, which loads the parts the delete left. A run again waits again.
+   The delete waits for a row short of its quorum to reach it. A replica still reading it
+   past the wait is named; a delete or a read that a replica does not answer, or that times
+   out, refuses with the error, and the run again goes on. Erasures, redactions and org
+   deletions then leave the copy alone;
 3. if the fence ran, it gives the old user back exactly the privileges and host list the
    fence recorded;
 4. if ClickHouse records `migrating`, it writes `clickhouse` at the next epoch;
 5. it deletes the copy's id, the fence record and `loom.authority`, leaving the Postgres
    empty.
 
-The copy goes before the marker, so no moment passes in which an erasure, a redaction or
-an org deletion skips a copy that still holds memory. Each step can repeat: after a
-crash the operator runs `--abort` again, and it resumes from the state it finds. Once
-the record reads `aborting`, it checks the record's deployment against ClickHouse's and
-no longer checks the marker, as a first pass on another Postgres may have marked its own
-copy since, and deletes only its own copy's row. A `--precopy` and `--status` refuse the
-Postgres a stopped `--abort` leaves until `--abort` has run to the end. When the copy's
-Postgres is gone, neither command can run on it, and every erasure, redaction and org
-deletion fails closed while the marker names the copy: the operator deletes the marker's
-row by its copy id, as for two markers. This build's `--abort` refuses once ClickHouse
-records `migrating`; steps 3 and 4, and the fence record of step 5, come with `--apply`.
+The copy goes before the marker, so no moment passes in which an erasure, a redaction or an
+org deletion skips a copy that still holds memory. Each step can repeat: after a crash the
+operator runs `--abort` again, and it resumes from the state it finds. Once the record reads
+`aborting`, it checks the record's deployment against ClickHouse's and no longer checks the
+marker, as a first pass on another Postgres may have marked its own copy since, and deletes
+only its own copy's row. A `--precopy` and `--status` refuse the Postgres a stopped
+`--abort` leaves until `--abort` has run to the end. When the copy's Postgres is gone,
+neither command can run on it, and every erasure, redaction and org deletion fails closed
+while the marker names the copy: the operator deletes the marker's row by its copy id, as
+for two markers. This build's `--abort` refuses once ClickHouse records `migrating`; steps 3
+and 4, and the fence record of step 5, come with `--apply`.
 
 ## The window
 
@@ -574,15 +575,15 @@ The runbook's order:
    scrubbing ClickHouse, an erasure's step fails until it has it, and an org deletion's
    removal from the copy fails each pass and, after three, stays stuck until it is run
    again by `loom org erase --org <org>`;
-3. the second ClickHouse user, created before the first `--precopy`, which refuses
-   without it: an administrator creates it and runs the grants
-   `loom ch-setup --print-sql` prints for it;
+3. the second ClickHouse user, created before the first `--precopy`, which refuses without
+   it: an administrator creates it and runs the grants `loom ch-setup --print-sql` prints
+   for it;
 4. pre-copy passes;
 5. stop the deployment;
 6. `--apply` (not in this build; see [Status](#status)).
 
-From the first `--precopy` until the move ends: no grant to Loom's ClickHouse user, and
-no change to its host list.
+From the first `--precopy` until the move ends: no grant to Loom's ClickHouse user, and no
+change to its host list.
 
 After the switch, a document's older revisions that a `knowledge.add` without `replace`
 kept serving are served no more ([document heads](#document-heads)).

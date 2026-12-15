@@ -2510,8 +2510,8 @@ epoch. A replica refuses to start when:
   [troubleshooting](../operations/troubleshooting.md#a-process-with-loom_cell-unset-is-gated)).
 
 The refusals on a ClickHouse deployment that holds memory name `loom authority migrate`,
-which moves it to the Postgres authority, and a record of `migrating` names its
-`--apply` ([authority migration](authority-migration.md)).
+which moves it to the Postgres authority, and a record of `migrating` names its `--apply`
+([authority migration](authority-migration.md)).
 
 A process with `LOOM_BOOT_MIGRATE=0` applies no migration of either store and writes no
 record: it checks the record there is. A ClickHouse one serves without the table when
