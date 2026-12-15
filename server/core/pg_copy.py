@@ -35,7 +35,7 @@ from server.core.ch import query_tag
 log = logging.getLogger(__name__)
 
 # Rows a page reads from ClickHouse and inserts in one statement.
-PAGE_ROWS = 5000
+PAGE_ROWS = 5000  # not a setting: one transaction of a copy each upgrade runs once
 QUERY_TAG = "boot.pg_copy"
 
 
