@@ -72,14 +72,17 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/memory/store/refusals.py",
             "server/knowledge/store/document_purge.py",
             "server/memory/store/decision_purge.py",
-        }
+        },
+        # the Postgres statement, which nothing calls yet
+        "write_purge": set(),
     },
     # the automatic purges of documents and decisions, which share a window's rebuild
     vi.PURGE_DUE: {
         "request_purge_within": {
             "server/knowledge/store/document_purge.py",
             "server/memory/store/decision_purge.py",
-        }
+        },
+        "write_purge_due": set(),
     },
     # the memory index's selection
     vi.SIZE: {"write_size": {"server/memory/app/vector_index_build.py"}},
@@ -145,6 +148,8 @@ def test_each_slot_has_its_writers() -> None:
         pg_state.WRITE_RESET: vi.RESET,
         pg_state.WRITE_RESET_EVERY_INDEX: vi.RESET,
         pg_state.WRITE_BUILD: vi.BUILD,
+        pg_state.WRITE_PURGE: vi.PURGE,
+        pg_state.WRITE_PURGE_DUE: vi.PURGE_DUE,
     }
     statements = {
         v
@@ -576,11 +581,20 @@ def test_the_postgres_rows_read_as_the_build_state() -> None:
         {"slot": vi.METHOD, "value": vi.HNSW, "detail": {}, "written_ms": NOW_MS - 5_000},
         {"slot": vi.RESET, "value": "", "detail": pending, "written_ms": NOW_MS - 4_000},
         {"slot": vi.BUILD, "value": vi.BUILDING, "detail": detail, "written_ms": NOW_MS - 1_000},
+        {"slot": vi.PURGE, "value": "", "detail": {}, "written_ms": NOW_MS - 2_500},
+        {
+            "slot": vi.PURGE_DUE,
+            "value": "",
+            "detail": {"due_at": _ago(-60_000)},
+            "written_ms": NOW_MS - 1_500,
+        },
     ]
     other = {"slot": vi.RESET, "value": "", "detail": {"reason": 5}, "written_ms": NOW_MS - 2_000}
+    unread = {"slot": vi.PURGE_DUE, "value": "", "detail": {"due_at": "x"}, "written_ms": NOW_MS}
     raw = [{"org": "o", "namespace": "a", **r} for r in rows]
     raw.append({"org": "o", "namespace": "b", **other})
-    a, b = (vi.index_state(r) for r in vi.build_rows(raw, NOW_MS))
+    raw.append({"org": "o", "namespace": "c", **unread})
+    a, b, c = (vi.index_state(r) for r in vi.build_rows(raw, NOW_MS))
 
     assert a == vi.IndexState(
         org="o",
@@ -595,8 +609,13 @@ def test_the_postgres_rows_read_as_the_build_state() -> None:
         ages_ms={vi.STARTED_AT: 3_000},
         build_written_at=vi.from_epoch_ms(NOW_MS - 1_000),
         reset_reason=vi.RESET_ERASURE,
+        purge_age_ms=2_500,
+        purge_due_age_ms=1_500,
+        purge_due_past_ms=-60_000,  # the window closes in a minute
     )
     assert b == vi.IndexState("o", "b", "", 0, NOW_MS - 2_000, False, "", 0, {}, {})
+    # a close that is no time: the request is read, its close is not
+    assert (c.purge_age_ms, c.purge_due_age_ms, c.purge_due_past_ms) == (None, 0, None)
     assert vi.build_rows([], NOW_MS) == []
 
 

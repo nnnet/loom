@@ -523,9 +523,8 @@ def build_rows(rows: Iterable[Mapping[str, Any]], now_ms: int) -> list[dict[str,
     """The build's state read, one dict per namespace in the order of `rows`, with the
     columns ClickHouse's statement gives (`index_state` reads either): each slot's value,
     the reset's version, whether it is a pending erasure's and its reason, the build
-    row's detail and time, and every age by `now_ms`. A slot with no row reads as
-    ClickHouse's empty value. No purge is read: only the memory index requests one, and
-    its state stays in ClickHouse."""
+    row's detail and time, the purge requests, and every age by `now_ms`. A slot with no
+    row reads as ClickHouse's empty value."""
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         key = (str(r["org"]), str(r["namespace"]))
@@ -544,6 +543,8 @@ def build_rows(rows: Iterable[Mapping[str, Any]], now_ms: int) -> list[dict[str,
                 "build_written_at": None,
                 "reset_reason": "",
                 "purge_age_ms": None,
+                "purge_due_age_ms": None,
+                "purge_due_past_ms": None,
                 **{f"{t}_age_ms": None for t in BUILD_TIMES},
             }
         slot, detail, ms = r["slot"], r["detail"], int(r["written_ms"])
@@ -563,6 +564,13 @@ def build_rows(rows: Iterable[Mapping[str, Any]], now_ms: int) -> list[dict[str,
                 build_written_at=from_epoch_ms(ms),
             )
             row.update({f"{t}_age_ms": stamp_age_ms(detail, t, now_ms) for t in BUILD_TIMES})
+        elif slot == PURGE:
+            row["purge_age_ms"] = now_ms - ms
+        elif slot == PURGE_DUE:
+            row.update(
+                purge_due_age_ms=now_ms - ms,
+                purge_due_past_ms=stamp_age_ms(detail, "due_at", now_ms),
+            )
     return list(out.values())
 
 

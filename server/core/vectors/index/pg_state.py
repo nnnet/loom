@@ -1,18 +1,18 @@
 """The document vector index's state under the Postgres authority: every statement on
-`loom.chunk_vector_state` in Postgres (schemas/pg_migrations/051_chunk_vector_state.sql),
+`loom.chunk_vector_state` in Postgres (schemas/pg_migrations/052_chunk_vector_state.sql),
 for the index's slots and the postings' slots. The memory index's state stays in
 ClickHouse in both modes.
 
 A slot of a namespace is one row, updated in place. Each write is one autocommit
 `INSERT ... ON CONFLICT DO UPDATE`: Postgres locks the held row and decides the version,
-a reset's condition and the times a layered write keeps on the row's latest committed
-version, so no concurrent writer's fact is lost. ClickHouse's `INSERT ... SELECT` reads
-the held row without a lock instead. A version is a whole millisecond of Postgres's
-clock, and at least one millisecond after the held row's, so a slot's versions strictly
-increase whatever the clock did: a build row names its reset by that millisecond, and a
-terms row its terms_reset. A reset of several namespaces locks their rows in the byte
-order of the key, as a reset of every index does, so two resets that share rows queue
-instead of deadlocking.
+a reset's condition, the times a layered write keeps and a purge window's close on the
+row's latest committed version, so no concurrent writer's fact is lost. ClickHouse's
+`INSERT ... SELECT` reads the held row without a lock instead. A version is a whole
+millisecond of Postgres's clock, and at least one millisecond after the held row's, so a
+slot's versions strictly increase whatever the clock did: a build row names its reset by
+that millisecond, and a terms row its terms_reset. A reset of several namespaces locks
+their rows in the byte order of the key, as a reset of every index does, so two resets
+that share rows queue instead of deadlocking.
 
 A detail keeps each value exactly. A string Postgres cannot store (a NUL character, a
 lone surrogate) is written as `pg.keep_text` writes it and read back: a build's cursor
@@ -29,15 +29,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from server.core import pg
+from server.core.datetimes import as_aware_utc
 from server.core.vectors.index.domain import (
     BUILD,
     FILL_STARTED_AT,
     HNSW,
     METHOD,
     PENDING_DETAIL,
+    PURGE,
+    PURGE_DUE,
     READY,
     READY_AT,
     RESET,
@@ -66,6 +70,7 @@ _PENDING = f"'{json.dumps(PENDING_DETAIL, sort_keys=True)}'::jsonb"
 _UNLESS_PENDING = f" WHERE EXCLUDED.detail ? 'drop' OR NOT t.detail @> {_PENDING}"
 
 WRITE_METHOD = _INSERT + f"VALUES ($1, $2, '{METHOD}', $3, '{{}}', $4, {_NOW}) " + _REPLACE
+WRITE_PURGE = _INSERT + f"VALUES ($1, $2, '{PURGE}', '', '{{}}', $3, {_NOW}) " + _REPLACE
 # The namespaces sorted in the key's byte order, whatever the database's collation.
 WRITE_RESET = (
     _INSERT
@@ -110,6 +115,32 @@ WRITE_BUILD = _layered(BUILD)
 WRITE_TERMS = _layered("terms")
 WRITE_TERMS_RESET = _layered("terms_reset")
 
+# A purge window's close (UTC), in the form ClickHouse's `toString` gives a DateTime64(3).
+_DUE_TEXT = "to_char({}, 'YYYY-MM-DD HH24:MI:SS.MS')"
+# The close the held row names (UTC), when it reads as a time.
+_HELD_DUE = (
+    "CASE WHEN pg_input_is_valid(t.detail ->> 'due_at', 'timestamp') "
+    "THEN (t.detail ->> 'due_at')::timestamp END"
+)
+# The namespace's `purge_due` row: a window that closes `$3` seconds from now, or at `$4` or
+# at the held row's close still to come when that is sooner, so a window is only ever
+# pulled in. LEAST skips a NULL. EXCLUDED.written_at is the statement's clock.
+WRITE_PURGE_DUE = (
+    _INSERT
+    + f"SELECT $1, $2, '{PURGE_DUE}', '', jsonb_build_object('due_at', "
+    + _DUE_TEXT.format(
+        "least(c.at + make_interval(secs => $3::int), $4::timestamptz) AT TIME ZONE 'UTC'"
+    )
+    + "), $5, date_trunc('milliseconds', c.at) FROM (SELECT clock_timestamp() AS at) AS c "
+    + "ON CONFLICT (org, namespace, slot) DO UPDATE SET value = EXCLUDED.value, "
+    + "detail = jsonb_build_object('due_at', "
+    + _DUE_TEXT.format(
+        "least((EXCLUDED.detail ->> 'due_at')::timestamp, "
+        f"CASE WHEN {_HELD_DUE} > EXCLUDED.written_at AT TIME ZONE 'UTC' THEN {_HELD_DUE} END)"
+    )
+    + f"), actor = EXCLUDED.actor, written_at = {_VERSION}"
+)
+
 # The value of every slot of the org's namespaces: what the cached state holds.
 STATE = "SELECT namespace, slot, value FROM loom.chunk_vector_state WHERE org = $1"
 # Postgres's clock in epoch milliseconds, read once for the statement.
@@ -117,10 +148,12 @@ _NOW_MS = "(SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) 
 _WRITTEN_MS = "floor(extract(epoch FROM written_at) * 1000)::bigint AS written_ms"
 # A raw row.
 _ROW = f"org, namespace, slot, value, detail, {_WRITTEN_MS}, {_NOW_MS}"
-# The index's slots, through the partial index that holds no postings row.
+# The index's slots, through the partial index that holds no postings row: the list is the
+# index's predicate, in its order.
+_INDEX_SLOTS = ", ".join(f"'{slot}'" for slot in (METHOD, RESET, BUILD, PURGE, PURGE_DUE))
 _BUILD_ROWS = (
     f"SELECT {_ROW} FROM loom.chunk_vector_state "
-    f"WHERE slot IN ('{METHOD}', '{RESET}', '{BUILD}')<of> ORDER BY org, namespace"
+    f"WHERE slot IN ({_INDEX_SLOTS})<of> ORDER BY org, namespace"
 )
 BUILD_STATES = _BUILD_ROWS.replace("<of>", "")
 ORG_BUILD_STATES = _BUILD_ROWS.replace("<of>", " AND org = $1")
@@ -218,8 +251,8 @@ async def read_state(org: str) -> list[dict[str, Any]]:
 
 
 async def build_states() -> list[IndexState]:
-    """Every namespace of the deployment that holds a `method`, `reset` or `build`
-    row, as the index build reads it."""
+    """Every namespace of the deployment that holds a row of the index's slots, as the
+    index build reads it."""
     return [index_state(row) for row in build_rows(*_raw(await pg.fetch(BUILD_STATES)))]
 
 
@@ -306,6 +339,25 @@ async def write_method(org: str, namespace: str, value: str, *, actor: str) -> N
     if pg.unstorable(org) or pg.unstorable(namespace):
         return
     await pg.execute(WRITE_METHOD, org, namespace, value, _actor(actor))
+
+
+async def write_purge(org: str, namespace: str, *, actor: str) -> None:
+    """The namespace's `purge` row: a request that the next audit builds the index again."""
+    if pg.unstorable(org) or pg.unstorable(namespace):
+        return
+    await pg.execute(WRITE_PURGE, org, namespace, _actor(actor))
+
+
+async def write_purge_due(
+    org: str, namespace: str, *, window_s: int, due_by: datetime | None, actor: str
+) -> None:
+    """The namespace's `purge_due` row, whose `due_at` is `window_s` from now, or `due_by`
+    (naive UTC, as a ClickHouse time reads, or aware) or the held row's `due_at` still to
+    come when that is sooner."""
+    if pg.unstorable(org) or pg.unstorable(namespace):
+        return
+    due = as_aware_utc(due_by)
+    await pg.execute(WRITE_PURGE_DUE, org, namespace, window_s, due, _actor(actor))
 
 
 async def write_reset(org: str, namespaces: Sequence[str], *, detail: str, actor: str) -> None:

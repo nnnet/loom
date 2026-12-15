@@ -7,8 +7,9 @@ condition read the held row before another writer's commit, or read a missing ke
 NULL; a layered write that loses a fill start another writer stamped; a version that is
 not newer than the held row's or not a whole millisecond; two resets that lock their rows
 in different orders and deadlock; a read whose rows or ages differ from ClickHouse's on
-the same rows; a build-slot read that walks the postings rows; and a detail holding a NUL
-or a lone surrogate that Postgres refuses or reads back changed.
+the same rows; a purge window whose close differs from the one ClickHouse's statement
+writes; a build-slot read that walks the postings rows; and a detail holding a NUL or a
+lone surrogate that Postgres refuses or reads back changed.
 """
 
 from __future__ import annotations
@@ -221,6 +222,62 @@ async def test_a_version_follows_a_held_row_ahead_of_the_clock(dsn: str) -> None
     assert {r["sub"] for r in held} == {0}  # every version a whole millisecond
 
 
+async def test_a_purge_window_closes_as_clickhouses_and_is_only_ever_pulled_in(
+    dsn: str, ch: Any
+) -> None:
+    """The same requests through Postgres's statement and ClickHouse's: a window from
+    now, a sooner `due_by`, a later one and none that leave the held close, a held close
+    that has passed or is no time, which a new window replaces, and a `due_by` already
+    past, which is the close written."""
+    org, now = unique_org("cvs"), int(time.time() * 1000)
+    hour = 3_600_000
+    # A `due_by` of whole seconds: ClickHouse's driver binds a time to the second.
+    second = now // 1000 * 1000
+
+    async def request(ns: str, due_by_ms: int | None) -> None:
+        due_by = None if due_by_ms is None else vi.from_epoch_ms(due_by_ms)
+        await pg_state.write_purge_due(org, ns, window_s=3_600, due_by=due_by, actor="w")
+        await ch.execute(
+            index_state.sql(DOCUMENT_INDEX).write_purge_due,
+            params={"org": org, "ns": ns, "window": 3_600, "due_by": due_by, "actor": "w"},
+            settings=index_state.STATE_WRITE_SETTINGS,
+        )
+
+    async def closes(ns: str) -> tuple[str, str]:
+        held = await ch.query_one(
+            "SELECT argMax(detail, written_at) AS d FROM loom.chunk_vector_state "
+            "WHERE org = {org:String} AND namespace = {ns:String} AND slot = 'purge_due'",
+            {"org": org, "ns": ns},
+        )
+        pg_due = (await _rows(org))[(ns, vi.PURGE_DUE)]["detail"]["due_at"]
+        return pg_due, json.loads(held["d"])["due_at"]
+
+    await request("a", None)
+    pg_due, ch_due = await closes("a")
+    assert len(pg_due) == len(ch_due) == len("2026-01-01 00:00:00.000")
+    elapsed = int(time.time() * 1000) - now
+    assert abs(vi.stamp_ms(pg_due) - vi.stamp_ms(ch_due)) <= elapsed
+    assert 0 <= vi.stamp_ms(pg_due) - (now + hour) <= elapsed
+    for due_by in (second + hour // 6, second + hour // 3, None):  # pulled in, then left
+        await request("a", due_by)
+        assert await closes("a") == (_stamp(second + hour // 6),) * 2
+
+    for ns, held in (("b", _stamp(now - 1_000)), ("c", "no time")):
+        await _write_both(ch, org, [(ns, vi.PURGE_DUE, "", {"due_at": held}, now - 5_000)])
+        await request(ns, None)
+        pg_due, ch_due = await closes(ns)
+        assert abs(vi.stamp_ms(pg_due) - vi.stamp_ms(ch_due)) <= int(time.time() * 1000) - now
+        assert vi.stamp_ms(pg_due) >= now + hour
+
+    await request("a", second - hour)  # a removal past its deadline
+    assert await closes("a") == (_stamp(second - hour),) * 2
+
+    await pg_state.write_purge(org, "a", actor="w")
+    state = await pg_state.build_state(org, "a")
+    assert state.purge_age_ms is not None and 0 <= state.purge_age_ms < 60_000
+    assert state.purge_due_past_ms is not None and state.purge_due_past_ms >= hour
+
+
 @contextlib.asynccontextmanager
 async def _holding(dsn: str, org: str, namespace: str) -> AsyncIterator[Any]:
     """A transaction that holds the namespace's reset row locked until it commits."""
@@ -335,6 +392,10 @@ def _parity_rows(now: int) -> list[tuple[str, str, str, dict[str, Any], int]]:
             now - 5_000,
         ),
         ("g", vi.BUILD, vi.READY, {"graph_bytes": 7, vi.READY_AT: _stamp(now)}, now - 5_000),
+        ("a", vi.PURGE, "", {}, now - 50_000),
+        ("a", vi.PURGE_DUE, "", {"due_at": _stamp(now + 60_000)}, now - 40_000),
+        ("e", vi.PURGE_DUE, "", {"due_at": "no time"}, now - 3_000),
+        ("h", vi.PURGE, "", {}, now - 1_000),  # a purge row alone
         # Postings only: ClickHouse's build read gives each an all-empty IndexState.
         (
             "t",
@@ -380,9 +441,13 @@ def _assert_close(a: Any, b: Any, slack_ms: int, ages: tuple[str, ...]) -> None:
     """Two states equal but for their ages, each within `slack_ms` of the other's."""
     blank = {f: 0 for f in ages} | {"ages_ms": {}}
     if "build_written_at" in a._fields:
-        blank |= {"build_written_at": None, "purge_age_ms": None}
+        purges = ("purge_age_ms", "purge_due_age_ms", "purge_due_past_ms")
+        blank |= {"build_written_at": None} | dict.fromkeys(purges)
         assert as_aware_utc(a.build_written_at) == as_aware_utc(b.build_written_at)
-        assert a.purge_age_ms is None and b.purge_age_ms is None
+        for field in purges:
+            x, y = getattr(a, field), getattr(b, field)
+            assert (x is None) == (y is None), field
+            assert x is None or abs(x - y) <= slack_ms, field
     assert a._replace(**blank) == b._replace(**blank)
     for field in ages:
         assert abs(getattr(a, field) - getattr(b, field)) <= slack_ms, field
@@ -398,7 +463,8 @@ async def test_the_reads_answer_as_clickhouses_statements_on_the_same_rows(
     rows = _parity_rows(now)
     await _write_both(ch, org, rows)
     names = sorted({r[0] for r in rows})
-    built = sorted({r[0] for r in rows if r[1] in (vi.METHOD, vi.RESET, vi.BUILD)})
+    index_slots = (vi.METHOD, vi.RESET, vi.BUILD, vi.PURGE, vi.PURGE_DUE)
+    built = sorted({r[0] for r in rows if r[1] in index_slots})
     ages = ("method_age_ms", "build_age_ms")
 
     started = time.monotonic()
@@ -421,6 +487,9 @@ async def test_the_reads_answer_as_clickhouses_statements_on_the_same_rows(
             _assert_close(a, b, slack, ages)
     assert pg_one["c"].reset_pending and not pg_one["d"].reset_pending
     assert pg_one["a"].names(model="m", width=3)
+    assert pg_one["a"].purge_due_past_ms is not None and pg_one["a"].purge_due_past_ms < 0
+    assert pg_one["e"].purge_due_age_ms is not None and pg_one["e"].purge_due_past_ms is None
+    assert pg_one["h"].purge_age_ms is not None
 
     assert await index_state.read_pending_drops(DOCUMENT_INDEX, org) == ["c"]
     assert await pg_state.pending_drops(org) == ["c"]
