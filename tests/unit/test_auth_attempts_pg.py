@@ -224,6 +224,56 @@ def test_calls_waiting_on_a_refused_take_are_refused_without_another(
     assert sum(c[0] == "take" for c in postgres.calls) == 1
 
 
+def test_calls_waiting_on_a_failed_take_fail_with_it(postgres: _Postgres, monkeypatch) -> None:
+    """A take that fails (a statement timeout) fails the calls waiting on it at once, rather
+    than each taking again in turn; the next call takes again."""
+    take = postgres.take
+    started = []
+
+    async def failing_take(*args: Any) -> tuple[int, float]:
+        started.append(args[0])
+        await asyncio.sleep(0.01)
+        raise TimeoutError("statement timeout")
+
+    monkeypatch.setattr(pg_attempts, "take", failing_take)
+
+    async def burst() -> list[Any]:
+        return await asyncio.gather(
+            *(attempts.admit_new("oidc.start", 900, 100_000) for _ in range(8)),
+            return_exceptions=True,
+        )
+
+    assert all(isinstance(r, TimeoutError) for r in _run(burst()))
+    assert started == ["oidc.start"]
+    monkeypatch.setattr(pg_attempts, "take", take)
+    assert _run(attempts.admit_new("oidc.start", 900, 100_000))
+
+
+def test_a_waiter_takes_when_the_take_it_waits_on_is_cancelled(
+    postgres: _Postgres, monkeypatch
+) -> None:
+    take = postgres.take
+    started = []
+
+    async def slow_take(*args: Any) -> tuple[int, float]:
+        started.append(args[0])
+        await asyncio.sleep(0.01)
+        return await take(*args)
+
+    monkeypatch.setattr(pg_attempts, "take", slow_take)
+
+    async def run() -> bool:
+        first = asyncio.create_task(attempts.admit_new("oidc.start", 900, 100_000))
+        await asyncio.sleep(0)  # its take is in flight
+        second = asyncio.create_task(attempts.admit_new("oidc.start", 900, 100_000))
+        await asyncio.sleep(0)  # it waits on that take
+        first.cancel()
+        return await second
+
+    assert _run(run())
+    assert started == ["oidc.start", "oidc.start"]
+
+
 def test_health_names_the_refused_kinds() -> None:
     (problem,) = [
         p

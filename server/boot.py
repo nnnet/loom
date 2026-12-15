@@ -22,6 +22,7 @@ from server.settings import settings
 if TYPE_CHECKING:
     from server.core.cell_probe import Listener
     from server.core.leases import Lease
+    from server.core.pg_copy import Copy
 
 # What a process that skipped the boot step is serving without — the pending migration files
 # named at boot, carried by /v1/health.
@@ -444,14 +445,21 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await transfers_boot.carry_at_boot(ch)
 
 
+def table_copies() -> list[Copy]:
+    """The copies of the ClickHouse tables this release moves to Postgres
+    (`server.core.pg_copy`)."""
+    from server.auth import attempts
+
+    return [attempts.COPY]
+
+
 async def copy_tables(ch: Any) -> int:
     """Under the Postgres authority, copy each ClickHouse table this release moves to
     Postgres (`server.core.pg_copy`) that an earlier boot or `loom migrate` did not,
     before this process or a worker it leads serves it."""
-    from server.auth import attempts
     from server.core import pg_copy
 
-    return await pg_copy.copy_at_boot(ch, [attempts.COPY])
+    return await pg_copy.copy_at_boot(ch, table_copies())
 
 
 async def open_storage_authority() -> None:

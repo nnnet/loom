@@ -64,6 +64,8 @@ TAGS = ("in-flight:", "owed:", "code-keyed:", "per-org:", "per-mirror:", "replac
 UNBOUNDED: dict[str, str] = {
     "server/assistant/app/runtime.py::_running": _IN_FLIGHT,
     "server/auth/aliases.py::_GENERATION": "per-org: a change count, never dropped (a lower one could equal an in-flight read's)",
+    "server/auth/attempts.py::_blocks": "code-keyed: one block per attempt kind the code names",
+    "server/auth/attempts.py::_refused_at": "code-keyed: one time per attempt kind the code names",
     "server/auth/authz.py::_forgets": "per-org: a forget count, never dropped (a lower one could equal an in-flight read's)",
     "server/auth/issuer_keys.py::_fetching": _IN_FLIGHT,
     "server/auth/keyring.py::_warned": _CODE_KEYED,

@@ -34,7 +34,7 @@ import math
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -310,9 +310,9 @@ class _Block:
     slot_s: float = 0.0
     # The last take of that slot was refused.
     refused: bool = False
-    # Held by the one take of the kind in flight: the calls that find the block empty
-    # meanwhile wait for it and share what it was given.
-    taking: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The kind's take in flight, resolved with its error or None: the calls that find the
+    # block empty meanwhile wait for it, then spend what it gave or raise its error.
+    taking: asyncio.Future[BaseException | None] | None = None
 
 
 _blocks: dict[str, _Block] = {}
@@ -351,32 +351,45 @@ async def admit_new(kind: str, window_s: int, limit: int) -> bool:
     what the process used in its previous slot, at least 1 and at most 64 or a 256th of
     the limit, and a process takes one at a time per kind, so a block unused when its slot
     ends (it stays counted) refuses at most that much early, never late. A refused take
-    is not retried before the slot ends."""
-    b = _block(kind, window_s)
-    if not b.left:
-        async with b.taking:
-            # Another call's take may have filled the block, or been refused, meanwhile.
-            b = _block(kind, window_s)
-            if not b.left and not await _take(kind, b, window_s, limit):
-                return False
-    b.left -= 1
-    b.used += 1
-    return True
+    is not retried before the slot ends, and the calls that wait on a take that fails
+    fail with it rather than take again."""
+    while True:
+        b = _block(kind, window_s)
+        if b.left:
+            b.left -= 1
+            b.used += 1
+            return True
+        if b.refused:
+            return False
+        if b.taking is None:
+            await _take(kind, b, window_s, limit)
+            continue
+        error = await asyncio.shield(b.taking)
+        if error is not None:
+            raise error
 
 
-async def _take(kind: str, b: _Block, window_s: int, limit: int) -> bool:
-    """Fill the kind's empty block from Postgres; False when the take is refused."""
-    if b.refused:
-        return False
-    want = max(1, min(b.used_before // 4, 64, limit // 256))
-    granted, left_s = await pg_attempts.take(kind, want, limit, window_s / 15)
-    b.ends = time.monotonic() + left_s
-    if not granted:
-        b.refused = True
-        _refused_at[kind] = time.monotonic()
-        return False
-    b.left += granted
-    return True
+async def _take(kind: str, b: _Block, window_s: int, limit: int) -> None:
+    """Fill the kind's empty block from Postgres, or mark it refused; `b.taking` tells the
+    calls that wait on it how the take ended."""
+    taking = b.taking = asyncio.get_running_loop().create_future()
+    error: BaseException | None = None
+    try:
+        want = max(1, min(b.used_before // 4, 64, limit // 256))
+        granted, left_s = await pg_attempts.take(kind, want, limit, window_s / 15)
+        b.ends = time.monotonic() + left_s
+        if granted:
+            b.left += granted
+        else:
+            b.refused = True
+            _refused_at[kind] = time.monotonic()
+    except Exception as e:
+        error = e
+        raise
+    finally:
+        # A cancelled take resolves with None: the block is still empty, and a waiter takes.
+        b.taking = None
+        taking.set_result(error)
 
 
 def full_kinds() -> list[str]:
@@ -431,6 +444,7 @@ async def _copy_page(ch: Any, after: list[Any] | None, limit: int) -> list[dict[
 
 COPY = pg_copy.Copy(
     name="auth_attempts",
+    source="auth_attempts",
     page=_copy_page,
     insert=pg_attempts.copy_rows,
     key=lambda r: [r["kind"], r["key_sha256"], int(r["bucket"].timestamp())],
