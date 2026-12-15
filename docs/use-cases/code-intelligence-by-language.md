@@ -102,7 +102,8 @@ inheritance or reads Java routes keep what an earlier build read from them until
 operator re-reads them with `loom code backfill --paths-file`
 ([code index operations](../operations/code-index-operations.md#repairs)); `code.coverage`
 does not show this step; a build that reads Java HTTP client calls takes one run of
-`loom code backfill --contract-facets`.
+`loom code backfill --contract-facets`, unless the `--paths-file` re-read ran after every
+replica ran that build.
 
 ## SQL and migrations
 

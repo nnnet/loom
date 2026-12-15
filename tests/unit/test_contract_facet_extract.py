@@ -363,10 +363,12 @@ def test_java_clients_only_on_declared_receivers() -> None:
     """A call counts only on a name the file declares with a client type; `\\b` keeps
     `TestRestTemplate` out."""
     text = (
-        "class C {\n  Map<String, Object> cache;\n  TestRestTemplate t;\n"
-        '  void f(Object v) { cache.put("/x/y", v); t.getForObject("/x/y", String.class); }\n}\n'
+        "class C {\n  RestTemplate rest;\n  WebClient web;\n  Map<String, Object> cache;\n"
+        "  TestRestTemplate t;\n  Other o;\n"
+        '  void f(Object v) { cache.put("/x/y", v); t.getForObject("/x/y", String.class); }\n'
+        '  void g() { o.get().uri("/x/y"); rest.delete("/x/z"); }\n}\n'
     )
-    assert _facts(JAVA, text) == []
+    assert _facts(JAVA, text) == [("http_call", "^DELETE /x/z", 8, 0.8)]
 
 
 def test_java_exchange_needs_a_spelled_method() -> None:

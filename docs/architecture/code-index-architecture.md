@@ -499,12 +499,14 @@ regexes over the source with the import bindings read once per file:
   that meet a server mounted under a prefix; or `^M /path` (0.8) alone when the URL starts
   with a variable base. A receiver that is a client only by its name and the file's imports
   takes 0.9 of each.
-- `java_clients.py`: the methods of Java declarative client interfaces (OpenFeign, Spring
-  HTTP interfaces, MicroProfile REST Client, Micronaut `@Client`), one `http_call` per
-  method mapping at its annotation's line, read from the tree with `java_annotations.py`
-  rather than with regexes. A file whose tree has a syntax error gives none, because the
-  base and prefix rules check that an annotation is absent, which a partly read tree cannot
-  show; `http_calls.py` reads the same file's receiver calls from the text and keeps them.
+- `java_clients.py`: the methods of Java declarative client interfaces (OpenFeign,
+  MicroProfile REST Client, Micronaut `@Client`), one `http_call` per method that maps one
+  verb and one path, at its annotation's line, read from the tree with
+  `java_annotations.py` rather than with regexes. A Spring HTTP interface is not read,
+  because a controller can implement one to serve its API. A file whose tree has a syntax
+  error gives none, because the base and prefix rules check that an annotation is absent,
+  which a partly read tree cannot show; `http_calls.py` reads the same file's receiver
+  calls from the text and keeps them.
 - `idl_keys.py`: protobuf, Thrift and GraphQL definitions as `idl_def`
   (`proto:<package>.<Name>`, `thrift:<namespace>.<Name>`, `graphql:<Type>` and
   `graphql:<root>.<field>`), and references to them as `idl_ref`: generated-stub

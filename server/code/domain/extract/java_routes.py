@@ -60,6 +60,8 @@ SPRING_WEB: tuple[str, ...] = ("org.springframework.web.bind.annotation",)
 JAX_RS: tuple[str, ...] = ("javax.ws.rs", "jakarta.ws.rs")
 MICRONAUT: tuple[str, ...] = ("io.micronaut.http.annotation",)
 _FRAMEWORKS = (SPRING_WEB, JAX_RS, MICRONAUT)
+# One request mapping of a method, as `mappings` reads it
+Mapping = tuple[list[str], list[str | None], int]
 
 _SPRING_VERBS = {
     "GetMapping": "GET",
@@ -264,12 +266,12 @@ class _JavaRoutes:
 
 def mappings(
     anns: list[Annotation], framework: tuple[str, ...], source: bytes, scope: TypeScope
-) -> list[tuple[list[str], list[str | None], int]]:
+) -> list[Mapping]:
     """The request mappings of one method among its annotations that count for
     `framework`: each one's verbs (none for a Spring mapping that names no `method`), its
     paths as written (None for one not read) and its annotation's line. A JAX-RS `@Path`
     with no verb maps nothing: a sub-resource locator's routes depend on its caller."""
-    out: list[tuple[list[str], list[str | None], int]] = []
+    out: list[Mapping] = []
     if framework == SPRING_WEB:
         for a in anns:
             if a.name in _SPRING_VERBS:
@@ -336,6 +338,7 @@ def may_have_routes(pf: ParsedFile) -> bool:
 __all__ = [
     "JAX_RS",
     "MICRONAUT",
+    "Mapping",
     "SPRING_WEB",
     "mappings",
     "may_have_routes",

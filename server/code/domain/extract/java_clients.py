@@ -1,5 +1,5 @@
-"""Declarative HTTP client interfaces in Java as `http_call` contract facets: one call per
-method mapping, at the mapping annotation's line, with the spellings `contracts.call_names`
+"""Declarative HTTP client interfaces in Java as `http_call` contract facets: at most one
+call per method, at its mapping annotation's line, with the spellings `contracts.call_names`
 gives.
 
 - Spring Cloud OpenFeign: a `@FeignClient` interface's Spring mappings (`@GetMapping` …
@@ -8,33 +8,36 @@ gives.
   finds when it has no `url`, and after an unknown base for any other `url`.
 - OpenFeign core: `@RequestLine("GET /users/{id}")` on a method, after an unknown base (the
   client's builder sets it).
-- Spring HTTP interface: `@GetExchange` … `@PatchExchange`, or `@HttpExchange(method = "M")`,
-  on a method, under the interface's `@HttpExchange` URL, read after an unknown base unless
-  absolute.
 - MicroProfile REST Client: a `@RegisterRestClient` interface's JAX-RS `@GET` … with their
   `@Path` under the interface's, after its `baseUri` when that is an absolute literal and
   after an unknown base otherwise.
 - Micronaut: a `@Client` interface's `@Get` … `@Options`, under its `path`, after its
-  `value` when that is an absolute literal and after an unknown base otherwise.
+  `value` or `id` when that is an absolute literal and after an unknown base otherwise.
+
+A Spring HTTP interface (`@HttpExchange`, `@GetExchange` …) is not read: a controller can
+implement one to serve its API, and nothing in the interface's file tells that from a
+client.
 
 - **Gates.** A file whose tree has a syntax error gives none: the base and prefix rules prove
-  that an annotation is absent (no Feign `url` or `path`, no interface `@Path` or
-  `@HttpExchange`, no Micronaut `path`), and error recovery can leave an interface's
-  annotation in an ERROR node before a clean interface, where no check sees it. Otherwise a
-  client is read only in a file whose source names its package, and an annotation counts
-  for a framework when the file imports the package or the annotation is written with it
-  (`java_annotations.counts`): a Feign method's `@GetMapping` under Spring's web
-  annotations, a MicroProfile method's `@GET` and `@Path` under JAX-RS, a Micronaut
-  method's `@Get` under Micronaut's HTTP annotations.
+  that an annotation is absent (no Feign `url` or `path`, no interface `@Path`, no
+  Micronaut `path`), and error recovery can leave an interface's annotation in an ERROR
+  node before a clean interface, where no check sees it. Otherwise a client is read only in
+  a file whose source names its package, and an annotation counts for a framework when the
+  file imports the package or the annotation is written with it (`java_annotations.counts`):
+  a Feign method's `@GetMapping` under Spring's web annotations, a MicroProfile method's
+  `@GET` and `@Path` under JAX-RS, a Micronaut method's `@Get` under Micronaut's HTTP
+  annotations.
 - **Interfaces.** Only an interface's methods without a body are read: a client makes no
   request through a `default` or `static` method. An interface that extends another gives
   none, since its supertype, often in another file, can give its methods a base or a prefix
   that is not read; so does a Feign interface that carries `@RequestMapping`, which some
   Feign versions read as a prefix and others refuse.
-- **URLs.** The base, the interface's path and the method's path, one `/` between them. A
-  path that is not read (`java_annotations.strings`), holds `${` (configuration) or is one
-  of several skips its method (the interface's skips every method); only the base may be
-  unknown, and the calls are then `^M /p`. A verb outside `contracts.METHODS` states no
+- **URLs.** The base, the interface's path and the method's path, one `/` between them.
+  Only the base may be unknown, and the calls are then `^M /p`. A path that is not read
+  (`java_annotations.strings`), holds `${` (configuration) or is one of several skips its
+  method (the interface's skips every method): one call of a method sends one request, so a
+  method with more than one mapping, or whose mapping names more than one verb or path,
+  gives none, and Feign refuses such a method. A verb outside `contracts.METHODS` states no
   call.
 
 A file states at most `contracts.MAX_FACETS_PER_FILE` of these facts. Pure over the parse;
@@ -45,10 +48,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from itertools import islice
-from typing import Any
+from typing import Any, NamedTuple
 
 from server.code.domain.contracts import HOLE, MAX_FACETS_PER_FILE
-from server.code.domain.extract.http_calls import _JAVA_ABSOLUTE_RE, _after_base, _java_facets
+from server.code.domain.extract.http_calls import JAVA_ABSOLUTE_RE, java_facets
 from server.code.domain.extract.java_annotations import (
     Annotation,
     TypeScope,
@@ -59,25 +62,24 @@ from server.code.domain.extract.java_annotations import (
     imports_any,
     type_scope,
 )
-from server.code.domain.extract.java_routes import JAX_RS, MICRONAUT, SPRING_WEB, mappings, tidy
+from server.code.domain.extract.java_routes import (
+    JAX_RS,
+    MICRONAUT,
+    SPRING_WEB,
+    Mapping,
+    mappings,
+    tidy,
+)
 from server.code.domain.extract.lang_java import java_imports
 from server.code.domain.extract.lang_sql_model import Facet
 from server.code.domain.extract.treesitter import ParsedFile
 
 FEIGN: tuple[str, ...] = ("org.springframework.cloud.openfeign",)
 FEIGN_CORE: tuple[str, ...] = ("feign",)
-HTTP_EXCHANGE: tuple[str, ...] = ("org.springframework.web.service.annotation",)
 MP_REST_CLIENT: tuple[str, ...] = ("org.eclipse.microprofile.rest.client.inject",)
 MICRONAUT_CLIENT: tuple[str, ...] = ("io.micronaut.http.client.annotation",)
-_CLIENTS = (FEIGN, FEIGN_CORE, HTTP_EXCHANGE, MP_REST_CLIENT, MICRONAUT_CLIENT)
+_CLIENTS = (FEIGN, FEIGN_CORE, MP_REST_CLIENT, MICRONAUT_CLIENT)
 
-_EXCHANGE_VERBS = {
-    "GetExchange": "GET",
-    "PostExchange": "POST",
-    "PutExchange": "PUT",
-    "DeleteExchange": "DELETE",
-    "PatchExchange": "PATCH",
-}
 # The declarations whose bodies are walked for member interfaces; a method body is not
 _TYPES = frozenset(
     {"class_declaration", "interface_declaration", "enum_declaration", "record_declaration"}
@@ -88,7 +90,7 @@ def _absolute(values: list[str | None]) -> str | None:
     """The one absolute URL literal a base element spells, else None."""
     if len(values) != 1 or values[0] is None or "${" in values[0]:
         return None
-    return values[0] if _JAVA_ABSOLUTE_RE.match(values[0]) else None
+    return values[0] if JAVA_ABSOLUTE_RE.match(values[0]) else None
 
 
 def _prefix(values: list[str | None], framework: tuple[str, ...]) -> str | None:
@@ -106,21 +108,31 @@ def _url(base: str, *paths: str) -> str:
     return f"{base.rstrip('/')}/{tail}"
 
 
-def _facts(
+def _call(
     verbs: list[str],
     base: str,
     prefix: str,
     paths: list[str | None],
     line: int,
     framework: tuple[str, ...],
-) -> Iterator[Facet]:
-    """The calls of one method mapping: each verb × path under `base` and `prefix`; none
-    when a path is not read or holds `${`."""
-    if any(p is None or "${" in p for p in paths):
-        return
-    for verb in dict.fromkeys(verbs):
-        for path in dict.fromkeys(tidy(paths, framework)):
-            yield from _java_facets(verb, _url(base, prefix, path), line)
+) -> list[Facet]:
+    """The call of one method mapping under `base` and `prefix`: none unless it names one
+    verb and one path, read and holding no `${`."""
+    kept = tidy(paths, framework)
+    if len(verbs) != 1 or len(paths) != 1 or len(kept) != 1:
+        return []
+    return java_facets(verbs[0], _url(base, prefix, kept[0]), line)
+
+
+class _Client(NamedTuple):
+    """One client an interface is: the framework of its methods' mappings, its base, the
+    interface's path ('' without one, None when it is not read) and the verb of a mapping
+    that names none."""
+
+    framework: tuple[str, ...]
+    base: str
+    prefix: str | None
+    default: tuple[str, ...] = ()
 
 
 class _JavaClients:
@@ -157,87 +169,64 @@ class _JavaClients:
 
     def _interface(self, decl: Any, scope: TypeScope) -> Iterator[Facet]:
         anns = annotations_of(decl, self.source)
-        # each abstract method's annotations
-        methods = [
-            annotations_of(m, self.source)
-            for m in body_members(decl)
-            if m.type == "method_declaration" and m.child_by_field_name("body") is None
-        ]
+        # OpenFeign core marks only the methods, after the base the client's builder sets
+        clients = [_Client(FEIGN_CORE, HOLE, "")]
         feign = self._own(anns, "FeignClient", FEIGN)
         if feign is not None and not any(a.name == "RequestMapping" for a in anns):
             urls = self._head(feign, scope, "url")
             base = "" if urls in ([], [""]) else _absolute(urls) or HOLE
             prefix = _prefix(self._head(feign, scope, "path"), SPRING_WEB)
             # Feign sends a mapping that names no `method` as a GET
-            yield from self._mapped(methods, SPRING_WEB, base, prefix, scope, ("GET",))
-        yield from self._request_lines(methods, scope)
-        yield from self._exchanges(anns, methods, scope)
+            clients.append(_Client(SPRING_WEB, base, prefix, ("GET",)))
         client = self._own(anns, "RegisterRestClient", MP_REST_CLIENT)
         if client is not None:
             path = self._own(anns, "Path", JAX_RS)
             prefix = "" if path is None else _prefix(self._head(path, scope, "value"), JAX_RS)
             base = _absolute(self._head(client, scope, "baseUri")) or HOLE
-            yield from self._mapped(methods, JAX_RS, base, prefix, scope)
+            clients.append(_Client(JAX_RS, base, prefix))
         client = self._own(anns, "Client", MICRONAUT_CLIENT)
         if client is not None:
             prefix = _prefix(self._head(client, scope, "path"), MICRONAUT)
             base = _absolute(self._head(client, scope, "value", "id")) or HOLE
-            yield from self._mapped(methods, MICRONAUT, base, prefix, scope)
-
-    def _mapped(
-        self,
-        methods: list[list[Annotation]],
-        framework: tuple[str, ...],
-        base: str,
-        prefix: str | None,
-        scope: TypeScope,
-        default: tuple[str, ...] = (),
-    ) -> Iterator[Facet]:
-        """The calls of the methods `framework`'s mappings map under `base` and `prefix`
-        (none when the prefix is not read), a mapping with no verb taking `default`."""
-        if prefix is None:
-            return
-        for method in methods:
-            for verbs, paths, line in mappings(
-                self._of(method, framework), framework, self.source, scope
+            clients.append(_Client(MICRONAUT, base, prefix))
+        for member in body_members(decl):
+            if (
+                member.type != "method_declaration"
+                or member.child_by_field_name("body") is not None
             ):
-                yield from _facts(verbs or [*default], base, prefix, paths, line, framework)
+                continue  # a client sends no request through a `default` or `static` method
+            method = annotations_of(member, self.source)
+            found = [(c, m) for c in clients for m in self._mappings(method, c.framework, scope)]
+            if len(found) != 1:  # a call of the method sends one request
+                continue
+            (framework, base, prefix, default), (verbs, paths, line) = found[0]
+            if prefix is not None:
+                yield from _call(verbs or [*default], base, prefix, paths, line, framework)
 
-    def _request_lines(self, methods: list[list[Annotation]], scope: TypeScope) -> Iterator[Facet]:
-        """OpenFeign core's `@RequestLine("M /p")` methods, after the base the client's
-        builder sets."""
-        for method in methods:
-            for a in self._of(method, FEIGN_CORE):
-                if a.name != "RequestLine":
-                    continue
+    def _mappings(
+        self, method: list[Annotation], framework: tuple[str, ...], scope: TypeScope
+    ) -> list[Mapping]:
+        """`java_routes.mappings` of a method's annotations that count for `framework`, and
+        for OpenFeign core its `@RequestLine("M /p")`: the verb before the first space, the
+        path after it (None when the line is not read)."""
+        anns = self._of(method, framework)
+        if framework != FEIGN_CORE:
+            return mappings(anns, framework, self.source, scope)
+        out: list[Mapping] = []
+        for a in anns:
+            if a.name == "RequestLine":
                 lines = element_strings(a, ("value",), self.source, scope)
                 if len(lines) == 1 and lines[0] is not None:
                     verb, _, path = lines[0].strip().partition(" ")
-                    yield from _facts([verb], HOLE, "", [path], a.line, FEIGN_CORE)
-
-    def _exchanges(
-        self, anns: list[Annotation], methods: list[list[Annotation]], scope: TypeScope
-    ) -> Iterator[Facet]:
-        """A Spring HTTP interface's calls: the interface's `@HttpExchange` URL is the base,
-        read after an unknown one unless absolute."""
-        marker = self._own(anns, "HttpExchange", HTTP_EXCHANGE)
-        urls = [] if marker is None else self._head(marker, scope, "value", "url")
-        base = _after_base(urls[0]) if len(urls) == 1 and urls[0] is not None else HOLE
-        for method in methods:
-            for a in self._of(method, HTTP_EXCHANGE):
-                if a.name in _EXCHANGE_VERBS:
-                    verbs = [_EXCHANGE_VERBS[a.name]]
-                elif a.name == "HttpExchange":
-                    verbs = [v or "" for v in element_strings(a, ("method",), self.source, scope)]
+                    out.append(([verb], [path], a.line))
                 else:
-                    continue
-                paths = element_strings(a, ("value", "url"), self.source, scope) or [""]
-                yield from _facts(verbs, base, "", paths, a.line, HTTP_EXCHANGE)
+                    out.append(([], [None], a.line))
+        return out
 
 
 def client_calls(pf: ParsedFile) -> list[Facet]:
-    """`http_call` facts of the declarative HTTP client interfaces in one Java file: one
-    call per method mapping, at the mapping annotation's line. A file whose tree has an
+    """`http_call` facts of the declarative HTTP client interfaces in one Java file: at
+    most one call per method, at its mapping annotation's line. A file whose tree has an
     error gives none: a recovered tree cannot show that an annotation is absent."""
     if pf.tree is None or pf.tree.root_node.has_error:
         return []
@@ -253,7 +242,6 @@ def client_calls(pf: ParsedFile) -> list[Facet]:
 __all__ = [
     "FEIGN",
     "FEIGN_CORE",
-    "HTTP_EXCHANGE",
     "MICRONAUT_CLIENT",
     "MP_REST_CLIENT",
     "client_calls",

@@ -124,7 +124,7 @@ _JAVA_FLUENT_RE = re.compile(
 )
 _JAVA_HTTP_METHOD_RE = re.compile(r"^HttpMethod\s*\.\s*([A-Z]+)$")
 _JAVA_FORMAT_RE = re.compile(r"^String\s*\.\s*format\s*\(")
-_JAVA_ABSOLUTE_RE = re.compile(r"^(?:https?:)?//")
+JAVA_ABSOLUTE_RE = re.compile(r"^(?:https?:)?//")
 _JAVA_TEMPLATES = frozenset({"RestTemplate", "RestOperations"})
 # `exchange` and `execute` take their verb from their second argument
 _JAVA_TEMPLATE_VERBS = {
@@ -320,7 +320,7 @@ def go_calls(text: str, newlines: list[int]) -> list[Facet]:
 def _after_base(url: str) -> str:
     """A Java client URL as read after its base (`HOLE` first), unless it is absolute or
     already starts with a placeholder: `"/api/x"` and `"api/x"` → `{}/api/x`."""
-    if _JAVA_ABSOLUTE_RE.match(url) or url.startswith(("{", "$", "%")):
+    if JAVA_ABSOLUTE_RE.match(url) or url.startswith(("{", "$", "%")):
         return url
     return HOLE + ("" if url.startswith("/") else "/") + url
 
@@ -336,7 +336,7 @@ def _java_url(expr: str) -> str | None:
     return None if url is None else _after_base(url)
 
 
-def _java_facets(verb: str, url: str | None, line: int) -> list[Facet]:
+def java_facets(verb: str, url: str | None, line: int) -> list[Facet]:
     """`_facets` for a Java call of `verb`, none for a verb outside `METHODS`, which
     `call_names` would read as a call of every method."""
     return _facets(verb, url, line) if verb in METHODS else []
@@ -359,9 +359,9 @@ def java_calls(text: str, newlines: list[int]) -> list[Facet]:
             if spelled is None:
                 continue
             verb = spelled.group(1)
-        out += _java_facets(verb, _java_url(args[0]), line_at(newlines, m.start()))
+        out += java_facets(verb, _java_url(args[0]), line_at(newlines, m.start()))
     for m, args, _inside in _calls(_JAVA_FLUENT_RE, text):
         if m.group(1) in fluent:
             verb = (m.group(2) or "").upper() or m.group(3)
-            out += _java_facets(verb, _java_url(args[0]), line_at(newlines, m.start()))
+            out += java_facets(verb, _java_url(args[0]), line_at(newlines, m.start()))
     return out

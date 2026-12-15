@@ -1,9 +1,10 @@
 """Declarative HTTP client interfaces in Java as `http_call` contract facts
-(`java_clients`): OpenFeign, OpenFeign core, Spring HTTP interfaces, MicroProfile REST Client
-and Micronaut `@Client`, each under its own gate and its method mappings' gates; the base
-each client reads, a path only after it; the rules that give an interface up rather than
+(`java_clients`): OpenFeign, OpenFeign core, MicroProfile REST Client and Micronaut
+`@Client`, each under its own gate and its method mappings' gates; the base each client
+reads, a path only after it; the rules that give an interface or a method up rather than
 state a call it may not make (a tree with an error, a supertype, a Feign `@RequestMapping`,
-a path not read); and the fact cap."""
+a path not read, a method that maps more than one verb or path, a Spring HTTP interface);
+and the fact cap."""
 
 from __future__ import annotations
 
@@ -29,7 +30,6 @@ MICRONAUT = (
     "import io.micronaut.http.client.annotation.Client;\n"
     "import io.micronaut.http.annotation.*;\n"
 )
-EXCHANGE = "package com.acme.clients;\nimport org.springframework.web.service.annotation.*;\n"
 
 Row = tuple[str, int, float]
 
@@ -79,14 +79,8 @@ def test_feign_reads_spring_mappings_as_feign_sends_them() -> None:
         '  @RequestMapping("/orders") List<Order> all();\n'
         '  @RequestMapping(value = "/orders", method = RequestMethod.POST) Order make(Order o);\n'
         '  @RequestMapping(value = "/orders", method = RequestMethod.TRACE) void trace();\n'
-        '  @PostMapping(path = {"/a/b", "/c/d"}) void both();\n'
         "}\n"
-    ) == [
-        ("GET /orders", 6, 1.0),
-        ("POST /orders", 7, 1.0),
-        ("POST /a/b", 9, 1.0),
-        ("POST /c/d", 9, 1.0),
-    ]
+    ) == [("GET /orders", 6, 1.0), ("POST /orders", 7, 1.0)]
     for path in ("Paths.API", '"${api.prefix}"'):
         assert (
             _calls(
@@ -97,30 +91,56 @@ def test_feign_reads_spring_mappings_as_feign_sends_them() -> None:
         ), path
 
 
-def test_http_interface_and_rest_client_interfaces() -> None:
+def test_a_method_that_maps_more_than_one_verb_or_path_states_no_call() -> None:
+    """A call of a method sends one request, so of several verbs or paths at most one is
+    real; Feign refuses such a method. Two mappings on one method count alike, whichever
+    clients' they are."""
     assert _calls(
-        f'{EXCHANGE}@HttpExchange("/api") interface A {{ @GetExchange("/a/{{id}}") A a(long id); }}\n'
-    ) == [("^GET /api/a/{}", 3, 0.8)]
+        f"{FEIGN}import feign.RequestLine;\n"
+        '@FeignClient("orders")\ninterface OrdersClient {\n'
+        '  @PostMapping(path = {"/a/b", "/c/d"}) void paths();\n'
+        '  @RequestMapping(value = "/e", method = {RequestMethod.GET, RequestMethod.POST})\n'
+        "  void verbs();\n"
+        '  @GetMapping("/f") @PostMapping("/g") void pair();\n'
+        '  @GetMapping("/h") @RequestLine("GET /h") void lines();\n'
+        '  @GetMapping("/i") void one();\n'
+        "}\n"
+    ) == [("GET /i", 12, 1.0)]
+    assert (
+        _calls(
+            f'{JAXRS_CLIENT}@RegisterRestClient(baseUri = "http://x/svc")\n'
+            'interface B { @GET @POST @Path("/b") String b(); }\n'
+        )
+        == []
+    )
+    assert (
+        _calls(
+            f'{MICRONAUT}@Client("https://users.example") interface C {{\n'
+            '  @Get(uris = {"/c", "/d"}) String c();\n}\n'
+        )
+        == []
+    )
+
+
+def test_a_spring_http_interface_states_no_call() -> None:
+    """A controller can implement an HTTP interface to serve its API, and nothing in the
+    interface's file tells that from a client."""
+    exchange = "package com.acme.clients;\nimport org.springframework.web.service.annotation.*;\n"
+    assert (
+        _calls(
+            f'{exchange}@HttpExchange("https://pay.example") interface Pay {{\n'
+            '  @GetExchange("/v1/charges/{id}") Charge charge(long id);\n'
+            '  @HttpExchange(url = "/v1/refunds", method = "PUT") Refund refund(Refund r);\n}\n'
+        )
+        == []
+    )
+
+
+def test_a_rest_client_interface() -> None:
     assert _calls(
         f'{JAXRS_CLIENT}@RegisterRestClient(baseUri = "http://x/svc") @Path("/b")\n'
         'interface B { @GET @Path("{id}") String one(long id); }\n'
     ) == _exact("GET /svc/b/{}", 5, "~GET /b/{}")
-
-
-def test_spring_http_interface_bases_and_verbs() -> None:
-    """An absolute interface URL is the base; with no interface `@HttpExchange` the base is
-    unknown; a method's `@HttpExchange` takes its verb from `method`, and none without it."""
-    assert _calls(
-        f'{EXCHANGE}@HttpExchange(url = "https://pay.example")\ninterface Pay {{\n'
-        '  @PostExchange("/v1/charges") Charge charge(Charge c);\n'
-        '  @HttpExchange(url = "/v1/refunds", method = "PUT") Refund refund(Refund r);\n'
-        '  @HttpExchange(url = "/v1/voids") void unknown();\n'
-        '  @HttpExchange(url = "/v1/traces", method = "TRACE") void trace();\n'
-        "}\n"
-    ) == [("POST /v1/charges", 5, 1.0), ("PUT /v1/refunds", 6, 1.0)]
-    assert _calls(
-        f'{EXCHANGE}interface Ledger {{ @DeleteExchange("/v1/entries/{{id}}") void drop(long id); }}\n'
-    ) == [("^DELETE /v1/entries/{}", 3, 0.8)]
 
 
 def test_a_client_file_whose_tree_has_an_error_states_no_client_call() -> None:
