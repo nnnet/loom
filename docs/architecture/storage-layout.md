@@ -289,20 +289,19 @@ bound, today's bound with a poll replaced by a notification.
 
 `jobs (org, id)` in the cell's Postgres replaces the queues built on ClickHouse
 (`memory_extraction_queue`, `memory_projection_failures`, `memory_webhook_outbox`,
-`code_scip_batches`, `delete_version_checks`), one row per job with a `kind`, a typed
-state machine (`ready`, `running`, `done`, `failed`, `cancelled`), a lease and a fencing
-token, the kind's arguments in an opaque `jsonb` payload, the identity tuple of its
-request (`agent`, `user_id` and `session_id`, `'-'` for a job of none) and a `summary`
-`jsonb` of what a status read shows or filters on, never content. A status read, a count
-or a session's erasure reads the columns and the summary and never the payload, which may
-hold a whole transcript that any `payload->>` read would decompress. Knowledge ingestion is not
-a `jobs` kind: it keeps its own `knowledge_jobs`, a named exception: it already holds
-its jobs in Postgres with a fencing token and a cancel column, `knowledge_ingestions` is
-its ClickHouse projection for reports, and folding it into `jobs` would be a
-Postgres-to-Postgres move this page does not need. `server/core/jobs.py` holds its
-statements; each queue moves onto it in a change of its own, and a ClickHouse-only
-deployment has no such table and keeps its own queues. Requirements, as the module meets
-them:
+`code_scip_batches`, `delete_version_checks`), one row per job with a `kind`, a typed state
+machine (`ready`, `running`, `done`, `failed`, `cancelled`), a lease and a fencing token,
+the kind's arguments in an opaque `jsonb` payload, the identity tuple of its request
+(`agent`, `user_id` and `session_id`, `'-'` for a job of none) and a `summary` `jsonb` of
+what a status read shows or filters on, never content. A status read, a count or a session's
+erasure reads the columns and the summary and never the payload, which may hold a whole
+transcript that any `payload->>` read would decompress. Knowledge ingestion is not a `jobs`
+kind: it keeps its own `knowledge_jobs`, a named exception: it already holds its jobs in
+Postgres with a fencing token and a cancel column, `knowledge_ingestions` is its ClickHouse
+projection for reports, and folding it into `jobs` would be a Postgres-to-Postgres move this
+page does not need. `server/core/jobs.py` holds its statements; each queue moves onto it in
+a change of its own, and a ClickHouse-only deployment has no such table and keeps its own
+queues. Requirements, as the module meets them:
 
 - **Claim.** `FOR UPDATE SKIP LOCKED` on due rows of a kind, one org per statement, orgs
   taken in turn so one backlog does not starve the rest, and inside an org the kind's
@@ -316,14 +315,15 @@ them:
   not a read of each of its jobs. `lease_until` is a ready job's due time and a running
   job's lease end, so one index on it finds both.
 - **Claims by key and by id.** `claim_keys` takes the due jobs of the fairness keys its
-  caller names, for a kind whose worker knows which keys it can serve now (the webhook
-  pass, its sendable webhooks): a key it does not name is neither read nor claimed. It
-  takes one job a key, the key's first due by `(created_at, id)`, so a job retried after
-  later ones were enqueued goes first once due, and among the keys the oldest of those
-  first, one probe of `jobs_due_by_key` a key. A key whose serial key runs a job under a
-  live lease is left out; once that lease passes, the running job is taken again in place.
-  `claim_ids` takes the listed jobs still due, so an operator's op and a worker never run
-  one job at once. Both lock with `SKIP LOCKED`, as `claim` does.
+  caller names, for a kind whose worker knows which keys it can serve now (the webhook pass,
+  its sendable webhooks): a key it does not name is neither read nor claimed. It takes one
+  job a key, the key's first due by `(created_at, id)`, so a job retried after later ones
+  were enqueued goes first once due, and among the keys the oldest of those first, one probe
+  of `jobs_due_by_key` a key. A key whose serial key runs a job under a live lease is left
+  out; once that lease passes, the running job is taken again in place. `claim_ids` takes
+  the listed jobs still due, so an operator's op and a worker never run one job at once.
+  Both take a job of a serial key only under the key's advisory lock and lock with
+  `SKIP LOCKED`, as `claim` does.
 - **Serialization.** A kind that runs one at a time per key (extraction per namespace,
   user and enqueuer while a request is held, as `claim_batch` in
   `server/memory/app/extraction_queue.py` rules today; `knowledge_jobs` keeps its
@@ -352,22 +352,28 @@ them:
   thousand. A moved queue's one-time step carries its open rows with `copy` at their ids,
   states, due times and enqueue times, `ready`, `failed` or `done` and never `running`,
   since no run survives the move and two running rows of one serial key would fail
-  `jobs_serial`; a row whose id Postgres holds is left as it is. `storable` writes `?` for
+  `jobs_serial`; a row whose id Postgres holds is left as it is. `encoded` writes `?` for
   what `jsonb` cannot hold in a payload's or summary's content; a job whose identity, or a
-  user or namespace its payload names, Postgres cannot store is refused, as the memory
-  write refuses it, so its content never runs or stays under another user's name.
+  user or namespace its payload names, Postgres cannot store is refused, as the memory write
+  refuses it, so its content never runs or stays under another user's name. `copy` skips
+  such a row, which a ClickHouse-only deployment may hold, and counts it for the step's boot
+  log.
 - **Withdraw.** A job whose work landed elsewhere (an intent its writer settled) is
-  withdrawn: deleted while no run has started it, otherwise cancelled, a running one
-  keeping its lease until the sweep finds it quiet.
+  withdrawn: deleted while no run has started it, otherwise cancelled, a running one keeping
+  its lease until the sweep finds it quiet. A withdraw locks its jobs in id order first, as
+  the fences do, so it never deadlocks with an erasure.
 - **Erasure and redaction.** A job's payload may hold memory content:
   - _Payload and index._ `job_users (org, user_id, job_id)` and
     `job_memories (org, namespace, memory_id, job_id)`, each `ON DELETE CASCADE`, index the
     users and memories a job carries. A payload's `users` maps each user id to that user's
     content and its `memories` maps each namespace to each user's memories by id; `enqueue`
-    and `save` write the index rows from them, a memory's with its user.
+    and `save` write the index rows from them, a memory's with its user. A job's `users`
+    always names its own `user_id`, as an empty map when it carries none of that user's
+    content, so `job_users` finds every job a user's erasure reaches.
   - _User erasure._ Deletes a job that names only that user and, from one that names
     several, removes the user and scrubs the user's content (an extraction job's messages)
-    and memories from its payload.
+    and memories from its payload, and resets its `user_id` and `session_id` to `'-'` when
+    they are that user's.
   - _Namespace erasure._ Deletes the namespace's own jobs and scrubs its memories from the
     jobs of other namespaces.
   - _Finished jobs first._ Before its fence, the step deletes the scope's finished jobs it

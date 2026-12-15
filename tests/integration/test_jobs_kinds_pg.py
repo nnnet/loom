@@ -2,14 +2,15 @@
 test's own (LOOM_PG_DSN): jobs of given ids, one at a time or many in one statement, the
 copy of a moved queue's rows, the identity columns and the summary, the claim's org skip
 scan, `claim_keys`, `claim_ids`, `withdraw`, an erasure's batched first phase over
-finished jobs, and the kind-predicated indexes each reader plans on (server/core/jobs.py,
-schemas/pg_migrations/052_jobs_identity.sql)."""
+finished jobs and its reach into the identity columns, and the kind-predicated indexes
+(server/core/jobs.py, schemas/pg_migrations/052_jobs_identity.sql)."""
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
 import json
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -60,6 +61,13 @@ async def _memories(org: str, job_id: UUID) -> list[tuple[str, UUID, str]]:
         job_id,
     )
     return [(r["namespace"], r["memory_id"], r["user_id"]) for r in rows]
+
+
+async def _lease_passed(job_id: UUID) -> None:
+    """The job due now: a ready job's due time or a running job's lease, set in the past."""
+    await pg.execute(
+        "UPDATE loom.jobs SET lease_until = now() - interval '1 second' WHERE id = $1", job_id
+    )
 
 
 def _nodes(plan: Any) -> list[dict[str, Any]]:
@@ -191,7 +199,8 @@ async def test_enqueue_many_inserts_jobs_with_their_index_rows_in_one_statement(
 async def test_copy_carries_rows_at_their_state_and_times_and_replaces_none(dsn: str) -> None:
     """Three rows of one serial key, two of them claimed by a pass of the build before, are
     carried ready, so `jobs_serial` refuses none; two dead ones are carried failed. A row
-    whose id Postgres holds is left as it is."""
+    whose id Postgres holds is left as it is, and one whose identity Postgres cannot store
+    is skipped and counted, so the page still lands."""
     now = datetime.now(UTC)
     hook = [
         jobs.NewJob("o", uuid4(), WEBHOOK, {"n": n}, fair_key="h", serial_key="h") for n in range(3)
@@ -207,8 +216,10 @@ async def test_copy_carries_rows_at_their_state_and_times_and_replaces_none(dsn:
         jobs.Carried(job, "failed", created_at=now - timedelta(days=1), last_error="dead")
         for job in dead
     ]
+    unstorable = jobs.NewJob("o", uuid4(), WEBHOOK, {}, user_id="u\x00", fair_key="x")
     async with pg.transaction() as conn:
-        assert await jobs.copy(conn, rows) == 5
+        assert await jobs.copy(conn, [*rows, jobs.Carried(unstorable, "ready")]) == (5, 1)
+    assert await _row("o", unstorable.id) is None
     for n, job in enumerate(hook):
         row = await _row("o", job.id)
         assert (row["state"], row["attempts"], row["finished_at"]) == ("ready", 0, None)
@@ -220,7 +231,7 @@ async def test_copy_carries_rows_at_their_state_and_times_and_replaces_none(dsn:
     # Copied again, as a resumed or repeated page would be: nothing is replaced.
     again = [jobs.Carried(dataclasses.replace(hook[0], payload={"n": "new"}), "failed")]
     async with pg.transaction() as conn:
-        assert await jobs.copy(conn, again) == 0
+        assert await jobs.copy(conn, again) == (0, 0)
     assert (await _row("o", hook[0].id))["payload"] == {"n": 0}
     # The serial key's oldest runs, alone.
     taken = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=5, lease_s=60)
@@ -229,7 +240,7 @@ async def test_copy_carries_rows_at_their_state_and_times_and_replaces_none(dsn:
 
 async def test_a_save_replaces_the_summary_under_its_token(dsn: str) -> None:
     job_id = await jobs.enqueue("o", KIND, {"users": {"u1": {}}}, summary={"spent": 0})
-    _, (run,) = await jobs.claim(KIND, limit=1, lease_s=0.2)
+    _, (run,) = await jobs.claim(KIND, limit=1, lease_s=60)
     assert run.summary == {"spent": 0} and run.user_id == "-"
     saved = await jobs.save(run, {"users": {"u1": {}}}, summary={"spent": 1})
     assert saved.summary == {"spent": 1}
@@ -237,7 +248,7 @@ async def test_a_save_replaces_the_summary_under_its_token(dsn: str) -> None:
     # A save without one keeps it.
     await jobs.save(run, {"users": {"u1": {"m": 2}}})
     assert (await _row("o", job_id))["summary"] == {"spent": 1}
-    await asyncio.sleep(0.3)
+    await _lease_passed(job_id)
     _, (again,) = await jobs.claim(KIND, limit=1, lease_s=60)
     with pytest.raises(jobs.JobLost):
         await jobs.save(run, {}, summary={"spent": 9})
@@ -258,8 +269,8 @@ async def test_a_claim_passes_a_refused_orgs_backlog_with_one_probe(dsn: str) ->
     )
     await pg.execute("INSERT INTO loom.orgs (org, state, change_seq) VALUES ('gone', 'deleted', 1)")
     await pg.execute("ANALYZE loom.jobs")
-    org, taken = await jobs.claim(KIND, limit=1, lease_s=60, after="c", refused=["m"])
-    assert org == "z" and len(taken) == 1
+    found, taken = await jobs.claim(KIND, limit=1, lease_s=60, after="c", refused=["m"])
+    assert found == "z" and len(taken) == 1
     plan = await _explain(jobs._NEXT_ORG, KIND, ["m"], "c", options="ANALYZE, BUFFERS, FORMAT JSON")
     read = sum(
         (n["Actual Rows"] + n.get("Rows Removed by Filter", 0)) * n["Actual Loops"]
@@ -309,12 +320,11 @@ async def test_claim_keys_takes_the_named_keys_oldest_heads_one_a_serial_key(dsn
     # Its plan probes `jobs_due_by_key` once a named key.
     keys = [("o", f"h{n}") for n in range(10, 30)]
     plan = await _explain(
-        jobs._TAKE_KEYS,
+        jobs._PICK_KEYS,
         WEBHOOK,
         [k[0] for k in keys],
         [k[1] for k in keys],
         [],
-        60.0,
         5,
         options="ANALYZE, FORMAT JSON",
     )
@@ -328,11 +338,11 @@ async def test_claim_keys_sends_a_retried_job_first_once_due(dsn: str) -> None:
     first = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h")
     (run,) = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60)
     second = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h")
-    await jobs.fail(run, "503", retry_after_s=0.3)
+    await jobs.fail(run, "503", retry_after_s=3600)
     (now,) = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60)
     assert now.id == second
     await jobs.complete(now)
-    await asyncio.sleep(0.35)
+    await _lease_passed(first)
     third = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h")
     (retried,) = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60)
     assert retried.id == first and third != first
@@ -342,20 +352,42 @@ async def test_claim_keys_takes_a_running_job_again_once_its_lease_passed(dsn: s
     """A pass that crashed, or left a job to its lease end, does not hold its key back for
     good: once the lease passes, the key's running job is taken again in place, even when
     an older job of the key fell due meanwhile."""
-    older = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h", delay_s=0.3)
+    older = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h", delay_s=3600)
     running = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h")
     await pg.execute(
         "UPDATE loom.jobs SET created_at = now() - interval '1 hour' WHERE id = $1", older
     )
-    (run,) = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=0.2)
+    (run,) = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60)
     assert run.id == running
     assert await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60) == []
-    await asyncio.sleep(0.4)
+    await _lease_passed(older)
+    await _lease_passed(running)
     (again,) = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60)
     assert (again.id, again.attempts, again.token) == (running, 2, run.token + 1)
     await jobs.complete(again)
     (then,) = await jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60)
     assert then.id == older
+
+
+async def test_two_key_claims_straddling_a_due_time_take_one_job_of_the_key(dsn: str) -> None:
+    """Each claim reads a key's head at its own `now()`. One that starts once an older
+    retried job fell due picks that job while another claim's take of a later job of the key
+    is not committed yet; the key's advisory lock leaves the key to that claim, so the
+    second neither waits on it nor meets `jobs_serial`."""
+    retried = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h", delay_s=3600)
+    later = await jobs.enqueue("o", WEBHOOK, {}, fair_key="h", serial_key="h")
+    await pg.execute(
+        "UPDATE loom.jobs SET created_at = now() - interval '1 hour' WHERE id = $1", retried
+    )
+    async with pg.transaction() as first:
+        picks = await first.fetch(jobs._PICK_KEYS, WEBHOOK, ["o"], ["h"], [], 1)
+        (taken,) = await jobs._take(first, WEBHOOK, picks, 60, time.monotonic())
+        assert taken.id == later
+        await _lease_passed(retried)
+        claim = jobs.claim_keys(WEBHOOK, [("o", "h")], limit=1, lease_s=60)
+        assert await asyncio.wait_for(claim, 10) == []
+    assert (await _row("o", retried))["state"] == "ready"
+    assert (await _row("o", later))["state"] == "running"
 
 
 async def test_claim_ids_skips_a_job_another_claim_holds(dsn: str) -> None:
@@ -392,12 +424,74 @@ async def test_withdraw_deletes_an_unstarted_job_and_cancels_a_running_one(dsn: 
     assert (await _row("o", done))["state"] == "done"
     with pytest.raises(jobs.JobLost):
         await jobs.complete(run)
-    # The cancelled jobs' rows stay while their runs may still send, then the sweep takes them.
+    # The cancelled jobs' rows stay while their runs may still send, then the sweep takes
+    # them.
     assert await jobs.sweep(KIND, 0, limit=10, states=("cancelled",)) == 0
     await pg.execute(
         "UPDATE loom.jobs SET lease_until = now() - interval '1 day' WHERE state = 'cancelled'"
     )
     assert await jobs.sweep(KIND, 0, limit=10, states=("cancelled",)) == 2
+
+
+async def _waiting(count: int) -> None:
+    """Until `count` statements of this database wait on a lock."""
+    for _ in range(200):
+        waiting = await pg.fetchval(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND cardinality(pg_blocking_pids(pid)) > 0"
+        )
+        if waiting >= count:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"fewer than {count} statements wait on a lock")
+
+
+async def test_a_withdraw_and_a_users_erasure_never_deadlock(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A withdraw locks its jobs in id order, as the erasure's fence does: it holds the
+    lower job and waits on the higher one another transaction holds, the fence waits on the
+    lower one, and once the holder ends both finish."""
+    low, high = UUID(int=1), UUID(int=2)
+    await jobs.enqueue("o", KIND, {}, job_id=low, user_id="u1")
+    _, (run,) = await jobs.claim(KIND, limit=1, lease_s=60)
+    assert run.id == low
+    await jobs.enqueue("o", KIND, {}, job_id=high, user_id="u1", delay_s=3600)
+    monkeypatch.setattr(pg, "wait_out", lambda leases: asyncio.sleep(0))
+    async with pg.transaction() as holder:
+        await holder.execute("SELECT 1 FROM loom.jobs WHERE id = $1 FOR UPDATE", high)
+        withdraw = asyncio.create_task(jobs.withdraw("o", KIND, [low, high]))
+        await _waiting(1)
+        erase = asyncio.create_task(steps_pg.delete_pg_cell_jobs_by_user("o", "u1"))
+        await _waiting(2)
+    assert await asyncio.wait_for(withdraw, 10) == 2
+    assert await asyncio.wait_for(erase, 10) == 1
+    assert await pg.fetchval("SELECT count(*) FROM loom.jobs") == 0
+
+
+async def test_a_users_erasure_reaches_the_jobs_written_under_their_identity(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A job written under a user names that user in `users`, though it carries none of the
+    user's content and through each save, so the user's erasure drops it; one that names
+    another user too is scrubbed and keeps none of the erased user's identity."""
+    alone = await jobs.enqueue("o", KIND, {"step": 1}, user_id="u1", session_id="s1")
+    shared = await jobs.enqueue(
+        "o", KIND, {"users": {"u2": {"m": "c"}}}, agent="a", user_id="u1", session_id="s1"
+    )
+    other = await jobs.enqueue("o", KIND, {"users": {"u1": {"m": "d"}}}, user_id="u2")
+    _, taken = await jobs.claim(KIND, limit=3, lease_s=60)
+    await jobs.save(next(j for j in taken if j.id == alone), {"step": 2})
+    assert await _users("o", alone) == ["u1"]
+    monkeypatch.setattr(pg, "wait_out", lambda leases: asyncio.sleep(0))
+    await steps_pg.delete_pg_cell_jobs_by_user("o", "u1")
+    assert await _row("o", alone) is None
+    row = await _row("o", shared)
+    assert (row["agent"], row["user_id"], row["session_id"]) == ("a", "-", "-")
+    assert row["payload"] == {"users": {"u2": {"m": "c"}}}
+    row = await _row("o", other)
+    assert (row["user_id"], row["payload"]) == ("u2", {"users": {"u2": {}}})
+    assert (await steps_pg.pg_residue("o", "user_id", "u1"))["pg:loom.jobs"] == 0
 
 
 async def _done_jobs(org: str, namespace: str, count: int) -> None:
@@ -414,8 +508,8 @@ async def _done_jobs(org: str, namespace: str, count: int) -> None:
 async def test_an_erasure_deletes_quiet_finished_jobs_in_batches_before_its_fence(
     dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """5,000 quiet done jobs go in batches of 1,000; the fence then locks the 3 open jobs and
-    the one finished inside the insert bound, whose run may still send."""
+    """5,000 quiet done jobs go in batches of 1,000; the fence then locks the 3 open jobs
+    and the one finished inside the insert bound, whose run may still send."""
     await _done_jobs("o", "ns", 5000)
     for _ in range(3):
         await jobs.enqueue("o", KIND, {}, namespace="ns", delay_s=3600)
@@ -529,9 +623,13 @@ async def test_each_kind_writes_only_the_indexes_that_read_it(dsn: str) -> None:
     assert "jobs_by_namespace" not in await indexes(request)  # replaced
 
 
-async def test_each_statement_on_a_kind_predicated_index_plans_on_it(dsn: str) -> None:
-    """Under a generic plan a bound kind proves no partial index: each reader repeats the
-    predicate. The reads named here are the ones the moved queues add on these indexes."""
+async def test_each_kind_predicated_index_serves_a_read_that_repeats_its_predicate(
+    dsn: str,
+) -> None:
+    """Under a generic plan a bound kind proves no partial index, so a read repeats the
+    predicate as literal SQL. `claim_keys`'s pick is the one such statement this module
+    runs; the other reads are written here in the shape a kind's statement takes, to show
+    each index can serve it, and each kind's own tests plan its real statement."""
     for n in range(200):
         await jobs.enqueue(
             "o", "extraction", {}, namespace="ns", user_id=f"u{n % 7}", session_id=f"s{n}"
@@ -540,13 +638,12 @@ async def test_each_statement_on_a_kind_predicated_index_plans_on_it(dsn: str) -
         await jobs.enqueue("o", "projection_repair", {})
     await pg.execute("ANALYZE loom.jobs")
     assert "jobs_due_by_key" in await _generic_index(
-        jobs._TAKE_KEYS,
-        "text, text[], text[], text[], float8, integer",
+        jobs._PICK_KEYS,
+        "text, text[], text[], text[], integer",
         WEBHOOK,
         ["o"],
         ["h1"],
         [],
-        60.0,
         5,
     )
     # The pending count every search reads.

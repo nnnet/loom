@@ -68,7 +68,8 @@ _NEXT_ORG = _org_pick(" AND j.org > $3")
 # key's first, each one's second, and so on ($4 in all).
 _PICK = f"""
 WITH due AS (
-    SELECT j.id, j.fair_key, j.serial_key, j.lease_until, j.created_at FROM loom.jobs j
+    SELECT j.org, j.id, j.fair_key, j.serial_key, j.lease_until, j.created_at
+    FROM loom.jobs j
     WHERE j.org = $1 AND j.kind = $2 AND {_DUE} AND {_SERIAL_FREE}
     ORDER BY j.lease_until, j.created_at, j.id LIMIT $3
 ), heads AS (
@@ -79,79 +80,70 @@ WITH due AS (
         PARTITION BY fair_key ORDER BY lease_until, created_at, id) AS turn
     FROM heads WHERE serial_key IS NULL OR place = 1
 )
-SELECT id, serial_key FROM turns ORDER BY turn, lease_until, created_at, id LIMIT $4
-"""
-# The serial keys of $3 no other claim holds, each now held to this transaction's end.
-_TRY_KEYS = (
-    "SELECT k FROM unnest($3::text[]) AS k WHERE pg_try_advisory_xact_lock("
-    "hashtextextended('loom.jobs/' || $1::text || '/' || $2::text || '/' || k, 0))"
-)
-# What a claim returns of each job it took.
-_TAKEN = (
-    "j.org, j.id, j.namespace, j.agent, j.user_id, j.session_id, j.payload, j.summary, "
-    "j.attempts, j.token"
-)
-_TAKE_SET = (
-    "state = 'running', token = j.token + 1, attempts = j.attempts + 1, "
-    "lease_until = clock_timestamp() + make_interval(secs => $5), updated_at = clock_timestamp()"
-)
-# The picked jobs still due once locked, a serial one only under its key's lock ($4) and
-# while no job of its key runs; a job another transaction holds is skipped.
-_TAKE = f"""
-WITH picked AS (
-    SELECT j.org, j.id FROM loom.jobs j
-    WHERE j.org = $1 AND j.kind = $2 AND j.id = ANY($3::uuid[]) AND {_DUE}
-      AND (j.serial_key IS NULL OR j.serial_key = ANY($4::text[])) AND {_SERIAL_FREE}
-    FOR UPDATE OF j SKIP LOCKED
-)
-UPDATE loom.jobs j SET {_TAKE_SET}
-FROM picked WHERE j.org = picked.org AND j.id = picked.id
-RETURNING {_TAKEN}
+SELECT org, id, serial_key FROM turns ORDER BY turn, lease_until, created_at, id LIMIT $4
 """
 # The listed jobs of the org still due, oldest first, for `claim_ids`.
 _PICK_IDS = f"""
-SELECT j.id, j.serial_key FROM loom.jobs j
+SELECT j.org, j.id, j.serial_key FROM loom.jobs j
 WHERE j.org = $1 AND j.kind = $2 AND j.id = ANY($3::uuid[]) AND {_DUE} AND {_SERIAL_FREE}
 ORDER BY j.created_at, j.id
 """
-# `claim_keys`: each named key's ($2, $3) head, its first due job by (created_at, id), one
-# probe of `jobs_due_by_key` a key, past the refused orgs ($4). A key whose serial key runs a
-# job under a live lease is left out; one whose running job's lease passed has that job as
-# its head, taken again in place, since `jobs_serial` holds one running job a key whatever
-# its lease. The heads go oldest first, one a serial key, $6 of them, each locked and taken
-# as `_TAKE` takes, under a lease of $5. The index's predicate is repeated as literal SQL,
-# since a bound kind does not prove it under a generic plan.
-_TAKE_KEYS = f"""
+# The kinds `jobs_due_by_key` holds, the only ones `claim_keys` serves.
+_KEYED_KINDS = ("webhook", "extraction")
+_KEYED = ", ".join(f"'{kind}'" for kind in _KEYED_KINDS)
+# `claim_keys`'s pick: each named key's ($2, $3) head, its first due job by (created_at,
+# id), one probe of `jobs_due_by_key` a key, past the refused orgs ($4). A key whose serial
+# key runs a job under a live lease is left out; one whose running job's lease passed has
+# that job as its head, taken again in place, since `jobs_serial` holds one running job a
+# key whatever its lease. The heads go oldest first, one a serial key, $5 of them. The
+# index's predicate is repeated as literal SQL, since a bound kind does not prove it under a
+# generic plan.
+_PICK_KEYS = f"""
 WITH keys AS (
     SELECT DISTINCT k.org, k.fair_key FROM unnest($2::text[], $3::text[]) AS k(org, fair_key)
     WHERE {org_registry.pg_refused_sql("k.org", 4)}
 ), firsts AS (
-    SELECT f.org, f.id FROM keys k CROSS JOIN LATERAL (
-        SELECT j.org, j.id FROM loom.jobs j
-        WHERE j.org = k.org AND j.kind = $1 AND j.kind IN ('webhook', 'extraction')
+    SELECT f.* FROM keys k CROSS JOIN LATERAL (
+        SELECT j.org, j.id, j.created_at, j.serial_key FROM loom.jobs j
+        WHERE j.org = k.org AND j.kind = $1 AND j.kind IN ({_KEYED})
           AND j.fair_key = k.fair_key AND {_DUE}
         ORDER BY j.created_at, j.id LIMIT 1) f
 ), heads AS (
-    SELECT coalesce(r.org, j.org) AS org, coalesce(r.id, j.id) AS id,
-        coalesce(r.created_at, j.created_at) AS created_at, j.serial_key
-    FROM firsts f JOIN loom.jobs j ON j.org = f.org AND j.id = f.id
-    LEFT JOIN loom.jobs r ON r.org = j.org AND r.kind = j.kind AND r.serial_key = j.serial_key
-        AND r.serial_key IS NOT NULL AND r.state = 'running'
+    SELECT f.org, coalesce(r.id, f.id) AS id, coalesce(r.created_at, f.created_at) AS created_at,
+        f.serial_key
+    FROM firsts f LEFT JOIN loom.jobs r ON r.org = f.org AND r.kind = $1
+        AND r.serial_key = f.serial_key AND r.serial_key IS NOT NULL AND r.state = 'running'
     WHERE r.id IS NULL OR r.lease_until <= now()
 ), places AS (
-    SELECT org, id, created_at, serial_key IS NULL OR row_number() OVER (
+    SELECT *, serial_key IS NULL OR row_number() OVER (
         PARTITION BY org, serial_key ORDER BY created_at, id) = 1 AS first
     FROM heads
-), picked AS (
-    SELECT j.org, j.id FROM loom.jobs j
-    JOIN (SELECT org, id FROM places WHERE first ORDER BY created_at, id LIMIT $6) p
-        ON j.org = p.org AND j.id = p.id
-    WHERE j.kind = $1 AND {_DUE} AND {_SERIAL_FREE}
+)
+SELECT org, id, serial_key FROM places WHERE first ORDER BY created_at, id LIMIT $5
+"""
+# The serial keys of $2 and $3, (org, key) pairs, no other claim holds, each now held to
+# this transaction's end.
+_TRY_KEYS = (
+    "SELECT o, k FROM unnest($2::text[], $3::text[]) AS t(o, k) "
+    "WHERE pg_try_advisory_xact_lock("
+    "hashtextextended('loom.jobs/' || o || '/' || $1::text || '/' || k, 0))"
+)
+# The picked jobs ($2, $3: their orgs and ids) still due once locked, a serial one only
+# under its key's lock ($4, $5: the orgs and keys held) and while no job of its key runs; a
+# job another transaction holds is skipped.
+_TAKE = f"""
+WITH picked AS (
+    SELECT j.org, j.id FROM unnest($2::text[], $3::uuid[]) AS p(org, id)
+    JOIN loom.jobs j ON j.org = p.org AND j.id = p.id
+    WHERE j.kind = $1 AND {_DUE} AND {_SERIAL_FREE} AND (j.serial_key IS NULL
+        OR (j.org, j.serial_key) IN (SELECT * FROM unnest($4::text[], $5::text[])))
     FOR UPDATE OF j SKIP LOCKED
 )
-UPDATE loom.jobs j SET {_TAKE_SET}
+UPDATE loom.jobs j SET state = 'running', token = j.token + 1, attempts = j.attempts + 1,
+    lease_until = clock_timestamp() + make_interval(secs => $6), updated_at = clock_timestamp()
 FROM picked WHERE j.org = picked.org AND j.id = picked.id
-RETURNING {_TAKEN}
+RETURNING j.org, j.id, j.namespace, j.agent, j.user_id, j.session_id, j.payload, j.summary,
+    j.attempts, j.token
 """
 _INSERT = """
 WITH job AS (
@@ -174,8 +166,8 @@ WITH job AS (
 )
 SELECT id FROM job
 """
-# Jobs of given ids, at the state and times given, with the index rows of those it
-# inserted: a job whose id the org holds already is left as it is.
+# Jobs of given ids, at the state and times given, with the index rows of those it inserted:
+# a job whose id the org holds already is left as it is.
 _INSERT_MANY = """
 WITH job AS (
     INSERT INTO loom.jobs AS j (org, id, kind, namespace, agent, user_id, session_id,
@@ -305,9 +297,14 @@ WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
     ORDER BY j.created_at LIMIT $4 FOR UPDATE SKIP LOCKED) RETURNING 1)
 SELECT count(*) FROM gone
 """
-# `withdraw`: the listed ready jobs no run has started, deleted, since no run's lease needs
-# their row; then, in the same transaction, the rest cancelled, a running one keeping its
-# lease. A job a claim took after the first statement read it is running by the second.
+# `withdraw` locks the listed open jobs in id order first, as the fences and a redaction
+# lock, so a withdraw and an erasure never deadlock. Then the ready ones no run has started
+# are deleted, since no run's lease needs their row, and the rest cancelled, a running one
+# keeping its lease.
+_LOCK_WITHDRAWN = (
+    "SELECT 1 FROM loom.jobs j WHERE j.org = $1 AND j.kind = $2 AND j.id = ANY($3::uuid[]) "
+    f"AND {_OPEN} ORDER BY j.id FOR UPDATE"
+)
 _WITHDRAW_UNSTARTED = (
     "WITH gone AS (DELETE FROM loom.jobs j WHERE j.org = $1 AND j.kind = $2 "
     "AND j.id = ANY($3::uuid[]) AND j.state = 'ready' AND j.attempts = 0 RETURNING 1) "
@@ -377,9 +374,12 @@ _SCRUB_NAMESPACES = (
     "coalesce(j.payload->'memories', '{}') - $3::text[]) "
     "WHERE j.org = $1 AND j.id = ANY($2::uuid[])"
 )
-# The user's content, and the user's memories in each namespace.
+# The user's content, the user's memories in each namespace, and the job's identity when it
+# is the user's.
 _SCRUB_USER = """
 UPDATE loom.jobs j SET token = j.token + 1, updated_at = clock_timestamp(),
+    user_id = CASE WHEN j.user_id = $3 THEN '-' ELSE j.user_id END,
+    session_id = CASE WHEN j.user_id = $3 THEN '-' ELSE j.session_id END,
     payload = CASE WHEN j.payload ? 'memories' THEN jsonb_set(
         j.payload #- ARRAY['users', $3::text], '{memories}', (
             SELECT coalesce(jsonb_object_agg(e.key, e.value - $3::text), '{}')
@@ -527,6 +527,14 @@ class Carried(NamedTuple):
     finished_at: datetime | None = None
 
 
+class Copied(NamedTuple):
+    """What `copy` did: the rows it inserted, and the rows it skipped because Postgres
+    cannot store their identity, which the step counts in its boot log."""
+
+    inserted: int
+    skipped: int
+
+
 @dataclasses.dataclass(frozen=True)
 class Fenced:
     """What an erasure's fence did: the jobs it cancelled, which the erasure deletes
@@ -549,19 +557,19 @@ class _Indexed(NamedTuple):
     memory_ids: list[UUID]
 
 
-def _storable(value: Any) -> Any:
+def _encoded(value: Any) -> Any:
     if isinstance(value, str):
         if not value.isascii():
             value = as_valid_unicode(value)
         return value.replace("\x00", "?")
     if isinstance(value, Mapping):
-        return {_storable(k): _storable(v) for k, v in value.items()}
+        return {_encoded(k): _encoded(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_storable(v) for v in value]
+        return [_encoded(v) for v in value]
     return value
 
 
-def storable(payload: Mapping[str, Any]) -> dict[str, Any]:
+def encoded(payload: Mapping[str, Any]) -> dict[str, Any]:
     """A payload or summary as a job stores it: `?` for each NUL and lone surrogate in its
     content, the strings and map keys at any depth, which jsonb refuses. The user ids of
     `users` and the namespaces and users of `memories` are identity, never rewritten: a
@@ -570,21 +578,24 @@ def storable(payload: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in payload.items():
         if key == "users" and isinstance(value, Mapping):
-            out[key] = {user: _storable(part) for user, part in value.items()}
+            out[key] = {user: _encoded(part) for user, part in value.items()}
         elif key == "memories" and isinstance(value, Mapping):
             out[key] = {
-                ns: {user: _storable(ids) for user, ids in by_user.items()}
+                ns: {user: _encoded(ids) for user, ids in by_user.items()}
                 if isinstance(by_user, Mapping)
                 else by_user
                 for ns, by_user in value.items()
             }
         else:
-            out[_storable(key)] = _storable(value)
+            out[_encoded(key)] = _encoded(value)
     return out
 
 
-def _indexed(payload: Mapping[str, Any]) -> _Indexed:
-    payload = storable(payload)
+def _indexed(payload: Mapping[str, Any], user_id: str) -> _Indexed:
+    """The payload as stored and its index rows. The job's own user (`user_id`, unless
+    '-') is named in `users`, as an empty map when the job carries none of its content, so
+    the user's erasure finds the job through `job_users`."""
+    payload = encoded(payload)
     users = payload.get("users", {})
     memories = payload.get("memories", {})
     shaped = (
@@ -600,6 +611,8 @@ def _indexed(payload: Mapping[str, Any]) -> _Indexed:
             "a job's users map user ids to content, and its memories map namespaces to user "
             "ids to memory ids to content"
         )
+    if user_id != "-" and user_id not in users:
+        users = payload["users"] = {**users, user_id: {}}
     spelled = {
         ns: {
             user: {str(UUID(str(mid))): part for mid, part in ids.items()}
@@ -616,8 +629,10 @@ def _indexed(payload: Mapping[str, Any]) -> _Indexed:
     # A memory has one user: under two, a redaction would scrub only one copy.
     if len({(ns, mid) for ns, _, mid in named}) < len(named):
         raise ValueError("a job names a memory under two users")
+    if "memories" in payload:
+        payload["memories"] = spelled
     return _Indexed(
-        payload={**payload, "memories": spelled} if "memories" in payload else dict(payload),
+        payload=payload,
         users=sorted(users),
         memory_namespaces=[ns for ns, _, _ in named],
         memory_users=[user for _, user, _ in named],
@@ -625,19 +640,26 @@ def _indexed(payload: Mapping[str, Any]) -> _Indexed:
     )
 
 
-def _refuse_unstorable(job: NewJob, index: _Indexed) -> None:
-    """ValidationError for a job whose identity, or a user or namespace its payload names,
-    Postgres cannot store: written with `?` in its place, a request would run, and stay,
-    outside that user's erasure."""
+def _unstorable(job: NewJob, index: _Indexed) -> bool:
+    """Whether Postgres cannot store the job's identity, or a user or namespace its payload
+    names: written with `?` in its place, a request would run, and stay, outside that
+    user's erasure."""
     named = (job.org, job.namespace, job.agent, job.user_id, job.session_id, job.fair_key)
-    if pg.unstorable((*named, job.serial_key or "", index.users, index.memory_namespaces)) or (
-        pg.unstorable(index.memory_users)
-    ):
+    return pg.unstorable(
+        (*named, job.serial_key or "", index.users, index.memory_namespaces, index.memory_users)
+    )
+
+
+def _checked(job: NewJob) -> _Indexed:
+    """The job's payload indexed, or ValidationError when `_unstorable`."""
+    index = _indexed(job.payload, job.user_id)
+    if _unstorable(job, index):
         raise ValidationError(
             f"job {job.id}: its org, namespace, agent, user, session, keys or a user or "
             "namespace its payload names hold a NUL character or a lone surrogate, which "
             "Postgres cannot store"
         )
+    return index
 
 
 async def enqueue(
@@ -682,8 +704,7 @@ async def enqueue(
     if job_id is not None:
         await enqueue_many([new], conn=conn)
         return job_id
-    index = _indexed(payload)
-    _refuse_unstorable(new, index)
+    index = _checked(new)
     args = (
         org,
         new.id,
@@ -696,7 +717,7 @@ async def enqueue(
         serial_key,
         dedup_key,
         index.payload,
-        storable(new.summary),
+        encoded(new.summary),
         float(delay_s),
         index.users,
         index.memory_namespaces,
@@ -712,16 +733,13 @@ async def enqueue(
 _BATCH = 1000  # not a setting: jobs bound into one statement, not a knob
 
 
-def _bound(rows: Sequence[Carried]) -> tuple[Any, ...]:
-    """`_INSERT_MANY`'s arguments for `rows`, each refused when Postgres cannot store its
-    identity."""
+def _bound(rows: Sequence[tuple[Carried, _Indexed]]) -> tuple[Any, ...]:
+    """`_INSERT_MANY`'s arguments for `rows`, each with its payload indexed."""
     columns: list[list[Any]] = [[] for _ in range(18)]
     users: list[list[Any]] = [[], [], []]
     memories: list[list[Any]] = [[], [], [], [], []]
-    for row in rows:
+    for row, index in rows:
         job = row.job
-        index = _indexed(job.payload)
-        _refuse_unstorable(job, index)
         values: tuple[Any, ...] = (
             job.org,
             job.id,
@@ -733,7 +751,7 @@ def _bound(rows: Sequence[Carried]) -> tuple[Any, ...]:
             job.fair_key,
             job.serial_key,
             index.payload,
-            storable(job.summary),
+            encoded(job.summary),
             row.state,
             row.due_at,
             float(job.delay_s),
@@ -754,15 +772,15 @@ def _bound(rows: Sequence[Carried]) -> tuple[Any, ...]:
     return (*columns, *users, *memories)
 
 
-async def _insert_many(rows: Sequence[Carried], conn: Any) -> int:
+async def _insert_many(rows: Sequence[tuple[Carried, _Indexed]], conn: Any) -> int:
     """Insert `rows` in statements of `_BATCH` jobs, the first of each id given, in `conn`'s
     transaction or one of its own; returns how many the org did not hold already."""
-    firsts: list[Carried] = []
+    firsts: list[tuple[Carried, _Indexed]] = []
     seen: set[tuple[str, UUID]] = set()
-    for row in rows:
+    for row, index in rows:
         if (row.job.org, row.job.id) not in seen:
             seen.add((row.job.org, row.job.id))
-            firsts.append(row)
+            firsts.append((row, index))
     batches = [_bound(firsts[at : at + _BATCH]) for at in range(0, len(firsts), _BATCH)]
     if not batches:
         return 0
@@ -775,20 +793,24 @@ async def _insert_many(rows: Sequence[Carried], conn: Any) -> int:
 async def enqueue_many(jobs: Sequence[NewJob], *, conn: Any = None) -> int:
     """Ready jobs of given ids, with their index rows, in one statement for each thousand,
     in `conn`'s transaction when given, else in one of its own. A job whose id the org
-    holds already is left as it is. Returns how many were inserted."""
-    return await _insert_many([Carried(job, "ready") for job in jobs], conn)
+    holds already is left as it is. Returns how many were inserted. A job whose identity
+    Postgres cannot store is a ValidationError, and nothing is inserted."""
+    return await _insert_many([(Carried(job, "ready"), _checked(job)) for job in jobs], conn)
 
 
-async def copy(conn: Any, rows: Sequence[Carried]) -> int:
+async def copy(conn: Any, rows: Sequence[Carried]) -> Copied:
     """A moved queue's rows at their ids, states, due times and enqueue times, in `conn`'s
     transaction (a one-time step's page). A row whose id the org holds already is left as
-    it is, never replaced. Returns how many were inserted. A row whose state is not ready,
-    failed or done is a ValueError: no run survives the move, and two running rows of one
-    serial key would fail every boot on `jobs_serial`."""
+    it is, never replaced. A row whose identity Postgres cannot store, which a
+    ClickHouse-only deployment may hold, is skipped and counted, so the step's page passes.
+    A row whose state is not ready, failed or done is a ValueError: no run survives the
+    move, and two running rows of one serial key would fail every boot on `jobs_serial`."""
     for row in rows:
         if row.state not in ("ready", "failed", "done"):
             raise ValueError(f"job {row.job.id}: a copied row is ready, failed or done")
-    return await _insert_many(rows, conn)
+    indexed = [(row, _indexed(row.job.payload, row.job.user_id)) for row in rows]
+    kept = [(row, index) for row, index in indexed if not _unstorable(row.job, index)]
+    return Copied(await _insert_many(kept, conn), len(rows) - len(kept))
 
 
 def _taken(rows: Sequence[Any], kind: str, deadline: float) -> list[Job]:
@@ -812,12 +834,25 @@ def _taken(rows: Sequence[Any], kind: str, deadline: float) -> list[Job]:
 
 
 async def _take(
-    conn: Any, org: str, kind: str, picks: Sequence[Any], lease_s: float, started: float
+    conn: Any, kind: str, picks: Sequence[Any], lease_s: float, started: float
 ) -> list[Job]:
-    """Take the picked jobs of the org, a serial one only under its key's advisory lock."""
-    keys = sorted({p["serial_key"] for p in picks if p["serial_key"] is not None})
-    held = [r["k"] for r in await conn.fetch(_TRY_KEYS, org, kind, keys)] if keys else []
-    rows = await conn.fetch(_TAKE, org, kind, [p["id"] for p in picks], held, float(lease_s))
+    """Take the picked jobs (each pick's org, id and serial key), a serial one only under
+    its key's advisory lock, so two claims never take two jobs of one key."""
+    if not picks:
+        return []
+    keys = sorted({(p["org"], p["serial_key"]) for p in picks if p["serial_key"] is not None})
+    held: list[Any] = []
+    if keys:
+        held = await conn.fetch(_TRY_KEYS, kind, [o for o, _ in keys], [k for _, k in keys])
+    rows = await conn.fetch(
+        _TAKE,
+        kind,
+        [p["org"] for p in picks],
+        [p["id"] for p in picks],
+        [h["o"] for h in held],
+        [h["k"] for h in held],
+        float(lease_s),
+    )
     return _taken(rows, kind, pg_lease.lease_deadline(lease_s, started))
 
 
@@ -844,7 +879,7 @@ async def claim(
         if org is None:
             return None, []
         picks = await conn.fetch(_PICK, org, kind, limit * _CANDIDATES_PER_JOB, limit)
-        return org, await _take(conn, org, kind, picks, lease_s, started)
+        return org, await _take(conn, kind, picks, lease_s, started)
 
 
 async def claim_keys(
@@ -861,22 +896,23 @@ async def claim_keys(
     and the keys' first jobs oldest first. A key whose serial key runs a job under a live
     lease is left out, and one whose running job's lease passed has that job taken again
     in place. A kind with a serial key gives all jobs of a fairness key the same one (the
-    webhook kind: its webhook id). The `refused` orgs and deleted ones are left out. Kinds:
-    those `jobs_due_by_key` holds."""
+    webhook kind: its webhook id). The `refused` orgs and deleted ones are left out. A kind
+    `jobs_due_by_key` does not hold is a ValueError."""
+    if kind not in _KEYED_KINDS:
+        raise ValueError(f"claim_keys serves the kinds {_KEYED_KINDS}, not {kind!r}")
     if not keys:
         return []
     started = time.monotonic()
     orgs, fair_keys = [k[0] for k in keys], [k[1] for k in keys]
-    args = (kind, orgs, fair_keys, list(refused), float(lease_s), int(limit))
     async with pg.transaction() as conn:
-        rows = await conn.fetch(_TAKE_KEYS, *args)
-    return _taken(rows, kind, pg_lease.lease_deadline(lease_s, started))
+        picks = await conn.fetch(_PICK_KEYS, kind, orgs, fair_keys, list(refused), int(limit))
+        return await _take(conn, kind, picks, lease_s, started)
 
 
 async def claim_ids(org: str, kind: str, ids: Sequence[UUID], *, lease_s: float) -> list[Job]:
-    """The listed jobs of the org still due, each leased for `lease_s`, so an op and a worker
-    never run one job at once: one another claim holds, or a later one of a serial key, is
-    left out."""
+    """The listed jobs of the org still due, each leased for `lease_s`, so an op and a
+    worker never run one job at once: one another claim holds, or a later one of a serial
+    key, is left out."""
     started = time.monotonic()
     async with pg.transaction() as conn:
         picks: list[Any] = []
@@ -886,15 +922,16 @@ async def claim_ids(org: str, kind: str, ids: Sequence[UUID], *, lease_s: float)
                 if pick["serial_key"] is not None:
                     keys.add(pick["serial_key"])
                 picks.append(pick)
-        return await _take(conn, org, kind, picks, lease_s, started)
+        return await _take(conn, kind, picks, lease_s, started)
 
 
 async def withdraw(org: str, kind: str, ids: Sequence[UUID]) -> int:
-    """Jobs whose work landed elsewhere, in one transaction: the ready ones no run started
-    deleted, and the rest cancelled, a running one keeping its lease until `sweep` of
-    `cancelled` deletes it once quiet. A finished one is left as it is. Returns how many it
-    deleted or cancelled."""
+    """Jobs whose work landed elsewhere, in one transaction that first locks them in id
+    order, as an erasure's fence does: the ready ones no run started deleted, and the rest
+    cancelled, a running one keeping its lease until `sweep` of `cancelled` deletes it once
+    quiet. A finished one is left as it is. Returns how many it deleted or cancelled."""
     async with pg.transaction() as conn:
+        await conn.execute(_LOCK_WITHDRAWN, org, kind, list(ids))
         deleted = await conn.fetchval(_WITHDRAW_UNSTARTED, org, kind, list(ids))
         cancelled = await conn.fetchval(_WITHDRAW_STARTED, org, kind, list(ids))
     return int(deleted) + int(cancelled)
@@ -989,15 +1026,15 @@ async def save(
     summary: Mapping[str, Any] | None = None,
     conn: Any = None,
 ) -> Job:
-    """The run's new payload, its users and memories indexed again, and its new summary
-    when given."""
-    index = _indexed(payload)
+    """The run's new payload, its users (the job's own user among them) and memories
+    indexed again, and its new summary when given."""
+    index = _indexed(payload, job.user_id)
     if pg.unstorable((index.users, index.memory_namespaces, index.memory_users)):
         raise ValidationError(
             f"job {job.id}: a user or namespace its payload names holds a NUL character or a "
             "lone surrogate, which Postgres cannot store"
         )
-    stored = None if summary is None else storable(summary)
+    stored = None if summary is None else encoded(summary)
     args = (
         job.org,
         job.id,

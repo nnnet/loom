@@ -28,7 +28,7 @@ def test_a_payload_is_indexed_by_its_users_and_its_memories() -> None:
         "memories": {"ns": {"u3": {str(MEMORY_ID).upper(): "text"}}},
         "step": 1,
     }
-    index = jobs._indexed(payload)
+    index = jobs._indexed(payload, "-")
     # The id spelled as a redaction matches it.
     assert index.payload == {**payload, "memories": {"ns": {"u3": {str(MEMORY_ID): "text"}}}}
     assert index.users == ["u1", "u2"]
@@ -37,7 +37,19 @@ def test_a_payload_is_indexed_by_its_users_and_its_memories() -> None:
         ["u3"],
         [MEMORY_ID],
     )
-    assert jobs._indexed({"step": 1}) == jobs._Indexed({"step": 1}, [], [], [], [])
+    assert jobs._indexed({"step": 1}, "-") == jobs._Indexed({"step": 1}, [], [], [], [])
+
+
+def test_a_jobs_own_user_is_named_in_its_users() -> None:
+    """A job written under a user names that user in `users`, an empty map when it carries
+    none of the user's content, so the user's erasure finds it through `job_users`."""
+    assert jobs._indexed({"step": 1}, "u1") == jobs._Indexed(
+        {"step": 1, "users": {"u1": {}}}, ["u1"], [], [], []
+    )
+    index = jobs._indexed({"users": {"u2": {"m": 1}}}, "u1")
+    assert index.payload == {"users": {"u2": {"m": 1}, "u1": {}}}
+    assert index.users == ["u1", "u2"]
+    assert jobs._indexed({"users": {"u1": {"m": 1}}}, "u1").payload == {"users": {"u1": {"m": 1}}}
 
 
 @pytest.mark.parametrize(
@@ -57,10 +69,10 @@ def test_a_payload_is_indexed_by_its_users_and_its_memories() -> None:
 )
 def test_a_payload_of_another_shape_is_refused(payload: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
-        jobs._indexed(payload)
+        jobs._indexed(payload, "-")
 
 
-def test_storable_replaces_what_jsonb_refuses_in_content_and_never_in_identity() -> None:
+def test_encoded_replaces_what_jsonb_refuses_in_content_and_never_in_identity() -> None:
     lone = "\ud800"
     payload = {
         "note": f"a{lone}b\x00",
@@ -68,18 +80,18 @@ def test_storable_replaces_what_jsonb_refuses_in_content_and_never_in_identity()
         "users": {"u1": {"messages": [f"hi\x00{lone}"], f"key{lone}": "v"}},
         "memories": {"ns": {"u1": {str(MEMORY_ID): "text\x00"}}},
     }
-    assert jobs.storable(payload) == {
+    assert jobs.encoded(payload) == {
         "note": "a?b?",
         "nested": [{"k??": ["x?"]}],
         "users": {"u1": {"messages": ["hi??"], "key?": "v"}},
         "memories": {"ns": {"u1": {str(MEMORY_ID): "text?"}}},
     }
-    assert jobs.storable({"delivery": {"last_error": "bad\x00"}}) == {
+    assert jobs.encoded({"delivery": {"last_error": "bad\x00"}}) == {
         "delivery": {"last_error": "bad?"}
     }
     # A user or namespace key is identity: left as it is, for the enqueue to refuse.
     named = {"users": {"u\x00": {}}, "memories": {f"n{lone}": {"u\x00": {}}}}
-    assert jobs.storable(named) == named
+    assert jobs.encoded(named) == named
 
 
 @pytest.mark.parametrize(
@@ -98,7 +110,8 @@ def test_a_job_whose_identity_postgres_cannot_store_is_refused(
     identity: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Rewritten to `?`, its content would run and stay outside that user's erasure. Refused
-    before any statement, by each way a job is written."""
+    before any statement by each way a request writes a job, and skipped and counted by a
+    moved queue's copy, so the step's page still passes."""
 
     def no_postgres() -> None:
         raise AssertionError("no statement is sent")
@@ -112,8 +125,7 @@ def test_a_job_whose_identity_postgres_cannot_store_is_refused(
     new = jobs.NewJob("o", MEMORY_ID, "k", payload, **identity)
     with pytest.raises(ValidationError):
         asyncio.run(jobs.enqueue_many([new]))
-    with pytest.raises(ValidationError):
-        asyncio.run(jobs.copy(object(), [jobs.Carried(new, "ready")]))
+    assert asyncio.run(jobs.copy(object(), [jobs.Carried(new, "ready")])) == (0, 1)
 
 
 def test_a_copied_row_is_never_running() -> None:
@@ -123,6 +135,13 @@ def test_a_copied_row_is_never_running() -> None:
     for state in ("running", "cancelled"):
         with pytest.raises(ValueError):
             asyncio.run(jobs.copy(object(), [jobs.Carried(new, state)]))
+
+
+def test_claim_keys_refuses_a_kind_its_index_does_not_hold() -> None:
+    """`jobs_due_by_key` holds the webhook and extraction kinds alone: another kind's keys
+    would never be found, so its claims would starve."""
+    with pytest.raises(ValueError):
+        asyncio.run(jobs.claim_keys("instance_transfer", [("o", "k")], limit=1, lease_s=60))
 
 
 def test_a_job_of_a_given_id_takes_no_dedup_key() -> None:
