@@ -271,7 +271,8 @@ def test_coding_descriptions_derive_from_the_core_texts():
         "rejected option",
         "trunk code namespace",
         "Name a run_id only when your session start gives you one",
-        "notes_settled",
+        "settles its note: do that only on the user's answer",
+        "notes_settled is not empty and the user did not ask you to settle",
     ):
         assert must in record, must
     # the core tier does not see the coding texts

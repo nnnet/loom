@@ -282,10 +282,10 @@ run in this order:
 2. Else the run the `X-Loom-Run-Id` header names, when that run is active in the call's
    namespace. The Python SDK's run scope sends the header over HTTP, and an orchestrator
    can send it on the MCP connection of an agent it started under its run. Over MCP the
-   header names the run of `run.intent` and `question.ask` only: every other MCP call
-   files its reads under the session's run, a `decision.record` that names no run takes
-   the header's run by its own rule ([MCP sessions](#mcp-sessions)), and a connection to
-   the `assistant` toolset names no run with it.
+   header names the run of `run.intent` and `question.ask`, and by its own rule that of a
+   `decision.record` that names no run ([MCP sessions](#mcp-sessions)); every other MCP
+   call files its reads under the session's run, and a connection to the `assistant`
+   toolset names no run with it.
 3. Else the call is refused with 422 `RUN_REQUIRED`: pass `run_id`.
 
 The header is a claim, not an address: a header that names a run that is absent, closed

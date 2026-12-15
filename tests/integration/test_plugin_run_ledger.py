@@ -361,12 +361,6 @@ DECISION = {
 }
 
 
-def _writer(org: str, ns: str, subject: str) -> str:
-    from server.auth.jwt import mint_token
-
-    return mint_token(subject=subject, org=org, namespaces=[ns], roles=["writer"], ttl_seconds=900)
-
-
 def _http(c: httpx.Client, token: str, op: str, **body: Any) -> dict[str, Any]:
     r = c.post(f"/v1/{op}", json=body, headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200, r.text[:400]
@@ -413,9 +407,17 @@ def _recorded_over_mcp(c: httpx.Client, token: str, claim: str) -> str:
     return key
 
 
-def test_mcp_decision_record_carries_the_claimed_run(control_plane_url: str) -> None:
+def test_mcp_decision_record_carries_the_claimed_run(
+    control_plane_url: str, mint_test_token: Any
+) -> None:
     org, ns = unique_org("claimed-run"), "ledger"
-    token = _writer(org, ns, f"maya-{uuid.uuid4().hex[:6]}")
+    token = mint_test_token(
+        org=org,
+        namespaces=[ns],
+        roles=["writer"],
+        subject=f"maya-{uuid.uuid4().hex[:6]}",
+        ttl_seconds=900,
+    )
     with httpx.Client(base_url=control_plane_url, timeout=30) as c:
         run_id = _begun(c, token, org, ns)
         key = _recorded_over_mcp(c, token, run_id)
@@ -427,12 +429,22 @@ def test_mcp_decision_record_carries_the_claimed_run(control_plane_url: str) -> 
         assert wait_until(listed, description="the run's decisions") == [(key, run_id)]
 
 
-def test_mcp_decision_record_ignores_another_persons_run(control_plane_url: str) -> None:
+def test_mcp_decision_record_ignores_another_persons_run(
+    control_plane_url: str, mint_test_token: Any
+) -> None:
     from server.tasks.domain.session_runs import is_reserved_run_id
 
     org, ns = unique_org("claimed-run"), "ledger"
-    maya = _writer(org, ns, f"maya-{uuid.uuid4().hex[:6]}")
-    omar = _writer(org, ns, f"omar-{uuid.uuid4().hex[:6]}")
+    maya, omar = (
+        mint_test_token(
+            org=org,
+            namespaces=[ns],
+            roles=["writer"],
+            subject=f"{name}-{uuid.uuid4().hex[:6]}",
+            ttl_seconds=900,
+        )
+        for name in ("maya", "omar")
+    )
     with httpx.Client(base_url=control_plane_url, timeout=30) as c:
         omars_run = _begun(c, omar, org, ns)
         key = _recorded_over_mcp(c, maya, omars_run)

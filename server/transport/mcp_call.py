@@ -489,7 +489,7 @@ async def _call_tool(
             # POLICY_FORBIDDEN
             return refused
 
-        input_obj = await _begin_session_run(call, defaults, run_caller)
+        input_obj = await _input_with_session_run(call, defaults, run_caller)
 
         # Set before the replay gate and the handler: a replay's span needs the
         # tenant's tags for erasure, and the handler's provider spans read this identity.
@@ -645,15 +645,15 @@ def _stamp_session_run(
         return None, False
 
 
-async def _begin_session_run(
+async def _input_with_session_run(
     call: _AdmittedCall, defaults: dict[str, str] | None, run_caller: _mcp_runs.Caller | None
 ) -> BaseModel:
-    """The session run begins for the admitted call (`_bind_session_run`), and the input
-    takes the run its handler gets: a stamped run the handler reads only once the run's
-    row is written (`_input_with_readable_run`), and a decision's claimed run in place of
-    the session's (`_input_with_claimed_run`)."""
+    """The input the handler gets, with the run it carries. The session run begins for
+    the admitted call (`_bind_session_run`); a stamped run the handler reads stays only
+    once the run's row is written (`_input_with_readable_run`); a decision takes the
+    caller's claimed run in place of the session's (`_input_with_claimed_run`)."""
     await _bind_session_run(call.op, defaults, call.mcp_session_id, run_caller)
-    await _input_with_readable_run(call)
+    call.input_obj = await _input_with_readable_run(call)
     return await _input_with_claimed_run(call, defaults)
 
 

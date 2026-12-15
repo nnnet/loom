@@ -2762,14 +2762,17 @@ CODING_TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     # A coding session records its choices under its run; the edge and precedent detail
     # stays on `all`. A connection without the run header (Codex) is given its run id at
-    # session start. A revised choice settles its upstream notes, so the user hears of it.
+    # session start. Settling an upstream note waits for the user, as in the core text:
+    # depends_on stays in the schema here.
     "decision.record": (
         "Record a choice between options: the outcome, why, and each rejected option as "
         "'<option>, because <why it was rejected>', with the files it is about. A team "
         "decision goes in the repository's trunk code namespace; if that write is refused, "
         "in this session's namespace. Name a run_id only when your session start gives you "
-        "one; otherwise the session's run is used. If notes_settled is not empty, tell the "
-        "user which upstream changes it cleared."
+        "one; otherwise the session's run is used. Recording a flagged decision again, or "
+        "naming a depends_on key again, settles its note: do that only on the user's "
+        "answer; if notes_settled is not empty and the user did not ask you to settle, "
+        "tell the user which upstream changes it cleared."
     ),
     # Every save / don't-save / revision / TTL sentence is the core text; the
     # chat confirmation habit goes: the coding client shows the tool result

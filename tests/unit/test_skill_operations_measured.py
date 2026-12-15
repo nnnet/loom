@@ -90,7 +90,9 @@ LABELS: dict[str, Text] = {
     ".claude/skills/loom-dev-setup": Text(),
     ".claude/skills/loom-file-issue": Text(
         # `memory.search` stands in an example issue title, which is about that op.
-        operation=_names("memory.search loom_code_bisect_candidates loom_tracker_duplicate_check"),
+        operation=_names(
+            "memory.search loom_code_bisect_candidates tracker.duplicate_check loom_op"
+        ),
     ),
     ".claude/skills/loom-investigate-ci": Text(),
     ".claude/skills/loom-pre-push": Text(),

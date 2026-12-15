@@ -687,7 +687,7 @@ def test_roster_sizes_derive_from_the_registry():
 # description adds net on coding: the text that tells a client how to keep a standing fact.
 CODING_CEILING_END = 10_504
 COMPACT_CEILING_END = 4_052
-CODING_CEILING = 10_208
+CODING_CEILING = 10_248
 COMPACT_CEILING = 4_034
 
 
@@ -741,7 +741,7 @@ def test_listing_budget_chars_over_four():
     # sentence, so the compact and plugin listings carry them whole.
     # `loom_code_rename_plan` costs 275 tokens (201 in the compact listing), its size hint
     # included, and the coding impact text's pointer to it 10.
-    # `loom_decision_record` costs 418 tokens with its coding text: a coding session
+    # `loom_decision_record` costs 458 tokens with its coding text: a coding session
     # records its choices without asking. It took the place of the duplicate check (714),
     # which `tracker` lists and `loom_op` reaches.
     assert _tok({"tools": _listing("coding", False)}) <= CODING_CEILING
@@ -1090,9 +1090,9 @@ def test_tracker_toolset_lists_the_tracker_record_bisect_pr_check_and_impact_wit
     # `loom_code_rename_plan` and the impact text's pointer to it cost the union 286
     # tokens.
     # memory.set's `pinned` field description (12 tokens).
-    # `loom_decision_record` with its coding text (418 tokens): on coding, it took the
+    # `loom_decision_record` with its coding text (458 tokens): on coding, it took the
     # place of the duplicate check, which this union lists from `tracker`.
-    assert _tok({"tools": union}) <= 12_988
+    assert _tok({"tools": union}) <= 13_028
     assert "tracker.answer" not in _MCP_CORE_OPS
     assert _tok({"tools": _listing("tracker", False)}) <= 9_000
 

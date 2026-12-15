@@ -547,7 +547,7 @@ def test_call_tool_stamps_writes_only_and_binds_the_ledger_run() -> None:
     authorized_at = call.index("await _authorize_call(")
     slot_at = call.index("_hold_tenant_slot(call, slots)")
     admitted_at = call.index("await _admission_refusal(call)")
-    begin_at = call.index("input_obj = await _begin_session_run(call, defaults, run_caller)")
+    begin_at = call.index("input_obj = await _input_with_session_run(call, defaults, run_caller)")
     handler_at = call.index("result = await op.handler(input_obj)")
     # Stamped before validation; a call whose token names no org takes its org's slot once
     # authorized and before admission; begun only once the call is admitted, and before
@@ -573,7 +573,7 @@ def test_the_run_begins_before_the_input_takes_its_run(monkeypatch: pytest.Monke
 
     async def readable(call: Any) -> Any:
         order.append("readable")
-        return call.input_obj
+        return call.input_obj.model_copy(update={"outcome": "settled"})
 
     async def claimed(*_: Any) -> bool:
         order.append("claim")
@@ -600,11 +600,12 @@ def test_the_run_begins_before_the_input_takes_its_run(monkeypatch: pytest.Monke
     )
     token = run_context.set_claimed_run("cc-1")
     try:
-        served = asyncio.run(mcp_call._begin_session_run(call, DEFAULTS, caller))
+        served = asyncio.run(mcp_call._input_with_session_run(call, DEFAULTS, caller))
     finally:
         run_context.claimed_run_var.reset(token)
     assert order == ["begin", "readable", "claim"]
-    assert served is call.input_obj and served.run_id == "cc-1"
+    # the claim step starts from the input the readable step returned
+    assert served is call.input_obj and served.run_id == "cc-1" and served.outcome == "settled"
 
 
 # ---- an op that reads its run in the call's namespace ----

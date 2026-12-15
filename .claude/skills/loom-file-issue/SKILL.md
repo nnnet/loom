@@ -17,7 +17,7 @@ gh issue list --repo ClickHouse/loom --state all --search "<two or three distinc
 gh pr list --repo ClickHouse/loom --state all --search "<same terms>" -L 10
 ```
 
-With the Loom plugin connected, also call its `loom_tracker_duplicate_check` tool with the title, body and any stack frames: it matches by meaning, not phrase. A duplicate gets a comment with your new evidence on the existing issue, not a second issue. A fix already on `main` gets no issue; say which commit fixed it.
+With the Loom plugin connected, also run `tracker.duplicate_check` through `loom_op` (`{"op": "tracker.duplicate_check", "arguments": {...}}`) with the title, body and any stack frames: it matches by meaning, not phrase. A duplicate gets a comment with your new evidence on the existing issue, not a second issue. A fix already on `main` gets no issue; say which commit fixed it.
 
 ## 2. Reproduce it
 
