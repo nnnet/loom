@@ -764,7 +764,7 @@ async def test_a_carried_batch_takes_its_later_parts_and_its_apply_sizes_the_uns
     last = await _upload(batch, 1)
     assert (last.parts_received, last.complete) == (2, True)
     payload = (await _job(batch))["payload"]
-    assert (payload["received"], payload["bytes"], payload["carried"]) == (2, len(parts[1]), True)
+    assert (payload["received"], payload["bytes"]) == (2, len(parts[1]))
     assert await _hashes(batch) == {0: (_sha(parts[0]), None), 1: (_sha(parts[1]), len(parts[1]))}
     result = await _apply_pass()
     assert result.batches_applied == 1
@@ -785,7 +785,9 @@ async def test_a_carried_batch_past_the_cap_fails_naming_it_before_reading_a_par
     assert status.status == "failed"
     assert status.error == (
         f"VALIDATION_FAILED: the batch's parts are {len(DELTA)} bytes, past {cap} "
-        "(code_scip_max_batch_bytes); split the delta into smaller batches"
+        "(code_scip_max_batch_bytes); an operator can raise LOOM_CODE_SCIP_MAX_BATCH_BYTES, "
+        "with about 20 times it in the apply worker's memory, then run `loom code scip-retry` "
+        "on the batch"
     )
 
 

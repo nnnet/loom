@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 
 import pydantic
 
+from server.code.domain.index.blame_range import sha_text
 from server.code.domain.index.scip_jobs import KIND
 from server.core import jobs, org_registry, pg, rmt_carry
 from server.core.datetimes import naive_utc_now
@@ -42,7 +43,7 @@ from server.workers.status import record_pass
 
 if TYPE_CHECKING:
     from server.code.app.index.scip_delta import ScipApplyStats, ScipDelta
-    from server.code.store.index import CodeRepo
+    from server.code.store.index import CodeRepo, pg_scip_jobs
     from server.code.store.index.scip_staging import ScipPart
 
 logger = logging.getLogger("loom.workers.code_scip_apply")
@@ -143,7 +144,7 @@ async def _run(result: CodeScipApplyResult) -> None:
         if not org_registry.takes_work(org, refused):
             continue  # its org is not active on this cell: the batch waits
         batch_id = str(batch["batch_id"])
-        commit = _fixed_str(batch.get("commit_sha"))
+        commit = sha_text(batch.get("commit_sha"))
         try:
             delta = _decode(await repo.scip_parts(org, ns, batch_id))
             stats = await apply_delta(
@@ -154,7 +155,7 @@ async def _run(result: CodeScipApplyResult) -> None:
                 ns,
                 batch_id,
                 commit_sha=commit,
-                base_sha=_fixed_str(batch.get("base_sha")),
+                base_sha=sha_text(batch.get("base_sha")),
                 total_parts=int(batch.get("total_parts") or 0),
                 status="applied",
                 producer=str(batch.get("producer") or ""),
@@ -185,7 +186,7 @@ async def _run(result: CodeScipApplyResult) -> None:
                     ns,
                     batch_id,
                     commit_sha=commit,
-                    base_sha=_fixed_str(batch.get("base_sha")),
+                    base_sha=sha_text(batch.get("base_sha")),
                     total_parts=int(batch.get("total_parts") or 0),
                     status="failed",
                     # `code.scip_status` returns it: the kind, or Loom's words about the
@@ -205,7 +206,7 @@ def _decode(parts: Sequence[ScipPart]) -> ScipDelta:
     payload = "".join(str(p["payload"]) for p in parts)
     for p in parts:
         got = hashlib.sha256(str(p["payload"]).encode()).hexdigest()
-        want = _fixed_str(p.get("payload_hash"))
+        want = sha_text(p.get("payload_hash"))
         if want and got != want:
             raise ValidationError(f"part {p['seq']} hash mismatch")
     try:
@@ -345,14 +346,14 @@ async def _apply_held(repo: CodeRepo, held: jobs.Held, pass_ends: float) -> Scip
     job = held.job
     org, ns, batch = job.org, job.namespace, job.payload
     batch_id, producer = str(batch["batch_id"]), str(batch.get("producer") or "")
-    if batch.get("carried"):
-        await _require_under_cap(repo, job)
     recorded = await pg_scip_jobs.recorded_parts(job)
-    stored = await repo.scip_parts_named(org, ns, batch_id, list(recorded.values()))
+    await _require_under_cap(repo, job, recorded)
+    hashes = {seq: part.payload_hash for seq, part in recorded.items()}
+    stored = await repo.scip_parts_named(org, ns, batch_id, list(hashes.values()))
     named = {
         int(p["seq"]): p
         for p in stored
-        if recorded.get(int(p["seq"])) == _fixed_str(p.get("payload_hash"))
+        if hashes.get(int(p["seq"])) == sha_text(p.get("payload_hash"))
     }
     parts = []
     for seq in range(int(batch["total_parts"])):
@@ -382,28 +383,23 @@ async def _apply_held(repo: CodeRepo, held: jobs.Held, pass_ends: float) -> Scip
     return stats
 
 
-async def _require_under_cap(repo: CodeRepo, job: jobs.Job) -> None:
-    """A batch the boot carried from a ClickHouse-only build has parts recorded with no
-    size. Their bytes are summed in ClickHouse before any payload is read, so a batch
+async def _require_under_cap(
+    repo: CodeRepo, job: jobs.Job, recorded: dict[int, pg_scip_jobs.Recorded]
+) -> None:
+    """A part the boot carried from a ClickHouse-only build is recorded with no size. The
+    bytes of such parts are summed in ClickHouse before any payload is read, so a batch
     past `code_scip_max_batch_bytes` fails naming it rather than taking the worker's
     memory."""
-    from server.code.store.index import pg_scip_jobs
-
-    unsized = await pg_scip_jobs.unsized_parts(job)
+    unsized = {seq: part.payload_hash for seq, part in recorded.items() if part.bytes is None}
     if not unsized:
         return
     batch_id = str(job.payload["batch_id"])
-    stored = await repo.scip_parts_bytes(job.org, job.namespace, batch_id, unsized)
-    size = int(job.payload.get("bytes") or 0) + stored
+    size = sum(part.bytes or 0 for part in recorded.values())
+    size += await repo.scip_parts_bytes(job.org, job.namespace, batch_id, unsized)
     cap = settings.code_scip_max_batch_bytes
     if size > cap:
         raise ValidationError(
-            f"the batch's parts are {size} bytes, past {cap} (code_scip_max_batch_bytes); "
-            "split the delta into smaller batches"
+            f"the batch's parts are {size} bytes, past {cap} (code_scip_max_batch_bytes); an "
+            "operator can raise LOOM_CODE_SCIP_MAX_BATCH_BYTES, with about 20 times it in the "
+            "apply worker's memory, then run `loom code scip-retry` on the batch"
         )
-
-
-def _fixed_str(v: object) -> str:
-    if isinstance(v, bytes):
-        return v.decode("utf-8", "replace").rstrip("\x00")
-    return str(v or "")

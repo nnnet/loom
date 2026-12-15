@@ -873,9 +873,9 @@ memory the workers process has. The full index of such a tree takes about an hou
   `LOOM_CODE_SCIP_MAX_BATCH_BYTES` is refused at its upload: to take a larger delta, raise
   the setting and give the workers process about 20 times it in memory. A deployment's
   first boot under the Postgres authority keeps the batches still pending and those that
-  failed in the last 7 days; `code.scip_status` answers 404 for a batch applied before it.
-  A kept batch past the cap fails at its apply, naming it: raise the setting the same way,
-  then run `loom code scip-retry` on it.
+  failed; `code.scip_status` answers 404 for a batch applied before it. A kept batch past
+  the cap fails at its apply, naming it: raise the setting the same way, then run
+  `loom code scip-retry` on it.
 - **Manual and CI producers** live in `scripts/scip_harness/` (`run_delta.sh`,
   `run_typescript_delta.sh`, `run_python_delta.sh`, `run_go_monorepo_delta.sh`,
   `scip_to_delta.py`; see its README).

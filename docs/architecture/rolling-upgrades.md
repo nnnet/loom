@@ -6014,12 +6014,12 @@ full stop covers it.
      reached both builds would complete on neither, and two applies could run in one
      namespace, so the full stop the first release after 1.4 needs covers this change: no
      N-1 process serves beside N. Before a process of N serves under the Postgres authority,
-     its first boot's one-time step `queue_carried:code_scip_batches` (rule 291) makes a job
+     its first boot's one-time step `queue_carried:code_scip_batches` (rule 295) makes a job
      of each batch an earlier build left pending, with a hash row for each part it holds,
-     and of each batch that failed in the last 7 days, which `loom code scip-retry` can
-     still apply; their parts stay in `code_scip_parts`. An applied batch is not carried,
-     and `code.scip_status` answers 404 for it, as for a batch past its 30 days. After the
-     step N reads no `code_scip_batches` row. Under the ClickHouse authority the tables, the
+     and of each batch that failed, which `loom code scip-retry` can still apply; their
+     parts stay in `code_scip_parts`. An applied batch is not carried, and
+     `code.scip_status` answers 404 for it, as for a batch past its 30 days. After the step
+     N reads no `code_scip_batches` row. Under the ClickHouse authority the tables, the
      statements and the worker are N-1's. A rollback leaves the jobs, which N-1 does not
      read: batches uploaded to N are uploaded again.
 
@@ -6027,14 +6027,14 @@ full stop covers it.
      Postgres migration `053_mode_step_passes.sql`): under the Postgres authority, before
      a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
      passed, and N's CLI refuses a command that runs an erasure saga until every one has
-     ([how a table moves](storage-layout.md#how-a-table-moves)). N names no step yet. A
-     step may be added only by a release whose upgrade is a full stop: a process of the
-     build before it would run sagas while the step copies. N is the first release after
-     1.4, whose upgrade is a full stop, so no N-1 process runs beside N's first boot.
-     Under the ClickHouse authority N runs no step and reads no record. A rollback is the
-     full stop's restore; N-1 ignores the table. `tests/unit/test_mode_steps.py` and
-     `tests/integration/test_mode_steps_pg.py` check the steps and the gate; the
-     mixed-version gate does not check this rule.
+     ([how a table moves](storage-layout.md#how-a-table-moves)); its one step carries the
+     compiler-tier batches (rule 294). A step may be added only by a release whose upgrade
+     is a full stop: a process of the build before it would run sagas while the step copies.
+     N is the first release after 1.4, whose upgrade is a full stop, so no N-1 process runs
+     beside N's first boot. Under the ClickHouse authority N runs no step and reads no
+     record. A rollback is the full stop's restore; N-1 ignores the table.
+     `tests/unit/test_mode_steps.py` and `tests/integration/test_mode_steps_pg.py` check the
+     steps and the gate; the mixed-version gate does not check this rule.
 
 ## What checks them
 

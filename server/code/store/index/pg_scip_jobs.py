@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from server.code.domain.index.scip_jobs import KIND, RETENTION_DAYS, job_id
@@ -90,7 +90,7 @@ _FOUND = (
     "AND state <> 'cancelled'"
 )
 _PARTS = (
-    "SELECT seq, payload_hash FROM loom.job_part_hashes "
+    "SELECT seq, payload_hash, bytes FROM loom.job_part_hashes "
     "WHERE org = $1 AND job_id = $2 AND seq < $3 ORDER BY seq"
 )
 # A run handed back at its pass's end: ready at once and first among its org's due jobs, so
@@ -129,10 +129,6 @@ _CARRY_HASHES = """
 INSERT INTO loom.job_part_hashes (org, job_id, seq, payload_hash)
 SELECT * FROM unnest($1::text[], $2::uuid[], $3::int[], $4::text[])
 """
-_UNSIZED = (
-    "SELECT seq, payload_hash FROM loom.job_part_hashes "
-    "WHERE org = $1 AND job_id = $2 AND seq < $3 AND bytes IS NULL"
-)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -169,6 +165,14 @@ class Carried:
     error: str
     created_at: datetime
     parts: dict[int, str]
+
+
+class Recorded(NamedTuple):
+    """A recorded part: its content hash, and its size, which a part the boot carried
+    lacks."""
+
+    payload_hash: str
+    bytes: int | None
 
 
 class OverCap(Exception):
@@ -242,19 +246,11 @@ async def retry(org: str, namespace: str, batch_id: str) -> bool:
         return await conn.fetchval(_FOUND, org, job, KIND, namespace) is not None
 
 
-async def recorded_parts(job: jobs.Job) -> dict[int, str]:
-    """The hash recorded for each part of a claimed job's batch, by seq."""
+async def recorded_parts(job: jobs.Job) -> dict[int, Recorded]:
+    """What each part of a claimed job's batch recorded, by seq."""
     total = int(job.payload["total_parts"])
     rows = await pg.fetch(_PARTS, job.org, job.id, total)
-    return {int(r["seq"]): str(r["payload_hash"]) for r in rows}
-
-
-async def unsized_parts(job: jobs.Job) -> dict[int, str]:
-    """The parts of a claimed job's batch recorded with no size (the boot carried them),
-    by seq."""
-    total = int(job.payload["total_parts"])
-    rows = await pg.fetch(_UNSIZED, job.org, job.id, total)
-    return {int(r["seq"]): str(r["payload_hash"]) for r in rows}
+    return {int(r["seq"]): Recorded(str(r["payload_hash"]), r["bytes"]) for r in rows}
 
 
 async def carry(conn: Any, batches: list[Carried]) -> int:
@@ -263,36 +259,25 @@ async def carry(conn: Any, batches: list[Carried]) -> int:
     many jobs were new."""
     if not batches:
         return 0
-    jobs_of = {(b.org, _id(b.batch.batch_id, b.namespace)): b for b in batches}
-    payloads = [
-        b.batch.fields()
-        | {
-            "parts_in": "clickhouse",
-            "received": len(b.parts),
-            "bytes": 0,
-            "handed_back": 0,
-            "carried": True,
-        }
-        for b in jobs_of.values()
+    by_id = {(b.org, _id(b.batch.batch_id, b.namespace)): b for b in batches}
+    rows = [
+        (org, job, b.namespace, b.state, _carried_payload(b), b.error, b.created_at)
+        for (org, job), b in by_id.items()
     ]
-    columns = (
-        [org for org, _ in jobs_of],
-        [job for _, job in jobs_of],
-        [b.namespace for b in jobs_of.values()],
-        [b.state for b in jobs_of.values()],
-        payloads,
-        [b.error for b in jobs_of.values()],
-        [b.created_at for b in jobs_of.values()],
-    )
-    new = await conn.fetch(_CARRY, KIND, *columns)
+    new = await conn.fetch(_CARRY, KIND, *(list(c) for c in zip(*rows, strict=True)))
     hashes = [
-        (org, job, seq, digest)
-        for org, job in ((r["org"], r["id"]) for r in new)
-        for seq, digest in sorted(jobs_of[(org, job)].parts.items())
+        (r["org"], r["id"], seq, digest)
+        for r in new
+        for seq, digest in sorted(by_id[(r["org"], r["id"])].parts.items())
     ]
     if hashes:
         await conn.execute(_CARRY_HASHES, *(list(c) for c in zip(*hashes, strict=True)))
     return len(new)
+
+
+def _carried_payload(b: Carried) -> dict[str, Any]:
+    counts = {"parts_in": "clickhouse", "received": len(b.parts), "bytes": 0, "handed_back": 0}
+    return b.batch.fields() | counts
 
 
 async def hand_back(job: jobs.Job, reason: str, *, spared: bool) -> None:

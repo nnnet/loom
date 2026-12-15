@@ -467,9 +467,9 @@ MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {
 async def carry_moved_queues(ch: Any) -> None:
     """Under the Postgres authority, each step of `MODE_STEPS` that has not passed, before
     this process or a workers child it starts serves: a step copies the rows still owed
-    of a table this build moved to Postgres, then empties that table. The erasure
-    ledger's sagas not completed are read once, and the steps leave their scopes' rows
-    out. Under the ClickHouse authority, nothing."""
+    of a table this build moved to Postgres, then empties that table if it has a clear
+    (`mode_steps.Step`). The erasure ledger's sagas not completed are read once, and the
+    steps leave their scopes' rows out. Under the ClickHouse authority, nothing."""
     from server.core import mode_steps, pg
     from server.core.ch import query_tag
 

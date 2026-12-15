@@ -207,24 +207,28 @@ class ScipStagingMixin(CodeRepoBase):
         return int(row["bytes"] or 0) if row else 0
 
     async def scip_batches_to_carry(
-        self, after: Sequence[str] | None, limit: int, failed_days: int
+        self, after: Sequence[str] | None, limit: int
     ) -> list[dict[str, Any]]:
-        """The next `limit` batches past the key `after` (org, namespace, batch_id) in key
-        order that are pending, or failed within the last `failed_days`: the work the
-        first boot under the Postgres authority carries into its jobs."""
-        params: dict[str, Any] = {"lim": int(limit), "days": int(failed_days)}
+        """The next `limit` pending or failed batches past the key `after` (org, namespace,
+        batch_id) in key order: the work the first boot under the Postgres authority carries
+        into its jobs."""
+        params: dict[str, Any] = {"lim": int(limit)}
         past = ""
         if after is not None:
-            past = "AND (org, namespace, batch_id) > ({org:String}, {ns:String}, {bid:UUID})"
+            # Spelled out rather than as a tuple comparison, which the primary key's index
+            # analysis does not use: each page then reads from its cursor.
+            past = """
+              AND (org > {org:String}
+                   OR (org = {org:String}
+                       AND (namespace > {ns:String}
+                            OR (namespace = {ns:String} AND batch_id > {bid:UUID}))))"""
             params |= {"org": after[0], "ns": after[1], "bid": after[2]}
         return await self._ch.query_all(
             f"""
             SELECT org, namespace, batch_id, commit_sha, base_sha, total_parts, status,
                    error, producer, created_at
             FROM loom.code_scip_batches FINAL
-            WHERE (status = 'pending'
-                   OR (status = 'failed' AND created_at > now() - toIntervalDay({{days:UInt32}})))
-              {past}
+            WHERE status IN ('pending', 'failed'){past}
             ORDER BY org, namespace, batch_id
             LIMIT {{lim:UInt32}}
             """,

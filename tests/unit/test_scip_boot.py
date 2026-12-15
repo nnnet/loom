@@ -1,13 +1,15 @@
 """The first boot under the Postgres authority carries the compiler-tier batches a
-ClickHouse-only build staged (server/code/app/scip_boot.py): a page maps a pending batch
-to a ready job and a failed one to a failed job, keeps each part below the batch's part
-count, leaves out a batch an unfinished erasure reaches or Postgres cannot store, and
-ends at the last batch it read; the ClickHouse-only boot sends nothing. A carried batch's
-apply reads its unsized parts' bytes before any part and fails past the cap
-(server/code/workers/scip_apply.py). No ClickHouse, no Postgres."""
+ClickHouse-only build staged (server/code/app/scip_boot.py): a page maps a pending batch to
+a ready job and a failed one to a failed job, keeps each part below the batch's part count,
+leaves out a batch an unfinished erasure reaches or Postgres cannot store, and ends at the
+last batch it read, in a cursor jsonb stores even when that batch's names hold a NUL; the
+ClickHouse-only boot sends nothing. A batch with parts recorded without a size has their
+bytes summed against the cap (server/code/workers/scip_apply.py). No ClickHouse, no
+Postgres."""
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -51,13 +53,17 @@ class _Repo:
         self.reads: list[Any] = []
         self.asked: list[list[tuple[str, str, str]]] = []
 
-    async def scip_batches_to_carry(self, after: Any, limit: int, days: int) -> list[Any]:
-        self.reads.append((after, limit, days))
+    async def scip_batches_to_carry(self, after: Any, limit: int) -> list[Any]:
+        self.reads.append((after, limit))
         return self.rows if after is None else []
 
     async def scip_part_hashes(self, keys: list[tuple[str, str, str]]) -> list[dict[str, Any]]:
         self.asked.append(keys)
         return [p for p in self.parts if (p["org"], p["namespace"], str(p["batch_id"])) in keys]
+
+
+def _hex(name: str) -> str:
+    return name.encode().hex()
 
 
 def _part(row: dict[str, Any], seq: int) -> dict[str, Any]:
@@ -95,8 +101,8 @@ async def test_a_page_carries_pending_and_failed_batches_as_they_were(
         [_part(pending, 0), _part(pending, 1), _part(pending, 4), _part(failed, 0)],
     )
     page, carried = await _page(repo, Unfinished(), monkeypatch)
-    assert repo.reads == [(None, scip_boot._PAGE, 7)]
-    assert page.last == ["o", "a", str(failed["batch_id"])]
+    assert repo.reads == [(None, scip_boot._PAGE)]
+    assert page.last == [_hex("o"), _hex("a"), str(failed["batch_id"])]
     assert carried == [
         pg_scip_jobs.Carried(
             org="o",
@@ -134,7 +140,23 @@ async def test_a_page_leaves_out_an_erased_namespace_and_unstorable_text(
     assert [c.batch.batch_id for c in carried] == [str(kept["batch_id"])]
     assert repo.asked == [[("o", "a", str(kept["batch_id"]))]]  # no part read for the rest
     # The cursor passes the batches left out, so the next page starts after them.
-    assert page.last == ["o", "gone", str(last["batch_id"])]
+    assert page.last == [_hex("o"), _hex("gone"), str(last["batch_id"])]
+
+
+@pytest.mark.asyncio
+async def test_a_page_ending_at_a_name_postgres_cannot_store_keeps_a_storable_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kept = _row("a")
+    last = _row("zz\x00evil")
+    repo = _Repo([kept, last], [_part(kept, 0), _part(last, 0)])
+    page, carried = await _page(repo, Unfinished(), monkeypatch)
+    assert [c.namespace for c in carried] == ["a"]
+    assert not pg.unstorable(json.loads(json.dumps(page.last)))  # what jsonb is sent
+    # The next page reads past that very batch.
+    monkeypatch.setattr(scip_boot, "CodeRepo", lambda _ch: repo)
+    await scip_boot.mode_step(object(), Unfinished()).page(page.last)
+    assert repo.reads[-1] == (("o", "zz\x00evil", str(last["batch_id"])), scip_boot._PAGE)
 
 
 @pytest.mark.asyncio
@@ -145,8 +167,7 @@ async def test_a_page_past_the_last_batch_ends_the_step(monkeypatch: pytest.Monk
 
 
 def test_the_boot_names_the_step_and_it_clears_no_table() -> None:
-    assert boot.MODE_STEPS[scip_boot.STEP] == scip_boot.__name__
-    step = scip_boot.mode_step(object(), Unfinished())
+    step = boot.MODE_STEPS[scip_boot.STEP](object(), Unfinished())
     assert step.clear is None
 
 
@@ -165,8 +186,8 @@ async def test_the_clickhouse_only_boot_sends_nothing(monkeypatch: pytest.Monkey
     await boot.carry_moved_queues(_NoClickHouse())
 
 
-def _job(payload: dict[str, Any]) -> jobs.Job:
-    return jobs.Job("o", uuid.uuid4(), "code_scip", "a", payload, 1, 1, 0.0)
+def _job() -> jobs.Job:
+    return jobs.Job("o", uuid.uuid4(), "code_scip", "a", {"batch_id": str(uuid.uuid4())}, 1, 1, 0.0)
 
 
 class _Sizes:
@@ -182,23 +203,21 @@ class _Sizes:
 
 
 @pytest.mark.asyncio
-async def test_a_carried_batch_is_sized_before_its_parts_and_fails_past_the_cap(
+async def test_unsized_parts_are_summed_with_the_sized_against_the_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    unsized = {0: "h0"}
-
-    async def unsized_parts(job: jobs.Job) -> dict[int, str]:
-        return unsized
-
-    monkeypatch.setattr(pg_scip_jobs, "unsized_parts", unsized_parts)
     monkeypatch.setattr(settings, "code_scip_max_batch_bytes", 100)
-    payload = {"batch_id": str(uuid.uuid4()), "bytes": 40, "carried": True}
+    recorded = {0: pg_scip_jobs.Recorded("h0", None), 1: pg_scip_jobs.Recorded("h1", 40)}
     under = _Sizes(60)
-    await scip_apply._require_under_cap(under, _job(payload))  # type: ignore[arg-type]
-    assert under.asked == [unsized]  # 40 recorded and 60 read: at the cap, not past it
-    with pytest.raises(ValidationError, match=r"parts are 101 bytes, past 100"):
-        await scip_apply._require_under_cap(_Sizes(61), _job(payload))  # type: ignore[arg-type]
-    unsized = {}
+    await scip_apply._require_under_cap(under, _job(), recorded)  # type: ignore[arg-type]
+    assert under.asked == [{0: "h0"}]  # 40 recorded and 60 read: at the cap, not past it
+    with pytest.raises(ValidationError, match=r"parts are 101 bytes, past 100 .*scip-retry"):
+        await scip_apply._require_under_cap(_Sizes(61), _job(), recorded)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_a_batch_whose_every_part_has_a_size_reads_no_size() -> None:
+    sized = {0: pg_scip_jobs.Recorded("h0", 40)}
     none = _Sizes(10**9)
-    await scip_apply._require_under_cap(none, _job(payload))  # type: ignore[arg-type]
-    assert none.asked == []  # every part has its size: nothing to read
+    await scip_apply._require_under_cap(none, _job(), sized)  # type: ignore[arg-type]
+    assert none.asked == []  # the upload's cap already held these parts
