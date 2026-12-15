@@ -35,11 +35,10 @@ cache:
   sizeLimit: 2Gi
 
 postgres:
-  # 8 connections a web process: a pool of 2, the 2 the tenant reserve adds, the 1 its
-  # session-protection proofs take in turn, one short and one long session and the
-  # retirement proof. A call that needs the process's one short
-  # session while another call holds it waits LOOM_PG_ACQUIRE_WAIT_MS, then answers 503
-  # OVERLOADED.
+  # 8 connections a web process: a pool of 2, the 2 the tenant reserve adds, the latch proof
+  # connection, one short and one long session and the retirement proof. A call that needs
+  # the process's one short session while another call holds it waits
+  # LOOM_PG_ACQUIRE_WAIT_MS, then answers 503 OVERLOADED.
   poolMaxSize: 2
   dedicatedMax: 1
   dedicatedLongMax: 1

@@ -161,10 +161,10 @@ def budgeted(budget: int, *args: str) -> tuple[str, ...]:
 
 def check_budget() -> None:
     """The figures the chart records and the totals it refuses, at the chart's sizes:
-    a web process opens 4 pooled + 2 reserved + 1 for its session-protection proofs + 3 + 1
-    sessions + 1 retirement proof = 12, a Job pod the same without those 3 = 9, a workers
-    process 8 + 2 + 2 + 1 = 13, and each pod runs webWorkers processes (the image's most
-    when unset, server/core/web_workers.py).
+    a web process opens 4 pooled + 2 reserved + 1 latch proof connection + 3 + 1 sessions +
+    1 retirement proof = 12, a Job pod the same without those 3 = 9, and a workers process
+    opens 8 + 2 + 2 + 1 = 13; each pod runs webWorkers processes (the image's most when
+    unset, server/core/web_workers.py).
     A rollout holds the web pods plus twice the surge and the pods it may take down
     first, at most twice the pods (`loom.pgRolloutPods`)."""
     # Under the ClickHouse authority no pod connects to Postgres, and none records a figure.

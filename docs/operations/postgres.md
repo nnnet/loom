@@ -76,8 +76,8 @@ One process opens at most
 pool + short sessions + long sessions + 1
 ```
 
-and a web process 3 more: the pooled connection its session-protection proofs take in turn,
-which no request takes ([the session
+and a web process 3 more: the latch proof connection, a pooled connection that its mirror
+latch proofs take in turn and no request takes ([the session
 rule](../architecture/document-sources.md#the-latch-under-the-postgres-authority)), and 2
 for the pool's [tenant reserve](../architecture/failure-and-recovery.md#tenant-reserve),
 which it opens only while `LOOM_TENANT_POOL_RESERVE` is above 0 and only for an org holding
@@ -91,7 +91,7 @@ erasure that holds its long session, wait up to `LOOM_PG_STATEMENT_TIMEOUT_MS`. 
 connection is bounded apart, by the statement timeout, and a connect that fails answers 503
 `POSTGRES_UNAVAILABLE`, never `OVERLOADED`. Boot refuses a pool of fewer than 2, which one
 request can hold at once. `loom.pg.pool.latch_proof_in_use` and
-`loom.pg.pool.latch_proof_max` report the session-protection proofs' connection on its own:
+`loom.pg.pool.latch_proof_max` report the latch proof connection on its own:
 `loom.pg.pool.size` counts it, and `loom.pg.pool.in_use` and `loom.pg.pool.max` do not.
 
 Sessions outside the pool take a place of their class first, waiting as above:
@@ -159,13 +159,13 @@ margin for that window when nodes come and go often.
 
 The chart sets every size and counts what the release can open:
 
-| Value                                                                           | Default | For                                                                                          |
-| ------------------------------------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax`    | 4, 3, 1 | each web process (12 connections, the reserved 2 and the proof's 1 included) and Job pod (9) |
-| `workers.pgPoolMaxSize`, `workers.pgDedicatedMax`, `workers.pgDedicatedLongMax` | 8, 2, 2 | each workers process, a workers pod's or the web leader's child: 13                          |
-| `postgres.connectionBudget`                                                     | unset   | the connections the release may open; set, the render checks it                              |
-| `postgres.operatorReserve`                                                      | 16      | `kubectl exec` commands, each at its pod's values                                            |
-| `postgres.previousConnections`                                                  | unset   | the running release's figure, for a render that cannot read the cluster                      |
+| Value                                                                           | Default | For                                                                                                       |
+| ------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------- |
+| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax`    | 4, 3, 1 | each web process (12 connections, the reserved 2 and the latch proof connection included) and Job pod (9) |
+| `workers.pgPoolMaxSize`, `workers.pgDedicatedMax`, `workers.pgDedicatedLongMax` | 8, 2, 2 | each workers process, a workers pod's or the web leader's child: 13                                       |
+| `postgres.connectionBudget`                                                     | unset   | the connections the release may open; set, the render checks it                                           |
+| `postgres.operatorReserve`                                                      | 16      | `kubectl exec` commands, each at its pod's values                                                         |
+| `postgres.previousConnections`                                                  | unset   | the running release's figure, for a render that cannot read the cluster                                   |
 
 A web pod runs `webWorkers` processes (the chart counts 8, the image's most, while it is
 unset, and a set budget requires it). With `workers.enabled` false the web pod that leads

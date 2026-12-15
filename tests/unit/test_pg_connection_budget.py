@@ -494,7 +494,7 @@ async def test_a_serving_process_opens_its_pool_with_the_reserve_and_the_latch_p
     monkeypatch: pytest.MonkeyPatch, role: str
 ) -> None:
     """Fails when a server process's pool has no room beside pg_pool_max_size for the
-    tenant reserve and the latch proofs' connection, so a pool full of requests refuses the
+    tenant reserve and the latch proof connection, so a pool full of requests refuses the
     proof, or when another process's pool opens them."""
     monkeypatch.setattr(retirement.get_gate(), "role", role)
     serving = role == "server"

@@ -29,9 +29,9 @@ async def test_a_postgres_cell_web_process_opens_the_8_connections_the_chart_cou
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The Postgres cell's sizes, loaded as its web pods load them, give a serving process
-    the caps server/core/pg.py keeps: the pool it opens, with the tenant reserve's and the
-    latch proofs' connections, and its short, long and retirement proof sessions. They add
-    up to 8, the chart's figure a process."""
+    the caps server/core/pg.py keeps: the pool it opens, with the tenant reserve's
+    connections and the latch proof connection, and its short, long and retirement proof
+    sessions. They add up to 8, the chart's figure a process."""
     overlays = helm_cell_values.POSTGRES_CELL
     cell = helm_cell_values.postgres_cell(render(*overlays, *sets(helm_cell_values.bucket_set())))
     path = tmp_path / "loom.yaml"

@@ -352,7 +352,7 @@ the chart's.
 | `autoscaling.targetCPUUtilizationPercentage`                                 | `30`              | 30% of the pod's request over its 2 processes keeps each main thread at most 15% busy, so a get waits little behind another call's work. |
 | `autoscaling.maxReplicas`                                                    | `211`             | The processes the cell's peak needs at that share, two to a pod.                                                                         |
 | `strategy.rollingUpdate.maxSurge`                                            | `12%`             | A rollout holds 1.25 times the pods: the surge beside them, and as many old ones still exiting.                                          |
-| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax` | `2, 1, 1`         | 8 connections a web process, with the tenant reserve's 2, the session-protection proofs' 1 and the retirement proof.                     |
+| `postgres.poolMaxSize`, `postgres.dedicatedMax`, `postgres.dedicatedLongMax` | `2, 1, 1`         | 8 connections a web process, with the tenant reserve's 2, the latch proof connection and the retirement proof.                           |
 | `postgres.connectionBudget`                                                  | `4270`            | 1.25 × 422 processes × 8 + 50 for the workers pods, a hook Job and operator commands, under a `max_connections` of 4500.                 |
 | `cache.volume`, `cache.sizeLimit`                                            | `emptyDir`, `2Gi` | A web pod clones no git mirror in a cell, so its cache needs no volume of its own.                                                       |
 

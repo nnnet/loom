@@ -54,9 +54,9 @@ POSTGRES_CELL = (*CELL, "-f", str(POSTGRES_CELL_FILE))
 # that keeps a get's wait behind loop work short (docs/benchmarks/results.md).
 PEAK_PROCESSES = 421
 RHO = 0.15
-# A web process's Postgres connections: a pool of 2, the tenant reserve's 2, the
-# session-protection proofs' 1, a short and a long session and the retirement proof. A hook
-# Job's process opens all but the reserve's 2 and the proofs' 1, which only a server opens.
+# A web process's Postgres connections: a pool of 2, the tenant reserve's 2, the latch proof
+# connection, a short and a long session and the retirement proof. A hook Job's process
+# opens all but the reserve's 2 and the latch proof connection, which only a server opens.
 PROCESS_CONNECTIONS = 8
 SERVER_ONLY = 3
 # The connections the budget keeps for operator commands (postgres.operatorReserve).
