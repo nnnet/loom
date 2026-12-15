@@ -456,9 +456,9 @@ written since the last pass.
    request, so from then on no statement of the old user runs, whatever is granted to it
    later: an admin who runs `loom ch-setup --print-sql`'s grants during the move changes
    nothing, and `loom ch-setup` itself refuses while ClickHouse records `migrating`, as it
-   would change users and grants under the lock; a pre-copy writes no record, so
-   `loom ch-setup` still runs during one. The mover checks the revoke and the lock on every
-   replica through `system.grants` and `system.users`. Then:
+   would change users and grants under the lock; a pre-copy leaves ClickHouse's record at
+   `clickhouse`, so `loom ch-setup` still runs during one. The mover checks the revoke and
+   the lock on every replica through `system.grants` and `system.users`. Then:
    - wait out a write lease;
    - require `system.asynchronous_inserts` to be empty on every replica;
    - sync the replicated copied tables on the server the mover reads.
