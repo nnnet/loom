@@ -6,8 +6,8 @@ import { installApi, isRecord, NAMESPACE, type InstallOptions } from "./fixtures
 // author returns to, reopens with its text, and is deleted; a draft is saved with a note
 // and a run it cites; a draft its author cannot publish is published by a second
 // administrator and read by a viewer; and a draft's page marks an operation MCP does not
-// serve. The server here is a small in-memory one that answers the six skill calls from one
-// record, as the real one does, for every session of a test.
+// serve. Every session in a test reads the skill and the draft count from the same
+// in-memory record.
 
 const TEXT = "---\nname: deploy-notes\ndescription: How this team deploys.\n---\n\n# Deploy\n\nShip on a weekday.\n";
 const SAVED_AT = "2026-09-20 10:00:00";
@@ -68,6 +68,17 @@ async function installSkills(
     saved_at: SAVED_AT,
   });
 
+  const hasDraft = (held: Held) => writer && held.published !== held.revision;
+  await page.route("**/v1/namespace.worklist", (route) => {
+    const { count_only, kinds } = body(route);
+    if (!count_only || !Array.isArray(kinds) || !kinds.includes("skill_draft")) return route.fallback();
+    const total = server.held && hasDraft(server.held) ? 1 : 0;
+    return json(route, {
+      kinds: kinds
+        .filter((kind) => kind === "skill_draft" || kind === "document_draft")
+        .map((kind) => ({ kind, total: kind === "skill_draft" ? total : 0 })),
+    });
+  });
   await page.route("**/v1/skill.list", (route) => {
     const held = server.held;
     // A draft is a writer's to see: any other reader lists what is published.
@@ -82,7 +93,7 @@ async function installSkills(
               state: held.published ? "published" : "unpublished",
               published_revision: held.published,
               latest_revision: held.revision,
-              ...(held.published ? {} : { open_draft: draft(held) }),
+              ...(hasDraft(held) ? { open_draft: draft(held) } : {}),
               updated_at: held.published ? DECIDED_AT : SAVED_AT,
             },
           ]
@@ -331,6 +342,8 @@ test("a second administrator publishes the draft its author cannot, and a viewer
   // A second administrator reads the same draft and publishes it.
   const second = await open({ subject: "second@example.com", role: "admin" });
   await expect(row(second).getByText("A draft waits", { exact: true })).toBeVisible();
+  const queue = second.getByRole("link", { name: /^Review queue/ });
+  await expect(queue).toHaveAccessibleName(/^Review queue,? 1$/);
   await openSkill(second);
   await expect(second.getByText(/Revision 1 is a draft: not reviewed/)).toBeVisible();
   await expect(second.getByTestId("skill-raw")).toHaveText(TEXT);
@@ -340,6 +353,7 @@ test("a second administrator publishes the draft its author cannot, and a viewer
   // The page reads again: the revision is the published one and no decision is left on it.
   await expect(decision(second)).toHaveCount(0);
   await expect(second.getByText("Published by second@example.com", { exact: true })).toBeVisible();
+  await expect(queue).toHaveAccessibleName("Review queue");
   // One decision reached the server: the second administrator's, with the hash it was shown.
   expect(server.decisions).toHaveLength(1);
   expect(server.decisions[0]).toMatchObject({
