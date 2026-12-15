@@ -1286,6 +1286,14 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     "loom.suite_sends": (
         "a random token and a deadline per row; no content, and no build writes it."
     ),
+    "loom.learnings_backfill": (
+        "when the boot's copy of the ClickHouse learnings rows listed its namespaces and "
+        "when it ended; no content."
+    ),
+    "loom.learnings_backfill_scopes": (
+        "each (org, namespace) the boot's copy of the ClickHouse learnings rows found, and "
+        "when it copied it; no content; deleted with the org."
+    ),
     "loom.memory_usage_counters": (
         "the usage fold's counts and last recall time per (org, namespace, memory_id); no "
         "content; deleted by erasure (`_erase_once`) and, when a racing fold adds one "

@@ -16,6 +16,7 @@ the aggregate of the candidate's supporter rows and no read aggregates them."""
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -276,6 +277,21 @@ async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -
             namespace,
             candidate_id,
         )
+
+
+async def copied(org: str, namespace: str, candidate_id: str) -> bool:
+    """Whether the private candidate is one the boot copied from ClickHouse, whose rows
+    are still there."""
+    return bool(
+        await pg.fetchval(
+            "SELECT copied_at IS NOT NULL FROM loom.learning_candidates "
+            "WHERE org = $1 AND namespace = $2 AND candidate_id = $3 "
+            f"AND source_kind IN ({PRIVATE_KINDS_SQL})",
+            org,
+            namespace,
+            candidate_id,
+        )
+    )
 
 
 async def delete_candidate_through(org: str, namespace: str, cid: str, version: int) -> None:
@@ -659,3 +675,203 @@ async def quality_counts(
         sql += f" AND proposed_value <> '' AND source_kind IN ({PRIVATE_KINDS_SQL})"
     sql += " GROUP BY namespace, private"
     return [dict(r) for r in await pg.fetch(sql, *args)]
+
+
+# --- the boot's copy of the rows a ClickHouse-only build left ---------------------------
+#
+# On a booting process's own session (`pg.migration_session`): one process at a time
+# lists the namespaces, and one process at a time copies a namespace, each under a
+# session advisory lock that goes with the session if the process stops.
+
+_LISTING_KEY = "hashtextextended('loom.learnings_copy', 0)"
+_SCOPE_KEY = "hashtextextended('loom.learnings_copy/' || $1::text || '/' || $2::text, 0)"
+
+
+async def copy_ended(conn: Any) -> bool:
+    """Whether every listed namespace has been copied."""
+    done = await conn.fetchval("SELECT copied_through IS NOT NULL FROM loom.learnings_backfill")
+    return bool(done)
+
+
+@asynccontextmanager
+async def listing(conn: Any) -> AsyncIterator[bool]:
+    """The listing's lock, which processes booting together take in turn: whether a
+    process listed the namespaces already."""
+    await conn.execute(f"SELECT pg_advisory_lock({_LISTING_KEY})")
+    try:
+        yield bool(await conn.fetchval("SELECT listed_at IS NOT NULL FROM loom.learnings_backfill"))
+    finally:
+        await conn.execute(f"SELECT pg_advisory_unlock({_LISTING_KEY})")
+
+
+async def add_scopes(conn: Any, scopes: Sequence[tuple[str, str]]) -> None:
+    await conn.execute(
+        "INSERT INTO loom.learnings_backfill_scopes (org, namespace) "
+        "SELECT * FROM unnest($1::text[], $2::text[]) ON CONFLICT DO NOTHING",
+        [org for org, _ in scopes],
+        [namespace for _, namespace in scopes],
+    )
+
+
+async def end_listing(conn: Any) -> None:
+    await conn.execute(
+        "INSERT INTO loom.learnings_backfill (listed_at) VALUES (clock_timestamp()) "
+        "ON CONFLICT (id) DO UPDATE SET listed_at = EXCLUDED.listed_at"
+    )
+
+
+async def scopes_left(conn: Any) -> list[tuple[str, str]]:
+    """The listed namespaces no process has copied, in key order."""
+    rows = await conn.fetch(
+        "SELECT org, namespace FROM loom.learnings_backfill_scopes WHERE copied_at IS NULL "
+        "ORDER BY org, namespace"
+    )
+    return [(r["org"], r["namespace"]) for r in rows]
+
+
+async def claim_scope(conn: Any, org: str, namespace: str, *, wait: bool) -> bool:
+    """The namespace's copy lock for this session, waited for with `wait` and only tried
+    otherwise: True when the session holds it and the namespace is still to be copied.
+    One another process copied meanwhile is let go at once."""
+    if wait:
+        await conn.execute(f"SELECT pg_advisory_lock({_SCOPE_KEY})", org, namespace)
+    elif not await conn.fetchval(f"SELECT pg_try_advisory_lock({_SCOPE_KEY})", org, namespace):
+        return False
+    done = await conn.fetchval(
+        "SELECT copied_at IS NOT NULL FROM loom.learnings_backfill_scopes "
+        "WHERE org = $1 AND namespace = $2",
+        org,
+        namespace,
+    )
+    if done:
+        await conn.execute(f"SELECT pg_advisory_unlock({_SCOPE_KEY})", org, namespace)
+        return False
+    return True
+
+
+async def release_scope(conn: Any, org: str, namespace: str) -> None:
+    """Record the namespace copied, then let its lock go."""
+    await conn.execute(
+        "UPDATE loom.learnings_backfill_scopes SET copied_at = clock_timestamp() "
+        "WHERE org = $1 AND namespace = $2",
+        org,
+        namespace,
+    )
+    await conn.execute(f"SELECT pg_advisory_unlock({_SCOPE_KEY})", org, namespace)
+
+
+async def end_copy(conn: Any) -> None:
+    await conn.execute(
+        "UPDATE loom.learnings_backfill SET copied_through = clock_timestamp() "
+        "WHERE copied_through IS NULL"
+    )
+
+
+@asynccontextmanager
+async def copy_page(conn: Any, org: str) -> AsyncIterator[None]:
+    """One page of the copy: a transaction that holds the org's definition lock shared,
+    so an erasure's batch runs before or after it, and that may sit idle across its one
+    ClickHouse read."""
+    async with conn.transaction():
+        idle_ms = pg.idle_across_ch_read_ms()
+        await conn.execute(f"SET LOCAL idle_in_transaction_session_timeout = {idle_ms}")
+        await conn.execute(f"SELECT pg_advisory_xact_lock_shared({pg.DEFINITION_LOCK_KEY})", org)
+        yield
+
+
+def _storable_copy(
+    table: str, row: Mapping[str, Any], keys: Sequence[str], dropped: Counter[str]
+) -> dict[str, Any] | None:
+    """`row` as the copy stores it: None when a key column holds text Postgres cannot
+    store, else with each other such column blank. Each is counted by table and column."""
+    for column in keys:
+        if pg.unstorable(row[column]):
+            dropped[f"{table}.{column} skipped"] += 1
+            return None
+    out = dict(row)
+    for column, value in row.items():
+        if pg.unstorable(value):
+            out[column] = [] if isinstance(value, list) else ""
+            dropped[f"{table}.{column} blanked"] += 1
+    return out
+
+
+async def copy_supporters(
+    conn: Any, org: str, namespace: str, rows: Sequence[Mapping[str, Any]], dropped: Counter[str]
+) -> int:
+    """A page of the namespace's ClickHouse supporter rows, each kept when Postgres holds
+    none of its key: the rows written."""
+    values = []
+    for row in rows:
+        kept = _storable_copy("learning_supporters", row, ("user_id", "session_id"), dropped)
+        if kept is None:
+            continue
+        kept |= {
+            "org": org,
+            "namespace": namespace,
+            "candidate_id": str(kept["candidate_id"]),
+            "confidence": float(kept["confidence"]),
+            "created_at": as_aware_utc(kept["created_at"]),
+        }
+        values.append([kept[c] for c in _SUPPORTER_COLUMNS])
+    if values:
+        await conn.executemany(_INSERT_SUPPORTER, values)
+    return len(values)
+
+
+# The page's copied candidates marked copied, with each one's support counters set from
+# all its supporter rows, the filing's aggregate: the namespace's supporters are copied
+# before its candidates, so a copy run again sets the same counts. A candidate of another
+# kind has no supporter row, and its counters stay 0.
+_COPIED = """
+UPDATE loom.learning_candidates c SET copied_at = now(),
+    (support_users, support_sessions, support_writers, support_confidence) = (
+        SELECT count(DISTINCT s.user_id), count(*), count(DISTINCT s.actor),
+            coalesce(sum(s.confidence), 0)
+        FROM loom.learning_supporters s
+        WHERE s.org = c.org AND s.namespace = c.namespace AND s.candidate_id = c.candidate_id)
+WHERE c.org = $1 AND c.namespace = $2 AND c.candidate_id = ANY($3::uuid[])
+"""
+
+
+async def copy_candidates(
+    conn: Any, org: str, namespace: str, rows: Sequence[Mapping[str, Any]], dropped: Counter[str]
+) -> int:
+    """A page of the namespace's ClickHouse candidates, each upserted under the version
+    guard and marked copied whatever the versions: the rows written. An assistant rule
+    that holds its text and no supporter row in Postgres backs is what a user erasure
+    leaves of it: not copied while pending, and copied blank at the next version once
+    decided."""
+    kept = [
+        r
+        for r in (_storable_copy("learning_candidates", row, (), dropped) for row in rows)
+        if r is not None
+    ]
+    rules = {
+        str(r["candidate_id"])
+        for r in kept
+        if r["source_kind"] == ASSISTANT_RULE_KIND and r["proposed_value"] != ""
+    }
+    backed: set[str] = set()
+    if rules:
+        found = await conn.fetch(
+            "SELECT c::text AS cid FROM unnest($3::uuid[]) AS c WHERE EXISTS ("
+            "SELECT 1 FROM loom.learning_supporters s "
+            "WHERE s.org = $1 AND s.namespace = $2 AND s.candidate_id = c)",
+            org,
+            namespace,
+            sorted(rules),
+        )
+        backed = {r["cid"] for r in found}
+    out = []
+    for row in kept:
+        cid = str(row["candidate_id"])
+        if cid in rules and cid not in backed:
+            if row["status"] == "pending":
+                continue
+            row = {**row, "proposed_value": "", "version": int(row["version"]) + 1}
+        out.append({**row, "org": org, "namespace": namespace})
+    if out:
+        await conn.executemany(UPSERT, [_values(r) for r in out])
+        await conn.execute(_COPIED, org, namespace, [str(r["candidate_id"]) for r in out])
+    return len(out)

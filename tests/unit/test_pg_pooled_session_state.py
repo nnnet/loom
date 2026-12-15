@@ -33,6 +33,7 @@ _DEDICATED = {
     "server/identity/store/pg_transfers.py": 1,
     "server/knowledge/store/pg_source_lock.py": 3,  # the source lease (`pg.lock_session`)
     "server/memory/store/pg_journal.py": 2,  # the journal partitions' drops (`pg.dedicated`)
+    "server/memory/store/pg_learnings.py": 3,  # the learnings copy (`pg.migration_session`)
 }
 
 

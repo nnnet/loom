@@ -918,6 +918,24 @@ upgrade to v1.4.2 first with the [upgrade procedure](#upgrade-procedure), which 
    `loom cell update --cell <cell> --finish --wait 600`
    ([finish or revert](./cell-update.md#finish-or-revert)).
 
+Under the Postgres authority the new build's first boot copies the learnings queue that
+1.4 kept in ClickHouse to Postgres, and no process serves until the copy ends
+([rolling upgrades](../architecture/rolling-upgrades.md#the-rules), rule 314). The
+processes that boot together split it by namespace. While the old build serves, count the
+rows it copies:
+
+```sql
+SELECT count() FROM loom.learnings_queue FINAL;
+SELECT count() FROM loom.learnings_supporters;
+```
+
+One process copied 6,000 to 13,000 rows a second on RAM-backed test stores, so the copy
+takes up to (candidates + supporters) / (6,000 x processes booting) seconds there; slower
+stores take longer. Supporter rows exist only where `memory_extract_agent_learnings` was on,
+and a namespace holds at most 20 open curator drafts, so most deployments copy few rows. A
+copy longer than the startup budget restarts the process, which goes on with the namespaces
+left: on Helm, raise `probes.startup.failureThreshold` for the upgrade.
+
 A rollback returns the stores to step 5's backups. Every write the new build accepted is
 lost, and every removal it made comes back: a `memory.delete` or `memory.clear`, a
 `blacklist.add`, an erasure, a `grants.revoke`, a token revocation, a subject cutoff (a bot

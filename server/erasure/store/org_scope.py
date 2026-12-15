@@ -209,6 +209,7 @@ PG_ORG_BATCHES: tuple[Batch, ...] = (
         ),
     ),
     Batch("loom.learning_candidates", (("namespace", "text"), ("candidate_id", "uuid"))),
+    Batch("loom.learnings_backfill_scopes", (("namespace", "text"),)),
     # After every table a sealed row lives in.
     Batch("loom.content_keys", (("namespace", "text"), ("key_id", "uuid"))),
     Batch("loom.org_admins", (("subject", "text"),)),

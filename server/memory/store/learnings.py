@@ -596,10 +596,18 @@ async def private_candidates_after(org: str, namespace: str, after: str) -> list
 
 async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -> None:
     """Blank all versions, including the row a previous status copied. Under the Postgres
-    authority the row's text, at the next version."""
+    authority the row's text, at the next version. A candidate the boot copied from
+    ClickHouse has its rows there too: those are blanked first, so a failed blank leaves
+    the Postgres text, by which the redaction's retry finds the candidate again."""
     if pg.enabled():
+        if await pg_learnings.copied(org, namespace, candidate_id):
+            await _scrub_clickhouse(org, namespace, candidate_id)
         await pg_learnings.scrub_private_candidate(org, namespace, candidate_id)
         return
+    await _scrub_clickhouse(org, namespace, candidate_id)
+
+
+async def _scrub_clickhouse(org: str, namespace: str, candidate_id: str) -> None:
     await _default_client().execute(
         "ALTER TABLE loom.learnings_queue UPDATE proposed_value = '', "
         "rationale = '', decision_reason = '', evidence = '' "

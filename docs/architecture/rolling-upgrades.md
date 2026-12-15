@@ -6055,6 +6055,29 @@ full stop covers it.
      written, so N-1's erasure misses nothing and a rollback leaves nothing behind. The
      mixed-version gate does not check this rule.
 
+314. **The learnings queue in Postgres** (`loom.learning_candidates` and
+     `loom.learning_supporters`, Postgres migration `052_learnings.sql`;
+     `loom.learnings_backfill` and `loom.learnings_backfill_scopes`, Postgres migration
+     `053_learnings_backfill.sql`): under the Postgres authority, N reads and writes the
+     learnings queue in Postgres alone, each write one Postgres transaction that holds the
+     org's definition lock shared. Before a process of N serves under the Postgres
+     authority, its boot copies once the rows 1.4 left in `loom.learnings_queue` and
+     `loom.learnings_supporters` (`server/memory/app/learnings_boot.py`): one process
+     lists the namespaces that hold them, and the processes booting together split the
+     namespaces between them, a namespace one process's at a time. N-1 writes and reads
+     ClickHouse alone, so neither build would serve the other's writes: N is the first
+     release after 1.4, whose upgrade is a full stop, so no N-1 process serves beside it,
+     and the copy ends before the first process of N serves. The ClickHouse rows stay, so
+     a Postgres restore to before the copy copies them again. N's erasure deletes the
+     ClickHouse rows, then the Postgres rows in bounded transactions that hold the org's
+     lock alone, after it waits out once each namespace's private review; a redaction of
+     a copied candidate blanks its ClickHouse rows before its Postgres row. Under the
+     ClickHouse authority N writes and reads ClickHouse alone, as N-1 does. A rollback is
+     the full stop's restore: the learnings written under N are in Postgres alone.
+     `tests/unit/test_learnings_boot.py` checks the copy, and
+     `tests/integration/test_learnings_boot.py` checks it on a live ClickHouse and
+     Postgres; the mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)
