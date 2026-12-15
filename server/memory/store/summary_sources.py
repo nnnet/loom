@@ -319,8 +319,9 @@ async def _send_delivered(
             sorted({str(r.get("user_id") or "-") for r in admitted}),
         )
     deadline = pg_lease.lease_deadline(settings.pg_request_lease_seconds, started)
-    # One block, so the namespace's write stamp and the rows' delete commit together. It
-    # sits idle while the insert runs, which may outlast the pool's idle limit.
+    # One block, so the digest's unconfirmed markers, on a replicated ClickHouse, and the
+    # rows' delete commit together. It sits idle while the insert runs, which may outlast
+    # the pool's idle limit.
     async with pg.transaction() as conn:
         idle_ms = pg.idle_across_ch_ms(writes=1)
         await conn.execute(f"SET LOCAL idle_in_transaction_session_timeout = {idle_ms}")

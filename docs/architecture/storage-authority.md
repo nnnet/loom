@@ -862,10 +862,11 @@ memory delivery owes it. Its writer's transaction takes the refusal locks, rerea
 digest's sources, checks the refusals and the open erasures, and commits a row of
 `loom.summary_deliveries` for each user of the send, whose lease is
 `pg_request_lease_seconds`. The insert follows under that lease, in a block whose commit
-raises the namespace's write stamp and deletes the rows. It takes no fence. A send that
-fails leaves its rows, and the namespace's next digest deletes them once their lease and the
-insert bound have passed. An erasure's `pg_memory.delete` waits out the leases of its
-scope's rows before `memory.refusals.delivered` reads the digests ([erasure](#erasure)).
+deletes the rows and, on a replicated ClickHouse, inserts the digest's unconfirmed markers.
+It takes no fence. A send that fails leaves its rows, and the namespace's next digest
+deletes them once their lease and the insert bound have passed. An erasure's
+`pg_memory.delete` waits out the leases of its scope's rows before
+`memory.refusals.delivered` reads the digests ([erasure](#erasure)).
 
 The server logs one warning for each memory write or deletion that these fences refused,
 `lease_writes: admission refused: kind=<kind> fence=<id> waited_s=<s> side=publish` for a
@@ -1149,9 +1150,9 @@ ClickHouse retrieves and ranks; Postgres says what is current
 - **Read-your-writes.** The barrier's statement is a search's only check that its reads see
   the writes answered before it. A write's rows are owed until a clear, which a confirm on
   every replica lets go with no marker and any other clear leaves marked; a direct write (a
-  ClickHouse insert no delivery publishes) leaves its markers before it answers; on one
-  server an insert is visible at its acknowledgement. So a write sets no KeeperMap write key
-  and a search reads none (`loom.namespace_write_keys`, which ClickHouse alone keeps); a
+  ClickHouse insert no memory delivery publishes) leaves its markers before it answers; on
+  one server an insert is visible at its acknowledgement. So a write sets no KeeperMap write
+  key and a search reads none (`loom.namespace_write_keys`, which ClickHouse alone keeps); a
   search reads no write stamp and does not re-run a pass whose newest hit is recent. One
   re-read stays: a pass whose pool is empty re-runs the search once under sequential
   consistency while the wall budget has time left (`LOOM_CH_READ_YOUR_WRITES`). Two reads
