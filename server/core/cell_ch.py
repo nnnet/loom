@@ -1,8 +1,8 @@
 """What the first attach's org scan (`cell_scan`) and ClickHouse writer check
 (`cell_writers`) share: refusals as data, the cluster as `system.clusters` lists it, the
 per-host reads through `clusterAllReplicas`, the settings every read carries, which the
-authority mover's reads and the records it checks carry too (`WHOLE`), and the log
-tables whose orgs never count."""
+authority mover's reads and the records it checks carry too (`WHOLE`), and the log tables
+whose orgs never count."""
 
 from __future__ import annotations
 

@@ -1,14 +1,14 @@
 """`loom authority migrate --precopy` against a real ClickHouse and Postgres: memory,
-documents, datasets and refusals written through the ClickHouse-authority write path
-are copied into an empty Postgres; `memory.get`, the document heads and what they
-serve, the dataset catalog and the refusal check over the copy, under the Postgres
-authority, answer what they answered over ClickHouse, and the copied revisions equal
-ClickHouse's history field by field. A second pass copies only what changed, a
-lightweight UPDATE counts as a change, an erased document head is left out, an erasure
-and a redaction reach the copy, and verification catches each wrong copy.
+documents, datasets and refusals written through the ClickHouse-authority write path are
+copied into an empty Postgres; `memory.get`, the document heads and what they serve, the
+dataset catalog and the refusal check over the copy, under the Postgres authority, answer
+what they answered over ClickHouse, and the copied revisions equal ClickHouse's history
+field by field. A second pass copies only what changed, a lightweight UPDATE counts as a
+change, an erased document head is left out, an erasure and a redaction reach the copy, and
+verification catches each wrong copy.
 
-The test owns its ClickHouse database pair and its Postgres database: a pass reads the
-whole deployment and binds the Postgres it fills to it."""
+The test owns its ClickHouse database pair and its Postgres database: a pass reads the whole
+deployment and binds the Postgres it fills to it."""
 
 from __future__ import annotations
 
@@ -352,8 +352,8 @@ def _catalog(org: str, ns: str, doc_version: int, **fields: Any) -> dict[str, An
 
 async def _write_knowledge(org: str, namespaces: tuple[str, ...] = NAMESPACES) -> None:
     """In each namespace: three documents, one revised by an add that keeps the older
-    revision's chunks (as the ClickHouse authority's add does), one deleted by its
-    writer, and the catalog row of a dataset of the third."""
+    revision's chunks (as the ClickHouse authority's add does), one deleted by its writer,
+    and the catalog row of a dataset of the third."""
     for ns in namespaces:
         for i, uri in enumerate(DOCS):
             await handle_knowledge_add(
@@ -416,9 +416,9 @@ def _chunk(c: dict[str, Any]) -> tuple[Any, ...]:
 
 
 async def _served_match(ch: Any, org: str, documents: dict[tuple[str, str], Any]) -> None:
-    """The copy's heads serve every chunk ClickHouse serves of their revision, and no
-    other: a non-replace add's older revision's chunks, which the ClickHouse authority
-    keeps serving, are never served again (the documented difference)."""
+    """The copy's heads serve every chunk ClickHouse serves of their revision, and no other:
+    a non-replace add's older revision's chunks, which the ClickHouse authority keeps
+    serving, are never served again (the documented difference)."""
     live = await _live_chunks(ch, org)
     heads = await pg_documents.serving(org, list(documents))
     clickhouse = {
@@ -461,8 +461,8 @@ async def _copied_catalogs(org: str, documents: dict[tuple[str, str], Any]) -> l
 
 
 async def _refused(ch: Any, org: str) -> list[bool]:
-    """Whether the refusal check refuses each namespace's deleted value, and a value
-    never deleted."""
+    """Whether the refusal check refuses each namespace's deleted value, and a value never
+    deleted."""
     from server.memory.store import refusals
 
     return [
@@ -486,8 +486,8 @@ async def _refusal_keys(ch: Any, org: str) -> tuple[int, int]:
 
 
 async def _long_literals(ch: Any, org: str) -> dict[str, Any]:
-    """Two long literal refusals in ClickHouse, one with its mark and one without, as
-    builds before the mark recorded it; returns the one without."""
+    """Two long literal refusals in ClickHouse, one with its mark and one without, as builds
+    before the mark recorded it; returns the one without."""
     row = {
         "org": org,
         "namespace": NAMESPACES[0],
@@ -515,13 +515,13 @@ async def _long_literals(ch: Any, org: str) -> dict[str, Any]:
 async def test_a_precopy_serves_the_documents_catalog_and_refusals_clickhouse_served(
     stores: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails when a copied document head differs from ClickHouse's row in any field a
-    read answers, serves a chunk ClickHouse does not or drops one of its revision, when
-    the catalog or the refusal check over the copy answers otherwise, when a pass copies
-    a unit nothing changed in, when a refusal added to an org already copied fails the
-    org's copy on the keys Postgres holds, or when a long literal without its mark is
-    copied without the 'unmarked' hint a Postgres writer adds beside it, or a marked one
-    with a hint, its mark read on an earlier page."""
+    """Fails when a copied document head differs from ClickHouse's row in any field a read
+    answers, serves a chunk ClickHouse does not or drops one of its revision, when the
+    catalog or the refusal check over the copy answers otherwise, when a pass copies a unit
+    nothing changed in, when a refusal added to an org already copied fails the org's copy
+    on the keys Postgres holds, or when a long literal without its mark is copied without
+    the 'unmarked' hint a Postgres writer adds beside it, or a marked one with a hint, its
+    mark read on an earlier page."""
     org = unique_org("mover-knowledge")
     await _write(org)
     literal = await _long_literals(stores, org)
@@ -613,9 +613,9 @@ async def test_a_deleted_document_head_an_erasure_reached_is_left_out(stores: An
 async def test_a_precopy_serves_what_clickhouse_served(
     stores: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails when a copied head or revision differs from ClickHouse's in any field a
-    read answers, when a scope with no documents copies a document head or catalog row,
-    or when a pass copies a scope nothing changed in."""
+    """Fails when a copied head or revision differs from ClickHouse's in any field a read
+    answers, when a scope with no documents copies a document head or catalog row, or when a
+    pass copies a scope nothing changed in."""
     org = unique_org("mover")
     await _write(org)
     over_clickhouse = await _reads(org)
@@ -1047,9 +1047,9 @@ async def test_a_removal_with_clickhouse_unchanged_is_copied_again(
 async def test_an_org_deleted_between_passes_leaves_the_copy_and_the_next_pass_verifies(
     stores: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails when an org's deletion leaves the org's rows in the copy, removing them a
-    few at a time, when its count misses them, or when the pass after it refuses the
-    org's refusals, which a pass only adds, as missing from the server it read."""
+    """Fails when an org's deletion leaves the org's rows in the copy, removing them a few
+    at a time, when its count misses them, or when the pass after it refuses the org's
+    refusals, which a pass only adds, as missing from the server it read."""
     from server.erasure.app import org_delete
     from server.erasure.store.org_deletions import Deletion
 
@@ -1458,13 +1458,13 @@ def _words(rnd: random.Random, n: int) -> str:
 
 @pytest.mark.asyncio
 async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> None:
-    """Fails when the copy's Postgres bytes exceed what `check_capacity` estimates from
-    the ClickHouse bytes, each source table's grown by its own `GROWTH` factor; the
-    measured Postgres bytes per ClickHouse byte are printed for the comment on `GROWTH`.
-    The tables are memory, documents (from a sentence to several kilobytes), catalog rows
-    and refusals. Each is measured over a batch of its own after a first batch of all
-    four, each batch in a namespace of its own so no scope is copied twice, so the
-    tables' fixed page and index overhead cancels."""
+    """Fails when the copy's Postgres bytes exceed what `check_capacity` estimates from the
+    ClickHouse bytes, each source table's grown by its own `GROWTH` factor; the measured
+    Postgres bytes per ClickHouse byte are printed for the comment on `GROWTH`. The tables
+    are memory, documents (from a sentence to several kilobytes), catalog rows and refusals.
+    Each is measured over a batch of its own after a first batch of all four, each batch in
+    a namespace of its own so no scope is copied twice, so the tables' fixed page and index
+    overhead cancels."""
     from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry
     from server.memory.app.bulk_set import handle_memory_bulk_set
 
@@ -1554,8 +1554,8 @@ async def test_postgres_grows_by_at_most_the_estimates_factor(stores: Any) -> No
 @pytest.mark.asyncio
 async def test_the_staged_text_sorts_as_the_revisions_do(stores: Any) -> None:
     """Fails when a staging table's text column takes the database's default collation
-    instead of the one `loom.memory_revisions` sorts by: a recopy could number a
-    version's revisions in another order than the revisions table holds them."""
+    instead of the one `loom.memory_revisions` sorts by: a recopy could number a version's
+    revisions in another order than the revisions table holds them."""
     collation = (
         "SELECT a.attname, coalesce(c.collname, 'default') AS coll FROM pg_attribute a "
         "LEFT JOIN pg_collation c ON c.oid = a.attcollation "

@@ -1,10 +1,10 @@
 """An erasure, a redaction or an org's deletion under the ClickHouse authority reaches a
-`loom authority migrate` pre-copy (`server/core/authority_copy.py`): the marker says
-whether one exists; an erasure's removal deletes the namespaces' rows from every scope
-table and marks them to be copied again, and an org's removal deletes all the org's rows
-a batch at a time, under the per-org lock a copy holds; the org's deletion counts what
-the copy still holds of the org; a process without the copy's Postgres fails the step,
-and a census residue in the copy reopens the step."""
+`loom authority migrate` pre-copy (`server/core/authority_copy.py`): the marker says whether
+one exists; an erasure's removal deletes the namespaces' rows from every scope table and
+marks them to be copied again, and an org's removal deletes all the org's rows a batch at a
+time, under the per-org lock a copy holds; the org's deletion counts what the copy still
+holds of the org; a process without the copy's Postgres fails the step, and a census residue
+in the copy reopens the step."""
 
 from __future__ import annotations
 
@@ -224,9 +224,9 @@ def _writes(statements: list[tuple[str, tuple[Any, ...]]]) -> list[tuple[str, tu
 
 def test_an_orgs_removal_walks_each_tables_primary_key() -> None:
     """Fails when the org's removal reads a table by other columns than its primary key
-    after `org`, in order and with their types: a batch would not start where the one
-    before it ended, and would read again every row removed while a pass's long
-    transaction keeps them."""
+    after `org`, in order and with their types: a batch would not start where the one before
+    it ended, and would read again every row removed while a pass's long transaction keeps
+    them."""
     tables = {*authority_copy.SCOPE_TABLES, *authority_copy.ORG_TABLES}
     assert set(authority_copy._KEYS) == tables | {"authority_mover_scopes"}
     text = "\n".join(f.read_text() for f in sorted(PG_MIGRATIONS_DIR.glob("*.sql")))
@@ -278,16 +278,16 @@ def test_an_orgs_removal_reads_each_batch_in_key_order_past_the_last_one() -> No
 async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_a_batch_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an org's deletion leaves a row of the org in the copy, its refusals
-    above all, which no pass removes; when it deletes the refusals after the other
-    tables, so a pass meanwhile finds refusals ClickHouse no longer holds for all that
-    time; when it leaves a mover row of the org unmarked, so the next pass does not find
-    the org gone, or marks them before its last delete, which leaves unmarked a mover
-    row a copy recorded in between; when it works outside the org's lock, where a copy
-    in flight could commit the org's rows after it; when a transaction deletes more than
-    a batch, which the pass's deadline would cut short every pass on a namespace of
-    millions of revisions; when a batch does not go on past the last key the one before
-    it removed; or when it holds its long Postgres place between transactions."""
+    """Fails when an org's deletion leaves a row of the org in the copy, its refusals above
+    all, which no pass removes; when it deletes the refusals after the other tables, so a
+    pass meanwhile finds refusals ClickHouse no longer holds for all that time; when it
+    leaves a mover row of the org unmarked, so the next pass does not find the org gone, or
+    marks them before its last delete, which leaves unmarked a mover row a copy recorded in
+    between; when it works outside the org's lock, where a copy in flight could commit the
+    org's rows after it; when a transaction deletes more than a batch, which the pass's
+    deadline would cut short every pass on a namespace of millions of revisions; when a
+    batch does not go on past the last key the one before it removed; or when it holds its
+    long Postgres place between transactions."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
     # The refusals one row short of a batch: that batch is their last.
     rows = {"memory_current": 250, "memory_revisions": 100, "memory_refusals": 99}
@@ -333,11 +333,11 @@ async def test_an_orgs_removal_out_of_time_stops_between_transactions_and_goes_o
     monkeypatch: pytest.MonkeyPatch, last: float
 ) -> None:
     """Fails when a removal opens a session or starts a transaction once its caller's time
-    ran out, or with less than a millisecond left, which as a timeout would mean none,
-    where the worker's deadline would cut the pass short in it; when a transaction's
-    timeout comes from the time left before its own start, so its later batches carry
-    the whole call's time; or when it reports an org removed whose rows it has not
-    deleted or whose mover rows it has not marked."""
+    ran out, or with less than a millisecond left, which as a timeout would mean none, where
+    the worker's deadline would cut the pass short in it; when a transaction's timeout comes
+    from the time left before its own start, so its later batches carry the whole call's
+    time; or when it reports an org removed whose rows it has not deleted or whose mover
+    rows it has not marked."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
     conn = _Conn(rows={"memory_current": 250, "memory_refusals": 5}, batch_s=0.5)
     opened = _dedicated(monkeypatch, conn)
@@ -372,9 +372,9 @@ async def test_an_orgs_removal_out_of_time_stops_between_transactions_and_goes_o
 async def test_an_orgs_residue_in_the_copy_counts_each_table_under_the_org_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the org deletion's count misses the copy's rows of the org, its
-    refusals above all, which a pass reading a replica the delete had not reached yet
-    could copy back, or counts them outside the lock a copy in flight holds."""
+    """Fails when the org deletion's count misses the copy's rows of the org, its refusals
+    above all, which a pass reading a replica the delete had not reached yet could copy
+    back, or counts them outside the lock a copy in flight holds."""
     conn = _Conn(counts={"memory_current": 2, "memory_refusals": 5})
     _dedicated(monkeypatch, conn)
     residue = await authority_copy.org_residue(COPY, "o", lambda: 1.0)
@@ -395,9 +395,8 @@ async def test_an_orgs_residue_in_the_copy_counts_each_table_under_the_org_lock(
 async def test_an_org_postgres_cannot_store_is_in_no_copy_to_remove(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the removal or the count of an org whose name Postgres cannot store
-    sends it a statement, which would fail the deletion for an org no pass ever
-    copied."""
+    """Fails when the removal or the count of an org whose name Postgres cannot store sends
+    it a statement, which would fail the deletion for an org no pass ever copied."""
     conn = _Conn()
     _dedicated(monkeypatch, conn)
     await authority_copy.forget_org(COPY, "o\x00", lambda: 1.0)
@@ -411,13 +410,12 @@ async def test_an_orgs_removal_and_count_wait_for_its_lock_only_while_time_is_le
     monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     """Fails when the org deletion's removal or count waits on the org's lock past its
-    caller's time, where a long scope copy in flight would hold the worker past its
-    deadline and cut the pass short; when a lock it did not get within that time is not
-    told apart from a failure, which counts a round; or when it opens a session, or
-    sends a timeout of 0 (none), with less than a millisecond left: with up to 1,000
-    orgs a pass, each would wait for a long place past the deadline. Fails too when a
-    long place in use (an erasure's removal from the copy) is waited for past the time
-    left."""
+    caller's time, where a long scope copy in flight would hold the worker past its deadline
+    and cut the pass short; when a lock it did not get within that time is not told apart
+    from a failure, which counts a round; or when it opens a session, or sends a timeout of
+    0 (none), with less than a millisecond left: with up to 1,000 orgs a pass, each would
+    wait for a long place past the deadline. Fails too when a long place in use (an
+    erasure's removal from the copy) is waited for past the time left."""
     conn = _Conn(rows={"memory_current": 2})
     opened = _dedicated(monkeypatch, conn)
     call = getattr(authority_copy, step)
@@ -445,10 +443,10 @@ async def test_an_orgs_removal_and_count_wait_for_its_lock_only_while_time_is_le
 async def test_a_statement_after_a_wait_has_only_the_time_the_wait_left(
     monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
-    """Fails when the statement after the wait for the org's lock gets the time left
-    before the wait: a lock wait that took most of the pass's time, then a batch or a
-    count blocked on a row lock, would run the pass past its end by as much again; or
-    when a wait that took all of it still sends the batch or the count."""
+    """Fails when the statement after the wait for the org's lock gets the time left before
+    the wait: a lock wait that took most of the pass's time, then a batch or a count blocked
+    on a row lock, would run the pass past its end by as much again; or when a wait that
+    took all of it still sends the batch or the count."""
     conn = _Conn(rows={"memory_current": 2}, lock_s=1.25)
     _dedicated(monkeypatch, conn)
     call = getattr(authority_copy, step)
@@ -467,11 +465,11 @@ async def test_a_statement_after_a_wait_has_only_the_time_the_wait_left(
 async def test_a_statement_past_the_time_left_ends_the_removal_as_out_of_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a batch of the removal that runs past the time left (waiting on a row
-    lock another session holds, or deleting slower than the time left allows) is not
-    told apart from a failure: Postgres cancels it with the same statement timeout as
-    the wait for the org's lock, and counting it a round would leave the org stuck after
-    three passes. The batch rolls back with it; the batches before it stay."""
+    """Fails when a batch of the removal that runs past the time left (waiting on a row lock
+    another session holds, or deleting slower than the time left allows) is not told apart
+    from a failure: Postgres cancels it with the same statement timeout as the wait for the
+    org's lock, and counting it a round would leave the org stuck after three passes. The
+    batch rolls back with it; the batches before it stay."""
     monkeypatch.setattr(settings, "org_delete_batch_rows", 100)
     conn = _Conn(rows={"memory_current": 150, "memory_revisions": 10})
     _dedicated(monkeypatch, conn)
@@ -494,9 +492,9 @@ async def test_a_cancelled_commit_ends_the_removal_as_out_of_time(
     monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     """Fails when a cancel the COMMIT raises is not told apart from a failure: the
-    transaction rolled back, and counting it a round would leave the org stuck after
-    three passes. An erasure's removal, with no time bound of its own, keeps the error
-    Postgres raised."""
+    transaction rolled back, and counting it a round would leave the org stuck after three
+    passes. An erasure's removal, with no time bound of its own, keeps the error Postgres
+    raised."""
     conn = _Conn(rows={"memory_current": 2})
     _dedicated(monkeypatch, conn)
     conn.commit_cancelled = True
@@ -531,8 +529,8 @@ async def test_an_org_deletions_other_errors_are_not_out_of_time(
     monkeypatch: pytest.MonkeyPatch, step: str, statement: str
 ) -> None:
     """Fails when an error other than a cancel, here a missing privilege, from the org
-    deletion's removal or count is reported as its time running out: that counts no
-    round, so the org would wait for a next pass forever instead of failing."""
+    deletion's removal or count is reported as its time running out: that counts no round,
+    so the org would wait for a next pass forever instead of failing."""
     conn = _Conn(rows={"memory_refusals": 2}, counts={"memory_current": 2})
     _dedicated(monkeypatch, conn)
     sent = conn._sent

@@ -239,9 +239,9 @@ async def start_cell_heartbeat(ch: Any) -> asyncio.Task[None]:
 
 
 async def read_live(ch: Any, *, all_deployments: bool = False) -> list[dict[str, Any]]:
-    """Newest live beat per process. Ordinary reads cache this process's kind;
-    security checks can include every process sharing the database. No setting of the
-    user's profile cuts the list short (`WHOLE_SQL`)."""
+    """Newest live beat per process. Ordinary reads cache this process's kind; security
+    checks can include every process sharing the database. No setting of the user's profile
+    cuts the list short (`WHOLE_SQL`)."""
     global _live, _live_seq, _live_cached_seq
     _live_seq += 1
     seq = _live_seq

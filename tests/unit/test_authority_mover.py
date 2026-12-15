@@ -322,8 +322,8 @@ class _Profiled(LocalCH):
 async def test_a_read_answers_whole_whatever_the_users_profile_sets() -> None:
     """Fails when a read takes its join strictness, a row limit, a filter or the empty
     aggregate's answer from the mover user's profile: a short page, verified against the
-    copy's own read, would leave rows uncopied, and a check that reads no row would
-    crash or pass."""
+    copy's own read, would leave rows uncopied, and a check that reads no row would crash or
+    pass."""
     ch = _Profiled(
         "USE loom",
         ddl("memory"),
@@ -341,8 +341,8 @@ async def test_a_read_answers_whole_whatever_the_users_profile_sets() -> None:
 @needs_clickhouse
 @pytest.mark.asyncio
 async def test_a_read_past_a_profiles_limit_refuses_instead_of_answering_part() -> None:
-    """Fails when a read past a limit of the mover user's profile answers the rows read
-    so far (`break`): the copy would hold part of the scope and verify it."""
+    """Fails when a read past a limit of the mover user's profile answers the rows read so
+    far (`break`): the copy would hold part of the scope and verify it."""
     ch = _Profiled(
         "USE loom",
         ddl("memory"),
@@ -439,9 +439,9 @@ class _Reads:
 async def test_a_pass_reads_with_its_read_settings() -> None:
     """Fails when a page, a document page's size probe, a refusal page or a partition
     fingerprint reads without sequential consistency (a replica that has not fetched a
-    quorum insert answers without it) or without the settings that keep its answer
-    whole (a short refusal read verifies against itself), folds a key only within a
-    partition, ignores the thread cap, or leaves the joined answer unordered."""
+    quorum insert answers without it) or without the settings that keep its answer whole (a
+    short refusal read verifies against itself), folds a key only within a partition,
+    ignores the thread cap, or leaves the joined answer unordered."""
     ch = _Reads()
     await _drain(mover._pages(ch, "memory", ("o", "n"), mover.HEAD_ORDER, 2, mover.ServerPin()))
     await mover._partition_fingerprints(ch, "memory", "202601", 2, mover.ServerPin())
@@ -462,8 +462,7 @@ async def test_a_pass_reads_with_its_read_settings() -> None:
 
 
 class _Kept(_Reads):
-    """A ClickHouse answering an empty ledger and erased-chunk read, keeping the
-    statements."""
+    """A ClickHouse with an empty ledger and no erased chunks, keeping the statements."""
 
     async def query_all(self, sql: str, params: Any = None) -> list[Any]:
         await super().query_all(sql, params)
@@ -491,9 +490,9 @@ async def test_the_usage_totals_read_whole() -> None:
 @pytest.mark.asyncio
 async def test_the_part_sets_ledger_and_erased_chunks_read_with_their_settings() -> None:
     """Fails when the part sets, the erasure ledger or the erased-chunk read goes without
-    the settings that keep its answer whole or, for the last two, sequentially
-    consistent: a partition missing from the part sets is never fingerprinted, and a
-    stamp or a request missing from the others lets an erased head into the copy."""
+    the settings that keep its answer whole or, for the last two, sequentially consistent: a
+    partition missing from the part sets is never fingerprinted, and a stamp or a request
+    missing from the others lets an erased head into the copy."""
     ch = _Kept()
     pin = mover.ServerPin()
     await mover._part_sets(ch, "memory", pin)
@@ -509,8 +508,8 @@ async def test_the_part_sets_ledger_and_erased_chunks_read_with_their_settings()
 
 
 class _Checked:
-    """A ClickHouse with nothing for the mover's checks to refuse, keeping the statements
-    it was sent."""
+    """A ClickHouse with nothing for the mover's checks to refuse, keeping the statements it
+    was sent."""
 
     def __init__(self) -> None:
         self.sql: list[str] = []
@@ -551,8 +550,8 @@ async def test_every_check_reads_its_whole_answer(monkeypatch: pytest.MonkeyPatc
     """Fails when a check, ClickHouse's record or the marker's read goes without
     `WHOLE_SETTINGS`: a profile's row limit or filter could hide a grant that lets Loom's
     user undo its fence, a live build whose erasures miss the copy, a table with a TTL, a
-    table's bytes or the marker an erasure must reach, and an empty aggregate would
-    answer no row."""
+    table's bytes or the marker an erasure must reach, and an empty aggregate would answer
+    no row."""
     monkeypatch.setattr(pg, "enabled", lambda: False)
     monkeypatch.setattr(mover, "as_analyst", lambda *_: contextlib.nullcontext())
     ch = _Checked()
@@ -571,8 +570,8 @@ async def test_every_check_reads_its_whole_answer(monkeypatch: pytest.MonkeyPatc
 
 
 class _CarriesConstants:
-    """A ClickHouse that carries a constant of a read through the join, as some versions
-    do: the row naming the server answers the constant when the read finds no rows."""
+    """A ClickHouse that carries a constant of a read through the join, as some versions do:
+    the row naming the server answers the constant when the read finds no rows."""
 
     async def query_all(self, sql: str, params: Any = None) -> list[Any]:
         carried = re.search(r"(?<!materialize\()\b1 AS mover_row", sql) is not None
@@ -593,8 +592,8 @@ async def test_an_empty_read_answers_no_row_where_clickhouse_carries_a_constant(
 
 @pytest.mark.asyncio
 async def test_a_copy_reads_documents_within_their_byte_budget() -> None:
-    """Fails when the copy reads document pages by rows alone: a page of 1000 documents
-    of tens of MB each."""
+    """Fails when the copy reads document pages by rows alone: a page of 1000 documents of
+    tens of MB each."""
     ch = _Reads()
     await mover._copy_documents(ch, None, ("o", "n"), 1, mover.ServerPin(), mover.Copied())
     assert mover._DOCUMENT_BYTES in ch.sql[0]
@@ -610,9 +609,9 @@ class _ElsewhereEmpty:
 @pytest.mark.asyncio
 async def test_an_empty_read_from_another_server_refuses() -> None:
     """Fails when a read that answers no rows goes unchecked, or is checked by another
-    request, which can reach another server: a replica lacking a unit's rows answers
-    that way, and the pass would record the fingerprint read elsewhere for a unit it
-    never copied."""
+    request, which can reach another server: a replica lacking a unit's rows answers that
+    way, and the pass would record the fingerprint read elsewhere for a unit it never
+    copied."""
     reads = (
         lambda pin: _drain(
             mover._pages(_ElsewhereEmpty(), "memory", ("o", "n"), mover.HEAD_ORDER, 1, pin)
@@ -1011,8 +1010,8 @@ class _PartsCH:
 
 @pytest.mark.asyncio
 async def test_the_capacity_estimate_keeps_its_headroom() -> None:
-    """Fails when the estimate leaves out a table the copy fills, or grows a table's
-    bytes by another table's factor, or loses its headroom."""
+    """Fails when the estimate leaves out a table the copy fills, or grows a table's bytes
+    by another table's factor, or loses its headroom."""
     assert set(mover.GROWTH) == set(mover.FINGERPRINTED)
     ch = _PartsCH({"memory": 2 * 10**9, "datasets": 10**9})
     estimate = 2 * 10**9 * mover.GROWTH["memory"] + 10**9 * mover.GROWTH["datasets"]
@@ -1351,9 +1350,9 @@ async def test_status_refuses_a_postgres_that_is_not_this_movers_copy(
 async def test_status_counts_the_changed_scopes_rows_and_predicts_from_the_copy_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when --status counts other scopes' rows or leaves out a changed org's
-    refusals, predicts from anything but the last copy rate, misses a scope a pass would
-    refuse, or reads a Postgres that is not the copy ClickHouse marks."""
+    """Fails when --status counts other scopes' rows or leaves out a changed org's refusals,
+    predicts from anything but the last copy rate, misses a scope a pass would refuse, or
+    reads a Postgres that is not the copy ClickHouse marks."""
 
     async def fingerprints(
         ch: Any, threads: int, pin: Any, timeout_s: float
@@ -1451,8 +1450,8 @@ async def test_status_passes_the_fingerprint_timeout(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Fails when `--status` drops the fingerprint timeout, counts an org-unit table's
-    changes as scopes, leaves the orgs out of the rows line, or drops the line naming
-    the orgs whose refusals a pass skips."""
+    changes as scopes, leaves the orgs out of the rows line, or drops the line naming the
+    orgs whose refusals a pass skips."""
     import argparse
 
     seen: list[Any] = []
@@ -1596,10 +1595,10 @@ async def test_promoting_a_verified_scope_takes_the_org_lock_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when `_verified` changes a unit's mover rows before it holds the org lock a
-    removal from the copy takes to mark the same rows (the two deadlock): an erasure's
-    marks a scope's rows, the org's deletion its refusal unit's (namespace '') too; or
-    when it touches rows other than the unit's pending ones: a verified fingerprint in a
-    skipped partition, cut out of its form, would make every later pass copy it again."""
+    removal from the copy takes to mark the same rows (the two deadlock): an erasure's marks
+    a scope's rows, the org's deletion its refusal unit's (namespace '') too; or when it
+    touches rows other than the unit's pending ones: a verified fingerprint in a skipped
+    partition, cut out of its form, would make every later pass copy it again."""
     from contextlib import asynccontextmanager
 
     events: list[Any] = []
@@ -1748,9 +1747,9 @@ async def test_a_copy_waits_for_its_servers_mutations(monkeypatch: pytest.Monkey
 async def test_the_pre_copy_checks_everything_before_it_binds_or_marks(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Fails when a step of `--precopy` is dropped or reordered: the marker before the
-    first copy, and every precondition before Postgres is bound or the marker set; or
-    when its report prints a count in another's place or leaves one out."""
+    """Fails when a step of `--precopy` is dropped or reordered: the marker before the first
+    copy, and every precondition before Postgres is bound or the marker set; or when its
+    report prints a count in another's place or leaves one out."""
     import argparse
 
     calls: list[str] = []
@@ -1957,10 +1956,10 @@ class _EmptyCH:
 async def test_a_copy_locks_then_checks_mutations_before_it_touches_the_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a copy deletes or reads before it holds the lock an erasure's removal
-    from the copy takes, reads before the mutation check under that lock, holds the
-    pool's idle timeout or none instead of one covering a ClickHouse read with its retries
-    twice over, or reads the revisions before the heads."""
+    """Fails when a copy deletes or reads before it holds the lock an erasure's removal from
+    the copy takes, reads before the mutation check under that lock, holds the pool's idle
+    timeout or none instead of one covering a ClickHouse read with its retries twice over,
+    or reads the revisions before the heads."""
     from contextlib import asynccontextmanager
 
     events: list[Any] = []
@@ -2021,12 +2020,12 @@ async def test_a_copy_locks_then_checks_mutations_before_it_touches_the_scope(
 async def test_a_refusal_copy_reads_under_a_bounded_idle_and_the_org_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when an org's refusal copy holds no idle bound before its first read, or
-    reads before it holds the org's lock, which the org's deletion takes to remove the
-    org's refusals from the copy: a copy that read them before the deletion would commit
-    them after the removal, and every later pass would fail their verification. Fails
-    too when a ClickHouse read, the mutation check included, is not followed by a
-    Postgres statement, which keeps the transaction from idling across two reads."""
+    """Fails when an org's refusal copy holds no idle bound before its first read, or reads
+    before it holds the org's lock, which the org's deletion takes to remove the org's
+    refusals from the copy: a copy that read them before the deletion would commit them
+    after the removal, and every later pass would fail their verification. Fails too when a
+    ClickHouse read, the mutation check included, is not followed by a Postgres statement,
+    which keeps the transaction from idling across two reads."""
     from contextlib import asynccontextmanager
 
     events: list[Any] = []
@@ -2055,9 +2054,9 @@ async def test_a_refusal_copy_reads_under_a_bounded_idle_and_the_org_lock(
 async def test_no_two_reads_of_a_copy_leave_its_transaction_idle_between_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a copy runs two ClickHouse reads with no Postgres statement between
-    them: pages that store nothing (heads left out, rows skipped) would add their reads
-    to one idle stretch, past the bound the transaction sets for one."""
+    """Fails when a copy runs two ClickHouse reads with no Postgres statement between them:
+    pages that store nothing (heads left out, rows skipped) would add their reads to one
+    idle stretch, past the bound the transaction sets for one."""
     from contextlib import asynccontextmanager
 
     events: list[Any] = []
@@ -2351,8 +2350,8 @@ async def test_a_pass_event_records_what_the_pass_did_not_copy() -> None:
 async def test_the_held_copy_probe_reads_every_table_a_pass_fills_that_exists() -> None:
     """Fails when the probe for a held copy reads only the memory tables (a copy of a
     deployment with documents or refusals and no memory would pass the unmarked-copy and
-    unbound-Postgres checks), or reads a table before the Postgres migrations created it:
-    it runs before they do."""
+    unbound-Postgres checks), or reads a table before the Postgres migrations created it: it
+    runs before they do."""
     existing = {"loom.memory_current", "loom.memory_refusals"}
     holding = "loom.memory_refusals"
     read: list[str] = []
@@ -2383,9 +2382,9 @@ def test_no_copy_rate_predicts_no_window() -> None:
 
 
 def test_the_staged_text_sorts_as_the_revisions_do() -> None:
-    """Fails when a staging table's text column takes the database's default collation:
-    a recopy on a database whose default is not "C" could number a version's revisions
-    in another order than `loom.memory_revisions` sorts them."""
+    """Fails when a staging table's text column takes the database's default collation: a
+    recopy on a database whose default is not "C" could number a version's revisions in
+    another order than `loom.memory_revisions` sorts them."""
     for create, _insert in (mover._STAGE_HEADS, mover._STAGE_REVISIONS):
         columns = create.split("(", 1)[1].rsplit(")", 1)[0].split(", ")
         text = [c for c in columns if " text" in c]

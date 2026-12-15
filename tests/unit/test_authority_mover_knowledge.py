@@ -1,10 +1,10 @@
 """`loom authority migrate`'s copy of the document heads, the dataset catalog and the
-refusals (docs/architecture/authority-migration.md): a ClickHouse row converts to the
-row the Postgres authority's own write stores, an erased deleted head is left out, text
-Postgres cannot store is skipped and counted, a refusal key is copied once with its
-earliest row, a key Postgres holds that ClickHouse lacks stops the run, a document page
-stops at its byte budget, and the fingerprints change where they must. The Postgres
-statements run against real stores in `tests/integration/test_authority_migrate.py`."""
+refusals (docs/architecture/authority-migration.md): a ClickHouse row converts to the row
+the Postgres authority's own write stores, an erased deleted head is left out, text Postgres
+cannot store is skipped and counted, a refusal key is copied once with its earliest row, a
+key Postgres holds that ClickHouse lacks stops the run, a document page stops at its byte
+budget, and the fingerprints change where they must. The Postgres statements run against
+real stores in `tests/integration/test_authority_migrate.py`."""
 
 from __future__ import annotations
 
@@ -140,8 +140,8 @@ async def test_a_document_converts_to_the_head_the_postgres_authority_writes(
     monkeypatch: pytest.MonkeyPatch, over: dict[str, Any]
 ) -> None:
     """Fails when the mover's head of a ClickHouse document differs from the head a
-    Postgres-authority commit of the writer's row stores, in any column but its commit
-    time and the chunks it records."""
+    Postgres-authority commit of the writer's row stores, in any column but its commit time
+    and the chunks it records."""
     written = _document(**over)
     org, ns, uri, version, revision, deleted, user_id, stored, *_chunks = await _committed(
         monkeypatch, written
@@ -161,9 +161,9 @@ async def test_a_document_converts_to_the_head_the_postgres_authority_writes(
 
 
 def test_a_migrated_head_serves_every_chunk_of_its_revision() -> None:
-    """Fails when a migrated head (no chunks recorded) serves a chunk of another
-    revision, or drops one of its own revision at a version other than the head's:
-    ClickHouse serves those until something retires them."""
+    """Fails when a migrated head (no chunks recorded) serves a chunk of another revision,
+    or drops one of its own revision at a version other than the head's: ClickHouse serves
+    those until something retires them."""
     head = mover.knowledge_head(mover.document_row(_from_clickhouse(_document())))
     served = Serving(head["deleted"], head["revision"], head["chunks_revision"], None)
     assert serves(served, 3, VERSION) and serves(served, 3, VERSION - 5) and serves(served, 0, 1)
@@ -191,8 +191,8 @@ def test_a_row_lacking_a_column_is_refused() -> None:
 def test_a_document_whose_key_postgres_cannot_store_is_skipped(
     over: dict[str, Any], stored: bool
 ) -> None:
-    """Fails when the copy would hand Postgres a key it cannot store, failing the scope,
-    or skips a document whose text the head keeps in base64."""
+    """Fails when the copy would hand Postgres a key it cannot store, failing the scope, or
+    skips a document whose text the head keeps in base64."""
     row = mover.document_row(_from_clickhouse(_document()) | over)
     assert mover.storable_document(row) is stored
 
@@ -210,8 +210,8 @@ def _request(scope_type: str, scope_value: str, completed_at: Any = None) -> dic
 
 def test_a_request_finished_within_the_clock_margin_still_covers_a_head() -> None:
     """Fails when a head written less than the ledger's clock margin after the request
-    finished counts as written after it: the writer's clock may run ahead of the
-    eraser's."""
+    finished counts as written after it: the writer's clock may run ahead of the eraser's.
+    """
     from server.erasure.app.ledger_reads import LEDGER_CLOCK_MARGIN_S
 
     head = _deleted()
@@ -223,8 +223,8 @@ def test_a_request_finished_within_the_clock_margin_still_covers_a_head() -> Non
 
 def test_a_writers_tombstone_is_copied() -> None:
     """Fails when a deleted head no erasure reached is left out: an erasure of another
-    namespace, of another user, or one finished before the document was written does
-    not cover it."""
+    namespace, of another user, or one finished before the document was written does not
+    cover it."""
     later = NOW + timedelta(days=1)
     ledger = [
         _request("namespace", "other"),
@@ -254,8 +254,8 @@ def test_a_writers_tombstone_is_copied() -> None:
 def test_a_deleted_head_an_erasure_reached_is_left_out(
     over: dict[str, Any], chunks: set[str], ledger: list[dict[str, Any]]
 ) -> None:
-    """Fails when the copy keeps a deleted head an erasure stamped in place, whose row
-    still holds the erased text: a Postgres-authority erasure deletes the head."""
+    """Fails when the copy keeps a deleted head an erasure stamped in place, whose row still
+    holds the erased text: a Postgres-authority erasure deletes the head."""
     assert mover.erased_head(_deleted(**over), chunks, ledger)
 
 
@@ -321,8 +321,8 @@ async def _upserted(monkeypatch: pytest.MonkeyPatch, row: dict[str, Any]) -> lis
 async def test_a_catalog_row_converts_to_the_row_the_postgres_authority_writes(
     monkeypatch: pytest.MonkeyPatch, aware: bool
 ) -> None:
-    """Fails when the mover's catalog row differs from what `pg_datasets.upsert` writes
-    for the writer's row, its times read back naive or aware."""
+    """Fails when the mover's catalog row differs from what `pg_datasets.upsert` writes for
+    the writer's row, its times read back naive or aware."""
     written = _catalog(name="sales\x00")
     raw = dict(written, mover_host="h")
     if aware:
@@ -370,9 +370,9 @@ def _read_refusal(**over: Any) -> dict[str, Any]:
 
 
 def test_a_refusal_postgres_cannot_store_is_skipped_or_stored_with_a_dash() -> None:
-    """Fails when a key Postgres cannot store reaches the insert (failing the org), or
-    when a text column no match reads refuses or drops the refusal instead of storing
-    '-' and counting it."""
+    """Fails when a key Postgres cannot store reaches the insert (failing the org), or when
+    a text column no match reads refuses or drops the refusal instead of storing '-' and
+    counting it."""
     row, replaced = mover.refusal(_read_refusal(digest=("ab" * 8).encode().ljust(64, b"\x00")))
     assert row is not None and not replaced
     assert row["digest"] == "ab" * 8
@@ -405,8 +405,8 @@ async def test_each_refusal_key_is_read_once_with_its_earliest_row(
 ) -> None:
     """Fails when a key ClickHouse holds twice is read twice (the second insert is a
     conflict, and the counts never match), when the row kept is not the earliest, ties
-    broken by namespace, or when the keyset misses or repeats a key across pages, a
-    short hash padded as the column pads it."""
+    broken by namespace, or when the keyset misses or repeats a key across pages, a short
+    hash padded as the column pads it."""
     monkeypatch.setattr(mover, "PAGE_ROWS", 2)
     rows = [
         _refusal(namespace="z", created_at="2030-01-01 00:00:00"),
@@ -432,8 +432,8 @@ async def test_each_refusal_key_is_read_once_with_its_earliest_row(
 @needs_clickhouse
 @pytest.mark.asyncio
 async def test_a_refusal_key_keeps_one_row_however_its_earliest_rows_tie() -> None:
-    """Fails when two earliest rows of a key that differ in one column only are not
-    told apart by it: a copy taken again could keep the other one."""
+    """Fails when two earliest rows of a key that differ in one column only are not told
+    apart by it: a copy taken again could keep the other one."""
     tied = ("agent", "session_id", "actor", "source_class")
     rows = [
         _refusal(units=10 + i, **{column: value})
@@ -460,9 +460,9 @@ class _Answers:
 
 @pytest.mark.asyncio
 async def test_an_empty_erasure_answer_names_its_server() -> None:
-    """Fails when the erased-chunk or ledger read answers nothing found without naming
-    its server: a replica behind the one the pass reads, which has not applied the
-    erasure's stamp yet, would let an erased head through unseen."""
+    """Fails when the erased-chunk or ledger read answers nothing found without naming its
+    server: a replica behind the one the pass reads, which has not applied the erasure's
+    stamp yet, would let an erased head through unseen."""
     pin = mover.ServerPin()
     pin.check("h")
     for read in (
@@ -475,8 +475,8 @@ async def test_an_empty_erasure_answer_names_its_server() -> None:
 
 
 class _StampedOf:
-    """A ClickHouse answering each erased-chunk read with the stamped addresses of the
-    list it was sent."""
+    """A ClickHouse answering each erased-chunk read with the stamped addresses of the list
+    it was sent."""
 
     def __init__(self, stamped: set[str]) -> None:
         self.stamped = stamped
@@ -521,8 +521,8 @@ async def test_a_pass_counts_every_refusal_sent_and_apart_those_postgres_did_not
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when the pass leaves a refusal key Postgres already held out of the rows it
-    sent, or counts it as added: each changed org sends every key again, which its copy
-    time is spent on and `--status` predicts from."""
+    sent, or counts it as added: each changed org sends every key again, which its copy time
+    is spent on and `--status` predicts from."""
 
     @asynccontextmanager
     async def dedicated(**_: Any) -> Any:
@@ -551,10 +551,9 @@ class _Sent(_AddsOne):
 async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the copy inserts a page of long literals without the 'unmarked' hint
-    every Postgres writer of the table adds, sends the hint on another connection or
-    once for the whole copy instead of beside each page, or hints a literal whose mark
-    is in its page."""
+    """Fails when the copy inserts a page of long literals without the 'unmarked' hint every
+    Postgres writer of the table adds, sends the hint on another connection or once for the
+    whole copy instead of beside each page, or hints a literal whose mark is in its page."""
     opened: list[_Sent] = []
 
     @asynccontextmanager
@@ -620,8 +619,8 @@ async def test_a_refusal_key_the_read_lacks_fails_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when the copy of an org's refusals verifies while Postgres holds a key the
-    ClickHouse read did not return, or another key of the same count: the copy only
-    adds, so no pass would remove it."""
+    ClickHouse read did not return, or another key of the same count: the copy only adds, so
+    no pass would remove it."""
     row, _ = mover.refusal(_read_refusal())
     assert row is not None
     key = mover.refusal_key(row)
@@ -645,9 +644,9 @@ async def test_a_lagging_replica_s_missing_refusal_is_read_again_before_the_run_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when a refusal key a replica has not fetched yet stops the run at once, when
-    the org's mover rows are promoted before its keys verify, when the refusals a failed
-    try added go uncounted, when the run goes on after `VERIFY_TRIES` failures or waits
-    after the last, or when the copy records a scope table's fingerprints."""
+    the org's mover rows are promoted before its keys verify, when the refusals a failed try
+    added go uncounted, when the run goes on after `VERIFY_TRIES` failures or waits after
+    the last, or when the copy records a scope table's fingerprints."""
     tries: list[int] = []
     verified: list[Any] = []
     sleeps: list[float] = []
@@ -724,8 +723,8 @@ async def test_a_refusal_copy_meeting_a_mutation_under_its_lock_is_deferred_havi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an org's refusal copy reads while its server still applies a mutation,
-    such as the org deletion's delete another replica already waited out before it
-    removed the org's refusals from the copy: the copy would add them back."""
+    such as the org deletion's delete another replica already waited out before it removed
+    the org's refusals from the copy: the copy would add them back."""
     events: list[Any] = []
 
     class _Conn:
@@ -763,9 +762,9 @@ async def test_a_refusal_copy_meeting_a_mutation_under_its_lock_is_deferred_havi
 async def test_a_pass_leaves_an_org_whose_refusal_copy_is_deferred_and_records_no_part_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a pass stops at an org whose refusal copy was deferred, records the
-    part sets the org's older fingerprints would then be skipped at, or leaves the
-    refusals that org's earlier tries added out of its count."""
+    """Fails when a pass stops at an org whose refusal copy was deferred, records the part
+    sets the org's older fingerprints would then be skipped at, or leaves the refusals that
+    org's earlier tries added out of its count."""
     calls: list[Any] = []
 
     class _Lock:
@@ -824,10 +823,10 @@ def _doc_row(uri: str, size: int, **over: Any) -> dict[str, Any]:
 @needs_clickhouse
 @pytest.mark.asyncio
 async def test_a_document_page_stops_at_its_byte_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fails when a page of documents holds more text than `PAGE_BYTES` (a document may
-    be tens of MB) counting each of its large text columns, when one larger than the
-    budget is never read, when a short probe the budget cut ends the read, or when the
-    keyset misses or repeats a document."""
+    """Fails when a page of documents holds more text than `PAGE_BYTES` (a document may be
+    tens of MB) counting each of its large text columns, when one larger than the budget is
+    never read, when a short probe the budget cut ends the read, or when the keyset misses
+    or repeats a document."""
     monkeypatch.setattr(mover, "PAGE_ROWS", 3)
     monkeypatch.setattr(mover, "PAGE_BYTES", 100)
     # The last probe is short and the budget cuts it: the read goes on past its cut. Each
@@ -919,9 +918,9 @@ class _Probes(LocalCH):
 async def test_a_scope_of_large_documents_probes_a_few_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when each page's size probe reads `PAGE_ROWS` documents however few fit: a
-    part without a string's size stream reads the text of every probed document, so a
-    scope of documents of tens of MB would read its text many times over."""
+    """Fails when each page's size probe reads `PAGE_ROWS` documents however few fit: a part
+    without a string's size stream reads the text of every probed document, so a scope of
+    documents of tens of MB would read its text many times over."""
     monkeypatch.setattr(mover, "PAGE_ROWS", 8)
     monkeypatch.setattr(mover, "PAGE_BYTES", 100)
     rows = [_doc_row(u, 60) for u in "abcde"] + [_doc_row(u, 1) for u in "fghijklm"]
@@ -954,9 +953,9 @@ async def test_a_scope_of_large_documents_probes_a_few_at_a_time(
 @pytest.mark.asyncio
 async def test_a_scope_with_no_documents_reads_none_and_names_its_server() -> None:
     """Fails when ClickHouse answers the row naming the server as a row of the scope (a
-    constant carried through the join): a memory-only scope would copy a document head
-    of defaults, which verification, hashing what the copy stored, would pass; or when an
-    empty read leaves the pass's server unchecked."""
+    constant carried through the join): a memory-only scope would copy a document head of
+    defaults, which verification, hashing what the copy stored, would pass; or when an empty
+    read leaves the pass's server unchecked."""
     ch = LocalCH("USE loom", ddl("documents"), _insert("documents", _doc_row("a", 5)))
     for reads in (
         lambda pin: mover._pages(
@@ -982,8 +981,8 @@ async def test_a_scope_with_no_documents_reads_none_and_names_its_server() -> No
 
 
 class _Inserts:
-    """A Postgres transaction recording the first column each insert stores: a
-    document's `source_uri`, a catalog row's `dataset_id`."""
+    """A Postgres transaction recording the first column each insert stores: a document's
+    `source_uri`, a catalog row's `dataset_id`."""
 
     def __init__(self) -> None:
         self.uris: list[str] = []
@@ -1000,8 +999,8 @@ class _Inserts:
 @needs_clickhouse
 @pytest.mark.asyncio
 async def test_a_document_whose_key_postgres_cannot_store_is_skipped_and_counted() -> None:
-    """Fails when the copy stores a document whose key (here its `user_id`) Postgres
-    cannot store, or drops it without counting it."""
+    """Fails when the copy stores a document whose key (here its `user_id`) Postgres cannot
+    store, or drops it without counting it."""
     # ClickHouse's escape, which it reads as a NUL character.
     rows = _insert("documents", _doc_row("a", 5), _doc_row("b", 5, user_id="u-nul"))
     rows = rows.replace("u-nul", "u\\x00")
@@ -1029,10 +1028,10 @@ async def test_a_catalog_row_whose_key_postgres_cannot_store_is_skipped_and_coun
 async def test_a_refusal_whose_key_postgres_cannot_store_is_skipped_and_counted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the copy of an org's refusals stores one whose key (here its
-    `user_id`) Postgres cannot store, drops it without counting it, leaves the one it
-    stored with '-' uncounted, or hashes what it sent otherwise than verification
-    hashes the keys Postgres holds."""
+    """Fails when the copy of an org's refusals stores one whose key (here its `user_id`)
+    Postgres cannot store, drops it without counting it, leaves the one it stored with '-'
+    uncounted, or hashes what it sent otherwise than verification hashes the keys Postgres
+    holds."""
 
     @asynccontextmanager
     async def dedicated(**_: Any) -> Any:
@@ -1061,9 +1060,9 @@ async def test_a_refusal_whose_key_postgres_cannot_store_is_skipped_and_counted(
 @needs_clickhouse
 @pytest.mark.asyncio
 async def test_a_deleted_head_an_erasure_ledger_covers_is_left_out_of_the_copy() -> None:
-    """Fails when the copy of a scope's documents judges its deleted heads without the
-    org's erasure ledger: a head an erasure reached, with no erased chunk and no stamp
-    after its version, would be copied with the text the erasure removed."""
+    """Fails when the copy of a scope's documents judges its deleted heads without the org's
+    erasure ledger: a head an erasure reached, with no erased chunk and no stamp after its
+    version, would be copied with the text the erasure removed."""
     # 2030-01-01 00:00:00 UTC: stamped in its version's second, as a writer's tombstone.
     version = 1_893_456_000 * 10**9
     deleted = _doc_row("a", 5, version=version, superseded_at="2030-01-01 00:00:00")
@@ -1093,8 +1092,7 @@ async def test_a_deleted_head_an_erasure_ledger_covers_is_left_out_of_the_copy()
 
 
 class _Scripted:
-    """A ClickHouse answering each read with the next of `answers`, rows of
-    `source_uri`."""
+    """A ClickHouse answering each read with the next of `answers`, rows of `source_uri`."""
 
     def __init__(self, *answers: list[str]) -> None:
         self.answers = list(answers)
@@ -1110,9 +1108,9 @@ class _Scripted:
 async def test_documents_written_between_the_probe_and_the_page_do_not_end_the_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a short probe ends the scope's read although the page after it came
-    back full: documents written before the probed key since the probe filled it, and
-    the ones between the page's last and the probed key would go unread."""
+    """Fails when a short probe ends the scope's read although the page after it came back
+    full: documents written before the probed key since the probe filled it, and the ones
+    between the page's last and the probed key would go unread."""
     monkeypatch.setattr(mover, "PAGE_ROWS", 3)
     # The probe reads c and d; a1, a2 and b land before the page read fills the page.
     ch = _Scripted(["c", "d"], ["a1", "a2", "b"], ["c", "d"], ["c", "d"])
@@ -1128,9 +1126,9 @@ async def test_documents_written_between_the_probe_and_the_page_do_not_end_the_r
 async def test_a_page_read_empty_after_its_probe_goes_on_after_the_probed_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a page that comes back empty, its probed documents deleted between the
-    two reads, stops the read with an error or starts the next probe anywhere but after
-    the probed key."""
+    """Fails when a page that comes back empty, its probed documents deleted between the two
+    reads, stops the read with an error or starts the next probe anywhere but after the
+    probed key."""
     monkeypatch.setattr(mover, "PAGE_ROWS", 3)
     ch = _Scripted(["a", "b", "c"], [], [])
     pages = await _drain(
@@ -1218,8 +1216,8 @@ async def test_a_catalog_change_without_a_new_version_changes_its_fingerprint() 
 @needs_clickhouse
 @pytest.mark.asyncio
 async def test_the_refusal_fingerprint_is_per_org_and_counts_a_duplicate() -> None:
-    """Fails when the refusals are fingerprinted per namespace (their unit is the org),
-    or when a second row of one key, which adds no Postgres row, goes unseen."""
+    """Fails when the refusals are fingerprinted per namespace (their unit is the org), or
+    when a second row of one key, which adds no Postgres row, goes unseen."""
     table = ddl("memory_refusals")
     one = await _fingerprint(
         "memory_refusals",
@@ -1245,9 +1243,9 @@ async def test_the_refusal_fingerprint_is_per_org_and_counts_a_duplicate() -> No
 @needs_clickhouse
 @pytest.mark.asyncio
 async def test_the_erasure_reads_find_the_erased_chunks_and_the_orgs_ledger() -> None:
-    """Fails when the reads the left-out rule takes miss an erased chunk of a deleted
-    head or an erasure of its org, name another org's or another namespace's stamped
-    chunk, or read a request's earlier version too."""
+    """Fails when the reads the left-out rule takes miss an erased chunk of a deleted head
+    or an erasure of its org, name another org's or another namespace's stamped chunk, or
+    read a request's earlier version too."""
     chunk = {
         "org": "o",
         "namespace": "n",
@@ -1307,8 +1305,8 @@ async def test_the_erasure_reads_find_the_erased_chunks_and_the_orgs_ledger() ->
 
 
 def test_a_scope_and_an_org_record_only_their_own_tables() -> None:
-    """Fails when a scope's copy records (and so promotes) the refusals' fingerprint, or
-    an org's copy a scope table's."""
+    """Fails when a scope's copy records (and so promotes) the refusals' fingerprint, or an
+    org's copy a scope table's."""
     passes = {
         t: mover.Pass(scopes={"all": {("o", ""): "f1:1:0:1", ("o", "n"): "f1:1:1:1"}})
         for t in ("datasets", "memory_refusals")
@@ -1323,10 +1321,10 @@ def test_a_scope_and_an_org_record_only_their_own_tables() -> None:
 async def test_a_pass_copies_changed_orgs_refusals_after_the_scopes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a pass copies a refusal unit as a scope, skips it, leaves its counts
-    out of the report, or copies, refuses on, or counts as changed an org whose name
-    Postgres cannot store instead of counting it apart: no write the Postgres authority
-    accepts can match its refusals, and only the org's deletion clears them."""
+    """Fails when a pass copies a refusal unit as a scope, skips it, leaves its counts out
+    of the report, or copies, refuses on, or counts as changed an org whose name Postgres
+    cannot store instead of counting it apart: no write the Postgres authority accepts can
+    match its refusals, and only the org's deletion clears them."""
     calls: list[Any] = []
     org_unit = ("o", "")
 

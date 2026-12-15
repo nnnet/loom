@@ -223,10 +223,10 @@ async def test_a_third_short_session_on_a_request_answers_overloaded(sessions, p
 async def test_a_session_waits_for_its_place_no_longer_than_its_caller_has(
     sessions, pg_clock
 ) -> None:
-    """Fails when a caller with less time left than the background wait (an org's
-    removal from a pre-copy, in its share of the pass) waits for a long place the whole
-    background wait, holding its pass past its end; or when a longer time left waits
-    past the background wait."""
+    """Fails when a caller with less time left than the background wait (an org's removal
+    from a pre-copy, in its share of the pass) waits for a long place the whole background
+    wait, holding its pass past its end; or when a longer time left waits past the
+    background wait."""
     leave = asyncio.Event()
     entered = asyncio.Event()
 

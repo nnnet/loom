@@ -4,14 +4,15 @@ it on each cell, and with no router on the deployment; a record per org (`org_de
 keeps its place. A pass takes the steps in order:
 
 1. Find work: a record for each org newly deleting in the deployment's own record of it.
-2. Stop wait: nothing is erased before `stop_from + S + D` (tests/unit/test_org_stop_model.py).
+2. Stop wait: nothing is erased before `stop_from + S + D`
+   (tests/unit/test_org_stop_model.py).
 3. Postgres, a cell only: each worker account's token deleted at its source worker, the
    batch tables in key order, then the org's audit outbox.
 4. ClickHouse: what no `org` column reaches, then one delete a table for every org due.
    While a `loom authority migrate` pre-copy exists, the org's rows are then deleted from
    its Postgres too.
-5. Count what is left, in the pre-copy too; rows found, or a failed step, send the org
-   round again, ROUNDS times.
+5. Count what is left, in the pre-copy too; rows found, or a failed step, send the org round
+   again, ROUNDS times.
 6. Close: the router, or the deployment's directory, moves the org to `deleted`.
 """
 
@@ -319,11 +320,11 @@ _MARKER_FIRST = (
 
 
 def _share(work: _Pass, parts: int) -> Callable[[], float]:
-    """The time left of one of `parts` even shares of the pass's time left, and of no
-    less than a Postgres statement's bound (`pg_statement_timeout_ms`) while the pass has
-    that much: a share shorter than one batch of the removal would cancel the same batch
-    on every pass, and the org would never leave the copy. An org after one that took
-    the floor gets what is left, or waits for the next pass."""
+    """The time left of one of `parts` even shares of the pass's time left, and of no less
+    than a Postgres statement's bound (`pg_statement_timeout_ms`) while the pass has that
+    much: a share shorter than one batch of the removal would cancel the same batch on every
+    pass, and the org would never leave the copy. An org after one that took the floor gets
+    what is left, or waits for the next pass."""
     left = work.left_s()
     floor = settings.pg_statement_timeout_ms / 1000
     ends = time.monotonic() + min(left, max(left / parts, floor))
@@ -334,11 +335,10 @@ async def _forget_copy(
     left_s: Callable[[], float], copy: authority_copy.Marker, record: Deletion
 ) -> bool:
     """Delete `record`'s org from the `loom authority migrate` pre-copy, now that ClickHouse
-    holds none of its rows for a pass to copy back: a pass copies a deleted scope again
-    only once it reads it, and never deletes a refusal. False when the org is not removed
-    yet: a failure counts a round and saves it; the time `left_s` gives it running out,
-    or every long Postgres session of this process in use, counts none and leaves it as
-    it was."""
+    holds none of its rows for a pass to copy back: a pass copies a deleted scope again only
+    once it reads it, and never deletes a refusal. False when the org is not removed yet: a
+    failure counts a round and saves it; the time `left_s` gives it running out, or every
+    long Postgres session of this process in use, counts none and leaves it as it was."""
     try:
         await authority_copy.forget_org(copy, record.org, left_s)
     except (authority_copy.OutOfTime, pg.PgSessionBusyError) as e:
@@ -381,8 +381,8 @@ def _later(record: Deletion, step: str, e: Exception) -> None:
 
 
 async def _marker_failed(batch: list[Deletion], e: Exception) -> None:
-    """Count a round for each org of `batch`, and save it: its step could not read the
-    `loom authority migrate` marker."""
+    """Count a round for each org of `batch`, and save it: its step could not read the `loom
+    authority migrate` marker."""
     log.warning("org_delete: reading the `loom authority migrate` marker failed: %s", e)
     for record in batch:
         await _copy_failed(record, e, then=_MARKER_FIRST)

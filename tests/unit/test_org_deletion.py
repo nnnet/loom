@@ -382,9 +382,8 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class _Store:
-    """The job's records and the deployment's own record of its orgs, on dicts. A pass
-    works on copies of the records, as on rows it read: a change it does not save is
-    lost."""
+    """The job's records and the deployment's own record of its orgs, on dicts. A pass works
+    on copies of the records, as on rows it read: a change it does not save is lost."""
 
     def __init__(self) -> None:
         self.states: dict[str, str] = {}
@@ -599,10 +598,10 @@ _COPY = authority_copy.Marker("d-1", "c-1")
 async def test_a_deleted_org_leaves_a_pre_copy_once_clickhouse_holds_none_of_it(
     job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails when an org's deletion leaves its rows in a `loom authority migrate`
-    pre-copy, where a pass never removes its refusals; when it removes them before
-    ClickHouse's delete has finished, when a pass could still copy them back; or when
-    the removal waits on the org's lock by a clock other than the pass's own."""
+    """Fails when an org's deletion leaves its rows in a `loom authority migrate` pre-copy,
+    where a pass never removes its refusals; when it removes them before ClickHouse's delete
+    has finished, when a pass could still copy them back; or when the removal waits on the
+    org's lock by a clock other than the pass's own."""
     store, chs = job
     store.states = {"acme": "deleting"}
     chs.rows["loom.memory"] = {"acme": 1}
@@ -645,12 +644,11 @@ async def test_each_org_leaves_the_pre_copy_in_a_share_of_the_pass(
     quick: bool,
     shares_s: tuple[float, float],
 ) -> None:
-    """Fails when one org's removal from the pre-copy may take all the time a pass has
-    left: an org of tens of millions of rows would hold every org after it, and every
-    org at the count step, for each of the passes its removal takes. Fails too when an
-    org's share is not taken from the time left when it starts, so the time an org that
-    finished at once (`quick`) left goes to no other, or when a share does not end once
-    its time is spent."""
+    """Fails when one org's removal from the pre-copy may take all the time a pass has left:
+    an org of tens of millions of rows would hold every org after it, and every org at the
+    count step, for each of the passes its removal takes. Fails too when an org's share is
+    not taken from the time left when it starts, so the time an org that finished at once
+    (`quick`) left goes to no other, or when a share does not end once its time is spent."""
     clock = [0.0]
     monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     shares: list[tuple[str, float]] = []
@@ -683,9 +681,9 @@ async def test_an_orgs_share_of_the_pass_is_a_statements_bound_at_least(
 ) -> None:
     """Fails when an org's share of the pass can be shorter than one Postgres statement's
     bound: with up to 1,000 orgs due, a share could be shorter than one batch of the
-    removal, the share's statement_timeout would cancel that batch on every pass, and
-    the org would never leave the pre-copy. Fails too when that floor gives an org more
-    time than the pass has left."""
+    removal, the share's statement_timeout would cancel that batch on every pass, and the
+    org would never leave the pre-copy. Fails too when that floor gives an org more time
+    than the pass has left."""
     clock = [0.0]
     monkeypatch.setattr(org_delete, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(settings, "pg_statement_timeout_ms", 400_000)
@@ -718,10 +716,10 @@ async def test_an_org_the_pre_copy_may_still_hold_is_not_closed_and_ends_stuck(
     step: str,
     failing: str,
 ) -> None:
-    """Fails when an org whose removal from the pre-copy, or whose count in it, failed
-    (the marker unread, or LOOM_PG_DSN naming another Postgres) moves on and is closed
-    while the copy may hold its rows, or is retried forever instead of stuck; or when
-    its stuck line names the fix for the other failure."""
+    """Fails when an org whose removal from the pre-copy, or whose count in it, failed (the
+    marker unread, or LOOM_PG_DSN naming another Postgres) moves on and is closed while the
+    copy may hold its rows, or is retried forever instead of stuck; or when its stuck line
+    names the fix for the other failure."""
     store, chs = job
     store.states = {"acme": "deleting"}
     chs.rows["loom.memory"] = {"acme": 1}
@@ -779,11 +777,11 @@ async def test_an_org_the_pass_could_not_remove_from_the_pre_copy_goes_on_with_n
     held: str,
 ) -> None:
     """Fails when an org whose removal from the pre-copy ran out of the pass's time, or
-    found every long Postgres session of the process in use, moves on to its count,
-    counts a round for it, or is written again unchanged: a large org, or a busy
-    process, would end stuck, and every org a pass had no time for would be rewritten
-    in its deadline's margin. Fails too when no line says so: with no round counted,
-    it is the only sign of an org that keeps waiting."""
+    found every long Postgres session of the process in use, moves on to its count, counts a
+    round for it, or is written again unchanged: a large org, or a busy process, would end
+    stuck, and every org a pass had no time for would be rewritten in its deadline's margin.
+    Fails too when no line says so: with no round counted, it is the only sign of an org
+    that keeps waiting."""
     caplog.set_level(logging.INFO, logger=org_delete.log.name)
     store, chs = job
     store.states = {"acme": "deleting"}
@@ -817,9 +815,9 @@ async def test_an_org_the_pass_could_not_remove_from_the_pre_copy_goes_on_with_n
 async def test_a_pass_cut_short_keeps_the_orgs_it_finished(
     job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
-    """Fails when the org deletion saves its records only once a whole batch is through:
-    a pass cut short at its deadline in one org's removal from the pre-copy, or in its
-    count there, would lose every org it had finished before it."""
+    """Fails when the org deletion saves its records only once a whole batch is through: a
+    pass cut short at its deadline in one org's removal from the pre-copy, or in its count
+    there, would lose every org it had finished before it."""
     store, chs = job
     store.states = {"acme": "deleting", "beta": "deleting"}
     chs.rows["loom.memory"] = {"acme": 1, "beta": 1}
@@ -851,10 +849,10 @@ async def test_a_pass_cut_short_keeps_the_orgs_it_finished(
 async def test_rows_the_pre_copy_still_holds_at_the_count_send_the_org_back(
     job: tuple[_Store, _Tables], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails when the count leaves the pre-copy out: a pass that read a replica the
-    delete had not reached yet may have copied the org's refusals back after their
-    removal, and the org would be closed with the copy holding them. Fails too when the
-    count waits on the org's lock by a clock other than the pass's own."""
+    """Fails when the count leaves the pre-copy out: a pass that read a replica the delete
+    had not reached yet may have copied the org's refusals back after their removal, and the
+    org would be closed with the copy holding them. Fails too when the count waits on the
+    org's lock by a clock other than the pass's own."""
     store, chs = job
     # Two orgs, so an org's share of the pass (300 s) is not the pass's time (600 s).
     store.states = {"acme": "deleting", "beta": "deleting"}
@@ -901,11 +899,11 @@ async def test_an_org_the_count_cannot_read_in_the_pre_copy_holds_no_other_org(
     caplog: pytest.LogCaptureFixture,
     failing: str,
 ) -> None:
-    """Fails when an org whose rows in the pre-copy could not be counted stops the count
-    of the others, which then never close, or is closed itself; when such a failure
-    counts no round, so a Postgres that stays unreachable never leaves the org stuck;
-    or when the pass's time running out, or every long Postgres session of the process
-    in use, counts one, writes the org again unchanged, or logs no line saying so."""
+    """Fails when an org whose rows in the pre-copy could not be counted stops the count of
+    the others, which then never close, or is closed itself; when such a failure counts no
+    round, so a Postgres that stays unreachable never leaves the org stuck; or when the
+    pass's time running out, or every long Postgres session of the process in use, counts
+    one, writes the org again unchanged, or logs no line saying so."""
     caplog.set_level(logging.INFO, logger=org_delete.log.name)
     store, chs = job
     store.states = {"acme": "deleting", "beta": "deleting"}
@@ -947,9 +945,9 @@ async def test_a_count_that_cannot_read_the_marker_counts_a_round_for_each_org_l
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Fails when an unread marker at the count fails the pass, closing no org and
-    counting no round, so the orgs never end stuck; when it closes an org the pre-copy
-    may still hold; or when it logs a line for each org of the batch."""
+    """Fails when an unread marker at the count fails the pass, closing no org and counting
+    no round, so the orgs never end stuck; when it closes an org the pre-copy may still
+    hold; or when it logs a line for each org of the batch."""
     store, chs = job
     store.states = {"acme": "deleting", "beta": "deleting"}
     chs.rows["loom.memory"] = {"acme": 1, "beta": 1}

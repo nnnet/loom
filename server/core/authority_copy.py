@@ -1,14 +1,14 @@
 """The Postgres copy `loom authority migrate --precopy` keeps of a ClickHouse-authority
-deployment's memory (docs/architecture/authority-migration.md), as the rest of Loom
-sees it: which Postgres tables the copy holds, the ClickHouse marker that says a copy
-exists, and the removal an erasure, a redaction or an org's deletion makes from it.
+deployment's memory (docs/architecture/authority-migration.md), as the rest of Loom sees it:
+which Postgres tables the copy holds, the ClickHouse marker that says a copy exists, and the
+removal an erasure, a redaction or an org's deletion makes from it.
 
 While the marker is set, an erasure and a redaction under the ClickHouse authority also
-delete what they erase from the copy, whole namespaces at a time, and mark those
-namespaces for the next pass to copy again; an org's deletion deletes all the org's rows
-from it, its refusals too. A process that cannot reach the copy's Postgres fails that
-step, to be retried. Under the Postgres authority the copy is the authority, and the
-marker means nothing."""
+delete what they erase from the copy, whole namespaces at a time, and mark those namespaces
+for the next pass to copy again; an org's deletion deletes all the org's rows from it, its
+refusals too. A process that cannot reach the copy's Postgres fails that step, to be
+retried. Under the Postgres authority the copy is the authority, and the marker means
+nothing."""
 
 from __future__ import annotations
 
@@ -132,15 +132,15 @@ async def mark(ch: Any, copy: Marker) -> None:
 
 
 class TwoMarkers(RuntimeError):
-    """The marker names two pre-copies: two first passes raced, each with its own
-    Postgres, and an erasure, a redaction or an org's deletion cannot tell which one the
-    move will switch to."""
+    """The marker names two pre-copies: two first passes raced, each with its own Postgres,
+    and an erasure, a redaction or an org's deletion cannot tell which one the move will
+    switch to."""
 
 
 async def marker(ch: Any | None = None) -> Marker | None:
-    """The pre-copy an erasure, a redaction or an org's deletion must also reach, when
-    the marker is set and this process is not on the Postgres authority. Raises
-    `TwoMarkers` when it names two, so their step fails closed and a pass refuses."""
+    """The pre-copy an erasure, a redaction or an org's deletion must also reach, when the
+    marker is set and this process is not on the Postgres authority. Raises `TwoMarkers`
+    when it names two, so their step fails closed and a pass refuses."""
     if pg.enabled():
         return None
     if ch is None:
@@ -216,8 +216,8 @@ class OutOfTime(Exception):
 
 
 def _ms_left(org: str, left_s: Callable[[], float]) -> int:
-    """The milliseconds `left_s()` says are left. `OutOfTime` under one, which as a
-    timeout would mean none."""
+    """The milliseconds `left_s()` says are left. `OutOfTime` under one, which as a timeout
+    would mean none."""
     ms = int(left_s() * 1000)
     if ms <= 0:
         raise OutOfTime(org)
@@ -228,13 +228,12 @@ def _ms_left(org: str, left_s: Callable[[], float]) -> int:
 async def _locked(
     conn: Any, copy: Marker, org: str, left_s: Callable[[], float] | None = None
 ) -> AsyncIterator[None]:
-    """A transaction on `conn`, bound to `copy`, holding the org's lock: any copy of the
-    org in flight has committed. With `left_s`, it runs only while `left_s()` says time
-    is left: the binding's read of the record, the wait for the org's lock and the one
-    statement of its body each run at most the time left when they start, and
-    `OutOfTime` is raised past that. A cancel the COMMIT raises rolls the transaction
-    back and is `OutOfTime` too; Postgres does not bound the COMMIT itself by the time
-    left."""
+    """A transaction on `conn`, bound to `copy`, holding the org's lock: any copy of the org
+    in flight has committed. With `left_s`, it runs only while `left_s()` says time is left:
+    the binding's read of the record, the wait for the org's lock and the one statement of
+    its body each run at most the time left when they start, and `OutOfTime` is raised past
+    that. A cancel the COMMIT raises rolls the transaction back and is `OutOfTime` too;
+    Postgres does not bound the COMMIT itself by the time left."""
     import asyncpg
 
     async def limit() -> None:
@@ -352,9 +351,9 @@ _MOVER_SCOPES = "authority_mover_scopes"
 
 def _batch_sql(table: str, after: bool) -> str:
     """The statement that removes the next rows of an org ($1, at most $2) from `table`,
-    with `after`, past a key bound as text from $3, and answers how many and the last
-    key, as text. A mover row is marked forgotten ($3, its key then from $4) rather than
-    deleted, and one marked already is passed over."""
+    with `after`, past a key bound as text from $3, and answers how many and the last key,
+    as text. A mover row is marked forgotten ($3, its key then from $4) rather than deleted,
+    and one marked already is passed over."""
     keys = _KEYS[table]
     cols = ", ".join(k for k, _ in keys)
     marks = table == _MOVER_SCOPES
@@ -384,11 +383,11 @@ def _batch_sql(table: str, after: bool) -> str:
 async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> None:
     """Delete every row the copy holds of `org`, its refusals first, so a pass meanwhile
     finds no refusal ClickHouse no longer holds for long: the org's deletion removed its
-    ClickHouse rows, and a pass only ever adds refusals. Then mark all its mover rows to
-    be copied again, last, so a mover row a copy recorded meanwhile is marked too. In
+    ClickHouse rows, and a pass only ever adds refusals. Then mark all its mover rows to be
+    copied again, last, so a mover row a copy recorded meanwhile is marked too. In
     transactions of at most `org_delete_batch_rows` rows each, each table walked in key
-    order. Raises `OutOfTime` once `left_s()` runs out, before a transaction or in one
-    of its statements: a call again goes on from the rows not removed yet."""
+    order. Raises `OutOfTime` once `left_s()` runs out, before a transaction or in one of
+    its statements: a call again goes on from the rows not removed yet."""
     if pg.unstorable(org):
         return
     limit = settings.org_delete_batch_rows
@@ -409,8 +408,8 @@ async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> Non
 
 async def org_residue(copy: Marker, org: str, left_s: Callable[[], float]) -> dict[str, int]:
     """The rows the copy still holds of `org`, per table that holds some
-    (`copy:loom.<table>`). Counted under the org's lock, so a copy in flight counts once
-    it commits; `OutOfTime` as for `forget_org`."""
+    (`copy:loom.<table>`). Counted under the org's lock, so a copy in flight counts once it
+    commits; `OutOfTime` as for `forget_org`."""
     if pg.unstorable(org):
         return {}
     wait_s = _ms_left(org, left_s) / 1000

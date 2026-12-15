@@ -1493,9 +1493,9 @@ async def test_a_pending_copy_still_gets_its_map(
 async def test_the_source_s_tombstone_does_not_read_as_an_erasure_s_stamp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when the move's delete of its source takes the version before the stamp:
-    with a second boundary between the two, the tombstone is stamped after its
-    version's second, which is how `loom authority migrate` reads an erasure's stamp."""
+    """Fails when the move's delete of its source takes the version before the stamp: with a
+    second boundary between the two, the tombstone is stamped after its version's second,
+    which is how `loom authority migrate` reads an erasure's stamp."""
     from server.cli import authority_mover
 
     # Each read of the clock moves it 2 us, across a second boundary after the first.
