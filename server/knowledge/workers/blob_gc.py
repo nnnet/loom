@@ -83,7 +83,7 @@ async def sweep_namespace(org: str, namespace: str, min_age_s: int) -> int:
         if not found:
             break
         # Under the Postgres authority the uploads are in Postgres: the page's shas are
-        # bound into Postgres, and the cursor and the walk's end still follow the whole page.
+        # bound into Postgres; the cursor and the walk's end still follow the whole page.
         held = await blobs.uploads_holding(org, namespace, found)
         doomed = [s for s in found if s not in owed and s not in held]
         result = await blobs.delete(org, namespace, doomed, min_age_s=min_age_s)

@@ -65,7 +65,8 @@ _GET = (
     " created_at, expires_at FROM loom.knowledge_uploads"
     " WHERE org = $1 AND namespace = $2 AND upload_id = $3"
 )
-# Oldest expiry first from the retention worker's cursor ($2), on knowledge_uploads_by_expiry.
+# Oldest expiry first from the retention worker's cursor ($2), on
+# knowledge_uploads_by_expiry.
 _EXPIRE = (
     "WITH gone AS (DELETE FROM loom.knowledge_uploads WHERE ctid IN ("
     f"SELECT ctid FROM loom.knowledge_uploads WHERE {_GONE}"
@@ -134,7 +135,8 @@ async def held_among(org: str, namespace: str, shas: Sequence[str]) -> set[str]:
 
 async def copy(conn: Any, rows: Sequence[dict[str, Any]]) -> int:
     """Insert the uploads `rows` a ClickHouse-only build wrote, each `storable`, on the
-    caller's transaction; those Postgres holds already stay. Returns how many it inserted."""
+    caller's transaction; those Postgres holds already stay. Returns how many it
+    inserted."""
     if not rows:
         return 0
     columns = [list(column) for column in zip(*(_args(r) for r in rows), strict=True)]

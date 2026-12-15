@@ -949,6 +949,24 @@ def test_a_job_whose_holds_cannot_be_read_waits_to_retry(
     assert len(world.documents) == 1
 
 
+def test_the_upload_is_read_with_sequential_consistency(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The upload's replica wrote its row, and the ingest may land on another replica."""
+    from server.core.ch import sequential_reads_active
+
+    get_upload = ingestions.get_upload
+    consistent: list[bool] = []
+
+    async def recording(*a: Any, **k: Any) -> Any:
+        consistent.append(sequential_reads_active())
+        return await get_upload(*a, **k)
+
+    monkeypatch.setattr(ingestions, "get_upload", recording)
+    _ingest(world, _upload(world))
+    assert consistent == [True]
+
+
 def test_the_original_is_read_with_sequential_consistency(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
