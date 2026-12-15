@@ -89,17 +89,21 @@ WRITE_RESET_EVERY_INDEX = (
 )
 
 
+# A UTC time as text, in the form ClickHouse's `toString` gives a DateTime64(3), which
+# ClickHouse and `domain.stamp_ms` parse.
+_STAMP = "to_char({}, 'YYYY-MM-DD HH24:MI:SS.MS')"
+
+
 def _layered(slot: str) -> str:
     """The namespace's `slot` row in three layers, the later over the earlier: the held
     row's non-empty times named in `keep` ($5), read under its lock, the writer's detail
-    ($4), and Postgres's clock under each key of `stamp` ($6), in the form ClickHouse's
-    `toString(now64(3, 'UTC'))` gives. One clock read gives the stamps and a new row's
-    version."""
+    ($4), and Postgres's clock under each key of `stamp` ($6), as `_STAMP`. One clock read
+    gives the stamps and a new row's version."""
     return (
         _INSERT
         + f"SELECT $1, $2, '{slot}', $3, $4::jsonb || coalesce((SELECT jsonb_object_agg(k, "
-        + "to_char(c.at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.MS')) "
-        + "FROM unnest($6::text[]) AS k), '{}'), $7, date_trunc('milliseconds', c.at) "
+        + _STAMP.format("c.at AT TIME ZONE 'UTC'")
+        + ") FROM unnest($6::text[]) AS k), '{}'), $7, date_trunc('milliseconds', c.at) "
         + "FROM (SELECT clock_timestamp() AS at) AS c "
         + "ON CONFLICT (org, namespace, slot) DO UPDATE SET value = EXCLUDED.value, "
         + "detail = coalesce((SELECT jsonb_object_agg(k, t.detail -> k) "
@@ -115,8 +119,6 @@ WRITE_BUILD = _layered(BUILD)
 WRITE_TERMS = _layered("terms")
 WRITE_TERMS_RESET = _layered("terms_reset")
 
-# A purge window's close (UTC), in the form ClickHouse's `toString` gives a DateTime64(3).
-_DUE_TEXT = "to_char({}, 'YYYY-MM-DD HH24:MI:SS.MS')"
 # The close the held row names (UTC), when it reads as a time.
 _HELD_DUE = (
     "CASE WHEN pg_input_is_valid(t.detail ->> 'due_at', 'timestamp') "
@@ -128,13 +130,13 @@ _HELD_DUE = (
 WRITE_PURGE_DUE = (
     _INSERT
     + f"SELECT $1, $2, '{PURGE_DUE}', '', jsonb_build_object('due_at', "
-    + _DUE_TEXT.format(
+    + _STAMP.format(
         "least(c.at + make_interval(secs => $3::int), $4::timestamptz) AT TIME ZONE 'UTC'"
     )
     + "), $5, date_trunc('milliseconds', c.at) FROM (SELECT clock_timestamp() AS at) AS c "
     + "ON CONFLICT (org, namespace, slot) DO UPDATE SET value = EXCLUDED.value, "
     + "detail = jsonb_build_object('due_at', "
-    + _DUE_TEXT.format(
+    + _STAMP.format(
         "least((EXCLUDED.detail ->> 'due_at')::timestamp, "
         f"CASE WHEN {_HELD_DUE} > EXCLUDED.written_at AT TIME ZONE 'UTC' THEN {_HELD_DUE} END)"
     )

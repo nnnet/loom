@@ -38,7 +38,9 @@ from tests.unit.schema_ddl import column_names
 ROOT = Path(__file__).resolve().parents[2]
 S = index_state.sql(DOCUMENT_INDEX)
 
-# Each slot's writer, and the only modules under server/ that may call it.
+# Each slot's writer, and the only modules under server/ that may call it. The purge slots'
+# Postgres statements, `write_purge` and `write_purge_due`, have names of their own, and
+# nothing calls them yet.
 SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
     # the op that sets a namespace's document method, and the memory index's selection
     vi.METHOD: {
@@ -73,7 +75,6 @@ SLOT_WRITERS: dict[str, dict[str, set[str]]] = {
             "server/knowledge/store/document_purge.py",
             "server/memory/store/decision_purge.py",
         },
-        # the Postgres statement, which nothing calls yet
         "write_purge": set(),
     },
     # the automatic purges of documents and decisions, which share a window's rebuild
@@ -100,10 +101,11 @@ def _sources() -> dict[str, str]:
 
 
 def test_each_slot_has_its_writers() -> None:
-    """Only the listed modules call each slot's writer (a name covers the writer of
-    either store: `pg_state` names its writers as `state` does), every statement that
-    writes the table is rendered by core's state module (in Postgres, by its Postgres
-    module), and none of them writes another slot."""
+    """Only the listed modules call each slot's writer (a name covers the writer of either
+    store where `pg_state` names it as `state` does, and a slot lists a Postgres writer of
+    another name under its own), every statement that writes the table is rendered by core's
+    state module (in Postgres, by its Postgres module), and none of them writes another
+    slot."""
     sources = _sources()
     assert set(SLOT_WRITERS) == set(vi.SLOTS)
     for writers in SLOT_WRITERS.values():
@@ -683,10 +685,13 @@ async def test_a_name_postgres_cannot_store_has_no_state_and_sends_nothing(
     assert sent == [(pg_state.WRITE_RESET, ("o", ["b"], {"reason": "x"}, ""))]
 
 
-def test_the_document_callers_of_the_org_state_read_its_three_columns() -> None:
-    """Postgres's read of an org's state returns namespace, slot and value: every
-    caller of the document index's cached or fresh rows answers on them as on
-    ClickHouse's rows, which also hold each detail and version."""
+async def test_the_document_callers_of_the_org_state_read_its_three_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Postgres's read of an org's state returns namespace, slot and value: every caller of
+    the document index's cached or fresh rows (the state, the indexed namespaces, the
+    pending drop and a purge request's method check) answers on them as on ClickHouse's
+    rows, which also hold each detail and version."""
     full = [
         {"namespace": "a", "slot": vi.METHOD, "value": vi.HNSW},
         {"namespace": "a", "slot": vi.BUILD, "value": vi.READY, "detail": '{"model": "m"}'},
@@ -701,13 +706,22 @@ def test_the_document_callers_of_the_org_state_read_its_three_columns() -> None:
         r.update(detail=r.get("detail", "{}"), written_at="2026-03-04 05:06:07.089")
     narrow = [{k: r[k] for k in ("namespace", "slot", "value")} for r in full]
 
-    def answers(rows: list[dict[str, Any]]) -> Any:
+    async def answers(rows: list[dict[str, Any]]) -> Any:
         state = index_state._State(rows, vi.indexed_namespaces(rows), 0)
-        drops = {ns: vi.drop_to_come(rows, ns) for ns in "abcdef"}
-        return state.indexed, state.values, drops
 
-    assert answers(narrow) == answers(full)
-    assert answers(narrow)[2] == dict.fromkeys("abcdef", False) | {"b": True}
+        async def cached(spec: Any, org: str, *, fresh: bool = False) -> index_state._State:
+            return state
+
+        monkeypatch.setattr(index_state, "_state", cached)
+        drops = {ns: vi.drop_to_come(rows, ns) for ns in "abcdef"}
+        purges = {ns: await index_state._has_method(DOCUMENT_INDEX, "o", ns) for ns in "abcdef"}
+        return state.indexed, state.values, drops, purges
+
+    got = await answers(narrow)
+    assert got == await answers(full)
+    assert got[2] == dict.fromkeys("abcdef", False) | {"b": True}
+    # a purge request is written for a namespace with a method row
+    assert got[3] == dict.fromkeys("abcdef", False) | dict.fromkeys("abc", True)
 
 
 def test_only_the_memory_index_reads_the_build_targets() -> None:
