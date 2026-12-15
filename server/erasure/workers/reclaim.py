@@ -242,12 +242,15 @@ async def _compact(ch: Any, cluster: str, table: str, deadline: float, since: in
     return True
 
 
-async def _until_answered[T](deadline: float, read: Callable[..., Awaitable[T]], *args: Any) -> T:
-    """`read(*args)`, sent again every _POLL_S while a server it asks does not answer, such
-    as one restarting, until `deadline` (monotonic) has passed: then its error is raised."""
+async def _until_answered[T, **P](
+    deadline: float, read: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """`read(*args, **kwargs)`, sent again every _POLL_S while a server it asks does not
+    answer, such as one restarting, until `deadline` (monotonic) has passed: then its error
+    is raised."""
     while True:
         try:
-            return await read(*args)
+            return await read(*args, **kwargs)
         except Exception as e:
             if not no_answer(e) or time.monotonic() > deadline:
                 raise
