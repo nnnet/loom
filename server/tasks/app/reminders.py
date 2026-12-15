@@ -23,7 +23,6 @@ from server.knowledge.app import gaps
 from server.observability.budget_notifications import writer_lease_name
 from server.tasks.app.budget_notifications import inbox_owned_by
 from server.tasks.app.common import (
-    TERMINAL,
     _drop_lease,
     _loads,
     _log_transition,
@@ -33,6 +32,7 @@ from server.tasks.app.common import (
 )
 from server.tasks.app.transitions import _backfill_created_event, _one_create_per_key
 from server.tasks.domain.reminders import REMINDER_AGENT, REMINDER_KIND, REMINDER_SUBJECT
+from server.tasks.domain.states import TERMINAL
 from server.tasks.store import reminders as store
 from server.tasks.store import repo as repo
 from server.tasks.store.rows import TaskRow

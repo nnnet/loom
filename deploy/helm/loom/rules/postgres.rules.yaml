@@ -1,5 +1,6 @@
 # The Postgres authority: connections, the retention sweeps, vacuum and the task events'
-# late commits (docs/operations/monitoring.md, Retention sweeps). The pool gauges are per process.
+# late commits (docs/operations/monitoring.md, What to alert on and Retention sweeps). The
+# pool gauges are per process.
 # The sweep, table and database gauges are dropped two export periods after their
 # reading, so the rules read them through max_over_time over 5 minutes, and every
 # process that holds them exports the same reading, so they take the max. A process that

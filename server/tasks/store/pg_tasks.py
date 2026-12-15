@@ -1,7 +1,7 @@
 """Under the Postgres authority, the task inbox's tasks: `loom.tasks`, one row per task
 keyed by (org, task_id) with its lease in its own columns (owner, fence, lease_until),
 and `loom.task_counts`, the tasks per (inbox, namespace, status, blocked_on) that the
-table's statement triggers keep (Postgres migration 052_tasks.sql). ClickHouse-only keeps
+table's statement triggers keep (Postgres migration 053_tasks.sql). ClickHouse-only keeps
 the ReplacingMergeTree `loom.tasks` and the KeeperMap `loom.task_leases`
 (`server/tasks/store/repo.py`).
 
@@ -19,7 +19,8 @@ Lists and counts read bounded index ranges whatever the inbox's history: a list 
 range per status (or per counted (status, blocked_on) group, newest first), each stopping
 at its limit, and task.counts sums `loom.task_counts` with one probe per group for its
 oldest task. Text Postgres cannot store answers 422 before any statement
-(`refuse_unstorable`); a read whose filter holds such text matches nothing.
+(`pg.refuse_unstorable`); a read or a write guard that holds such text matches nothing,
+and sends no statement.
 """
 
 from __future__ import annotations
@@ -30,13 +31,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, cast, get_args
 from uuid import UUID
 
 from server.core import org_registry, pg
-from server.core.errors import ValidationError
 from server.observability import metrics
 from server.tasks.domain.cursors import LAG_SECONDS
+from server.tasks.domain.states import TERMINAL, TaskStatus
+from server.tasks.store.repo import TASK_FIELDS, is_uuid
 from server.tasks.store.rows import InboxCountRow, TaskRow
 
 log = logging.getLogger(__name__)
@@ -44,51 +46,9 @@ log = logging.getLogger(__name__)
 # Seam for the tests: the clock a stamp's age is measured on.
 _clock = time.monotonic
 
-STATUSES = (
-    "triage",
-    "todo",
-    "in_progress",
-    "blocked",
-    "deferred",
-    "done",
-    "wont_do",
-    "failed",
-    "cancelled",
-)
-TERMINAL = ("done", "wont_do", "failed", "cancelled")
-# repo.TASK_FIELDS without is_deleted: a removal deletes the row.
-COLUMNS = (
-    "org",
-    "inbox",
-    "namespace",
-    "task_id",
-    "kind",
-    "priority",
-    "disclosure",
-    "status",
-    "reason",
-    "blocked_on",
-    "not_before",
-    "resume_at",
-    "deadline",
-    "defer_count",
-    "title",
-    "brief",
-    "from_agent",
-    "from_subject",
-    "origin",
-    "parent_task_id",
-    "idempotency_key",
-    "owner",
-    "attempt",
-    "fence",
-    "lease_until",
-    "outcome",
-    "last_actor",
-    "created_at",
-    "updated_at",
-    "version",
-)
+STATUSES: tuple[str, ...] = get_args(TaskStatus)
+# A removal deletes the row, so no column marks one.
+COLUMNS = tuple(c for c in TASK_FIELDS if c != "is_deleted")
 _TIMES = ("not_before", "resume_at", "deadline", "lease_until", "created_at", "updated_at")
 # The columns a transition may set; the key and the stamp are the store's.
 _SETTABLE = frozenset(COLUMNS) - {"org", "task_id", "created_at", "updated_at", "version"}
@@ -110,30 +70,7 @@ _RETURNING = (
 # ClickHouse's DateTime holds seconds, and the rows go there as events.
 _SECOND = "date_trunc('second', clock_timestamp())"
 _STAMP = f"version = loom.task_stamp(), updated_at = {_SECOND}"
-_TERMINAL_SQL = "('done', 'wont_do', 'failed', 'cancelled')"
-
-
-def _ended(status: str) -> str:
-    """`ended_at` for a write that sets status to `status` (an SQL expression)."""
-    return f"ended_at = CASE WHEN {status} IN {_TERMINAL_SQL} THEN {_SECOND} END"
-
-
-def is_uuid(value: Any) -> bool:
-    try:
-        UUID(str(value))
-    except (ValueError, TypeError, AttributeError):
-        return False
-    return True
-
-
-def refuse_unstorable(values: Mapping[str, Any]) -> None:
-    """ValidationError (422) naming the first column of `values` whose text Postgres
-    cannot store (a NUL character or a lone surrogate), never the value."""
-    for name, value in values.items():
-        if isinstance(value, str) and pg.unstorable(value):
-            raise ValidationError(
-                f"{name} holds a NUL character or a lone surrogate, which Postgres cannot store"
-            )
+_TERMINAL_SQL = "(" + ", ".join(f"'{s}'" for s in sorted(TERMINAL)) + ")"
 
 
 def _second(value: datetime | None) -> datetime | None:
@@ -308,6 +245,17 @@ def _project(rows: list[TaskRow], fields: list[str] | None) -> list[TaskRow]:
     return [cast(TaskRow, {k: v for k, v in r.items() if k in keep}) for r in rows]
 
 
+def _per_status(statuses: str, where: str, order: str, outer: str, lim: str) -> str:
+    """One walk of the index per status of `statuses` (an array parameter), each stopping
+    at `lim`, merged in the list's order."""
+    return (
+        f"SELECT t.* FROM unnest({statuses}::text[]) AS s(status) "
+        f"CROSS JOIN LATERAL (SELECT {_COLS} FROM loom.tasks WHERE {where} "
+        f"AND status = s.status ORDER BY {order} LIMIT {lim}) t "
+        f"ORDER BY {outer} LIMIT {lim}"
+    )
+
+
 async def list_tasks(
     org: str,
     *,
@@ -334,15 +282,18 @@ async def list_tasks(
     listed statuses. The other filters (namespace, kinds, owner) are applied in the
     walk."""
     wanted = list(statuses) if statuses else list(STATUSES)
-    exclude = [k for k in (exclude_kinds or []) if not pg.unstorable(k)]
-    if pg.unstorable((org, inbox, namespace, kinds, posted_by, from_subject, owner)):
-        return []
+    kept = [k for k in kinds or [] if not pg.unstorable(k)]
+    exclude = [k for k in exclude_kinds or [] if not pg.unstorable(k)]
+    if (kinds and not kept) or pg.unstorable(
+        (org, inbox, namespace, posted_by, from_subject, owner)
+    ):
+        return []  # no stored task holds such text
     args = _Args(org)
     walk = []
     if namespace:
         walk.append(f"namespace = {args.add(namespace)}")
-    if kinds:
-        walk.append(f"kind = ANY({args.add(list(kinds))}::text[])")
+    if kept:
+        walk.append(f"kind = ANY({args.add(kept)}::text[])")
     if exclude:
         walk.append(f"kind <> ALL({args.add(exclude)}::text[])")
     if owner:
@@ -353,60 +304,45 @@ async def list_tasks(
         "t.created_at DESC, t.task_id" if newest_first else "t.priority, t.created_at, t.task_id"
     )
     if inbox:
-        where = f"org = $1 AND inbox = {args.add(inbox)}"
+        base = f"org = $1 AND inbox = {args.add(inbox)}"
         poster = posted_by or from_subject
         if poster:
             if posted_by and from_subject:
                 walk.append(f"from_subject = {args.add(from_subject)}")
             if statuses:
                 walk.append(f"status = ANY({args.add(wanted)}::text[])")
-            rest = "".join(f" AND {w}" for w in walk)
             by = args.add(poster)
             arms = [f"from_subject = {by}"] + ([f"from_agent = {by}"] if posted_by else [])
             sql = " UNION ".join(
-                f"(SELECT {_COLS} FROM loom.tasks WHERE {where} AND {arm}{rest} "
+                f"(SELECT {_COLS} FROM loom.tasks WHERE {' AND '.join([base, arm, *walk])} "
                 f"ORDER BY {order} LIMIT {lim})"
                 for arm in arms
             )
             sql = f"SELECT * FROM ({sql}) t ORDER BY {outer} LIMIT {lim}"
         elif newest_first:
-            rest = "".join(f" AND {w}" for w in walk)
+            group = " AND ".join([base, "status = g.status", "blocked_on = g.blocked_on", *walk])
             sql = (
                 "WITH g AS (SELECT status, blocked_on FROM loom.task_counts "
-                f"WHERE {where} AND status = ANY({args.add(wanted)}::text[]) "
+                f"WHERE {base} AND status = ANY({args.add(wanted)}::text[]) "
                 "GROUP BY status, blocked_on HAVING sum(n) > 0) "
-                "SELECT t.* FROM g CROSS JOIN LATERAL ("
-                f"SELECT {_COLS} FROM loom.tasks WHERE {where} AND status = g.status "
-                f"AND blocked_on = g.blocked_on{rest} ORDER BY {order} LIMIT {lim}) t "
-                f"ORDER BY {outer} LIMIT {lim}"
+                f"SELECT t.* FROM g CROSS JOIN LATERAL (SELECT {_COLS} FROM loom.tasks "
+                f"WHERE {group} ORDER BY {order} LIMIT {lim}) t ORDER BY {outer} LIMIT {lim}"
             )
         else:
-            rest = "".join(f" AND {w}" for w in walk)
-            sql = (
-                f"SELECT t.* FROM unnest({args.add(wanted)}::text[]) AS s(status) "
-                f"CROSS JOIN LATERAL (SELECT {_COLS} FROM loom.tasks WHERE {where} "
-                f"AND status = s.status{rest} ORDER BY {order} LIMIT {lim}) t "
-                f"ORDER BY {outer} LIMIT {lim}"
-            )
+            sql = _per_status(args.add(wanted), " AND ".join([base, *walk]), order, outer, lim)
     elif from_subject:
         subject = args.add(from_subject)
         # tasks_poster leads with lower(from_subject); the exact match keeps the case.
-        where = (
+        base = (
             f"org = $1 AND lower(from_subject) = lower({subject}::text) "
             f"AND from_subject = {subject}"
         )
         if newest_first:
             walk.append(f"status = ANY({args.add(wanted)}::text[])")
-            rest = "".join(f" AND {w}" for w in walk)
-            sql = f"SELECT {_COLS} FROM loom.tasks WHERE {where}{rest} ORDER BY {order} LIMIT {lim}"
+            where = " AND ".join([base, *walk])
+            sql = f"SELECT {_COLS} FROM loom.tasks WHERE {where} ORDER BY {order} LIMIT {lim}"
         else:
-            rest = "".join(f" AND {w}" for w in walk)
-            sql = (
-                f"SELECT t.* FROM unnest({args.add(wanted)}::text[]) AS s(status) "
-                f"CROSS JOIN LATERAL (SELECT {_COLS} FROM loom.tasks WHERE {where} "
-                f"AND status = s.status{rest} ORDER BY {order} LIMIT {lim}) t "
-                f"ORDER BY {outer} LIMIT {lim}"
-            )
+            sql = _per_status(args.add(wanted), " AND ".join([base, *walk]), order, outer, lim)
     else:
         raise ValueError("a task list names an inbox or a poster subject")
     rows = [_task(r) for r in await pg.fetch(sql, *args.values)]
@@ -423,16 +359,25 @@ async def inbox_counts(
         return []
     args = _Args(org)
     where = ["org = $1"]
+    # Each group's oldest task, through tasks_age: of the namespace when one is named,
+    # as an inbox may hold another namespace's tasks.
+    probe = [
+        "t.org = $1",
+        "t.inbox = g.inbox",
+        "t.status = g.status",
+        "t.blocked_on = g.blocked_on",
+    ]
     if inbox:
         where.append(f"inbox = {args.add(inbox)}")
     if namespace:
-        where.append(f"namespace = {args.add(namespace)}")
+        name = args.add(namespace)
+        where.append(f"namespace = {name}")
+        probe.append(f"t.namespace = {name}")
     rows = await pg.fetch(
         "SELECT g.inbox, g.status, g.blocked_on, g.n, o.created_at AS oldest FROM ("
         "SELECT inbox, status, blocked_on, sum(n)::bigint AS n FROM loom.task_counts "
         f"WHERE {' AND '.join(where)} GROUP BY inbox, status, blocked_on HAVING sum(n) > 0) g "
-        "CROSS JOIN LATERAL (SELECT t.created_at FROM loom.tasks t WHERE t.org = $1 "
-        "AND t.inbox = g.inbox AND t.status = g.status AND t.blocked_on = g.blocked_on "
+        f"CROSS JOIN LATERAL (SELECT t.created_at FROM loom.tasks t WHERE {' AND '.join(probe)} "
         "ORDER BY t.created_at LIMIT 1) o ORDER BY g.inbox, g.status, g.blocked_on",
         *args.values,
     )
@@ -509,7 +454,7 @@ _HEARTBEAT = (
 async def create(w: Write, row: Mapping[str, Any]) -> TaskRow | None:
     """Insert a new task; None when the poster's idempotency key already holds one (the
     caller reads it, `fetch_task_by_key`). A task with no key is a plain insert."""
-    refuse_unstorable({c: row.get(c) for c in _INSERTED})
+    pg.refuse_unstorable({c: row.get(c) for c in _INSERTED})
     rows = await w.rows(_CREATE, *(_bind(c, row.get(c)) for c in _INSERTED))
     return rows[0] if rows else None
 
@@ -519,7 +464,9 @@ async def claim(
 ) -> TaskRow | None:
     """Claim a todo task at the fence its handler read, its not_before passed; None when
     another claimant or a transition came first."""
-    refuse_unstorable({"owner": owner, "last_actor": actor})
+    pg.refuse_unstorable({"owner": owner, "last_actor": actor})
+    if pg.unstorable(org):
+        return None  # no stored task is in such an org
     rows = await w.rows(_CLAIM, org, str(task_id), owner, float(lease_seconds), actor, int(fence))
     return rows[0] if rows else None
 
@@ -538,10 +485,10 @@ async def pull(
 ) -> list[TaskRow]:
     """Claim up to `limit` todo tasks of the inbox in one statement, by priority and age,
     skipping the rows other pulls hold; the claimed rows in that order."""
-    refuse_unstorable({"owner": owner, "last_actor": actor})
+    pg.refuse_unstorable({"owner": owner, "last_actor": actor})
     wanted = [k for k in kinds or [] if not pg.unstorable(k)]
-    if kinds and not wanted:
-        return []  # no stored task has such a kind
+    if (kinds and not wanted) or pg.unstorable((org, inbox)):
+        return []  # no stored task has such a kind, org or inbox
     exclude = [k for k in exclude_kinds or [] if not pg.unstorable(k)]
     rows = await w.rows(
         _PULL,
@@ -563,16 +510,18 @@ async def heartbeat(
     """Extend the lease of the owner's task in progress at the fence; None when the task
     is no longer in progress there, or another agent owns it. A HOT update: no index
     holds a column it sets."""
-    refuse_unstorable({"last_actor": actor})
+    pg.refuse_unstorable({"last_actor": actor})
+    if pg.unstorable((org, agent)):
+        return None  # no stored task is in such an org or owned by such an agent
     rows = await w.rows(
         _HEARTBEAT, org, str(task_id), int(fence), agent, float(lease_seconds), actor
     )
     return rows[0] if rows else None
 
 
-def _sets(changes: Mapping[str, Any], args: _Args) -> str:
-    """The SET terms of `changes`, each followed by a comma ('' for none: a progress note
-    changes no column)."""
+def _sets(changes: Mapping[str, Any], args: _Args) -> list[str]:
+    """The SET terms of `changes`; a status's sets `ended_at` when it ends the task and
+    clears it otherwise."""
     sets = []
     for column, value in changes.items():
         if column not in _SETTABLE:
@@ -580,8 +529,8 @@ def _sets(changes: Mapping[str, Any], args: _Args) -> str:
         param = args.add(_bind(column, value))
         sets.append(f"{column} = {param}")
         if column == "status":
-            sets.append(_ended(f"{param}::text"))
-    return "".join(f"{term}, " for term in sets)
+            sets.append(f"ended_at = CASE WHEN {param}::text IN {_TERMINAL_SQL} THEN {_SECOND} END")
+    return sets
 
 
 async def owner_write(
@@ -596,13 +545,12 @@ async def owner_write(
 ) -> TaskRow | None:
     """The owner's write on its task in progress (progress, defer, block, complete,
     fail), guarded as a heartbeat is; None when the guard fails."""
-    refuse_unstorable({**changes, "last_actor": actor})
+    pg.refuse_unstorable({**changes, "last_actor": actor})
+    if pg.unstorable((org, agent)):
+        return None  # no stored task is in such an org or owned by such an agent
     args = _Args(org, str(task_id), int(fence), agent)
-    sets = _sets(changes, args)
-    sql = (
-        f"UPDATE loom.tasks t SET {sets}last_actor = {args.add(actor)}, {_STAMP} "
-        f"WHERE {_OWNED} {_RETURNING}"
-    )
+    sets = [*_sets(changes, args), f"last_actor = {args.add(actor)}", _STAMP]
+    sql = f"UPDATE loom.tasks t SET {', '.join(sets)} WHERE {_OWNED} {_RETURNING}"
     rows = await w.rows(sql, *args.values)
     return rows[0] if rows else None
 
@@ -612,11 +560,11 @@ async def transition(
 ) -> TaskRow | None:
     """Apply `changes` to the task at the version its handler read (`task`); None when a
     write landed since, and the handler reads the task again."""
-    refuse_unstorable({**changes, "last_actor": actor})
+    pg.refuse_unstorable({**changes, "last_actor": actor})
     args = _Args(task["org"], str(task["task_id"]), int(task["version"]))
-    sets = _sets(changes, args)
+    sets = [*_sets(changes, args), f"last_actor = {args.add(actor)}", _STAMP]
     sql = (
-        f"UPDATE loom.tasks t SET {sets}last_actor = {args.add(actor)}, {_STAMP} "
+        f"UPDATE loom.tasks t SET {', '.join(sets)} "
         f"WHERE t.org = $1 AND t.task_id = $2 AND t.version = $3 {_RETURNING}"
     )
     rows = await w.rows(sql, *args.values)
@@ -801,8 +749,6 @@ async def escalate(
     """Escalate the triage tasks in `due`, each at the version read, BATCH a transaction,
     until they are done or the clock passes `until`. An escalated task leaves
     tasks_triage."""
-    for e in due:
-        refuse_unstorable({"outcome": e.outcome})
     moved = 0
     for start in range(0, len(due), BATCH):
         part = due[start : start + BATCH]

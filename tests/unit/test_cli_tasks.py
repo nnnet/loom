@@ -51,9 +51,8 @@ from server.tasks.api.models_task import (
     TaskReassignInput,
     TaskReassignOutput,
 )
-from server.tasks.app.common import TERMINAL
 from server.tasks.domain import reminders as task_reminders
-from server.tasks.domain.states import TaskStatus
+from server.tasks.domain.states import TERMINAL, TaskStatus
 from server.tasks.store.repo import TASK_FIELDS
 from tests.unit.cli_commands import parsed, session_of
 from tests.unit.clock_fake import ManualClock

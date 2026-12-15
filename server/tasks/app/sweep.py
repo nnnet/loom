@@ -10,12 +10,12 @@ from datetime import datetime, timedelta
 from server.core import org_registry
 from server.core.datetimes import utc_now as _now
 from server.tasks.app.common import (
-    TERMINAL,
     _loads,
     _naive,
     _record,
     _release_lease,
 )
+from server.tasks.domain.states import TERMINAL
 from server.tasks.store import repo as repo
 from server.tasks.store.rows import InboxRow
 

@@ -41,7 +41,6 @@ from server.tasks.api.models_task import (
 from server.tasks.app import wakeups as task_wakeups
 from server.tasks.app.common import (
     EDITABLE,
-    TERMINAL,
     _actor,
     _caller_subject,
     _conflict,
@@ -78,7 +77,7 @@ from server.tasks.app.trust import (
 )
 from server.tasks.domain.cursors import BACKFILLED
 from server.tasks.domain.reminders import REMINDER_KIND, is_reminder
-from server.tasks.domain.states import TaskStatus
+from server.tasks.domain.states import TERMINAL, TaskStatus
 from server.tasks.store import repo as repo
 from server.tasks.store.rows import InboxRow, TaskRow
 

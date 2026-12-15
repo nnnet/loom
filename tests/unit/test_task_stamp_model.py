@@ -1,24 +1,28 @@
-"""Exhaustive models of the task stamp (schemas/pg_migrations/052_tasks.sql
+"""Exhaustive models of the task stamp (schemas/pg_migrations/053_tasks.sql
 `loom.task_stamp()`, server/tasks/store/pg_tasks.py `writing`).
 
 The draws. Each line of the function is one atomic step: `nextval`; a read of the clock,
-returning the value unless it is more than MARGIN behind; `pg_try_advisory_xact_lock`,
-returning the value when another transaction holds the lock; a second `nextval` under
-the lock; a second read of the clock; and `setval` to that clock reading. The lock is
-held to the transaction's end. Three transactions run beside a clock that moves: a
-holder H draws a stamp in its first statement and then waits on a row its second
-statement updates; a pull P takes that row and another (FOR UPDATE SKIP LOCKED, skipping
-the row when H holds it already) and draws a stamp for each in its UPDATE's SET list; a
-writer W draws one stamp. No value is returned twice, the sequence is never set at or
-below a value already drawn, and no draw waits on the advisory lock. Variants that must
-fail: a catch-up without the advisory lock (`no_lock`: two catch-ups move the sequence
-back), a catch-up with no margin (`no_margin`: a setval at a value already drawn), a
-catch-up under the blocking `pg_advisory_xact_lock` (`blocking`: H holds the lock and
-waits on P's row while P waits on the lock, a deadlock), and a stamp of
-greatest(nextval, the clock) (`greatest`: two rows of one pull share a seq, and a cursor
-page that ends between them skips the second). The margin's bound: fewer draws than
-MARGIN run while one catch-up reads the clock and sets the sequence, as 100 ms is to the
-draws a cell makes in that time.
+returning the value unless it is more than MARGIN behind; `pg_try_advisory_lock`,
+returning the value when another session holds the lock; a second `nextval` under the
+lock; a second read of the clock; and `setval` to that clock reading. The lock is the
+session's and is released as the draw returns. Three transactions run beside a clock
+that moves: a holder H draws a stamp in its first statement and then waits on a row its
+second statement updates; a pull P takes that row and another (FOR UPDATE SKIP LOCKED,
+skipping the row when H holds it already) and draws a stamp for each in its UPDATE's SET
+list; a writer W draws one stamp. No value is returned twice, the sequence is never set
+at or below a value already drawn, no draw waits on the advisory lock, and a draw misses
+the lock only while its holder is catching up. Variants that must fail: a catch-up
+without the advisory lock (`no_lock`: two catch-ups move the sequence back), a catch-up
+with no margin (`no_margin`: a setval at a value already drawn), a blocking
+`pg_advisory_lock` (`blocking`: a draw waits), the lock held to the transaction's end
+(`xact`: H holds it while it waits on its row, and a draw that missed it stays behind
+the clock that long, so its write rolls back at the stamp-age check), the blocking
+`pg_advisory_xact_lock` (`xact_blocking`: H holds the lock and waits on P's row while P
+waits on the lock, a deadlock), and a stamp of greatest(nextval, the clock)
+(`greatest`: two rows of one pull share a seq, and a cursor page that ends between them
+skips the second). The margin's bound: fewer draws than MARGIN run while one catch-up
+reads the clock and sets the sequence, as 100 ms is to the draws a cell makes in that
+time.
 
 The commits, in seconds. A transaction draws a stamp, may draw a second one later,
 stays open (a lock wait, a slow handler), checks its oldest stamp's age before COMMIT,
@@ -43,14 +47,20 @@ GAPS = (3, 8)  # how far the sequence starts behind the clock
 
 DUPLICATE = "two draws returned one value"
 BELOW = "a catch-up set the sequence at or below a value already drawn"
+WAITED = "a draw waited on the advisory lock"
+HELD = "a draw missed the advisory lock while its holder was past its catch-up"
 DEADLOCK = "a draw waited on the advisory lock behind a holder waiting on its row"
 
 DRAW_BROKEN = {
     "no_lock": BELOW,
     "no_margin": BELOW,
-    "blocking": DEADLOCK,
+    "blocking": WAITED,
+    "xact": HELD,
+    "xact_blocking": DEADLOCK,
     "greatest": DUPLICATE,
 }
+# The steps of a draw that holds the lock.
+CATCHING_UP = ("again", "recheck", "setval")
 
 
 class Txn(NamedTuple):
@@ -77,11 +87,14 @@ def _draw_steps(s: Draws, i: int, variant: str | None) -> list[tuple[Draws, str]
     """The next step of transaction i's draw in progress."""
     t, me = s.txns[i], NAMES[i]
     margin = 0 if variant == "no_margin" else MARGIN
+    xact = variant in ("xact", "xact_blocking")
 
     def put(nt: Txn, **changes: object) -> Draws:
         return s._replace(txns=s.txns[:i] + (nt,) + s.txns[i + 1 :], **changes)
 
     def give(x: int, **changes: object) -> tuple[Draws, str]:
+        if s.lock == me and not xact:
+            changes["lock"] = None  # the session's lock, released as the draw returns
         bad = DUPLICATE if x in s.returned else ""
         returned = s.returned | {x}
         nt = t._replace(pc="next", draws=t.draws - 1)
@@ -98,9 +111,11 @@ def _draw_steps(s: Draws, i: int, variant: str | None) -> list[tuple[Draws, str]
     if t.pc == "lock":
         if variant == "no_lock" or s.lock in (None, me):
             return [(put(t._replace(pc="again"), lock=me if variant != "no_lock" else None), "")]
-        if variant == "blocking":
-            return []  # waits for the holder's commit
-        return [give(t.v)]
+        if variant in ("blocking", "xact_blocking"):
+            return [(s, WAITED)]  # waits for the holder to release it
+        holder = s.txns[NAMES.index(s.lock)]
+        state, dup = give(t.v)
+        return [(state, dup or ("" if holder.pc in CATCHING_UP else HELD))]
     if t.pc == "again":
         return [(put(t._replace(pc="recheck", v=s.seq + 1), seq=s.seq + 1), "")]
     if t.pc == "recheck":
@@ -130,7 +145,7 @@ def _txn_steps(s: Draws, i: int, variant: str | None) -> list[tuple[Draws, str]]
         if s.txns[1].row:
             return []
         return [(put(t._replace(pc="commit", row=True)), "")]
-    if t.pc == "commit":
+    if t.pc == "commit":  # a transaction's lock goes with it
         lock = None if s.lock == me else s.lock
         return [(put(t._replace(pc="done", row=False), lock=lock), "")]
     if t.draws:

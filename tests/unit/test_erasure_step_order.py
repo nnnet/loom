@@ -721,12 +721,13 @@ def test_under_postgres_the_run_claims_step_runs_right_after_the_runs_step(
 
 
 @pytest.mark.parametrize("scope", ["user_id", "namespace"])
-def test_under_postgres_the_tasks_step_runs_after_the_run_claims_step(
+def test_under_postgres_the_tasks_step_runs_beside_the_jobs_step(
     scope: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`pg_tasks.delete` runs with the Postgres steps, before every ClickHouse step: a
-    user's reminder tasks before `tasks.reminder_delete`, a namespace's tasks before
-    `tasks.delete`. A ClickHouse-only saga runs neither the step nor a statement of it."""
+    """`pg_tasks.delete` runs right after `pg_cell_jobs.delete`, before every ClickHouse
+    step: a user's reminder tasks before `tasks.reminder_delete`, a namespace's tasks
+    before `tasks.delete`. A ClickHouse-only saga runs neither the step nor a statement
+    of it."""
     from server.core import pg
     from server.erasure.app import saga_steps
 
@@ -734,7 +735,7 @@ def test_under_postgres_the_tasks_step_runs_after_the_run_claims_step(
     monkeypatch.setattr(pg, "enabled", lambda: True)
     names = [name for name, _ in saga_steps.authority_steps(steps)]
     tasks = names.index("pg_tasks.delete")
-    assert names[tasks - 1] == "pg_run_claims.delete"
+    assert names[tasks - 1] == "pg_cell_jobs.delete"
     assert tasks < names.index("memory.tombstone")
     assert "pg_tasks.delete" in saga_steps.PG_ONLY_STEPS
     monkeypatch.setattr(pg, "enabled", lambda: False)

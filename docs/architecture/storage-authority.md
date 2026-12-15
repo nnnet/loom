@@ -722,7 +722,9 @@ open, which it rolls back. Loom's own statements leave no pooled session state p
 transaction: a session-level `SET`, advisory lock or `LISTEN`, or a `WITH HOLD` cursor, runs
 on a connection outside the pool. The one such connection Loom reuses is a source write's
 lock session, after `pg_advisory_unlock_all` ended its locks; each hold sets its timeouts
-again. `tests/unit/test_pg_pooled_session_state.py` counts these statements in each file; it
+again. A task stamp's catch-up (`loom.task_stamp()`) takes a session advisory lock on a
+pooled connection and releases it before the function returns, on an error too, so it leaves
+none. `tests/unit/test_pg_pooled_session_state.py` counts these statements in each file; it
 does not see a `SET` built elsewhere and passed by name, and a temporary table without
 `ON COMMIT DROP` and an SQL `PREPARE` are left to review. The driver turns `jit` off for its
 type lookups and restores the session's value after them; every Loom session starts with

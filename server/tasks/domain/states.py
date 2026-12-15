@@ -15,6 +15,8 @@ TaskStatus = Literal[
     "failed",
     "cancelled",
 ]
+# The statuses a task ends in.
+TERMINAL = frozenset({"done", "wont_do", "failed", "cancelled"})
 Disclosure = Literal["confidential", "internal", "public_ok"]
 PolicyMode = Literal["deny", "review", "auto"]
 BlockedOn = Literal["sender", "human", "external"]

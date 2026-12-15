@@ -47,7 +47,6 @@ from server.tasks.store.rows import InboxRow, PolicyRow, TaskEventRow, TaskRow
 
 log = logging.getLogger(__name__)
 
-TERMINAL = frozenset({"done", "wont_do", "failed", "cancelled"})
 EDITABLE = frozenset({"triage", "todo", "blocked", "deferred"})
 
 

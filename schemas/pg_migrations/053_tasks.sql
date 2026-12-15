@@ -6,25 +6,42 @@
 
 -- A task's version and its event's seq: microseconds since the epoch, drawn from a
 -- sequence, so no two rows share one, the rows of one statement included. A draw more
--- than 100 ms behind the database clock tries a transaction advisory lock and, holding
--- it, moves the sequence to the clock; a draw that misses the lock returns its own value
--- and never waits, since a draw runs in an UPDATE's SET list before the row lock that
--- UPDATE may wait on. The margin is far more than other sessions draw while a holder
--- runs, so a catch-up never sets the sequence below a value already drawn.
+-- than 100 ms behind the database clock tries an advisory lock and, holding it, moves the
+-- sequence to the clock; a draw that misses the lock returns its own value and never
+-- waits. The lock is the session's, released before the function returns, on an error
+-- too: one held to the transaction's end would leave every other session's draws
+-- behind the clock while the holder's transaction stays open (a row lock wait in the
+-- UPDATE whose SET list drew the stamp, a slow COMMIT), and their writes would roll back
+-- at the stamp-age check. The margin is far more than other sessions draw while a
+-- catch-up runs, so a catch-up never sets the sequence below a value already drawn.
 CREATE SEQUENCE IF NOT EXISTS loom.task_seq AS bigint;
 
 CREATE OR REPLACE FUNCTION loom.task_stamp() RETURNS bigint
 LANGUAGE plpgsql AS $$
 DECLARE
     v bigint := nextval('loom.task_seq');
+    held boolean := false;
 BEGIN
-    IF v < (extract(epoch FROM clock_timestamp()) * 1000000)::bigint - 100000
-       AND pg_try_advisory_xact_lock(hashtextextended('loom.task_stamp', 0)) THEN
-        v := nextval('loom.task_seq');
-        IF v < (extract(epoch FROM clock_timestamp()) * 1000000)::bigint - 100000 THEN
-            v := setval('loom.task_seq', (extract(epoch FROM clock_timestamp()) * 1000000)::bigint);
-        END IF;
+    IF v >= (extract(epoch FROM clock_timestamp()) * 1000000)::bigint - 100000 THEN
+        RETURN v;
     END IF;
+    BEGIN
+        held := pg_try_advisory_lock(hashtextextended('loom.task_stamp', 0));
+        IF held THEN
+            v := nextval('loom.task_seq');
+            IF v < (extract(epoch FROM clock_timestamp()) * 1000000)::bigint - 100000 THEN
+                v := setval('loom.task_seq', (extract(epoch FROM clock_timestamp()) * 1000000)::bigint);
+            END IF;
+            held := NOT pg_advisory_unlock(hashtextextended('loom.task_stamp', 0));
+        END IF;
+    -- A cancel or a statement timeout is query_canceled, which OTHERS leaves out. The
+    -- pool's release does not unlock a session's advisory locks.
+    EXCEPTION WHEN OTHERS OR query_canceled THEN
+        IF held THEN
+            PERFORM pg_advisory_unlock(hashtextextended('loom.task_stamp', 0));
+        END IF;
+        RAISE;
+    END;
     RETURN v;
 END
 $$;

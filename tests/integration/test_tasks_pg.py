@@ -1,11 +1,12 @@
 """The tasks store's statements against Postgres, on a database of the test's own
-(LOOM_PG_DSN; server/tasks/store/pg_tasks.py, migration 052_tasks.sql): concurrent pulls
-take each task once with distinct stamps, a claim, a heartbeat and the expiry sweep
-race on the fence and the lease, a heartbeat is a HOT update, a key holds one task, the
-counter rows follow every write, lists, counts and the triage read stay within their
-index ranges over a long history, the erasure step leaves no residue, opposite
-reassigns all complete, the retention and expiry sweeps move what is due, and an org's
-deletion takes its tasks before their counts."""
+(LOOM_PG_DSN; server/tasks/store/pg_tasks.py, migration 053_tasks.sql): a stamp's
+catch-up holds its lock only while it runs, concurrent pulls take each task once with
+distinct stamps, a claim, a heartbeat and the expiry sweep race on the fence and the
+lease, a heartbeat is a HOT update, text no task can hold matches nothing, a key holds
+one task, the counter rows follow every write, lists, counts and the triage read stay
+within their index ranges over a long history, the erasure step leaves no residue,
+opposite reassigns all complete, the retention and expiry sweeps move what is due, and
+an org's deletion takes its tasks before their counts."""
 
 from __future__ import annotations
 
@@ -14,15 +15,17 @@ import json
 import random
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import pytest
 
 from server.core import pg
 from server.erasure.store import org_scope, steps_pg
 from server.settings import settings
 from server.tasks.domain.reminders import REMINDER_KIND, REMINDER_SUBJECT
+from server.tasks.domain.states import TERMINAL
 from server.tasks.store import pg_tasks
 from tests.integration._pg_database import own_database
 
@@ -132,6 +135,33 @@ async def _counts_match() -> None:
     assert [tuple(r) for r in counted] == [tuple(r) for r in actual]
 
 
+_CLOCK_US = "(extract(epoch FROM clock_timestamp()) * 1000000)::bigint"
+_ADVISORY = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
+
+
+async def test_a_catch_up_in_an_open_transaction_holds_back_no_other_stamp(dsn: str) -> None:
+    """A draw's catch-up releases its lock as it returns: while the transaction that
+    caught up stays open, another session's draw catches up in its turn, so its write
+    is not rolled back for a stale stamp."""
+    await pg.execute(f"SELECT setval('loom.task_seq', {_CLOCK_US} - 1000000)")
+    async with pg.dedicated() as held, held.transaction():
+        assert await held.fetchval(f"SELECT {_CLOCK_US} - loom.task_stamp()") < 100_000
+        await asyncio.sleep(0.5)
+        assert await pg.fetchval(f"SELECT {_CLOCK_US} - loom.task_stamp()") < 100_000
+        assert await pg.fetchval(_ADVISORY) == 0
+
+
+async def test_a_catch_up_that_fails_releases_its_lock(dsn: str) -> None:
+    # The sequence cannot reach the clock, so the setval under the lock fails.
+    await pg.execute(f"SELECT setval('loom.task_seq', {_CLOCK_US} - 1000000)")
+    top = await pg.fetchval(f"SELECT {_CLOCK_US} - 500000")
+    await pg.execute(f"ALTER SEQUENCE loom.task_seq MAXVALUE {int(top)}")
+    async with pg.dedicated() as conn:
+        with pytest.raises(asyncpg.PostgresError, match="out of bounds"):
+            await conn.fetchval("SELECT loom.task_stamp()")
+        assert await conn.fetchval(_ADVISORY) == 0
+
+
 async def test_concurrent_pulls_take_each_task_once_with_distinct_stamps(dsn: str) -> None:
     for _ in range(20):
         await _create()
@@ -228,6 +258,31 @@ async def test_a_heartbeat_is_a_hot_update_and_writes_no_counter_row(dsn: str) -
         assert [a - b for a, b in zip(after, before, strict=True)] == [1, 1, 0]
 
 
+async def test_text_no_task_can_hold_matches_nothing(dsn: str) -> None:
+    """A guard or a filter holding text Postgres cannot store matches no task and sends
+    no statement; a namespace's count finds the oldest task of that namespace."""
+    team = await _create()
+    await _create(namespace="other", created_at=datetime.now(UTC) - timedelta(days=10))
+    [count] = await pg_tasks.inbox_counts(ORG, namespace="team")
+    assert (count["n"], count["oldest"]) == (1, team["created_at"])
+    assert len(await pg_tasks.list_tasks(ORG, inbox="work", kinds=["fix", "x\x00"])) == 2
+    held = await _claim(team)
+    async with pg_tasks.writing() as w:
+        beaten = await pg_tasks.heartbeat(
+            w,
+            ORG,
+            str(held["task_id"]),
+            fence=int(held["fence"]),
+            agent="bot\x00x",
+            lease_seconds=60,
+            actor="process:bot",
+        )
+        pulled = await pg_tasks.pull(
+            w, ORG, "work\x00", limit=5, owner="bot", lease_seconds=60, actor="process:bot"
+        )
+    assert beaten is None and pulled == []
+
+
 async def test_two_creates_under_one_key_store_one_task(dsn: str) -> None:
     for round_ in range(10):
         key = f"k-{round_}"
@@ -287,7 +342,7 @@ async def test_the_counter_rows_follow_a_random_mix_of_writes(dsn: str) -> None:
         move = rng.choice(["status", "block", "delete", "reassign"])
         if move == "delete":
             await pg.execute("DELETE FROM loom.tasks WHERE task_id = $1", str(task["task_id"]))
-        elif move == "reassign" and task["status"] not in pg_tasks.TERMINAL:
+        elif move == "reassign" and task["status"] not in TERMINAL:
             child = _row(inbox="i4", namespace="other", parent_task_id=str(task["task_id"]))
             moved = await pg_tasks.reassign(
                 task, cancel={"status": "cancelled"}, child=child, actor="process:bot"

@@ -1,5 +1,5 @@
 """The tasks store's statements under the Postgres authority
-(server/tasks/store/pg_tasks.py, schemas/pg_migrations/052_tasks.sql), on a fake
+(server/tasks/store/pg_tasks.py, schemas/pg_migrations/053_tasks.sql), on a fake
 connection: each write is one guarded statement that stamps every row it changes, the
 rows map to TaskRow as ClickHouse-only reads them, a heartbeat sets no indexed column,
 text Postgres cannot store answers 422 before any statement, the reads walk bounded
@@ -28,7 +28,7 @@ from server.tasks.domain.cursors import LAG_SECONDS
 from server.tasks.store import pg_tasks, repo
 from tests.unit import test_task_claims_model, test_task_stamp_model
 
-MIGRATION = Path(__file__).parents[2] / "schemas/pg_migrations/052_tasks.sql"
+MIGRATION = Path(__file__).parents[2] / "schemas/pg_migrations/053_tasks.sql"
 ORG = "acme"
 NOW = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
 
@@ -143,9 +143,15 @@ def _one_update(sql: str) -> None:
     assert "RETURNING" in sql and "stamp_lag_us" in sql
 
 
-def test_the_columns_are_clickhouse_onlys_without_is_deleted() -> None:
-    assert pg_tasks.COLUMNS == tuple(c for c in repo.TASK_FIELDS if c != "is_deleted")
-    assert pg_tasks.TERMINAL == ("done", "wont_do", "failed", "cancelled")
+def test_the_table_holds_clickhouse_onlys_columns_and_statuses() -> None:
+    sql = MIGRATION.read_text()
+    table = sql.split("CREATE TABLE IF NOT EXISTS loom.tasks (", 1)[1].split("PRIMARY KEY", 1)[0]
+    columns = re.findall(r"^    ([a-z_]+) ", table, re.M)
+    assert columns == [*pg_tasks.COLUMNS, "escalated_at", "ended_at"]
+    assert "is_deleted" not in columns
+    statuses = re.search(r"CHECK \(status IN \(([^)]*)\)\)", table)
+    assert statuses is not None
+    assert re.findall(r"'([a-z_]+)'", statuses[1]) == list(pg_tasks.STATUSES)
 
 
 def test_the_models_check_the_stores_constants() -> None:
@@ -241,14 +247,14 @@ async def test_a_terminal_write_sets_ended_at_and_a_reopen_clears_it(store: _Sto
         await pg_tasks.create(w, _record(status="done"))
     done, reopened, note, created = store.writes()
     ended = (
-        "ended_at = CASE WHEN $4::text IN ('done', 'wont_do', 'failed', 'cancelled') "
+        "ended_at = CASE WHEN $4::text IN ('cancelled', 'done', 'failed', 'wont_do') "
         "THEN date_trunc('second', clock_timestamp()) END"
     )
     # The status is the fourth parameter; a terminal one sets the end and any other
     # clears it, so a reopened task leaves tasks_ended.
     assert ended in done and ended in reopened
     assert "ended_at" not in note
-    assert "CASE WHEN $8::text IN ('done', 'wont_do', 'failed', 'cancelled')" in created
+    assert "CASE WHEN $8::text IN ('cancelled', 'done', 'failed', 'wont_do')" in created
 
 
 async def test_a_change_to_a_column_no_transition_sets_is_refused(store: _Store) -> None:
@@ -445,6 +451,67 @@ async def test_a_list_or_count_with_unstorable_text_reads_nothing(
     assert await pg_tasks.fetch_task(ORG, "not a uuid") is None
 
 
+async def test_a_write_guard_with_unstorable_text_sends_nothing(store: _Store) -> None:
+    """No stored task is in an org or an inbox, or owned by an agent, whose text Postgres
+    cannot store: the guard fails before any statement."""
+    task_id = str(uuid.uuid4())
+    async with pg_tasks.writing() as w:
+        for agent in ("bot\x00x", "bot\ud800"):
+            beat = await pg_tasks.heartbeat(
+                w, ORG, task_id, fence=1, agent=agent, lease_seconds=30, actor="a"
+            )
+            owned = await pg_tasks.owner_write(
+                w, ORG, task_id, fence=1, agent=agent, actor="a", changes={"reason": "r"}
+            )
+            assert beat is None and owned is None
+        for org, inbox in ((ORG, "work\x00"), ("acme\x00", "work")):
+            pulled = await pg_tasks.pull(
+                w, org, inbox, limit=5, owner="bot", lease_seconds=60, actor="a"
+            )
+            assert pulled == []
+        claimed = await pg_tasks.claim(
+            w, "acme\x00", task_id, fence=0, owner="bot", lease_seconds=60, actor="a"
+        )
+        assert claimed is None
+    assert store.writes() == []
+
+
+async def _sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[Any, ...]]]:
+    """Each read pg.fetch is sent, answered with no row."""
+    sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(sql: str, *args: Any) -> list[Any]:
+        sent.append((sql, args))
+        return []
+
+    monkeypatch.setattr(pg, "fetch", fetch)
+    return sent
+
+
+async def test_a_list_drops_only_the_kinds_no_task_can_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = await _sent(monkeypatch)
+    await pg_tasks.list_tasks(ORG, inbox="work", kinds=["fix", "x\x00"])
+    [(sql, args)] = sent
+    assert "kind = ANY($2::text[])" in sql and args[1] == ["fix"]
+    sent.clear()
+    assert await pg_tasks.list_tasks(ORG, inbox="work", kinds=["x\x00"]) == []
+    assert sent == []
+
+
+async def test_a_namespaces_count_finds_the_oldest_task_of_the_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = await _sent(monkeypatch)
+    await pg_tasks.inbox_counts(ORG, namespace="team")
+    await pg_tasks.inbox_counts(ORG, inbox="work")
+    (team, team_args), (inbox, _) = sent
+    assert "t.namespace = $2" in team.split("CROSS JOIN LATERAL", 1)[1]
+    assert team_args == (ORG, "team")
+    assert "namespace" not in inbox
+
+
 async def test_a_count_sums_the_counter_rows_above_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[str] = []
 
@@ -540,10 +607,13 @@ async def test_the_retention_sends_its_limit(monkeypatch: pytest.MonkeyPatch) ->
 
 
 class _ErasureConn:
-    """A dedicated session over a namespace's tasks, `leased` marking those in progress."""
+    """A dedicated session over a namespace's tasks, `leased` marking those in progress;
+    `created` is created in the namespace after the first page is deleted."""
 
-    def __init__(self, ids: list[uuid.UUID], leased: set[uuid.UUID]) -> None:
-        self.ids, self.leased = sorted(ids), leased
+    def __init__(
+        self, ids: list[uuid.UUID], leased: set[uuid.UUID], created: tuple[uuid.UUID, ...] = ()
+    ) -> None:
+        self.ids, self.leased, self.created = sorted(ids), leased, list(created)
         self.deleted: list[uuid.UUID] = []
 
     @asynccontextmanager
@@ -556,10 +626,11 @@ class _ErasureConn:
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
         if sql == steps_pg._DELETE_TASKS:
             self.deleted += args[1]
+            self.ids = sorted(set(self.ids) - set(args[1]) | set(self.created))
+            self.created = []
             return [{"leased": i in self.leased} for i in args[1]]
-        after = args[3] if sql == steps_pg._TASK_NEXT_PAGE else None
-        left = [i for i in self.ids if after is None or i > after]
-        return [{"task_id": i} for i in left[: args[2]]]
+        assert sql == steps_pg._TASK_PAGE
+        return [{"task_id": i} for i in self.ids[: args[2]]]
 
 
 @pytest.mark.parametrize("in_progress", [False, True])
@@ -567,7 +638,10 @@ async def test_the_namespace_erasure_waits_the_insert_bound_after_a_task_in_prog
     monkeypatch: pytest.MonkeyPatch, in_progress: bool
 ) -> None:
     ids = [uuid.uuid4() for _ in range(17)]
-    conn = _ErasureConn(ids, {ids[5]} if in_progress else set())
+    # Created during the erasure below the first page's last id: a page read from where
+    # the last one ended would leave it.
+    late = uuid.UUID(int=0)
+    conn = _ErasureConn(ids, {ids[5]} if in_progress else set(), [late])
     order: list[str] = []
 
     @asynccontextmanager
@@ -588,8 +662,8 @@ async def test_the_namespace_erasure_waits_the_insert_bound_after_a_task_in_prog
     monkeypatch.setattr(pg, "insert_bound_s", lambda: 2.5)
     monkeypatch.setattr(steps_pg, "asyncio", SimpleNamespace(sleep=sleep))
     monkeypatch.setattr(steps_pg, "_mark_step", lambda conn, org: _nothing())
-    assert await steps_pg.delete_pg_tasks_by_namespace(ORG, "team") == 17
-    assert conn.deleted == sorted(ids)
+    assert await steps_pg.delete_pg_tasks_by_namespace(ORG, "team") == 18
+    assert sorted(conn.deleted) == sorted([*ids, late]) and conn.ids == []
     expected = ["wait 2.5", "counts and mark"] if in_progress else ["counts and mark"]
     assert order == expected
 
