@@ -1,12 +1,16 @@
 """Sign-in state under the Postgres authority, on a real Postgres (LOOM_PG_DSN) and a
 ClickHouse with a Keeper (LOOM_CH_HOST), each test in a Postgres database of its own: of
-concurrent changes of one key one lands, in either store; a session, a code and a device
-grant are spent once and a session ends once; the upgrade's copy of the KeeperMap moves its
-unexpired keys and leaves Keeper empty, cut short or with processes booting together, one of
-which reads the KeeperMap by one stream, and a session signed in before it keeps refreshing;
-device starts are bounded across processes and keys are not; `loom secrets reseal` reads the
-keys in flight a page at a time; and the retention sweep deletes expired keys on the expiry
-index (`server/auth/claims.py`, `server/auth/pg_claims.py`)."""
+concurrent changes of one key one lands; a session, a code and a device grant are spent once
+and a session ends once; the upgrade's copy of the KeeperMap moves its unexpired keys and
+leaves Keeper empty, cut short or with processes booting together, one of which reads the
+KeeperMap by one stream, and a session signed in before it keeps refreshing; device starts
+are bounded across processes and keys are not; `loom secrets reseal` reads the keys in
+flight a page at a time; and the retention sweep deletes expired keys on the expiry index
+(`server/auth/claims.py`, `server/auth/pg_claims.py`).
+
+The ClickHouse-only cases are in test_oauth_signin_state.py. Here the server sends no
+statement to the KeeperMap but the copy's: the tests seed and read it on the suite's own
+client, so the run's moved-table check (`tests/integration/_moved_tables.py`) holds."""
 
 from __future__ import annotations
 
@@ -86,16 +90,10 @@ async def admin(monkeypatch: pytest.MonkeyPatch, ch: Any) -> AsyncIterator[Any]:
         yield conn
 
 
-@pytest.fixture(params=["clickhouse", "postgres"])
-async def store(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, ch: Any
-) -> AsyncIterator[ClickHouseStore]:
-    """The sign-in store in each mode: ClickHouse-only keeps its keys in the KeeperMap,
-    the Postgres authority in a database of the test's own, its copy done."""
-    if request.param == "clickhouse":
-        monkeypatch.setattr(settings, "storage_authority", "clickhouse")
-        yield ClickHouseStore()
-        return
+@pytest.fixture
+async def store(monkeypatch: pytest.MonkeyPatch, ch: Any) -> AsyncIterator[ClickHouseStore]:
+    """The sign-in store under the Postgres authority, in a database of the test's own, its
+    copy done."""
     async with _own_postgres(monkeypatch) as conn:
         await _mark_copied(conn)
         yield ClickHouseStore()
@@ -121,7 +119,7 @@ async def _all(*calls: Any) -> list[Any]:
     return await asyncio.gather(*calls, return_exceptions=True)
 
 
-# -- one winner, in either store -----------------------------------------------------------
+# -- one winner --------------------------------------------------------------------------
 
 
 async def test_of_concurrent_changes_of_one_key_one_lands(store: Any, ch: Any) -> None:
@@ -180,27 +178,27 @@ async def test_a_thousand_changes_send_no_clickhouse_statement(admin: Any) -> No
 # -- the upgrade's copy of the KeeperMap -------------------------------------------------
 
 
-async def _seed_keeper(ch: Any, prefix: str, n: int) -> dict[str, str]:
+def _seed_keeper(ch_client: Any, prefix: str, n: int) -> dict[str, str]:
     """The KeeperMap emptied, as the copy leaves it, then `n` keys under `prefix`, every
     fourth past its expiry: the live ones and their values."""
-    await claims._forget_left(ch)
+    ch_client.command("ALTER TABLE loom.oauth_signin_state DELETE WHERE true")
     now = int(time.time())
-    await ch.execute(
+    ch_client.command(
         "INSERT INTO loom.oauth_signin_state SELECT "
         "concat({p:String}, leftPad(toString(number), 6, '0')), concat('v', toString(number)), "
         "if(number % 4 = 0, {past:UInt32}, {future:UInt32}) FROM numbers({n:UInt32}) "
         "SETTINGS keeper_map_strict_mode = 1",
-        {"p": prefix, "n": n, "past": now - 10, "future": now + 600},
+        parameters={"p": prefix, "n": n, "past": now - 10, "future": now + 600},
     )
     return {f"{prefix}{i:06d}": f"v{i}" for i in range(n) if i % 4}
 
 
-async def _keeper_count(ch: Any, prefix: str = "") -> int:
-    row = await ch.query_one(
-        "SELECT count() AS n FROM loom.oauth_signin_state WHERE startsWith(claim_key, {p:String})",
-        {"p": prefix},
+def _keeper_count(ch_client: Any, prefix: str = "") -> int:
+    result = ch_client.query(
+        "SELECT count() FROM loom.oauth_signin_state WHERE startsWith(claim_key, {p:String})",
+        parameters={"p": prefix},
     )
-    return int(row["n"])
+    return int(result.result_rows[0][0])
 
 
 async def _postgres_keys(admin: Any, prefix: str) -> dict[str, str]:
@@ -212,11 +210,11 @@ async def _postgres_keys(admin: Any, prefix: str) -> dict[str, str]:
 
 
 async def test_the_copy_moves_the_live_keys_and_empties_keeper(
-    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, ch: Any, ch_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 7)
     prefix = f"test:{uuid.uuid4().hex}:"
-    live = await _seed_keeper(ch, prefix, 40)
+    live = _seed_keeper(ch_client, prefix, 40)
     # The live keys alone are inserted; the expired ones only leave Keeper.
     assert await pg_copy.copy_at_boot(ch, [claims.COPY]) == len(live) == 30
     assert await _postgres_keys(admin, prefix) == live
@@ -226,7 +224,7 @@ async def test_the_copy_moves_the_live_keys_and_empties_keeper(
         prefix,
     )
     assert all(550 < r["s"] <= 600 for r in expiries)
-    assert await _keeper_count(ch) == 0
+    assert _keeper_count(ch_client) == 0
     marker = await admin.fetchrow(
         "SELECT * FROM loom.pg_copies WHERE name = $1", "oauth_signin_state"
     )
@@ -250,28 +248,28 @@ def _failing_after_page(fail_on: int) -> tuple[pg_copy.Copy, list[int]]:
 
 
 async def test_a_copy_stopped_mid_walk_goes_on_with_the_keys_left(
-    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, ch: Any, ch_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 10)
     prefix = f"test:{uuid.uuid4().hex}:"
-    live = await _seed_keeper(ch, prefix, 45)
+    live = _seed_keeper(ch_client, prefix, 45)
     stopped, pages = _failing_after_page(2)
     with pytest.raises(ConnectionError):
         await pg_copy.copy_at_boot(ch, [stopped])
     # The first page left Keeper; the second is in Postgres and still in Keeper.
-    assert pages == [10, 10] and await _keeper_count(ch, prefix) == 35
+    assert pages == [10, 10] and _keeper_count(ch_client, prefix) == 35
     first = len(await _postgres_keys(admin, prefix))
     assert await pg_copy.copy_at_boot(ch, [claims.COPY]) == len(live) - first
     assert await _postgres_keys(admin, prefix) == live
-    assert await _keeper_count(ch) == 0
+    assert _keeper_count(ch_client) == 0
 
 
 async def test_a_copy_stopped_after_its_last_page_drops_the_keys_left(
-    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, ch: Any, ch_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 10)
     prefix = f"test:{uuid.uuid4().hex}:"
-    live = await _seed_keeper(ch, prefix, 25)
+    live = _seed_keeper(ch_client, prefix, 25)
     stopped, pages = _failing_after_page(3)
     with pytest.raises(ConnectionError):
         await pg_copy.copy_at_boot(ch, [stopped])
@@ -279,15 +277,15 @@ async def test_a_copy_stopped_after_its_last_page_drops_the_keys_left(
         "SELECT * FROM loom.pg_copies WHERE name = $1", "oauth_signin_state"
     )
     assert marker["walked"] and marker["done_at"] is None
-    assert pages == [10, 10, 5] and await _keeper_count(ch, prefix) == 5
+    assert pages == [10, 10, 5] and _keeper_count(ch_client, prefix) == 5
     # The next boot reads no page: the after-copy step drops what the last one left.
     assert await pg_copy.copy_at_boot(ch, [claims.COPY]) == 0
-    assert await _keeper_count(ch) == 0
+    assert _keeper_count(ch_client) == 0
     assert await _postgres_keys(admin, prefix) == live
 
 
 async def test_processes_booting_together_read_the_keeper_map_by_one_stream(
-    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, ch: Any, ch_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Three boots copy the KeeperMap and a paged table: one reads the KeeperMap by one
     stream from start to end and takes no other page between, so the stream is never left
@@ -296,7 +294,7 @@ async def test_processes_booting_together_read_the_keeper_map_by_one_stream(
     # Three boots in this process, each with the session a process's boot holds.
     monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 3)
     prefix = f"test:{uuid.uuid4().hex}:"
-    live = await _seed_keeper(ch, prefix, 200)
+    live = _seed_keeper(ch_client, prefix, 200)
     pages: list[tuple[str, Any]] = []  # each page's copy and boot, in the order read
     streams = 0
 
@@ -332,7 +330,7 @@ async def test_processes_booting_together_read_the_keeper_map_by_one_stream(
     counts = await asyncio.gather(*(pg_copy.copy_at_boot(ch, copies) for _ in range(3)))
     assert sum(counts) == len(live) + 100
     assert await _postgres_keys(admin, prefix) == live
-    assert await _keeper_count(ch) == 0
+    assert _keeper_count(ch_client) == 0
     assert streams == 1
     (walker,) = {boot for name, boot in pages if name == "keeper"}
     walked = [name for name, boot in pages if boot is walker]
@@ -357,14 +355,14 @@ async def _a_boot_waits_on_a_lock(admin: Any) -> bool:
 
 
 async def test_a_boot_waiting_on_a_walk_that_stops_walks_it_on(
-    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, ch: Any, ch_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first boot stops after its second page only once the second boot waits on the
     walk's lock; its session ends, and the second walks on from the keys Keeper holds."""
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 10)
     monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 2)
     prefix = f"test:{uuid.uuid4().hex}:"
-    live = await _seed_keeper(ch, prefix, 45)
+    live = _seed_keeper(ch_client, prefix, 45)
     walking = asyncio.Event()
     waited: list[bool] = []
     copied_first: list[int] = []
@@ -388,18 +386,33 @@ async def test_a_boot_waiting_on_a_walk_that_stops_walks_it_on(
     assert waited == [True]
     assert second == len(live) - copied_first[0]
     assert await _postgres_keys(admin, prefix) == live
-    assert await _keeper_count(ch) == 0
+    assert _keeper_count(ch_client) == 0
 
 
 async def test_a_session_signed_in_before_the_upgrade_keeps_refreshing(
-    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, ch: Any, ch_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store, token, grant = ClickHouseStore(), secrets.token_urlsafe(32), _grant("loom-cli")
+    token, grant = secrets.token_urlsafe(32), _grant("loom-cli")
+
+    async def keeper_put(key: str, old: str | None, new: str, expires_at: int) -> str:
+        assert old is None  # a new session's key
+        ch_client.command(
+            "INSERT INTO loom.oauth_signin_state (claim_key, value, expires_at) "
+            "SETTINGS keeper_map_strict_mode = 1 VALUES ({k:String}, {v:String}, {e:UInt32})",
+            parameters={"k": key, "v": new, "e": expires_at},
+        )
+        return new
+
+    # Signed in under ClickHouse-only: the grant row, and the session's key written to the
+    # KeeperMap on the suite's client.
+    before = ClickHouseStore()
+    monkeypatch.setattr(before, "_swap", keeper_put)
     monkeypatch.setattr(settings, "storage_authority", "clickhouse")
-    await store.save_refresh(token, grant)
+    await before.save_refresh(token, grant)
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     assert await pg_copy.copy_at_boot(ch, [claims.COPY]) >= 1
-    assert await _keeper_count(ch) == 0
+    assert _keeper_count(ch_client) == 0
+    store = ClickHouseStore()
     taken = await store.take_refresh(token, "loom-cli")
     assert taken is not None and taken["family"] == grant["family"]
     new = secrets.token_urlsafe(32)

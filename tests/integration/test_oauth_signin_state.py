@@ -193,6 +193,20 @@ async def test_a_swap_from_a_value_already_replaced_loses(store: Any) -> None:
     assert await claims.swap(ch, key, "v1", "late", exp) in ("a", "b")
 
 
+async def test_of_concurrent_changes_of_one_key_one_lands(store: Any) -> None:
+    from server.core.ch import get_client
+
+    ch, key, exp = get_client(), f"test:{uuid.uuid4().hex}", int(time.time()) + 60
+    created = await _all(*(claims.swap(ch, key, None, f"new{i}", exp) for i in range(5)))
+    first = [c for c in created if isinstance(c, str)]
+    assert len(set(first)) == 1, created  # every caller that got an answer saw the one key
+    swapped = await _all(*(claims.swap(ch, key, first[0], f"v{i}", exp) for i in range(10)))
+    answers = {s for s in swapped if isinstance(s, str)}
+    assert len(answers) == 1, swapped
+    assert all(isinstance(s, str | claims.Busy) for s in swapped), swapped
+    assert await claims.get(ch, key) == answers.pop()
+
+
 async def test_a_spend_whose_answer_keeper_lost_is_no_replay_on_retry(
     store: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
