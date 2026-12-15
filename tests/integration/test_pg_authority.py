@@ -1802,6 +1802,113 @@ async def test_a_check_run_an_erasure_fenced_leaves_no_job_and_no_event(
     assert _tombstoned_events(ch_client, org, ns) == 0
 
 
+async def _carry(ch_client: Any, org: str, check: dict[str, Any]) -> None:
+    """The check as a build before this one left it, a row of loom.delete_version_checks
+    with no job, carried as the first boot under the Postgres authority carries it. The
+    org's rows are deleted once carried, so no other test's carry finds them."""
+    from server.core.ch import get_client
+    from server.memory.app import delete_checks_boot
+    from server.memory.store import delete_checks
+
+    await delete_checks.record_delete_check(check, done=False)
+    try:
+        await delete_checks_boot.carry(get_client())
+    finally:
+        ch_client.command(
+            "DELETE FROM loom.delete_version_checks WHERE org = {org:String}",
+            parameters={"org": org},
+        )
+
+
+async def _check_jobs(pg_conn: Any, org: str) -> set[Any]:
+    found = await pg_conn.fetch(
+        "SELECT id FROM loom.jobs WHERE org = $1 AND kind = 'delete_version_check'", org
+    )
+    return {r["id"] for r in found}
+
+
+@pytest.mark.usefixtures("replica")
+async def test_a_carried_check_whose_tombstone_never_landed_is_finished_with_no_second_job(
+    call: Any, pg_conn: Any, org: str, ch_client: Any
+) -> None:
+    """The check recorded before a tombstone that never landed: the worker runs its carried
+    job, writes the tombstone again and finishes the delete, and the replacement tombstone
+    enqueues no second job."""
+    from server.memory.store import delete_checks, history, rows
+    from server.memory.workers import delete_version_check
+
+    ns = f"pg-{uuid.uuid4().hex[:8]}"
+    written = await call("memory.set", _set(ns, "k", "the deploy window is friday"))
+    assert written.status_code == 200, written.text
+    version = written.json()["version"]
+
+    async def removed() -> Any:
+        found = await history.fetch_version_rows(org, ns, [("k", version)], sequential=True)
+        return found[0] if found else None
+
+    row = await eventually(removed, max_wait=30, description="the written version")
+    check = {
+        "org": org,
+        "namespace": ns,
+        "agent": "a",
+        "user_id": "-",
+        "session_id": "-",
+        "memory_key": "k",
+        "checked": version,
+        "tombstone": rows.version_over(row),
+        "checked_state_sha256": delete_checks.checked_state_sha256(row),
+    }
+    await _carry(ch_client, org, check)
+    ((job,),) = [await _open_check_jobs(pg_conn, org)]
+    assert (await _head(pg_conn, org, ns, "k"))["gone"] is None
+    assert await delete_version_check.run_pass() >= 1
+    assert (await _head(pg_conn, org, ns, "k"))["gone"] is not None
+    assert await _open_check_jobs(pg_conn, org) == []
+    # The retention worker may have deleted the finished job; nothing added one.
+    assert await _check_jobs(pg_conn, org) <= {job["id"]}
+
+
+@pytest.mark.usefixtures("replica")
+async def test_a_carried_check_is_finished_by_the_worker(
+    call: Any, pg_conn: Any, org: str, ch_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check of a delete whose tombstone landed, recorded before this build: the worker
+    runs its carried job, retiring the removed version's vectors and announcing the
+    tombstone once."""
+    from server.memory.store import pg_delete_checks
+    from server.memory.workers import delete_version_check
+
+    ns = f"pg-{uuid.uuid4().hex[:8]}"
+    _announced_to(monkeypatch, org, ns)
+    await _deferred_delete(call, monkeypatch, org, ns)
+    ((job,),) = [await _open_check_jobs(pg_conn, org)]
+    payload = await pg_conn.fetchval("SELECT payload FROM loom.jobs WHERE id = $1", job["id"])
+    check = pg_delete_checks.check_of(org, ns, payload)
+    assert check is not None
+    await pg_conn.execute("DELETE FROM loom.jobs WHERE id = $1", job["id"])
+
+    def live_vectors() -> int:
+        return int(
+            ch_client.query(
+                "SELECT countIf(tombstoned_at IS NULL) FROM loom.memory_embeddings FINAL "
+                "WHERE org = {org:String} AND namespace = {ns:String} AND memory_key = 'k'",
+                parameters={"org": org, "ns": ns},
+                settings=_SEQUENTIAL,
+            ).first_row[0]
+        )
+
+    async def published() -> bool:
+        return live_vectors() == 1
+
+    await eventually(published, max_wait=30, description="the removed version's vectors")
+    await _carry(ch_client, org, check)
+    assert len(await _open_check_jobs(pg_conn, org)) == 1
+    assert await delete_version_check.run_pass() >= 1
+    assert await _open_check_jobs(pg_conn, org) == []
+    assert _tombstoned_events(ch_client, org, ns) == 1
+    assert live_vectors() == 0
+
+
 async def test_concurrent_restatements_under_other_keys_see_each_other(
     call: Any, pg_conn: Any
 ) -> None:

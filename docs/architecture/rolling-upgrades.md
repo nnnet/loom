@@ -6204,20 +6204,25 @@ full stop covers it.
      as a `loom.jobs` row of kind `delete_version_check` that the tombstone's commit
      inserts, and its delete and worker neither write nor read `loom.delete_version_checks`,
      where erasure still deletes rows an earlier build left; N-1 records and reads every
-     check there. Neither build would run the other's checks. N is the first release after
-     1.4, whose upgrade is a full stop, so no N-1 process serves beside N and the full stop
-     covers the move. Under the ClickHouse authority nothing changes. A rollback is the full
-     stop's restore: the checks N left owed are in Postgres jobs alone, which N-1 does not
-     read. The mixed-version gate does not check this rule.
+     check there. Before the first process of N serves under the Postgres authority, its
+     boot carries once the checks the table still owes as jobs (the one-time step
+     `queue_carried:delete_version_checks`), and no later boot reads the table, so no check
+     N-1 left is lost. N is the first release after 1.4, whose upgrade is a full stop, so no
+     N-1 process serves beside N and the full stop covers the move. Under the ClickHouse
+     authority nothing changes. A rollback is the full stop's restore: the checks N left
+     owed are in Postgres jobs alone, which N-1 does not read. The mixed-version gate does
+     not check this rule.
 
 321. **The one-time steps of the first Postgres-mode boot** (`loom.mode_step_passes`,
      Postgres migration `053_mode_step_passes.sql`): under the Postgres authority, before
      a process of N serves, its boot runs each step `boot.MODE_STEPS` names that has not
      passed, and N's CLI refuses a command that runs an erasure saga until every one has
-     ([how a table moves](storage-layout.md#how-a-table-moves)). N names no step yet. A
-     step may be added only by a release whose upgrade is a full stop: a process of the
-     build before it would run sagas while the step copies. N is the first release after
-     1.4, whose upgrade is a full stop, so no N-1 process runs beside N's first boot.
+     ([how a table moves](storage-layout.md#how-a-table-moves)). N names one step,
+     `queue_carried:delete_version_checks`, which carries the owed delete_version checks
+     into Postgres jobs. A step may be added only by a release whose upgrade is a full
+     stop: a process of the build before it would run sagas while the step copies. N is
+     the first release after 1.4, whose upgrade is a full stop, so no N-1 process runs
+     beside N's first boot.
      Under the ClickHouse authority N runs no step and reads no record. A rollback is the
      full stop's restore; N-1 ignores the table. `tests/unit/test_mode_steps.py` and
      `tests/integration/test_mode_steps_pg.py` check the steps and the gate; the

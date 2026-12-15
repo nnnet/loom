@@ -448,19 +448,28 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await carry_moved_queues(ch)
 
 
+def _delete_version_checks(ch: Any, unfinished: Unfinished) -> Step:
+    from server.memory.app import delete_checks_boot
+
+    return delete_checks_boot.mode_step(ch, unfinished)
+
+
 # The one-time steps of the first boot under the Postgres authority, in the order they run:
 # each step's name and the function that makes its `mode_steps.Step` from the ClickHouse
 # client and the scopes it leaves out, importing its plane's module itself. The CLI refuses
 # to run a saga until each has passed (`server.cli._ch.check_mode_steps`).
-MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {}
+MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {
+    "queue_carried:delete_version_checks": _delete_version_checks,
+}
 
 
 async def carry_moved_queues(ch: Any) -> None:
     """Under the Postgres authority, each step of `MODE_STEPS` that has not passed, before
-    this process or a workers child it starts serves: a step copies the rows still owed
-    of a table this build moved to Postgres, then empties that table. The erasure
-    ledger's sagas not completed are read once, and the steps leave their scopes' rows
-    out. Under the ClickHouse authority, nothing."""
+    this process or a workers child it starts serves: a step carries the rows still owed of
+    a table this build moved to Postgres, and may then empty that table. The erasure
+    ledger's sagas not completed are read once and handed to each step, which leaves their
+    scopes' rows out unless it orders itself against erasure another way. Under the
+    ClickHouse authority, nothing."""
     from server.core import mode_steps, pg
     from server.core.ch import query_tag
 

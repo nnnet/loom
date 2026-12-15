@@ -9,12 +9,22 @@ A check is named by its dedup key, the delete of one key's version under one ide
 retry finds its check's job by it, and a finished check closes its jobs by it. The kind and
 the states are literals in these statements, so a generic plan can use the
 `jobs_delete_checks_open` index.
+
+The first boot under the Postgres authority carries the checks ClickHouse still owes
+(`carry`, run by `server.memory.app.delete_checks_boot`): each page's jobs commit in a
+transaction holding their keys' heads `FOR KEY SHARE`. An erasure locks the heads it deletes
+`FOR UPDATE`, so it commits before the page, which then finds the heads gone and carries
+nothing for them, or after it, and its `pg_cell_jobs.delete` step, which follows the heads'
+deletion, deletes the page's jobs. That orders the carry against every erasure, one not
+completed included, so the step leaves no erasure's scope out; a session's erasure removes
+no memory, so its checks are still owed.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -27,6 +37,8 @@ KIND = "delete_version_check"
 # ClickHouse-only's TTL drops its row; a run that fails past it fails for good.
 KEPT = timedelta(days=30)  # not a setting: loom.delete_version_checks' TTL
 
+# A check's identity and key, its head's primary key in `loom.memory_current`.
+IDENTITY = ("org", "namespace", "agent", "user_id", "session_id", "memory_key")
 # What the payload holds of a check, under its user.
 _FIELDS = ("agent", "session_id", "memory_key", "checked", "tombstone", "checked_state_sha256")
 
@@ -46,6 +58,14 @@ WITH gone AS (
       AND j.dedup_key = $3 AND j.state = 'ready' AND {jobs.QUIET}
     RETURNING 1)
 SELECT count(*) FROM gone
+"""
+# The heads of the carried checks' keys still held, locked in a commit's key order.
+_HEADS = """
+SELECT org, namespace, agent, user_id, session_id, memory_key FROM loom.memory_current
+WHERE (org, namespace, agent, user_id, session_id, memory_key) IN (
+    SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]))
+ORDER BY org, namespace, agent, user_id, session_id, memory_key
+FOR KEY SHARE
 """
 # Seconds since the first job `sweep_finished` deletes from its cursor became deletable: at
 # its finish, or once the insert bound ($1) has passed since its last run's lease ended,
@@ -125,6 +145,21 @@ async def close(check: Mapping[str, Any]) -> int:
     """Delete the check's ready jobs no run may still send under, once the check has run
     to its end after its tombstone committed, whichever caller enqueued them; how many."""
     return int(await pg.fetchval(_CLOSE, check["org"], pg.insert_bound_s(), dedup_key(check)))
+
+
+async def carry(checks: Sequence[Mapping[str, Any]]) -> int:
+    """Enqueue, due now, the job of each of `checks` whose key Postgres still holds a head
+    of, in one transaction holding those heads (the module docstring says why); how many.
+    Each identity and key must be storable (`pg.unstorable`)."""
+    if not checks:
+        return 0
+    columns = [[c[k] for c in checks] for k in IDENTITY]
+    async with pg.transaction() as conn:
+        held = {tuple(r) for r in await conn.fetch(_HEADS, *columns)}
+        owed = [c for c in checks if tuple(c[k] for k in IDENTITY) in held]
+        due_now = [dataclasses.replace(job(c), delay_s=0) for c in owed]
+        await jobs.enqueue_all(due_now, conn=conn)
+    return len(owed)
 
 
 async def sweep_finished(limit: int, after: datetime | None = None) -> tuple[int, datetime | None]:

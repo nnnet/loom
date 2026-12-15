@@ -4,12 +4,15 @@ One row per delete, written before the tombstone (`done = 0`) and again once the
 has run (`done = 1`). A row still at `done = 0` is a check that did not finish; the
 delete_version_check worker runs it. Under Postgres the check is a job the tombstone's
 commit inserts instead (`pg_delete_checks`): neither the delete nor the worker writes or
-reads this table, and erasure still deletes rows an earlier build left here until their TTL.
+reads this table, the first boot under that authority carries the checks still owed
+(`server.memory.app.delete_checks_boot`), and erasure still deletes rows an earlier build
+left here until their TTL.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from server.core.hashing import sha256_text
@@ -18,6 +21,8 @@ from server.memory.store.rows import MemoryRow, memory_head_state
 from server.memory.store.sql import _SEQUENTIAL, read_your_writes_enabled
 
 TABLE = "loom.delete_version_checks"
+# The table's sort key, the order the boot's carry walks the owed checks in.
+SORT_KEY = ("org", "namespace", "agent", "user_id", "session_id", "memory_key", "tombstone")
 
 
 # A check's identity, key and versions: what `record_delete_check` writes besides `done`.
@@ -107,4 +112,35 @@ async def pending_delete_checks(
         {_SEQUENTIAL if read_your_writes_enabled() else ""}
         """,
         params={"age": int(older_than_seconds), "limit": int(limit)},
+    )
+
+
+async def owed_after(
+    after: Sequence[Any] | None, *, limit: int, ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """Up to `limit` checks still owed whose sort key (`SORT_KEY`) is past `after`, the last
+    key of the page before (None for the first page), in that order: a walk of the pages
+    reads each check once."""
+    ch = ch or _default_client()
+    sort_key = ", ".join(SORT_KEY)
+    params: dict[str, Any] = {"limit": int(limit)}
+    past = ""
+    if after is not None:
+        params.update(zip(SORT_KEY, after, strict=True))
+        past = (
+            f"AND ({sort_key}) > ({{org:String}}, {{namespace:String}}, {{agent:String}}, "
+            "{user_id:String}, {session_id:String}, {memory_key:String}, {tombstone:UInt64})"
+        )
+    # Always sequential: a replica behind would leave out checks no later read carries.
+    return await ch.query_all(
+        f"""
+        SELECT org, namespace, agent, user_id, session_id, memory_key, checked, tombstone,
+               checked_state_sha256
+        FROM {TABLE} FINAL
+        WHERE done = 0 {past}
+        ORDER BY {sort_key}
+        LIMIT {{limit:UInt32}}
+        {_SEQUENTIAL}
+        """,
+        params=params,
     )
