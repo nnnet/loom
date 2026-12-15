@@ -11,8 +11,9 @@ that drops a partition while a fill statement can still commit, and a fleet gate
 names another migration. Under the Postgres authority (`pg_state`): a reset that locks
 its rows in the database's collation order, a computed state, stamp, wait or graph size
 that differs from what ClickHouse's statement gives on the same rows, a detail value
-Postgres refuses, a statement sent for a name Postgres cannot store, and a caller of
-the org's state that reads more than its namespace, slot and value columns.
+Postgres refuses, a statement sent for a name Postgres cannot store, a Postgres
+statement that writes a slot it does not name, and a caller of the document index's
+org state that reads more than its namespace, slot and value columns.
 """
 
 from __future__ import annotations
@@ -86,9 +87,10 @@ def _sources() -> dict[str, str]:
 
 
 def test_each_slot_has_its_writers() -> None:
-    """Only the listed modules call each slot's writer, every statement that writes the
-    table is rendered by core's state module (in Postgres, by its Postgres module), and
-    none of them writes another slot."""
+    """Only the listed modules call each slot's writer (a name covers the writer of
+    either store: `pg_state` names its writers as `state` does), every statement that
+    writes the table is rendered by core's state module (in Postgres, by its Postgres
+    module), and none of them writes another slot."""
     sources = _sources()
     assert set(SLOT_WRITERS) == set(vi.SLOTS)
     for writers in SLOT_WRITERS.values():
@@ -124,6 +126,24 @@ def test_each_slot_has_its_writers() -> None:
         # the slot is a literal of the statement, and the version is ClickHouse's clock
         written = statement.split(" FROM ")[0]
         assert f", '{slot}', " in written and "now64(3)" in statement
+        assert not any(f"'{other}'" in written for other in vi.SLOTS if other != slot)
+    # Postgres: one statement per slot, and the postings' two (tests/unit/
+    # test_chunk_terms_worker.py pins their slots); none takes the slot as a parameter.
+    pg_inserts = {
+        pg_state.WRITE_METHOD: vi.METHOD,
+        pg_state.WRITE_RESET: vi.RESET,
+        pg_state.WRITE_RESET_EVERY_INDEX: vi.RESET,
+        pg_state.WRITE_BUILD: vi.BUILD,
+    }
+    statements = {
+        v
+        for name, v in vars(pg_state).items()
+        if not name.startswith("_") and isinstance(v, str) and v.startswith("INSERT INTO ")
+    }
+    assert statements == set(pg_inserts) | {pg_state.WRITE_TERMS, pg_state.WRITE_TERMS_RESET}
+    for statement, slot in pg_inserts.items():
+        written = statement.split(" FROM ")[0]
+        assert f", '{slot}', " in written and "clock_timestamp()" in statement
         assert not any(f"'{other}'" in written for other in vi.SLOTS if other != slot)
 
 
@@ -482,26 +502,18 @@ def test_a_stamp_reads_as_clickhouse_reads_it() -> None:
 
 @needs_clickhouse
 def test_the_graph_bytes_read_as_clickhouse_reads_them() -> None:
+    """The whole number the build writes, and values neither store counts."""
     values = [
         "12",
         "0",
         "-3",
-        "12.7",
         "-3.5",
-        '"12"',
-        '"12.5"',
-        '"1e3"',
-        '" 12"',
-        '"-3"',
         '"abc"',
-        '""',
         "true",
         "null",
         "[1]",
-        '{"x": 1}',
         "18446744073709551615",
-        "18446744073709551616",
-        "1e30",
+        "18446744073709551616",  # past an unsigned 64-bit integer
     ]
     rows = run(
         [],
@@ -512,6 +524,8 @@ def test_the_graph_bytes_read_as_clickhouse_reads_them() -> None:
     clickhouse = {r["v"]: int(r["n"]) for r in rows}
     assert {v: vi.graph_bytes(json.loads(v)) for v in values} == clickhouse
     assert vi.graph_bytes(None) == 0  # a build row without the key
+    # ClickHouse would read 12 from each; no writer writes either.
+    assert vi.graph_bytes("12") == vi.graph_bytes(12.7) == 0
 
 
 @needs_clickhouse
@@ -541,7 +555,7 @@ def test_a_pending_drop_reads_as_clickhouse_reads_it() -> None:
 
 def _ago(ms: int) -> str:
     """A stamp `ms` before NOW_MS, as a writer stamps one."""
-    return vi.written_at(NOW_MS - ms).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    return vi.from_epoch_ms(NOW_MS - ms).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def test_the_postgres_rows_read_as_the_build_state() -> None:
@@ -568,7 +582,7 @@ def test_the_postgres_rows_read_as_the_build_state() -> None:
         build_age_ms=1_000,
         detail=detail,
         ages_ms={vi.STARTED_AT: 3_000},
-        build_written_at=vi.written_at(NOW_MS - 1_000),
+        build_written_at=vi.from_epoch_ms(NOW_MS - 1_000),
         reset_reason=vi.RESET_ERASURE,
     )
     assert b == vi.IndexState("o", "b", "", 0, NOW_MS - 2_000, False, "", 0, {}, {})
@@ -599,7 +613,7 @@ def test_a_detail_keeps_text_postgres_cannot_store_and_refuses_such_a_key() -> N
     text = json.dumps(kept)
     assert "\\u0000" not in text and "\\ud800" not in text  # what jsonb refuses
     assert kept["n"] == 3 and kept["sampled"][1] == ["k", 2, 1]
-    assert pg_state._restore(kept) == held
+    assert pg.restore_text(kept) == held
     for refused in ("[1]", '"x"', '{"a\\u0000": 1}', '{"x": [{"\\ud800": 1}]}'):
         with pytest.raises(ValueError):
             pg_state.encoded(refused)
@@ -626,7 +640,12 @@ async def test_a_name_postgres_cannot_store_has_no_state_and_sends_nothing(
     assert await pg_state.read_slots([vi.BUILD], org="o", namespace=bad) == ([], 0)
     await pg_state.write_method(bad, "ns", vi.HNSW, actor="a")
     await pg_state.write_reset("o", [bad], detail="{}", actor="a")
-    await pg_state.write_layered("o", bad, vi.BUILD, vi.BUILDING, detail="{}", actor="a")
+    await pg_state.write_build("o", bad, vi.BUILDING, detail="{}", actor="a")
+    await pg_state.write_terms(bad, "ns", "filling", detail="{}", actor="a")
+    await pg_state.write_terms_reset("o", bad, actor="a")
+    assert sent == []
+    with pytest.raises(ValueError):
+        await pg_state.read_slots([vi.BUILD], namespace="a")  # a namespace of no org
     assert sent == []
 
     # the storable names are reset once each, and an actor Postgres cannot store is blank
@@ -659,6 +678,27 @@ def test_the_document_callers_of_the_org_state_read_its_three_columns() -> None:
 
     assert answers(narrow) == answers(full)
     assert answers(narrow)[2] == dict.fromkeys("abcdef", False) | {"b": True}
+
+
+def test_only_the_memory_index_reads_the_build_targets() -> None:
+    """`build_targets` reads each build row's detail, which Postgres's read of an org's
+    state leaves out: only `index_targets` calls it on the org's rows, and only for the
+    memory index, whose state stays in ClickHouse. A document caller would find no
+    target, so no document write would get an index row."""
+    call = re.compile(r"(?<![\w.])(?:\w+\.)*(index_targets|build_targets)\((\w*)")
+    calls = {
+        (path, m.group(1), m.group(2))
+        for path, text in _sources().items()
+        for line in text.splitlines()
+        if not line.lstrip().startswith(("async def ", "def "))
+        for m in call.finditer(line)
+    }
+    assert calls == {
+        ("server/core/vectors/index/state.py", "build_targets", "state"),
+        ("server/memory/store/vector_index.py", "index_targets", "MEMORY_INDEX"),
+    }
+    index_targets = (ROOT / STORE).read_text().split("async def index_targets(")[1]
+    assert "build_targets(state.rows)" in index_targets.split("\nasync def ")[0]
 
 
 def test_a_search_reads_no_namespace_that_holds_only_postings_rows() -> None:

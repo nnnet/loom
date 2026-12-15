@@ -164,39 +164,43 @@ async def test_a_reset_is_written_over_any_reset_but_a_pending_drop(dsn: str) ->
 
 async def test_a_layered_write_keeps_a_fill_start_another_writer_committed(dsn: str) -> None:
     org = unique_org("cvs")
-    await pg_state.write_layered(
-        org, "a", vi.BUILD, vi.BUILDING, detail='{"phase": "drop"}', stamp=[vi.STARTED_AT],
-        actor="build",
-    )  # fmt: skip
+    await pg_state.write_build(
+        org, "a", vi.BUILDING, detail='{"phase": "drop"}', stamp=[vi.STARTED_AT], actor="build"
+    )
+    fill = pg_state.encoded('{"phase": "fill"}')
     async with _session(dsn) as filler:
         tx = filler.transaction()
         await tx.start()
         await filler.execute(
-            pg_state.WRITE_LAYERED, org, "a", vi.BUILD, vi.BUILDING,
-            pg_state.encoded('{"phase": "fill"}'), list(vi.BUILD_TIMES), [vi.FILL_STARTED_AT],
+            pg_state.WRITE_BUILD,
+            org,
+            "a",
+            vi.BUILDING,
+            fill,
+            list(vi.BUILD_TIMES),
+            [vi.FILL_STARTED_AT],
             "build",
-        )  # fmt: skip
+        )
         other = asyncio.create_task(
-            pg_state.write_layered(
+            pg_state.write_build(
                 org,
                 "a",
-                vi.BUILD,
                 vi.BUILDING,
                 detail='{"phase": "catch_up"}',
                 keep=(vi.FILL_STARTED_AT, *vi.BUILD_TIMES),
                 actor="build",
-            )  # fmt: skip
+            )
         )
         await _waiting(dsn, 1)
-        stamped = (await filler.fetchrow(
+        stamped = await filler.fetchrow(
             "SELECT detail FROM loom.chunk_vector_state WHERE org = $1", org
-        ))["detail"]  # fmt: skip
+        )
         await tx.commit()
         await other
     detail = (await _rows(org))[("a", vi.BUILD)]["detail"]
     assert detail["phase"] == "catch_up"
-    assert detail[vi.FILL_STARTED_AT] == stamped[vi.FILL_STARTED_AT]
-    assert detail[vi.STARTED_AT] == stamped[vi.STARTED_AT]
+    assert detail[vi.FILL_STARTED_AT] == stamped["detail"][vi.FILL_STARTED_AT]
+    assert detail[vi.STARTED_AT] == stamped["detail"][vi.STARTED_AT]
     assert vi.stamp_ms(detail[vi.FILL_STARTED_AT]) is not None
 
 
@@ -232,14 +236,18 @@ async def _holding(dsn: str, org: str, namespace: str) -> AsyncIterator[Any]:
 
 
 async def test_resets_of_one_set_in_either_order_queue_without_a_deadlock(dsn: str) -> None:
+    """The statement is sent with the names in both orders, as `write_reset` would not
+    send them. The reset of "a", "b" queues first on "a"; the reset of "b", "a" then
+    queues behind it. Locked in the order given, the second would hold "b" while the
+    first, given "a", waits for it, and Postgres would abort one with 40P01."""
     org = unique_org("cvs")
+    detail = pg_state.encoded('{"reason": "set"}')
     await pg_state.write_reset(org, ["a", "b"], detail='{"reason": "set"}', actor="op")
     async with _holding(dsn, org, "a") as holder:
-        first = asyncio.create_task(
-            pg_state.write_reset(org, ["b", "a"], detail='{"reason": "set"}', actor="op")
-        )
+        first = asyncio.create_task(pg.execute(pg_state.WRITE_RESET, org, ["a", "b"], detail, "op"))
+        await _waiting(dsn, 1)
         second = asyncio.create_task(
-            pg_state.write_reset(org, ["a", "b"], detail='{"reason": "set"}', actor="op")
+            pg.execute(pg_state.WRITE_RESET, org, ["b", "a"], detail, "op")
         )
         await _waiting(dsn, 2)
         await holder.execute("COMMIT")
@@ -299,7 +307,7 @@ def _parity_rows(now: int) -> list[tuple[str, str, str, dict[str, Any], int]]:
                 "recall": {"left": ["k1", "k2"], "hits": 3, "wanted": 10},
             },
             now - 10_000,
-        ),  # fmt: skip
+        ),
         ("b", vi.METHOD, vi.BRUTE_FORCE, {}, now - 50_000),
         ("b", vi.BUILD, vi.OFF, {}, now - 40_000),
         ("c", vi.METHOD, vi.HNSW, {}, now - 200_000),
@@ -317,15 +325,15 @@ def _parity_rows(now: int) -> list[tuple[str, str, str, dict[str, Any], int]]:
                 "graph_bytes": 5,
             },
             now - 25_000,
-        ),  # fmt: skip
+        ),
         ("f", vi.METHOD, vi.HNSW, {}, now - 300_000),
         (
             "f",
             vi.BUILD,
             vi.BUILDING,
-            {vi.READY_AT: _stamp(now - 1_000), "graph_bytes": "12", vi.FILL_STARTED_AT: "garbage"},
+            {vi.READY_AT: _stamp(now - 1_000), "graph_bytes": 12, vi.FILL_STARTED_AT: "garbage"},
             now - 5_000,
-        ),  # fmt: skip
+        ),
         ("g", vi.BUILD, vi.READY, {"graph_bytes": 7, vi.READY_AT: _stamp(now)}, now - 5_000),
         # Postings only: ClickHouse's build read gives each an all-empty IndexState.
         (
@@ -340,7 +348,7 @@ def _parity_rows(now: int) -> list[tuple[str, str, str, dict[str, Any], int]]:
                 "checked": {"missing": 0, "suspects": 0},
             },
             now - 60_000,
-        ),  # fmt: skip
+        ),
         ("t", terms.TERMS_RESET, "", {}, now - 70_000),
         (
             "u",
@@ -355,7 +363,7 @@ def _parity_rows(now: int) -> list[tuple[str, str, str, dict[str, Any], int]]:
                 vi.FILL_STARTED_AT: "garbage",
             },
             now - 2_000,
-        ),  # fmt: skip
+        ),
     ]
 
 
@@ -364,11 +372,8 @@ async def _write_both(
 ) -> None:
     for ns, slot, value, detail, ms in rows:
         await pg.execute(_PG_ROW, org, ns, slot, value, detail, ms)
-        await ch.execute(
-            _CH_ROW,
-            {"org": org, "ns": ns, "slot": slot, "value": value, "detail": json.dumps(detail),
-             "ms": ms},
-        )  # fmt: skip
+        params = {"org": org, "ns": ns, "slot": slot, "value": value, "ms": ms}
+        await ch.execute(_CH_ROW, params | {"detail": json.dumps(detail)})
 
 
 def _assert_close(a: Any, b: Any, slack_ms: int, ages: tuple[str, ...]) -> None:
@@ -476,43 +481,38 @@ async def test_a_layered_detail_is_clickhouses_merge(dsn: str, ch: Any) -> None:
     org = unique_org("cvs")
     first = {"phase": "drop", "keep_me": "x"}
     second = {
-        "phase": "fill", "recall": {"left": ["k1", None], "hits": 3, "wanted": 10},
-        "cursor": "doc-2", "nothing": None, vi.STARTED_AT: "overwritten by the writer",
+        "phase": "fill",
+        "recall": {"left": ["k1", None], "hits": 3, "wanted": 10},
+        "cursor": "doc-2",
+        "nothing": None,
+        vi.STARTED_AT: "overwritten by the writer",
         "nested": {"a": None, "b": {"c": 1.5}},
-    }  # fmt: skip
+    }
     keep = (vi.FILL_STARTED_AT, vi.STARTED_AT, vi.READY_AT, "keep_me", "absent")
     for slot in (vi.BUILD, terms.TERMS):
         for detail, kept, stamped in (
             (first, (), (vi.STARTED_AT, vi.FILL_STARTED_AT)),
             (second, keep, (vi.READY_AT,)),
         ):
-            text = json.dumps(detail)
-            await pg_state.write_layered(
-                org, slot, slot, "v", detail=text, keep=kept, stamp=stamped, actor="w"
-            )
+            args = {"detail": json.dumps(detail), "keep": kept, "stamp": stamped, "actor": "w"}
             if slot == vi.BUILD:
-                await index_state.write_build(
-                    DOCUMENT_INDEX, org, slot, "v", detail=text, keep=kept, stamp=stamped,
-                    actor="w",
-                )  # fmt: skip
+                await pg_state.write_build(org, slot, "v", **args)
+                await index_state.write_build(DOCUMENT_INDEX, org, slot, "v", **args)
             else:
-                await terms_store.write_terms(
-                    org, slot, "v", detail=text, keep=kept, stamp=stamped, actor="w"
-                )
+                await pg_state.write_terms(org, slot, "v", **args)
+                await terms_store.write_terms(org, slot, "v", **args)
         pg_detail = (await _rows(org))[(slot, slot)]["detail"]
-        ch_detail = json.loads(
-            (await ch.query_one(
-                "SELECT argMax(detail, written_at) AS d FROM loom.chunk_vector_state "
-                "WHERE org = {org:String} AND namespace = {ns:String}",
-                {"org": org, "ns": slot},
-            ))["d"]
-        )  # fmt: skip
+        held = await ch.query_one(
+            "SELECT argMax(detail, written_at) AS d FROM loom.chunk_vector_state "
+            "WHERE org = {org:String} AND namespace = {ns:String}",
+            {"org": org, "ns": slot},
+        )
+        ch_detail = json.loads(held["d"])
         stamps = (vi.FILL_STARTED_AT, vi.READY_AT)
         for d in (pg_detail, ch_detail):
             assert all(vi.stamp_ms(d.pop(key)) is not None for key in stamps)
-        assert pg_detail == ch_detail == {
-            **second, "keep_me": "x", vi.STARTED_AT: "overwritten by the writer"
-        }  # fmt: skip
+        want = {**second, "keep_me": "x", vi.STARTED_AT: "overwritten by the writer"}
+        assert pg_detail == ch_detail == want
 
 
 async def test_the_build_slot_reads_walk_no_postings_row(dsn: str) -> None:
@@ -531,6 +531,7 @@ async def test_the_build_slot_reads_walk_no_postings_row(dsn: str) -> None:
         (pg_state.ORG_BUILD_STATES, (org,)),
         (pg_state.BUILD_STATE, (org, "a")),
         (pg_state.PENDING_DROPS, (org,)),
+        (pg_state.GRAPH_BYTES, ()),
     ):
         plan = "\n".join(r[0] for r in await pg.fetch(f"EXPLAIN {statement}", *args))
         assert "chunk_vector_state_build" in plan, plan
@@ -545,29 +546,31 @@ async def test_a_chunk_key_postgres_cannot_store_is_kept_exactly(dsn: str, ch: A
     nul, lone = "doc\x00one", "doc\ud800two"
     build = {"cursor": nul, "recall": {"left": [nul, lone, "plain"], "hits": 1, "wanted": 2}}
     walked = {"reset": 0, "phase": terms.PHASE_SWEEP, "cursor": [nul, 3]}
-    await pg_state.write_layered(
-        org, "a", vi.BUILD, vi.BUILDING, detail=json.dumps(build), stamp=[vi.STARTED_AT],
-        actor="build",
-    )  # fmt: skip
-    await pg_state.write_layered(
-        org, "a", terms.TERMS, terms.FILLING, detail=json.dumps(walked), actor="w"
+    await pg_state.write_build(
+        org, "a", vi.BUILDING, detail=json.dumps(build), stamp=[vi.STARTED_AT], actor="build"
     )
+    await pg_state.write_terms(org, "a", terms.FILLING, detail=json.dumps(walked), actor="w")
     pg_build = (await pg_state.build_state(org, "a")).detail
     assert vi.stamp_ms(pg_build.pop(vi.STARTED_AT)) is not None
     assert pg_build == build
     with_nul = {"cursor": nul, "recall": {"left": [nul, "plain"], "hits": 1, "wanted": 2}}
     text = json.dumps(with_nul)
-    await pg_state.write_layered(org, "n", vi.BUILD, vi.BUILDING, detail=text, actor="b")
+    await pg_state.write_build(org, "n", vi.BUILDING, detail=text, actor="b")
     await index_state.write_build(DOCUMENT_INDEX, org, "n", vi.BUILDING, detail=text, actor="b")
     assert (await pg_state.build_state(org, "n")).detail == with_nul
     assert (await index_state.build_state(DOCUMENT_INDEX, org, "n")).detail == with_nul
     rows, now = await pg_state.read_slots([terms.TERMS], org=org, namespace="a")
     assert terms.terms_state(terms.terms_rows(rows, now)[0]).cursor() == (nul, 3)
     # Written again over the encoded row, beside the times it keeps and stamps.
-    await pg_state.write_layered(
-        org, "a", vi.BUILD, vi.BUILDING, detail=json.dumps(build), keep=[vi.STARTED_AT],
-        stamp=[vi.FILL_STARTED_AT], actor="build",
-    )  # fmt: skip
+    await pg_state.write_build(
+        org,
+        "a",
+        vi.BUILDING,
+        detail=json.dumps(build),
+        keep=[vi.STARTED_AT],
+        stamp=[vi.FILL_STARTED_AT],
+        actor="build",
+    )
     again = (await pg_state.build_state(org, "a")).detail
     assert again[vi.STARTED_AT] and again[vi.FILL_STARTED_AT]
     assert {
@@ -581,7 +584,9 @@ async def test_a_name_postgres_cannot_store_has_no_state(dsn: str) -> None:
     org, bad = unique_org("cvs"), "ns\x00"
     await pg_state.write_reset(org, [bad, "a"], detail='{"reason": "set"}', actor="actor\x00")
     await pg_state.write_method(org, bad, vi.HNSW, actor="op")
-    await pg_state.write_layered(org, bad, vi.BUILD, vi.READY, detail="{}", actor="b")
+    await pg_state.write_build(org, bad, vi.READY, detail="{}", actor="b")
+    await pg_state.write_terms(org, bad, terms.COMPLETE, detail="{}", actor="w")
+    await pg_state.write_terms_reset(org, bad, actor="w")
     rows = await _rows(org)
     assert list(rows) == [("a", vi.RESET)]
     assert (await pg_state.build_state(org, bad)).reset == 0

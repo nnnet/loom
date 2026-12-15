@@ -1,16 +1,13 @@
 -- The state of a namespace's document vector index and of its postings under the Postgres
--- authority (server/core/vectors/index/pg_state.py): one row per (org, namespace, slot),
--- as the ClickHouse table loom.chunk_vector_state holds after FINAL. The slots are
--- `method`, `reset` and `build` (the index) and `terms` and `terms_reset` (the postings).
---
--- A row is updated in place by one INSERT ... ON CONFLICT DO UPDATE, which decides under
--- the row's lock: `written_at` is its version, a whole millisecond of Postgres's clock and
--- at least one millisecond after the row it replaces. A build row names its reset by that
--- millisecond, and a terms row its terms_reset.
+-- authority: one row per (org, namespace, slot), as the ClickHouse table
+-- loom.chunk_vector_state holds after FINAL. The slots are `method`, `reset` and `build`
+-- (the index) and `terms` and `terms_reset` (the postings). A row is updated in place,
+-- and `written_at` is its version: server/core/vectors/index/pg_state.py says how a write
+-- decides it.
 --
 -- The rows hold names, a method or state word, counters, version ids, and a cursor and
--- sampled keys that copy a loom.chunks key: no chunk text and no vector. A namespace's
--- rows are deleted with the namespace and with its org.
+-- sampled keys that copy a loom.chunks key: no chunk text and no vector. An org's rows
+-- are deleted with the org.
 CREATE TABLE IF NOT EXISTS loom.chunk_vector_state (
     org text COLLATE "C" NOT NULL,
     namespace text COLLATE "C" NOT NULL,
