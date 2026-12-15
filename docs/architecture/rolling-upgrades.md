@@ -6200,15 +6200,15 @@ full stop covers it.
 
 320. **A delete's owed check is a Postgres job** (Postgres migration
      `052_jobs_delete_checks_open.sql`, the index `jobs_delete_checks_open`): under the
-     Postgres authority N records the check a memory.delete_version owes after its
-     tombstone as a `loom.jobs` row of kind `delete_version_check` that the tombstone's
-     commit inserts, and neither writes nor reads `loom.delete_version_checks`; N-1
-     records and reads every check there. Neither build would run the other's checks. N
-     is the first release after 1.4, whose upgrade is a full stop, so no N-1 process
-     serves beside N and the full stop covers the move. Under the ClickHouse authority
-     nothing changes. A rollback is the full stop's restore: the checks N left owed are
-     in Postgres jobs alone, which N-1 does not read. The mixed-version gate does not
-     check this rule.
+     Postgres authority N records the check a memory.delete_version owes after its tombstone
+     as a `loom.jobs` row of kind `delete_version_check` that the tombstone's commit
+     inserts, and its delete and worker neither write nor read `loom.delete_version_checks`,
+     where erasure still deletes rows an earlier build left; N-1 records and reads every
+     check there. Neither build would run the other's checks. N is the first release after
+     1.4, whose upgrade is a full stop, so no N-1 process serves beside N and the full stop
+     covers the move. Under the ClickHouse authority nothing changes. A rollback is the full
+     stop's restore: the checks N left owed are in Postgres jobs alone, which N-1 does not
+     read. The mixed-version gate does not check this rule.
 
 ## What checks them
 

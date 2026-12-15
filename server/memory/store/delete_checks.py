@@ -3,7 +3,8 @@
 One row per delete, written before the tombstone (`done = 0`) and again once the check
 has run (`done = 1`). A row still at `done = 0` is a check that did not finish; the
 delete_version_check worker runs it. Under Postgres the check is a job the tombstone's
-commit inserts instead (`pg_delete_checks`), and nothing reads or writes this table.
+commit inserts instead (`pg_delete_checks`): neither the delete nor the worker writes or
+reads this table, and erasure still deletes rows an earlier build left here until their TTL.
 """
 
 from __future__ import annotations
