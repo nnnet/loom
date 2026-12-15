@@ -68,6 +68,7 @@ import { ExternalLink } from "../components/ui/ExternalLink";
 import { LoadingSkeleton } from "../components/ui/Loading";
 import { Summary } from "../components/ui/Summary";
 import { Unavailable } from "../components/ui/Unavailable";
+import { toast } from "../components/Toast";
 import { MappingEditor } from "./TrackerMapping";
 import { CancelButton, DialogFrame, ErrorNote } from "./TaskDialogFrame";
 
@@ -1350,6 +1351,12 @@ export function RetireSourceDialog({
     try {
       const out = await removeTrackerSource(org, name, typed.trim());
       onRetired(out.namespaces_retired);
+      const held = out.namespaces_under_legal_hold ?? [];
+      if (held.length)
+        toast(
+          `${held.join(", ")} ${held.length === 1 ? "stays" : "stay"} while a legal hold is active on ${held.length === 1 ? "it" : "them"}`,
+          "info",
+        );
       onOpenChange(false);
     } catch (e) {
       setError(humanizeError(e));

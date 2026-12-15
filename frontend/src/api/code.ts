@@ -197,6 +197,14 @@ export interface CodeRepoRemoveResult {
   purged_tables: number;
   erasure_id: string;
   mirror_removed: boolean;
+  /** A legal hold landed on the namespace during the removal: the namespace and its held
+   *  documents stay, the rest is erased. Absent from a server a release behind. */
+  namespace_under_legal_hold?: boolean;
+}
+
+/** The tail of a retirement's notice when a legal hold keeps the namespace. */
+export function heldNamespaceNote(out: Pick<CodeRepoRemoveResult, "namespace_under_legal_hold">): string {
+  return out.namespace_under_legal_hold ? " · its namespace stays while a legal hold is active on it" : "";
 }
 export async function removeCodeRepo(org: string, namespace: string): Promise<CodeRepoRemoveResult> {
   return post<CodeRepoRemoveResult>("/v1/code.repo.remove", { org, namespace, confirm: namespace });

@@ -15,6 +15,7 @@ import {
   type ErasureScope,
   type ErasureStatus,
   type SourceWithoutReader,
+  type WaitingOnHold,
 } from "../../api";
 import { useIdentity, useStore } from "../../lib/state";
 import { collectionTitleOf, useSharedCollections } from "../../lib/collectionPlaces";
@@ -45,6 +46,8 @@ import {
   fieldError,
 } from "../../components/ui";
 import { saveJson } from "../../lib/download";
+import { holdBadge, leftBehindLabel, waitsOn } from "../../lib/erasureHolds";
+import { holdLink } from "../../lib/legalHolds";
 
 const ERASURE_STATE: Record<string, BadgeState> = { completed: "success", failed: "danger" };
 
@@ -213,6 +216,7 @@ function ErasuresTable({ rows, onDetails }: { rows: ErasureListRow[] | null; onD
             label: (
               <span className="inline-flex items-center gap-2">
                 <Badge text={r.status} state={ERASURE_STATE[r.status] ?? "neutral"} size="sm" />
+                <HoldBadge waiting={r.waiting_on_holds} />
                 {r.reversals_count > 0 && (
                   <TipTarget
                     tip={`${r.reversals_count} memor${r.reversals_count === 1 ? "y" : "ies"} restored after the erasure — the "completed" status overstates what's actually erased.`}
@@ -446,11 +450,14 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
             </span>
           </MetaRow>
           <MetaRow label="Status">
-            <Badge
-              text={status.status ?? "unknown"}
-              state={ERASURE_STATE[status.status ?? ""] ?? "neutral"}
-              size="sm"
-            />
+            <span className="inline-flex items-center gap-2">
+              <Badge
+                text={status.status ?? "unknown"}
+                state={ERASURE_STATE[status.status ?? ""] ?? "neutral"}
+                size="sm"
+              />
+              <HoldBadge waiting={status.waiting_on_holds} />
+            </span>
           </MetaRow>
           <MetaRow label="Requester">{status.requester && <NameBadge name={status.requester} />}</MetaRow>
           {status.requested_at && (
@@ -469,18 +476,22 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
             </MetaRow>
           )}
           {status.failure_reason && <MetaRow label="Failure">{status.failure_reason}</MetaRow>}
-          <MetaRow label="Left behind">
-            {!status.verified_at
-              ? status.status === "in_progress"
-                ? "Not checked yet"
-                : "Counts unavailable"
-              : residue.length === 0
-                ? "Nothing"
-                : residue.map(([table, n]) => (
-                    <div key={table} className="font-mono text-xs">
-                      {table}: {n}
-                    </div>
-                  ))}
+          <MetaRow label={leftBehindLabel(status.holds_partial)}>
+            {!status.verified_at ? (
+              status.status === "in_progress" ? (
+                "Not checked yet"
+              ) : (
+                "Counts unavailable"
+              )
+            ) : residue.length === 0 ? (
+              <HeldLeft waiting={status.waiting_on_holds ?? []} onClose={onClose} />
+            ) : (
+              residue.map(([table, n]) => (
+                <div key={table} className="font-mono text-xs">
+                  {table}: {n}
+                </div>
+              ))
+            )}
           </MetaRow>
         </MetaList>
       )}
@@ -491,6 +502,47 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
         </Button>
       </ModalFooter>
     </Modal>
+  );
+}
+
+/** The badge of an erasure whose documents wait on legal holds: admins of their
+ *  namespaces only, since only they are answered the waits. */
+function HoldBadge({ waiting }: { waiting: WaitingOnHold[] | undefined }) {
+  const badge = holdBadge(waiting);
+  if (!badge) return null;
+  return (
+    <TipTarget tip={badge.tip}>
+      <Badge text={badge.text} state="warning" size="sm" />
+    </TipTarget>
+  );
+}
+
+/** Nothing left behind, less the documents legal holds keep: each hold a link to it. */
+function HeldLeft({ waiting, onClose }: { waiting: WaitingOnHold[]; onClose: () => void }) {
+  const navigate = useStore((s) => s.navigate);
+  if (waiting.length === 0) return <>Nothing</>;
+  return (
+    <>
+      Nothing outside legal holds
+      {waiting.map((w) => (
+        <span key={`${w.namespace}/${w.hold_id}`}>
+          {" · "}
+          {waitsOn(w)}{" "}
+          <Link
+            component="button"
+            type="button"
+            size="sm"
+            aria-label={`Open legal hold ${w.hold_id} in ${w.namespace}`}
+            onClick={() => {
+              onClose();
+              navigate("admin:legal_holds", holdLink(w));
+            }}
+          >
+            {w.hold_id}
+          </Link>
+        </span>
+      ))}
+    </>
   );
 }
 

@@ -629,7 +629,13 @@ USER_TRACE: list[tuple[str, tuple[tuple[str, str], ...]]] = [
 def _with_tail(
     trace: list[tuple[str, tuple[tuple[str, str], ...]]], backends: list[str]
 ) -> list[tuple[str, tuple[tuple[str, str], ...]]]:
-    return trace + [(b, _SILENT) for b in backends] + [("verify.residue", _SILENT)]
+    return [
+        *trace,
+        *[(b, _SILENT) for b in backends],
+        # no namespace of the fakes is held, so the step records no wait
+        ("erasure_hold_waits.record", _SILENT),
+        ("verify.residue", _SILENT),
+    ]
 
 
 def _claims(

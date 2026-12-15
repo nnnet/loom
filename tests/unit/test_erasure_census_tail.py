@@ -636,6 +636,7 @@ def test_entity_vectors_is_in_the_census_for_both_scopes() -> None:
         "loom.conversation_embeddings",
         "loom.document_rules",  # configuration its step deletes, uncounted (STEP_ONLY_TABLES)
         "loom.embedding_cache",  # deleted org-wide, uncounted: traffic refills it
+        "loom.erasure_hold_waits",  # held addresses an erasure skipped (STEP_ONLY_TABLES)
         "loom.instance_transfer_parts",  # dropped with its transfer, counted by its org rows
         "loom.instance_transfers",
     }:

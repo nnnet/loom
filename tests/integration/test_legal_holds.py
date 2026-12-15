@@ -1,8 +1,8 @@
 """Legal holds against a running server: a held document is not deleted, moved or stripped
 of the source tag its hold covers it by, under either memory authority; the hold ops read,
-change and release a hold, refuse a placement on this build, and answer `on_hold` to a
-namespace admin only. Holds are seeded into loom.legal_holds directly: this build places
-none."""
+change and release a hold, and answer `on_hold` to a namespace admin only. Holds are seeded
+into loom.legal_holds directly, which writes kinds no placement does;
+`test_erasure_legal_holds.py` places them through `knowledge.legal_hold.place`."""
 
 from __future__ import annotations
 
@@ -232,7 +232,7 @@ async def test_the_hold_ops_read_change_and_release_a_hold(
         _seed(ch_client, ns, 1, ("source", "weekly-planning"), ("document", named))
 
         listed = await _post(a, "knowledge.legal_hold.list", ns)
-        assert listed["placement"] == "not_in_release"
+        assert listed["placement"] == "open"
         (hold,) = listed["holds"]
         assert (hold["hold_id"], hold["documents"]) == ("H-1", 3)
         assert {c["target"]: c["documents"] for c in hold["coverage"]} == {
@@ -246,14 +246,6 @@ async def test_the_hold_ops_read_change_and_release_a_hold(
         doc = await _post(a, "knowledge.get", ns, source_uri=a1)
         assert (doc["on_hold"], doc["hold_ids"]) == (True, ["H-1"])
 
-        e = await _refused(
-            a,
-            "knowledge.legal_hold.place",
-            ns,
-            reason="Matter 2026-15",
-            targets=[{"kind": "document", "value": a1}],
-        )
-        assert (e.code, e.detail["reason"]) == ("PRECONDITION_FAILED", "holds_not_in_release")
         draft = await _post(
             a,
             "knowledge.legal_hold.place",

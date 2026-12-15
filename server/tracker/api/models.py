@@ -845,6 +845,9 @@ class TrackerSourceRemoveOutput(BaseModel):
     deactivated: bool = False
     # The source's tracker namespaces that were deleted; one that failed is left out.
     namespaces_retired: list[str] = Field(default_factory=list)
+    # The source's tracker namespaces kept because a legal hold is active on them; release
+    # the holds, then delete each with `namespace.delete`.
+    namespaces_under_legal_hold: list[str] = Field(default_factory=list)
 
 
 class TrackerLinksInput(_TrackerIdentity):

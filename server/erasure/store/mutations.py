@@ -24,6 +24,7 @@ from server.core.ch_errors import MEMORY_LIMIT_EXCEEDED_CODE, error_code
 from server.core.ch_names import split_table
 from server.core.datetimes import as_aware_utc, to_naive_utc
 from server.core.repo_base import _CHClient, _default_client
+from server.erasure.domain.held_scope import DocFilter, Kind
 from server.erasure.store.predicates import NS_EQ, NS_IN
 from server.erasure.store.rows import MutationRow
 from server.settings import settings
@@ -131,6 +132,77 @@ def recorded() -> datetime:
 def recorded_at() -> datetime:
     """`recorded()` as naive UTC, as a `DateTime` column compares."""
     return to_naive_utc(recorded())
+
+
+# The document tables an erasure's document steps change, by how a legal hold's filter
+# names their rows (server/erasure/domain/held_scope.py). Every census table with a
+# `source_uri` column is here or in DOC_FILTER_EXEMPT (tests/unit/test_doc_filter_coverage.py).
+DOC_FILTER_KINDS: dict[str, Kind] = {
+    "loom.documents": "doc",
+    "loom.chunks": "doc",
+    "loom.chunk_vectors": "doc",
+    "loom.document_parses": "doc",
+    "loom.document_anchors": "doc",
+    "loom.document_open_marks": "doc",
+    "loom.document_marks": "doc",
+    "loom.document_mark_events": "doc",
+    # A link row belongs to the page that declares it: a held page keeps its edges.
+    "loom.document_links": "doc",
+    "loom.document_link_targets": "doc",
+    "loom.datasets": "doc",
+    "loom.dataset_rows": "doc",
+    "loom.discussion_turns": "doc",
+    "loom.chunk_terms": "version",
+    "loom.document_blobs": "blob",
+    "loom.blob_uploads": "blob",
+    "loom.knowledge_uploads": "pending",
+    "loom.knowledge_ingestions": "pending",
+    "loom.knowledge_ingest_cancels": "pending",
+}
+# Census tables with a `source_uri` column the hold filter does not apply to, and why.
+DOC_FILTER_EXEMPT: dict[str, str] = {
+    "loom.decision_sources": (
+        "lineage of memory rows, which holds never cover; a decision mined from a held "
+        "document follows the cascade's rules"
+    ),
+    "loom.document_drafts": (
+        "an agent's unpublished proposed edit, not the document a hold preserves; the "
+        "erasure deletes it with the writer's other rows"
+    ),
+}
+_DOC_FILTER: contextvars.ContextVar[DocFilter | None] = contextvars.ContextVar(
+    "loom_erasure_doc_filter", default=None
+)
+
+
+@contextlib.contextmanager
+def doc_filter_scope(f: DocFilter | None) -> Iterator[None]:
+    """Inside the block, every document statement carries `f`: it skips the held
+    documents (`exclude`, `outside`) or keeps to the filter's own (`include`)."""
+    token = _DOC_FILTER.set(f)
+    try:
+        yield
+    finally:
+        _DOC_FILTER.reset(token)
+
+
+def current_doc_filter() -> DocFilter | None:
+    return _DOC_FILTER.get()
+
+
+def doc_filter_sql(table: str, *, sha: str = "toString(sha256)") -> tuple[str, dict[str, Any]]:
+    """The fragment (leading ` AND`) and parameters a statement on `table` appends under
+    the current filter: ('', {}) outside a scope. A table outside DOC_FILTER_KINDS takes
+    nothing under `exclude` and `outside`, where the erasure deletes it as it always has,
+    and ` AND 0` under `include`, so a release runner or a batched page changes only the
+    filter's document rows."""
+    f = _DOC_FILTER.get()
+    if f is None:
+        return "", {}
+    kind = DOC_FILTER_KINDS.get(table)
+    if kind is None:
+        return (" AND 0", {}) if f.mode == "include" else ("", {})
+    return f.predicate(kind, sha=sha)
 
 
 def mutation_tag(
@@ -345,6 +417,7 @@ LIGHTWEIGHT_PURGE_TABLES: frozenset[str] = frozenset(
         "loom.document_drafts",
         # Wide rows (quotes of document text), no projection.
         "loom.decision_sources",
+        "loom.erasure_hold_waits",  # a wait row goes by whole key
     }
 )
 
@@ -491,7 +564,8 @@ async def count_then_mutate(
     `mutation` is the body after `ALTER TABLE {table}` — e.g.
     `UPDATE tombstoned_at = {now:DateTime}` or `DELETE`. Adds `now` to
     params automatically if `set_now_param` is referenced. Returns row count.
-    A `DELETE` of a table in `LIGHTWEIGHT_PURGE_TABLES` is a lightweight delete.
+    A `DELETE` of a table in `LIGHTWEIGHT_PURGE_TABLES` is a lightweight delete. Both
+    WHEREs carry the legal-hold filter of the block (`doc_filter_sql`).
     """
     ch = ch or _default_client()
     # A list of namespaces in `ns`: the same predicate, once, over every
@@ -501,6 +575,11 @@ async def count_then_mutate(
         count_where = ns_list_predicate(count_where)
         mutation_where = ns_list_predicate(mutation_where)
         params = {**params, "ns": [str(x) for x in params["ns"]]}
+    held_sql, held_params = doc_filter_sql(table)
+    if held_sql:
+        count_where = f"({count_where}){held_sql}"
+        mutation_where = f"({mutation_where}){held_sql}"
+        params = {**params, **held_params}
     final_clause = "FINAL" if final else ""
     row = await ch.query_one(
         f"""

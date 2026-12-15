@@ -889,7 +889,12 @@ def test_the_worker_marks_a_behind_pass_despite_failures(monkeypatch: pytest.Mon
         pass_context.clear()
     assert seen == [100.0 + 600.0 * 0.8] and counts["released"] == 1000
     assert ctx.behind and ctx.behind_despite_failures and not ctx.idle
-    assert ctx.public_counts == {"released": 1000, "cancelled": 0, "held_unreadable": 0}
+    assert ctx.public_counts == {
+        "released": 1000,
+        "cancelled": 0,
+        "held_unreadable": 0,
+        "erasures_finished": 0,
+    }
     spec = worker_spec(source_governance.WORKER)
     assert next_interval_seconds(spec, ctx, partial=True) == 30
 

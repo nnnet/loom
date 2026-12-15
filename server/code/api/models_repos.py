@@ -507,6 +507,10 @@ class CodeRepoRemoveOutput(BaseModel):
     # The document sources registered on the namespace (knowledge.source.add), now inactive
     # with their credentials cleared.
     sources_deactivated: list[str] = Field(default_factory=list)
+    # True when a legal hold became active on the namespace during the removal: the
+    # namespace stays with its held documents, everything else is erased; release the hold,
+    # then delete the namespace with namespace.delete.
+    namespace_under_legal_hold: bool = False
 
 
 class CodeRepoRemoveAllInput(BaseModel):

@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Final
+from typing import Any
 
 from server.auth import authz, machines, sharing
 from server.auth import context as auth_context
@@ -41,6 +41,7 @@ from server.core.errors import (
     PreconditionFailedError,
     ValidationError,
 )
+from server.erasure.domain.scopes import HOLD_WAITS_MIGRATION
 from server.knowledge.api.models_legal_holds import (
     HeldDocument,
     HoldTargetInput,
@@ -58,7 +59,9 @@ from server.knowledge.api.models_legal_holds import (
     Placement,
     StillHeld,
     TargetCoverage,
+    WaitingErasure,
     WouldRun,
+    WouldRunErasure,
 )
 from server.knowledge.api.models_legal_holds import Hold as HoldOut
 from server.knowledge.app.removal_audit import address_sha256
@@ -95,13 +98,6 @@ from server.settings import settings
 
 log = logging.getLogger(__name__)
 
-# Whether this build places holds. Not a setting: a build's fact. Placement opens once
-# every deleting path, background and erasure ones included, honours holds.
-PLACES_HOLDS: Final = False
-PLACE_NOT_IN_RELEASE = (
-    "This Loom release can read and release legal holds but not place them; "
-    "a later release turns placement on."
-)
 PLACE_NOT_READY = (
     "Legal holds can be placed once every Loom server runs this release, which keeps held "
     "documents out of every deletion and erasure. Try again in a few minutes."
@@ -136,20 +132,19 @@ _reason_changed: ContextVar[bool] = ContextVar("loom_hold_reason_changed", defau
 
 
 async def place_ready() -> bool:
-    """Whether every replica of the fleet places holds: never on this build."""
-    return False
+    """Whether every replica of the fleet keeps held documents out of every deletion and
+    erasure: each runs the migration of the erasure's hold waits."""
+    return await machines.fleet_at(ch.get_client(), HOLD_WAITS_MIGRATION)
 
 
 async def placement() -> Placement:
-    """Whether a hold can be placed now."""
-    if not PLACES_HOLDS:
-        return "not_in_release"
+    """Whether a hold can be placed now: once every deleting path of the fleet, background
+    and erasure ones included, honours holds. Never `not_in_release`, which only a server
+    of an older release answers."""
     return "open" if await place_ready() else "rolling_out"
 
 
 def _refuse_placement(state: Placement) -> None:
-    if state == "not_in_release":
-        raise PreconditionFailedError(PLACE_NOT_IN_RELEASE, reason="holds_not_in_release")
     if state == "rolling_out":
         raise OverloadedError(PLACE_NOT_READY, retry_after_s=30, reason="holds_not_ready")
 
@@ -553,7 +548,10 @@ async def page_coverage(org: str, holds: Sequence[Hold]) -> dict[tuple[str, int]
 
 
 def _hold_out(
-    hold: Hold, cov: Coverage, deferred: Mapping[tuple[str, int], dict[str, int]] | None = None
+    hold: Hold,
+    cov: Coverage,
+    deferred: Mapping[tuple[str, int], dict[str, int]] | None = None,
+    waiting: Mapping[tuple[str, int], list[WaitingErasure]] | None = None,
 ) -> HoldOut:
     return HoldOut(
         hold_id=hold.label if hold.hold_no else "",
@@ -584,6 +582,7 @@ def _hold_out(
         deferred_deletions=None
         if deferred is None
         else deferred.get((hold.namespace, hold.hold_no)),
+        waiting_erasures=None if waiting is None else waiting.get((hold.namespace, hold.hold_no)),
     )
 
 
@@ -625,6 +624,66 @@ async def deferred_by_hold(
                 by_cause[cause] += 1
         out[(h.namespace, h.hold_no)] = dict(sorted(by_cause.items()))
     return out
+
+
+async def waiting_by_hold(
+    org: str, holds: Sequence[Hold]
+) -> dict[tuple[str, int], list[WaitingErasure]] | None:
+    """Per (namespace, hold number), the erasures waiting on documents each hold keeps:
+    the rows naming one of its source targets, and those on one of its document targets
+    that name none of them. One statement for a page of holds. A released hold answers
+    []; None, noted in `degraded`, when the count is unread."""
+    active = [h for h in holds if h.state == "active" and h.hold_no]
+    out: dict[tuple[str, int], list[WaitingErasure]] = {
+        (h.namespace, h.hold_no): [] for h in holds if h.hold_no
+    }
+    if not active:
+        return out
+    try:
+        rows = await store.waiting_erasure_counts(org, sorted({h.namespace for h in active}))
+    except Exception as e:  # noqa: BLE001 — a read never fails on holds
+        log.warning("waiting erasures unread: %s", type(e).__name__)
+        degradations.partial("knowledge", "hold_counts_unread", e)
+        return None
+    for h in active:
+        names = {t.value for t in h.targets if t.kind == "source"}
+        docs = {t.value for t in h.targets if t.kind == "document"}
+        per: dict[str, list[Any]] = {}
+        for ns, eid, ref, name, uri, n, turns in rows:
+            if ns != h.namespace:
+                continue
+            if name in names or (uri and uri in docs and name not in names):
+                entry = per.setdefault(eid, [ref, 0, 0])
+                entry[0] = entry[0] or ref
+                entry[1] += n
+                entry[2] += turns
+        out[(h.namespace, h.hold_no)] = [
+            WaitingErasure(erasure_id=eid, reference=ref, documents=n, turns=t)
+            for eid, (ref, n, t) in sorted(per.items())
+        ]
+    return out
+
+
+async def assert_namespace_not_held(org: str, namespace: str, *, removal: str) -> None:
+    """Refuse the removal of a namespace (`removal` names the op) while a legal hold is
+    active on it: LegalHoldError naming the holds (every caller administers the
+    namespace). HoldsUnreadableError when they cannot be read. One read; the caller holds
+    the namespace's `account_change` lock, which a placement writes under."""
+    try:
+        holds = await _active_holds(org, namespace)
+    except HoldsUnreadable as e:
+        raise HoldsUnreadableError(unreadable_message("remove")) from e
+    if not holds:
+        return
+    labels = [h.label for h in sorted(holds, key=lambda h: h.hold_no)]
+    what = "deleted" if removal in ("delete", "namespace.delete") else "removed"
+    raise LegalHoldError(
+        f"This namespace has active legal holds ({', '.join(labels)}), so it can't be {what} "
+        "while they are active.",
+        hold_ids=labels,
+        namespace=namespace,
+        removal=removal,
+    )
 
 
 # ============================================================
@@ -833,14 +892,24 @@ async def _answered(hold: Hold) -> HoldOut:
     with what it covers: its targets are passed to the reads, since a replica may not
     have the version yet."""
     cov = (await coverage(hold.org, hold.namespace, [hold]))[hold.hold_no]
-    return _hold_out(hold, cov, await deferred_by_hold(hold.org, [hold]))
+    return _hold_out(
+        hold,
+        cov,
+        await deferred_by_hold(hold.org, [hold]),
+        await waiting_by_hold(hold.org, [hold]),
+    )
 
 
 async def _answered_stored(hold: Hold) -> HoldOut:
     """`hold` as read from the table on the wire with what it covers, read as a list
     page reads it: its targets read inside the statements."""
     cov = (await page_coverage(hold.org, [hold]))[(hold.namespace, hold.hold_no)]
-    return _hold_out(hold, cov, await deferred_by_hold(hold.org, [hold]))
+    return _hold_out(
+        hold,
+        cov,
+        await deferred_by_hold(hold.org, [hold]),
+        await waiting_by_hold(hold.org, [hold]),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -918,9 +987,14 @@ async def would_run(
         if addresses
         else {}
     )
+    erasures = await store.would_run_erasures(org, namespace, hold.hold_no, keys)
     still = await store.still_held_addresses(
         org, namespace, hold.hold_no, keys, limit=MAX_PREVIEW_ADDRESSES + 1
     )
+    waits = await store.still_held_wait_addresses(
+        org, namespace, hold.hold_no, keys, limit=MAX_PREVIEW_ADDRESSES + 1
+    )
+    still = sorted({*still, *waits})
     truncated = truncated or len(still) > MAX_PREVIEW_ADDRESSES
     still_held = await _still_held(org, namespace, hold, set(keys), still[:MAX_PREVIEW_ADDRESSES])
     wr = WouldRun(
@@ -928,6 +1002,10 @@ async def would_run(
         decisions_deleted=sum(effects[u][0] for u, privacy in addresses if privacy),
         decisions_retired=sum(effects[u][0] for u, privacy in addresses if not privacy),
         decisions_kept=sum(effects[u][1] for u, _ in addresses),
+        erasures=[
+            WouldRunErasure(erasure_id=eid, reference=ref, documents=n)
+            for eid, ref, n, _ in erasures
+        ],
         still_held=still_held,
         truncated=truncated,
         documents_let_go=let,
@@ -942,7 +1020,7 @@ async def would_run(
         keys,
         groups=groups,
         counts=wr.deferred_deletions,
-        erasures=[(e.erasure_id, e.documents, 0) for e in wr.erasures],
+        erasures=[(eid, n, x) for eid, _, n, x in erasures],
         still_held=[(s.hold_id, s.documents) for s in wr.still_held],
         truncated=wr.truncated,
     )
@@ -1184,10 +1262,7 @@ async def _org_wide_scope(org: str) -> _ListScope:
             "holds across the organization. Try again, or list one namespace.",
             reason="classification_unavailable",
         )
-    readable = scope.params.get("col_readable")
-    partial = bool(scope.params.get("ns_hidden")) or (
-        readable is not None and not set(readable).issuperset((await sharing.tree(org)).parent)
-    )
+    partial = await _view_partial(org, scope.params)
     key = (
         "*"
         + hashlib.blake2b(
@@ -1195,6 +1270,21 @@ async def _org_wide_scope(org: str) -> _ListScope:
         ).hexdigest()
     )
     return _ListScope(None, (scope.where, scope.params), key, partial)
+
+
+async def org_view_partial(org: str) -> bool:
+    """Whether the caller's org-wide view leaves namespaces out: a restricted namespace it
+    holds no grant and claim for, or a collection it may not read. True when the view
+    cannot be classified."""
+    scope = await auth_context.every_namespace_scope(org)
+    return True if not scope.accessible else await _view_partial(org, scope.params)
+
+
+async def _view_partial(org: str, params: Mapping[str, Any]) -> bool:
+    readable = params.get("col_readable")
+    return bool(params.get("ns_hidden")) or (
+        readable is not None and not set(readable).issuperset((await sharing.tree(org)).parent)
+    )
 
 
 async def _named_scope(org: str, names: list[str]) -> _ListScope:
@@ -1254,9 +1344,10 @@ async def handle_knowledge_legal_hold_list(
     more = len(rows) > input.limit or len(kept) < len(holds)
     covered = await page_coverage(org, kept)
     deferred = await deferred_by_hold(org, kept)
+    waiting = await waiting_by_hold(org, kept)
     last = kept[-1] if kept else None
     return KnowledgeLegalHoldListOutput(
-        holds=[_hold_out(h, covered[(h.namespace, h.hold_no)], deferred) for h in kept],
+        holds=[_hold_out(h, covered[(h.namespace, h.hold_no)], deferred, waiting) for h in kept],
         next_cursor=(
             encode_bound_key(cursor_scope, f"{last.namespace}\x00{last.hold_no}")
             if more and last is not None
@@ -1331,6 +1422,7 @@ async def handle_knowledge_legal_hold_get(
     page = rows[: input.limit]
     uris = [str(r["source_uri"]) for r in page]
     causes = await store.deferred_causes(org, ns, [address_sha256(u) for u in uris])
+    erasures = await store.waiting_erasure_of(org, ns, uris)
     others = [h for h in await _active_or_503(org, ns) if h.hold_no != no]
     try:
         also = await held_documents(org, ns, uris, held=held_set_of(others))
@@ -1344,6 +1436,7 @@ async def handle_knowledge_legal_hold_get(
             target=_target_of(hold, r["tags"], uri),
             deferred_cause=causes.get(uri),
             also_held_by=[hold_label(n) for n in also.get(uri, ())],
+            waiting_erasure=erasures.get(uri),
         )
         for r, uri in zip(page, uris, strict=True)
     ]

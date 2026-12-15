@@ -5345,6 +5345,12 @@ type VectorSearchStatusOutput = wire.VectorSearchStatusOutput
 // VisibleTo is a model used by Loom operations.
 type VisibleTo = wire.VisibleTo
 
+// WaitingErasure is a model used by Loom operations.
+type WaitingErasure = wire.WaitingErasure
+
+// WaitingOnHold is a model used by Loom operations.
+type WaitingOnHold = wire.WaitingOnHold
+
 // WebhookDeliveriesInput is the request to webhook.deliveries.
 type WebhookDeliveriesInput = wire.WebhookDeliveriesInput
 

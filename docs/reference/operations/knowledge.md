@@ -709,7 +709,7 @@ One legal hold, released ones too, and with `documents` a page of the documents 
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `hold_id` | `str` | required | The hold, "H-7". |
 | `documents` | `bool` | `False` | List the documents the hold covers. |
-| `waiting_only` | `bool` | `False` | Only documents whose deletion waits on a legal hold; implies documents. |
+| `waiting_only` | `bool` | `False` | Only documents whose deletion or erasure waits on a legal hold; implies documents. |
 | `if_removed` | `list[HoldTargetInput]` | *(computed)* | List the documents these targets of the hold cover and no other target of it covers, what removing them lets go, in place of the hold's documents; implies documents. |
 | `limit` | `int` | `100` | Documents per page, 1-500. |
 | `cursor` | `str \| None` | `None` | The previous page's next_cursor, sent with the same filters. |
@@ -740,7 +740,7 @@ A namespace's legal holds, newest first, with what each covers.
 | `holds` | `list[Hold]` |  |
 | `next_cursor` | `str \| None` | Pass as `cursor` for the next page; null on the last. |
 | `partial` | `bool` | True when `namespaces: ["*"]` left out restricted namespaces or collections you aren't a member of, so the list may not be complete; names none of them. |
-| `placement` | `Literal['open', 'not_in_release', 'rolling_out']` | Whether a hold can be placed now: `open`; `not_in_release`, this release cannot place holds; `rolling_out`, once every server runs this release. |
+| `placement` | `Literal['open', 'not_in_release', 'rolling_out']` | Whether a hold can be placed now: `open`; `rolling_out`, once every server runs this release; `not_in_release`, from a server of an older release that cannot place them. |
 
 ## `knowledge.legal_hold.place`
 

@@ -14,13 +14,20 @@ session's raw turns in one namespace).
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from server.core.hashing import valid_unicode
 from server.core.naming import RESERVED_REFUSED, is_reserved_name
 from server.erasure.domain.scopes import parse_namespace_list, parse_session_scope
+from server.knowledge.api.models_legal_holds import omit_none
 from server.operations.base import MCP_HIDDEN
 
 ScopeType = Literal["user_id", "namespace", "namespace_list", "session"]
@@ -177,6 +184,22 @@ class SourceWithoutReader(BaseModel):
     kind: str
 
 
+# The legal-hold fields of an erasure, answered only to the admins of the namespaces
+# holding its skipped documents and dropped when None.
+ERASURE_HOLD_FIELDS = ("held_skipped", "waiting_on_holds", "holds_partial")
+
+
+class WaitingOnHold(BaseModel):
+    # The hold that keeps the documents, as "H-7".
+    hold_id: str
+    # The namespace of the hold and its documents.
+    namespace: str
+    # Documents of the erasure the hold keeps, not erased yet.
+    documents: int
+    # Turns of a speaker erasure the hold keeps.
+    turns: int = 0
+
+
 class ErasureStatusOutput(BaseModel):
     # False for an unknown id and for a saga the caller may not read (the two look alike).
     found: bool
@@ -224,6 +247,19 @@ class ErasureStatusOutput(BaseModel):
     # True when the list is not whole: the org's collections hold more than the 1000 sources
     # examined, or more than 100 of those have no reader.
     sources_without_reader_truncated: bool = False
+    # Documents the erasure skipped because a legal hold covered them; namespace admins of
+    # their namespaces and org admins, less the restricted namespaces and collections an
+    # org admin may not read.
+    held_skipped: int | None = None
+    # Those not erased yet, by the hold that keeps them; the same readers.
+    waiting_on_holds: list[WaitingOnHold] | None = None
+    # True when the erasure's scope reaches namespaces whose legal holds you may not read,
+    # so the two fields above may leave some out; the same readers.
+    holds_partial: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_hold_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return omit_none(handler(self), ERASURE_HOLD_FIELDS)
 
 
 # ============================================================
@@ -326,6 +362,19 @@ class ErasureListRow(BaseModel):
     # mirror receipt is withheld from a reader below flat platform admin.
     residue_count: int = 0
     verified_at: datetime | None = None
+    # Documents the erasure skipped because a legal hold covered them; namespace admins of
+    # their namespaces and org admins, less the restricted namespaces and collections an
+    # org admin may not read.
+    held_skipped: int | None = None
+    # Those not erased yet, by the hold that keeps them; the same readers.
+    waiting_on_holds: list[WaitingOnHold] | None = None
+    # True when the erasure's scope reaches namespaces whose legal holds you may not read,
+    # so the two fields above may leave some out; the same readers.
+    holds_partial: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_hold_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return omit_none(handler(self), ERASURE_HOLD_FIELDS)
 
 
 class ErasureListOutput(BaseModel):

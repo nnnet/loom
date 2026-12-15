@@ -75,6 +75,17 @@ class TargetCoverage(BaseModel):
     documents: int
 
 
+class WaitingErasure(BaseModel):
+    # The erasure, as `erasure.status` takes it.
+    erasure_id: str
+    # The reference its requester gave, "" for none.
+    reference: str = ""
+    # Its documents the hold keeps, not erased yet.
+    documents: int
+    # Turns of a speaker erasure the hold keeps.
+    turns: int = 0
+
+
 class Hold(BaseModel):
     # "H-7"; "" on a place dry run. Hold numbers restart in each namespace: a hold is
     # named by its namespace and its id.
@@ -98,6 +109,10 @@ class Hold(BaseModel):
     # targets and of its document targets. Empty on a released hold; null on a place dry
     # run, and when the count could not be read.
     deferred_deletions: dict[str, int] | None = None
+    # The erasures that skipped documents the hold keeps, each finished for them once the
+    # hold is released. Empty on a released hold; null on a place dry run, and when the
+    # count could not be read.
+    waiting_erasures: list[WaitingErasure] | None = None
 
 
 class StillHeld(BaseModel):
@@ -154,13 +169,16 @@ class HeldDocument(BaseModel):
     # Other active holds that preserve this document, lowest first; empty when releasing
     # this hold lets it go.
     also_held_by: list[str] = Field(default_factory=list)
+    # The erasure waiting on this document (its reference, else its id); null when none.
+    waiting_erasure: str | None = None
 
 
 class KnowledgeLegalHoldPlaceInput(BaseModel):
     """Preserve a namespace's documents for a legal matter: the documents of each source
     target (now and while it writes) and each document target stay undeletable and
     unmovable until a namespace admin releases the hold. `dry_run` answers what the hold
-    would cover and writes nothing. A release of Loom that cannot place holds answers 409
+    would cover and writes nothing. Until every server runs a release that places holds it
+    answers 503 OVERLOADED `holds_not_ready`, and a server of an older release 409
     PRECONDITION_FAILED `holds_not_in_release` (a dry run is answered)."""
 
     org: str
@@ -274,8 +292,8 @@ class KnowledgeLegalHoldListOutput(BaseModel):
     # True when `namespaces: ["*"]` left out restricted namespaces or collections you
     # aren't a member of, so the list may not be complete; names none of them.
     partial: bool = False
-    # Whether a hold can be placed now: `open`; `not_in_release`, this release cannot
-    # place holds; `rolling_out`, once every server runs this release.
+    # Whether a hold can be placed now: `open`; `rolling_out`, once every server runs this
+    # release; `not_in_release`, from a server of an older release that cannot place them.
     placement: Placement
 
 
@@ -289,8 +307,8 @@ class KnowledgeLegalHoldGetInput(BaseModel):
     hold_id: HoldId
     # List the documents the hold covers. Default false.
     documents: bool = False
-    # Only documents whose deletion waits on a legal hold; implies documents. Default
-    # false.
+    # Only documents whose deletion or erasure waits on a legal hold; implies documents.
+    # Default false.
     waiting_only: bool = False
     # List the documents these targets of the hold cover and no other target of it
     # covers, what removing them lets go, in place of the hold's documents; implies

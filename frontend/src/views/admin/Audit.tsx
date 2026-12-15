@@ -306,6 +306,8 @@ const FIRST_SCREEN_ROWS = 12;
 type ActivityTab = "events" | "erasures" | "exposure";
 // One name per tab, for its trigger and the document title.
 const ACTIVITY_TABS: Record<ActivityTab, string> = { events: "Events", erasures: "Erasures", exposure: "Exposure" };
+const activityTab = (v: string | null): ActivityTab | null =>
+  v !== null && Object.hasOwn(ACTIVITY_TABS, v) ? (v as ActivityTab) : null;
 
 /** The period the address names: 30 or 90 days, and 7 for anything else. */
 function periodOf(raw: string | null): words.AuditPeriodDays {
@@ -321,7 +323,13 @@ interface SentFilters {
 
 export function Audit() {
   const identity = useIdentity();
-  const [tab, setTab] = useState<ActivityTab>("events");
+  // `?tab=erasures` opens a tab, as a legal hold's waiting erasure links to it.
+  const askedTab = useUrlParam("tab");
+  const [tab, setTab] = useState<ActivityTab>(() => activityTab(askedTab) ?? "events");
+  useEffect(() => {
+    const asked = activityTab(askedTab);
+    if (asked) setTab(asked);
+  }, [askedTab]);
   const whoami = useStore((s) => s.whoami);
   const [rows, setRows] = useState<AuditEntry[] | null>(null);
   const [error, setError] = useState<unknown>(null);

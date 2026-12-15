@@ -116,7 +116,10 @@ the data, run an erasure first
 [retention and erasure](memory/retention-and-erasure.md)). An `all_mine` search skips a
 soft-deleted namespace, and a call that names no namespace never lands in one, so its
 memories stop reaching an agent's recall; a call that addresses it still reads it.
-`namespace.register` with `active=true` reactivates it.
+`namespace.register` with `active=true` reactivates it. A namespace with an active
+[legal hold](memory/retention-and-erasure.md#legal-holds) is not deleted:
+`namespace.delete` and `collection.delete` answer 423 `LEGAL_HOLD` naming the holds until
+they are released.
 
 ## Membership and grants
 

@@ -5,14 +5,14 @@ open. A namespace admin names what a hold preserves (a source's documents, or si
 documents by address), and every path that deletes or moves a document asks the
 namespace's active holds first. This page covers the table, what a hold covers, the
 three layers that refuse, what a hold defers and how a release runs it, why a hold
-refuses a table TTL, who sees a hold, why placement waits for every server, and what an
-erasure does to a hold. The caller's side is in
+refuses a table TTL, who sees a hold, why placement waits for every server, how an
+erasure skips held documents and finishes when they are released, and what an erasure
+does to a hold. The caller's side is in
 [retention and erasure](../features/memory/retention-and-erasure.md#legal-holds).
 
-This release reads, changes and releases holds. It does not place them:
-`knowledge.legal_hold.place` answers a dry run with the coverage it would have, and
-refuses the placement itself with 409 `PRECONDITION_FAILED`, `detail.reason`
-`holds_not_in_release`. [Placement](#why-placement-waits-for-every-server) explains why.
+A namespace admin places a hold with `knowledge.legal_hold.place` once every server runs a
+release whose deleting paths, erasures included, all honour holds.
+[Placement](#why-placement-waits-for-every-server) explains why.
 
 ## The row
 
@@ -228,19 +228,87 @@ previews again. When nothing waits, the change applies at once.
 ## Why placement waits for every server
 
 A hold is only as strong as the oldest server still running: a server that predates holds
-deletes a held document without asking. So placement opens only once every server runs a
-build in which every deleting path honours holds. `PLACES_HOLDS` says whether this build
-places at all, and `place_ready()` whether the fleet is there. `list` answers which state
-applies in `placement`: `not_in_release` (this build), `rolling_out` (some server is older;
-`place` answers 503 `OVERLOADED`, `detail.reason` `holds_not_ready`) or `open`.
+deletes a held document without asking, and one whose erasure steps predate them erases
+it. So placement opens only once every server runs a build in which every deleting path,
+erasures included, honours holds: `place_ready()` is `machines.fleet_at` at
+`HOLD_WAITS_MIGRATION`, the migration of the erasure's waits. `list` answers which state
+applies in `placement`: `rolling_out` (some server is older; `place`, and `update` with
+`add_targets`, answer 503 `OVERLOADED`, `detail.reason` `holds_not_ready`) or `open`. A
+server of an older release that cannot place holds answers `not_in_release` there, and
+409 `PRECONDITION_FAILED` `holds_not_in_release` to a placement.
 
 ## Rolling upgrades
 
 The table is migration `244_legal_holds.sql`. A build without it never reads the table.
 `update` without `add_targets` and `release` answer 503 `OVERLOADED` until every server is
-at that migration (`machines.fleet_at`). A rollback below it leaves rows nothing reads and
-documents deletable, so release holds before rolling back. The rule is in
-[rolling upgrades](rolling-upgrades.md).
+at that migration (`machines.fleet_at`). The erasure's waits are migration
+`252_erasure_hold_waits.sql`, which placement and the erasure request gate wait for. A
+rollback below either leaves rows nothing reads and documents deletable, so release holds
+before rolling back. The rules are in [rolling upgrades](rolling-upgrades.md).
+
+## Erasures and legal holds
+
+An erasure never deletes a document a hold covers. Every step of an erasure that deletes
+a document's rows (`DOCUMENT_STEPS`: Postgres knowledge rows, chunks, chunk terms, the
+document index, documents and their originals, living documents with their marks and
+links, discussion turns) runs beside the holds of its scope (`beside_holds`), for a
+namespace, a list of namespaces and a user alike, and the census leaves what the holds
+keep out of its counts. The erasure completes; the documents it skipped wait for their
+holds, and the release leg erases them once no hold keeps them.
+
+**The filter.** A mutation binds no subquery, so the held documents reach a statement as
+bound lists of hashes (`server/erasure/domain/held_scope.py`): a document by
+`cityHash64(namespace, source_uri)`, a chunk version by its `version_id` (chunk-term
+posting rows store no address), an original by `(namespace, sha)`. `DOC_FILTER_KINDS`
+names the kind of each document table; `DOC_FILTER_EXEMPT` names the census tables with a
+`source_uri` column that the filter leaves alone and why
+(`tests/unit/test_doc_filter_coverage.py` keeps both complete). Every statement of a
+document step, `count_then_mutate` and the explicit reads and deletes alike, appends the
+filter of its block (`doc_filter_sql`). A filter has three modes:
+
+| Mode      | When                                                                                                             | A statement keeps                       |
+| --------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| `exclude` | the held lists fit four bound parameters each (about 10,000 held documents)                                      | every row but the held documents'       |
+| `outside` | they do not: the step's first run                                                                                | every row outside the held namespaces   |
+| `include` | then a page at a time of a held namespace's erasable documents, and the release runner's documents once released | only the rows of the documents it names |
+
+Under `include` a table that holds no document of its own (rules, decision lineage,
+configuration) is left alone: a page erases its documents, never the namespace's other
+rows, which the `outside` run already erased.
+
+**The index.** No statement deletes a `loom.chunk_vectors` row: the table is partitioned
+by namespace and carries an HNSW index. A held namespace's index partitions are dropped
+and the build refills them from the chunks the hold kept (`rebuild_document_index`), with
+the index state kept; an unheld namespace's index is dropped with its state as before.
+
+**The waits.** The step `erasure_hold_waits.record`, before `verify.residue`, writes one
+`waiting` row per held document of the scope in `loom.erasure_hold_waits`, with the holds
+that cover it and the source its head names. `erasure.status` and `erasure.list` answer
+an admin of the namespaces `held_skipped`, the documents the erasure skipped, and
+`waiting_on_holds`, per hold the documents not erased yet; `holds_partial` says the scope
+reaches namespaces whose holds the caller may not read, so both count only the others.
+`knowledge.legal_hold.get` answers `waiting_erasures` on the hold and `waiting_erasure` on
+each document, and a release's `would_run.erasures` names the erasures it lets finish.
+
+**The release.** The release leg (`hold_release.run_pass`) walks every namespace with a
+waiting row too. `hold_waits.run_released` reads the waiting rows no active hold covers
+and runs, per erasure and page, the erasure's release runner (`RELEASE_RUNNERS`, one per
+scope type): the document steps again under the `include` filter of exactly those
+documents, then their residue per address (`census.document_residue`). The index is
+rebuilt once per call when any released document had vectors. A finished row is written
+`done`, with one `erasure.hold_wait.finished` audit row (an address hash, no user id); a
+document left, or a runner that fails, stays `waiting` for the next pass. Done rows are
+deleted 90 days after they finished, every version at or below the `done` one, never by
+TTL: a TTL could leave an older `waiting` version for `FINAL`.
+
+**Requests and removals.** An `erasure.request` whose scope holds a held document waits
+until every server runs `HOLD_WAITS_MIGRATION` (503 `OVERLOADED`), and an unreadable hold
+refuses it with 503 `HOLDS_UNREADABLE`, with nothing recorded. A namespace a hold is
+active on is never removed: `namespace.delete`, `collection.delete` and `code.repo.remove`
+answer 423 `LEGAL_HOLD` naming the holds, read under the lock a placement writes under;
+`code.repo.remove` keeps a namespace a hold lands on during the removal
+(`namespace_under_legal_hold`), `tracker.source.remove` keeps and names held namespaces
+(`namespaces_under_legal_hold`), and `namespace_gc` skips them.
 
 ## Erasure and a hold
 
@@ -272,8 +340,16 @@ store's own copies) before an org is deleted.
 - `server/knowledge/app/document_removals.py`: the deferred records and the catches in
   `privacy_remove` and `tombstone_again`.
 - `server/identity/app/namespace.py`: `_refuse_table_ttl_under_holds`.
-- `server/erasure/app/saga_steps.py`: `_step_release_erased`;
+- `server/erasure/app/saga_steps.py`: `_step_release_erased`, `DOCUMENT_STEPS`,
+  `beside_holds`, `record_held_waits`, `rebuild_document_index`;
   `server/erasure/store/steps_ledgers.py`: `scrub_released_holds_by_namespace`.
+- `server/erasure/domain/held_scope.py`: `DocFilter` and `HeldScope`;
+  `server/erasure/store/steps_held.py`: the held reads of a scope and a release's keys;
+  `server/erasure/store/mutations.py`: `DOC_FILTER_KINDS`, `DOC_FILTER_EXEMPT`,
+  `doc_filter_sql`.
+- `server/erasure/app/hold_waits.py`: `record_waits`, the request gate, the hold fields,
+  `RELEASE_RUNNERS` and `run_released`; `server/erasure/store/hold_waits.py`: every
+  statement on `loom.erasure_hold_waits`.
 
 ## Invariants
 
@@ -287,6 +363,8 @@ store's own copies) before an org is deleted.
   `LOOM_RETENTION_DOCUMENTS_DAYS` and `LOOM_RETENTION_CHUNKS_DAYS` are the operator's to
   leave unset.
 - Only a namespace admin learns a hold's id or matter.
+- An erasure skips every document a hold covers and finishes for it once no hold does; a
+  namespace with an active hold is never removed.
 
 ## Related
 

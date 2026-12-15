@@ -35,8 +35,13 @@ EXEMPT: dict[str, str] = {
         "on the doc_ids it removed, and a later owner's documents carry new ones"
     ),
     "loom.legal_holds": (
-        "a matter and its targets, no document text; the namespace erasure scrubs a "
-        "released hold to its number, and this build places no hold, so none is active"
+        "a matter and its targets, no document text; a namespace with an active hold is "
+        "never removed, and the namespace erasure scrubs a released hold to its number"
+    ),
+    "loom.erasure_hold_waits": (
+        "addresses an erasure waits on, no content; each row finishes when the release runs "
+        "the erasure's remaining steps, and a waiting row's document is a live row of the "
+        "name, which the check reads"
     ),
     # derived
     "loom.chunk_supersessions": _DERIVED,

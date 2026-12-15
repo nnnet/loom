@@ -617,7 +617,7 @@ export async function adminListUsers(
 
 // ===== Erasure history =====
 
-export interface ErasureListRow {
+export interface ErasureListRow extends ErasureHoldFields {
   erasure_id: string;
   scope_type: string;
   scope_value: string;
@@ -630,6 +630,30 @@ export interface ErasureListRow {
   /** Rows tombstoned by this erasure that were later restored. Non-zero
    *  means "completed" status overstates what's actually erased. */
   reversals_count: number;
+}
+
+/** Mirrors `server/erasure/api/erasure.py::WaitingOnHold`: documents of an erasure a
+ *  legal hold keeps, not erased yet. */
+export interface WaitingOnHold {
+  /** "H-7". */
+  hold_id: string;
+  /** The namespace of the hold and its documents. */
+  namespace: string;
+  documents: number;
+  /** Turns of a speaker erasure the hold keeps. */
+  turns: number;
+}
+
+/** The hold fields of `erasure.status` and `erasure.list`, answered to an admin of the
+ *  namespaces they count only (absent otherwise, and from a server a release behind). */
+export interface ErasureHoldFields {
+  /** Documents the erasure skipped because a legal hold covered them, finished or not. */
+  held_skipped?: number;
+  /** Per hold, the documents not erased yet; absent when none waits. */
+  waiting_on_holds?: WaitingOnHold[];
+  /** The scope reaches namespaces whose holds the caller may not read, so both fields
+   *  count only the namespaces it can read. */
+  holds_partial?: boolean;
 }
 
 /** Audit roll-up of every erasure ever issued in this org. Scoped
@@ -684,7 +708,7 @@ export async function requestErasure(
 }
 
 /** Mirrors `server/erasure/api/erasure.py::ErasureStatusOutput` (the parts shown). */
-export interface ErasureStatus {
+export interface ErasureStatus extends ErasureHoldFields {
   found: boolean;
   erasure_id: string;
   scope_type: string | null;

@@ -91,6 +91,7 @@ import {
   reregisterNamespace,
   addCodeRepo,
   addCodeBranch,
+  heldNamespaceNote,
   removeCodeRepo,
   removeCodeRepoAll,
   setCodeRepoAccess,
@@ -645,7 +646,10 @@ function RepositoriesHome({
     await retireRepoOnce(b.org, b.repo, async () => {
       try {
         const out = await removeCodeRepo(b.org, b.namespace);
-        toast(`Retired ${out.repo} @ ${out.branch} · its rows are purging in the background`, "ok");
+        toast(
+          `Retired ${out.repo} @ ${out.branch} · its rows are purging in the background${heldNamespaceNote(out)}`,
+          "ok",
+        );
         onChanged();
       } catch (e) {
         toastError(`Couldn't retire ${b.namespace}`, e);
@@ -4080,7 +4084,7 @@ export function AccessTab({
                   try {
                     const out = await removeCodeRepo(id.org, id.namespace);
                     toast(
-                      `Retired ${out.repo} @ ${out.branch} · ${out.purged_tables} tables purging as erasure ${out.erasure_id.slice(0, 8)}${out.mirror_removed ? " · mirror removed" : ""}`,
+                      `Retired ${out.repo} @ ${out.branch} · ${out.purged_tables} tables purging as erasure ${out.erasure_id.slice(0, 8)}${out.mirror_removed ? " · mirror removed" : ""}${heldNamespaceNote(out)}`,
                       "ok",
                     );
                     onRetired?.();

@@ -950,20 +950,19 @@ stays searchable. How it is built, and why a hold refuses a table TTL:
 use: `place` refuses them, but nothing stops them being set after a hold is placed, and
 their table TTL would delete documents the hold keeps.
 
-This release reads, changes and releases holds, and answers a placement's dry run with the
-coverage it would have. Placing one answers 409 `PRECONDITION_FAILED`, `detail.reason`
-`holds_not_in_release`; `knowledge.legal_hold.list` says so in `placement`
-(`not_in_release`). Once a release places holds, `place` answers 503 `OVERLOADED`,
-`detail.reason` `holds_not_ready`, until every server runs it, and `placement` reads
-`rolling_out`.
+A namespace admin places a hold once every server runs a release whose deletions and
+erasures all skip held documents. Until then `place` answers 503 `OVERLOADED`,
+`detail.reason` `holds_not_ready`, and `knowledge.legal_hold.list` reads `placement`
+`rolling_out`; a server of a release that cannot place holds answers 409
+`PRECONDITION_FAILED`, `detail.reason` `holds_not_in_release`, and `not_in_release`.
 
-| Op                             | Does                                                                                                                                                                    |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `knowledge.legal_hold.place`   | Place a hold with a `reason` (the matter) and `targets`. `dry_run` answers its coverage and writes nothing.                                                             |
-| `knowledge.legal_hold.update`  | Add or remove targets, or rewrite the matter. `dry_run` answers what the change lets run (`would_run`).                                                                 |
-| `knowledge.legal_hold.release` | End the hold. `dry_run` answers `would_run`; a second release answers `released: false`.                                                                                |
-| `knowledge.legal_hold.list`    | The namespace's holds with their coverage, `include_released` for the released ones; `namespaces: ["*"]` for every namespace (an org admin).                            |
-| `knowledge.legal_hold.get`     | One hold by `hold_id` (`H-7`); `documents: true` pages the documents it covers, `waiting_only` those whose deletion waits, `if_removed` those removing targets lets go. |
+| Op                             | Does                                                                                                                                                                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `knowledge.legal_hold.place`   | Place a hold with a `reason` (the matter) and `targets`. `dry_run` answers its coverage and writes nothing.                                                                        |
+| `knowledge.legal_hold.update`  | Add or remove targets, or rewrite the matter. `dry_run` answers what the change lets run (`would_run`).                                                                            |
+| `knowledge.legal_hold.release` | End the hold. `dry_run` answers `would_run`; a second release answers `released: false`.                                                                                           |
+| `knowledge.legal_hold.list`    | The namespace's holds with their coverage, `include_released` for the released ones; `namespaces: ["*"]` for every namespace (an org admin).                                       |
+| `knowledge.legal_hold.get`     | One hold by `hold_id` (`H-7`); `documents: true` pages the documents it covers, `waiting_only` those whose deletion or erasure waits, `if_removed` those removing targets lets go. |
 
 Every op needs the admin role on the hold's namespace. A hold's id is `H-<number>`, and
 numbers restart in each namespace, so a hold is addressed by its namespace and id.
@@ -1017,6 +1016,27 @@ loom holds show H-7 --namespace legal --documents
 loom holds show H-7 --namespace legal --waiting
 loom holds release H-7 --namespace legal --dry-run
 ```
+
+**Erasures.** An erasure, of a namespace or of a user, skips every document a hold
+covers and completes; its census leaves out what the holds keep. `erasure.status` and
+`erasure.list` answer a namespace admin `held_skipped`, the documents it skipped, and
+`waiting_on_holds`, per hold the documents not erased yet; `holds_partial: true` says the
+scope reaches namespaces whose holds the caller may not read, and that both count only
+the others. A hold's `waiting_erasures`, and a document's `waiting_erasure` in `get`, name
+the erasures waiting on it; a release's `would_run.erasures` names those it lets finish.
+Once no hold keeps a document, the `knowledge_source_governance` worker runs the rest of
+its erasure for it within 15 minutes, and the erasure's `waiting_on_holds` empties. While
+a hold may still be skipped by an older server during an upgrade, an `erasure.request`
+whose scope holds a held document answers 503 `OVERLOADED`; a hold Loom cannot read
+answers 503 `HOLDS_UNREADABLE`, with nothing recorded. An original no document names stays
+in a held namespace through the erasure, and leaves with the first original-blob GC after
+the last hold is released ([erasures and legal holds](../../architecture/legal-holds.md#erasures-and-legal-holds)).
+
+**Removing a namespace.** A namespace with an active hold is not removed:
+`namespace.delete`, `collection.delete` and `code.repo.remove` answer 423 `LEGAL_HOLD`
+naming the holds. A hold placed while `code.repo.remove` runs keeps the namespace and its
+held documents (`namespace_under_legal_hold: true`); `tracker.source.remove` retires the
+other namespaces and names the held ones in `namespaces_under_legal_hold`.
 
 A hold outlives its namespace's erasure; see
 [erasure and a hold](../../architecture/legal-holds.md#erasure-and-a-hold).

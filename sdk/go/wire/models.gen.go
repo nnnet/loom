@@ -3040,20 +3040,21 @@ type CodeRepoRemoveInput struct {
 
 // CodeRepoRemoveOutput is the response from code.repo.remove.
 type CodeRepoRemoveOutput struct {
-	IgnoredArgs          *[]string          `json:"ignored_args,omitempty"`
-	DidYouMean           *map[string]string `json:"did_you_mean,omitempty"`
-	Mirrored             *bool              `json:"mirrored,omitempty"`
-	Degraded             *[]string          `json:"degraded,omitempty"`
-	Org                  string             `json:"org"`
-	Namespace            string             `json:"namespace"`
-	Repo                 string             `json:"repo"`
-	Branch               string             `json:"branch"`
-	RegistryDeactivated  bool               `json:"registry_deactivated"`
-	DirectoryDeactivated bool               `json:"directory_deactivated"`
-	PurgedTables         int64              `json:"purged_tables"`
-	ErasureID            *string            `json:"erasure_id,omitempty"`
-	MirrorRemoved        *bool              `json:"mirror_removed,omitempty"`
-	SourcesDeactivated   *[]string          `json:"sources_deactivated,omitempty"`
+	IgnoredArgs             *[]string          `json:"ignored_args,omitempty"`
+	DidYouMean              *map[string]string `json:"did_you_mean,omitempty"`
+	Mirrored                *bool              `json:"mirrored,omitempty"`
+	Degraded                *[]string          `json:"degraded,omitempty"`
+	Org                     string             `json:"org"`
+	Namespace               string             `json:"namespace"`
+	Repo                    string             `json:"repo"`
+	Branch                  string             `json:"branch"`
+	RegistryDeactivated     bool               `json:"registry_deactivated"`
+	DirectoryDeactivated    bool               `json:"directory_deactivated"`
+	PurgedTables            int64              `json:"purged_tables"`
+	ErasureID               *string            `json:"erasure_id,omitempty"`
+	MirrorRemoved           *bool              `json:"mirror_removed,omitempty"`
+	SourcesDeactivated      *[]string          `json:"sources_deactivated,omitempty"`
+	NamespaceUnderLegalHold *bool              `json:"namespace_under_legal_hold,omitempty"`
 }
 
 // CodeRepoRemoveRefused is a model used by Loom operations.
@@ -6562,18 +6563,21 @@ type ErasureListOutput struct {
 
 // ErasureListRow is a model used by Loom operations.
 type ErasureListRow struct {
-	ErasureID           string           `json:"erasure_id"`
-	ScopeType           string           `json:"scope_type"`
-	ScopeValue          string           `json:"scope_value"`
-	Requester           string           `json:"requester"`
-	Status              string           `json:"status"`
-	RequestedAt         string           `json:"requested_at"`
-	CompletedAt         Optional[string] `json:"completed_at,omitempty"`
-	FailureReason       *string          `json:"failure_reason,omitempty"`
-	StepsCompletedCount *int64           `json:"steps_completed_count,omitempty"`
-	ReversalsCount      *int64           `json:"reversals_count,omitempty"`
-	ResidueCount        *int64           `json:"residue_count,omitempty"`
-	VerifiedAt          Optional[string] `json:"verified_at,omitempty"`
+	ErasureID           string                    `json:"erasure_id"`
+	ScopeType           string                    `json:"scope_type"`
+	ScopeValue          string                    `json:"scope_value"`
+	Requester           string                    `json:"requester"`
+	Status              string                    `json:"status"`
+	RequestedAt         string                    `json:"requested_at"`
+	CompletedAt         Optional[string]          `json:"completed_at,omitempty"`
+	FailureReason       *string                   `json:"failure_reason,omitempty"`
+	StepsCompletedCount *int64                    `json:"steps_completed_count,omitempty"`
+	ReversalsCount      *int64                    `json:"reversals_count,omitempty"`
+	ResidueCount        *int64                    `json:"residue_count,omitempty"`
+	VerifiedAt          Optional[string]          `json:"verified_at,omitempty"`
+	HeldSkipped         Optional[int64]           `json:"held_skipped,omitempty"`
+	WaitingOnHolds      Optional[[]WaitingOnHold] `json:"waiting_on_holds,omitempty"`
+	HoldsPartial        Optional[bool]            `json:"holds_partial,omitempty"`
 }
 
 // ErasureRequestInput is the request to erasure.request.
@@ -6636,6 +6640,9 @@ type ErasureStatusOutput struct {
 	Purge                         *bool                           `json:"purge,omitempty"`
 	SourcesWithoutReader          Optional[[]SourceWithoutReader] `json:"sources_without_reader,omitempty"`
 	SourcesWithoutReaderTruncated *bool                           `json:"sources_without_reader_truncated,omitempty"`
+	HeldSkipped                   Optional[int64]                 `json:"held_skipped,omitempty"`
+	WaitingOnHolds                Optional[[]WaitingOnHold]       `json:"waiting_on_holds,omitempty"`
+	HoldsPartial                  Optional[bool]                  `json:"holds_partial,omitempty"`
 }
 
 // ErasureStepResult is a model used by Loom operations.
@@ -7322,12 +7329,13 @@ type GuideRevision struct {
 
 // HeldDocument is a model used by Loom operations.
 type HeldDocument struct {
-	SourceURI     string           `json:"source_uri"`
-	Title         string           `json:"title"`
-	ItemTime      Optional[string] `json:"item_time,omitempty"`
-	Target        string           `json:"target"`
-	DeferredCause Optional[string] `json:"deferred_cause,omitempty"`
-	AlsoHeldBy    *[]string        `json:"also_held_by,omitempty"`
+	SourceURI      string           `json:"source_uri"`
+	Title          string           `json:"title"`
+	ItemTime       Optional[string] `json:"item_time,omitempty"`
+	Target         string           `json:"target"`
+	DeferredCause  Optional[string] `json:"deferred_cause,omitempty"`
+	AlsoHeldBy     *[]string        `json:"also_held_by,omitempty"`
+	WaitingErasure Optional[string] `json:"waiting_erasure,omitempty"`
 }
 
 // HeldFor is a model used by Loom operations.
@@ -7456,6 +7464,7 @@ type Hold struct {
 	Coverage          []TargetCoverage           `json:"coverage"`
 	Documents         int64                      `json:"documents"`
 	DeferredDeletions Optional[map[string]int64] `json:"deferred_deletions,omitempty"`
+	WaitingErasures   Optional[[]WaitingErasure] `json:"waiting_erasures,omitempty"`
 }
 
 // HoldTargetInput is a model used by Loom operations.
@@ -14619,16 +14628,17 @@ type MineEntry struct {
 
 // ModelCodeRepoRemoveOutput is a model used by Loom operations.
 type ModelCodeRepoRemoveOutput struct {
-	Org                  string    `json:"org"`
-	Namespace            string    `json:"namespace"`
-	Repo                 string    `json:"repo"`
-	Branch               string    `json:"branch"`
-	RegistryDeactivated  bool      `json:"registry_deactivated"`
-	DirectoryDeactivated bool      `json:"directory_deactivated"`
-	PurgedTables         int64     `json:"purged_tables"`
-	ErasureID            *string   `json:"erasure_id,omitempty"`
-	MirrorRemoved        *bool     `json:"mirror_removed,omitempty"`
-	SourcesDeactivated   *[]string `json:"sources_deactivated,omitempty"`
+	Org                     string    `json:"org"`
+	Namespace               string    `json:"namespace"`
+	Repo                    string    `json:"repo"`
+	Branch                  string    `json:"branch"`
+	RegistryDeactivated     bool      `json:"registry_deactivated"`
+	DirectoryDeactivated    bool      `json:"directory_deactivated"`
+	PurgedTables            int64     `json:"purged_tables"`
+	ErasureID               *string   `json:"erasure_id,omitempty"`
+	MirrorRemoved           *bool     `json:"mirror_removed,omitempty"`
+	SourcesDeactivated      *[]string `json:"sources_deactivated,omitempty"`
+	NamespaceUnderLegalHold *bool     `json:"namespace_under_legal_hold,omitempty"`
 }
 
 // ModelMemoryGetOutput is a model used by Loom operations.
@@ -20823,13 +20833,14 @@ type TrackerSourceRemoveInput struct {
 
 // TrackerSourceRemoveOutput is the response from tracker.source.remove.
 type TrackerSourceRemoveOutput struct {
-	IgnoredArgs       *[]string          `json:"ignored_args,omitempty"`
-	DidYouMean        *map[string]string `json:"did_you_mean,omitempty"`
-	Mirrored          *bool              `json:"mirrored,omitempty"`
-	Degraded          *[]string          `json:"degraded,omitempty"`
-	Name              string             `json:"name"`
-	Deactivated       *bool              `json:"deactivated,omitempty"`
-	NamespacesRetired *[]string          `json:"namespaces_retired,omitempty"`
+	IgnoredArgs              *[]string          `json:"ignored_args,omitempty"`
+	DidYouMean               *map[string]string `json:"did_you_mean,omitempty"`
+	Mirrored                 *bool              `json:"mirrored,omitempty"`
+	Degraded                 *[]string          `json:"degraded,omitempty"`
+	Name                     string             `json:"name"`
+	Deactivated              *bool              `json:"deactivated,omitempty"`
+	NamespacesRetired        *[]string          `json:"namespaces_retired,omitempty"`
+	NamespacesUnderLegalHold *[]string          `json:"namespaces_under_legal_hold,omitempty"`
 }
 
 // TrackerSourceRotateInput is the request to tracker.source.rotate.
@@ -21522,6 +21533,22 @@ type VectorSearchStatusOutput struct {
 type VisibleTo struct {
 	Kind string  `json:"kind"`
 	Name *string `json:"name,omitempty"`
+}
+
+// WaitingErasure is a model used by Loom operations.
+type WaitingErasure struct {
+	ErasureID string  `json:"erasure_id"`
+	Reference *string `json:"reference,omitempty"`
+	Documents int64   `json:"documents"`
+	Turns     *int64  `json:"turns,omitempty"`
+}
+
+// WaitingOnHold is a model used by Loom operations.
+type WaitingOnHold struct {
+	HoldID    string `json:"hold_id"`
+	Namespace string `json:"namespace"`
+	Documents int64  `json:"documents"`
+	Turns     *int64 `json:"turns,omitempty"`
 }
 
 // WebhookDeliveriesInput is the request to webhook.deliveries.

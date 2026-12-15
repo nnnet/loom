@@ -325,10 +325,13 @@ SELECT hold_no, uniqExact(source_uri) AS n FROM (
     return int(total["n"]) if total else 0, {int(r["hold_no"]): int(r["n"]) for r in rows}
 
 
-# The addresses of the namespace with a deferred removal record: what waits on a hold.
+# The addresses of the namespace with a deferred removal record or an erasure waiting on
+# them: what waits on a hold.
 _WAITING = (
     " AND (namespace, source_uri) IN (SELECT namespace, source_uri FROM loom.document_removals"
-    " FINAL WHERE org = {org:String} AND namespace = {ns:String} AND state = 'deferred')"
+    " FINAL WHERE org = {org:String} AND namespace = {ns:String} AND state = 'deferred'"
+    " UNION DISTINCT SELECT namespace, source_uri FROM loom.erasure_hold_waits FINAL"
+    " WHERE org = {org:String} AND namespace = {ns:String} AND state = 'waiting')"
 )
 
 
@@ -483,6 +486,104 @@ async def still_held_addresses(
             params={**_let_go_params(org, namespace, hold_no, gone), "lim": limit},
         )
     return [str(r["source_uri"]) for r in rows]
+
+
+_WAITS = (
+    "FROM loom.erasure_hold_waits FINAL WHERE org = {org:String} AND namespace = {ns:String} "
+    "AND state = 'waiting'"
+)
+
+
+async def would_run_erasures(
+    org: str, namespace: str, hold_no: int, gone: Sequence[str], *, ch: _CHClient | None = None
+) -> list[tuple[str, str, int, int]]:
+    """Per erasure, (erasure_id, reference, documents, XOR of their address hashes) of the
+    waiting documents the removal of the targets `gone` lets finish: exact, whatever their
+    number."""
+    with sequential_reads():
+        rows = await _ch(ch).query_all(
+            "SELECT toString(erasure_id) AS eid, any(reference) AS reference, "
+            "uniqExact(source_uri) AS documents, groupBitXor(cityHash64(source_uri)) AS x "
+            f"{_WAITS} AND {_LET_GO_RECORDS} GROUP BY erasure_id ORDER BY erasure_id",
+            params=_let_go_params(org, namespace, hold_no, gone),
+        )
+    return [(str(r["eid"]), str(r["reference"]), int(r["documents"]), int(r["x"])) for r in rows]
+
+
+async def still_held_wait_addresses(
+    org: str,
+    namespace: str,
+    hold_no: int,
+    gone: Sequence[str],
+    *,
+    limit: int,
+    ch: _CHClient | None = None,
+) -> list[str]:
+    """The first `limit` addresses an erasure waits on that the targets `gone` cover while
+    another hold, or a target left, still covers them."""
+    with sequential_reads():
+        rows = await _ch(ch).query_all(
+            f"SELECT DISTINCT source_uri {_WAITS} AND {_STILL_HELD_RECORDS} "
+            "ORDER BY source_uri LIMIT {lim:UInt32}",
+            params={**_let_go_params(org, namespace, hold_no, gone), "lim": limit},
+        )
+    return [str(r["source_uri"]) for r in rows]
+
+
+async def waiting_erasure_counts(
+    org: str, namespaces: Sequence[str], *, ch: _CHClient | None = None
+) -> list[tuple[str, str, str, str, str, int, int]]:
+    """(namespace, erasure_id, reference, source_name, document_uri, documents, turns) of
+    the waiting rows of `namespaces`: grouped by the source a row names, and by address
+    only for a row on a `document` target, so the answer is bounded by the holds."""
+    if not namespaces:
+        return []
+    with sequential_reads():
+        rows = await _ch(ch).query_all(
+            # The address is picked in a subquery: grouping by an expression that holds
+            # an IN subquery fails on the column it reads.
+            "SELECT namespace, toString(erasure_id) AS eid, any(reference) AS reference, "
+            "source_name, document_uri, count() AS documents, sum(turns) AS turns FROM "
+            "(SELECT namespace, erasure_id, reference, source_name, turns, "
+            "if((namespace, source_uri) IN (SELECT namespace, value FROM "
+            f"({HELD_TARGETS_SQL}) WHERE kind = 'document'), source_uri, '') AS document_uri "
+            "FROM loom.erasure_hold_waits FINAL "
+            "WHERE org = {org:String} AND namespace IN {held_ns:Array(String)} "
+            "AND state = 'waiting') GROUP BY namespace, erasure_id, source_name, document_uri",
+            params={"org": org, "held_ns": sorted(set(namespaces))},
+        )
+    return [
+        (
+            str(r["namespace"]),
+            str(r["eid"]),
+            str(r["reference"]),
+            str(r["source_name"]),
+            str(r["document_uri"]),
+            int(r["documents"]),
+            int(r["turns"]),
+        )
+        for r in rows
+    ]
+
+
+async def waiting_erasure_of(
+    org: str, namespace: str, uris: Sequence[str], *, ch: _CHClient | None = None
+) -> dict[str, str]:
+    """The erasure (its reference, else its id) the earliest waiting row of each address
+    of `uris` belongs to."""
+    if not uris:
+        return {}
+    with sequential_reads():
+        rows = await query_all_sliced(
+            _ch(ch),
+            "SELECT source_uri, argMin(if(reference != '', reference, toString(erasure_id)), "
+            "created_at) AS erasure FROM loom.erasure_hold_waits FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String} AND state = 'waiting' "
+            "AND source_uri IN {uris:Array(String)} GROUP BY source_uri",
+            {"org": org, "ns": namespace, "uris": list(uris)},
+            "uris",
+        )
+    return {str(r["source_uri"]): str(r["erasure"]) for r in rows}
 
 
 async def deferred_counts(

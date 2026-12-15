@@ -6180,7 +6180,6 @@ full stop covers it.
      alone. A decision purge N-1 runs leaves the purged decision's records (reviewer
      names, reasons, notes; no decision text): delete them with the statement in
      [upgrades](../operations/upgrades.md#rollback). The mixed-version gate does not
-     check this rule.
 
 319. **Drafts from code** (route `internal:code_draft`, no migration): N reads a base-0
      draft by `loom-code-docs` (`drafts.CODE_DRAFT_AGENT`) with no live document as
@@ -6197,6 +6196,31 @@ full stop covers it.
      0 until the upgrade completes. N-1 answers a trunk reader's read of a code draft
      `draft: null`. The stored draft row is one N-1 reads, and nothing new is stored.
      The mixed-version gate does not check this rule.
+
+320. **Erasures skip held documents, and placement opens** (`loom.erasure_hold_waits`,
+     migration `252_erasure_hold_waits.sql`): N's erasure document steps skip the
+     documents an active legal hold covers and record them in `loom.erasure_hold_waits`,
+     and N's release leg finishes them once no hold keeps them; N-1's steps do not skip
+     them. So N places holds only once every server is at `HOLD_WAITS_MIGRATION`
+     (`legal_holds.place_ready()`, `machines.fleet_at`): before, `knowledge.legal_hold.place`
+     and `update` with `add_targets` answer 503 `OVERLOADED` `retry_after_s` 30
+     `detail.reason` `holds_not_ready`, and `list` answers `placement` `rolling_out`; a
+     request an N-1 server serves still answers `holds_not_in_release`, and both refuse.
+     An `erasure.request`, and the namespace erasure of a removal, whose scope holds a held
+     document answers 503 `OVERLOADED` `retry_after_s` 30 until the fleet is at the
+     migration, so no saga that skips a document starts while an N-1 server could resume
+     it; a scope with no held document is not gated. N-1's saga has no step for the new
+     table. `erasure.status` and `erasure.list` gain `held_skipped`, `waiting_on_holds` and
+     `holds_partial` (admins only), `knowledge.legal_hold.get` gains `waiting_erasures` and
+     a document's `waiting_erasure`, `code.repo.remove` gains `namespace_under_legal_hold`
+     and `tracker.source.remove` `namespaces_under_legal_hold`; N-1 answers none of them.
+     `namespace.delete`, `collection.delete` and `code.repo.remove` answer 423
+     `LEGAL_HOLD` on a held namespace; no hold exists while N-1 serves. A rollback below
+     the migration leaves the wait rows, which N-1 neither reads nor finishes, and N-1's
+     deletes and erasures do not skip held documents: release holds before rolling back.
+     The file follows rule 295's numbers rule. `tests/unit/test_legal_holds_place_ready.py`
+     and `tests/unit/test_erasure_holds.py` check the gates; the mixed-version gate does not
+     check this rule.
 
 ## What checks them
 

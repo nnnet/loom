@@ -25,7 +25,12 @@ from typing import Any
 from server.core import lease_writes, pg, write_deadline
 from server.core.background import create_deferred_task
 from server.core.error_summary import error_summary
-from server.core.errors import BackendUnavailableError, OverloadedError, caller_text
+from server.core.errors import (
+    BackendUnavailableError,
+    HoldsUnreadableError,
+    OverloadedError,
+    caller_text,
+)
 from server.core.naming import is_mirror_name
 from server.core.pg import PostgresUnavailableError
 from server.erasure.api.erasure import (
@@ -36,6 +41,7 @@ from server.erasure.api.erasure import (
 from server.erasure.app import backends as erasure_backends
 from server.erasure.app.backends import ErasureBackendError, ExternalEraseBackend, StubBackend
 from server.erasure.app.saga_steps import (
+    DOCUMENT_STEPS,
     NAMESPACE_STEPS,
     PG_ONLY_STEPS,
     SESSION_STEPS,
@@ -43,8 +49,10 @@ from server.erasure.app.saga_steps import (
     ErasureStepError,
     _step_verify_residue,
     authority_steps,
+    beside_holds,
     census_spellings,
     erased_scope,
+    record_held_waits,
 )
 from server.erasure.domain.receipts import audit_subject, receipt_version
 from server.erasure.domain.scopes import (
@@ -62,6 +70,7 @@ from server.erasure.store import pg_ledger as erasure_pg_ledger
 from server.erasure.store.provider_copies import fold_census
 from server.erasure.store.rows import CheckpointRow, RequestRow, VerifyColumns, census_kept
 from server.knowledge.app.mcp_worker_credentials import CleanupProgressed
+from server.knowledge.domain.legal_holds import HoldsUnreadable, unreadable_message
 from server.memory.app import webhooks
 from server.memory.app.provenance import writer_actor
 from server.observability import audit
@@ -75,6 +84,7 @@ _TRANSIENT_FAILURES = (
     BackendUnavailableError,
     PostgresUnavailableError,
     OverloadedError,
+    HoldsUnreadableError,
 )
 
 
@@ -93,9 +103,12 @@ def _gives_back_attempt(e: BaseException) -> bool:
     accounts, so the passes end. Nor does a drain that met a write fence left to expire
     (`FenceUnavailableError(kind='left_to_expire')`): the fence frees by its TTL, and
     while the erasure's ledger row is open every intake send of its scope refuses at its
-    policy read, so no new one appears."""
+    policy read, so no new one appears. Nor does a step that could not read the legal
+    holds of its scope (`HoldsUnreadableError`): an outage never abandons a deletion."""
     cause = getattr(e, "cause", None)
     if isinstance(cause, StepClaimBusy) and cause.by_erasure:
+        return True
+    if isinstance(e, HoldsUnreadableError) or isinstance(cause, HoldsUnreadableError):
         return True
     if isinstance(cause, CleanupProgressed):
         return True
@@ -889,6 +902,10 @@ async def _do_step(
     try:
         with erasure_mutations.step_scope(step_name):
             n = await step_fn()
+    except HoldsUnreadable as e:
+        # Unread holds keep every document: the step is not done, and runs again.
+        unread = HoldsUnreadableError(unreadable_message("holds"))
+        raise ErasureStepError(step_name, unread) from e
     except Exception as e:
         raise ErasureStepError(step_name, e) from e
     notes = ""
@@ -927,7 +944,10 @@ async def _saga_user_id(
     await _marks.bump(org, _marks.ORG_WIDE, "erasure")
 
     for name, fn in authority_steps(USER_STEPS):
-        await _step(name, fn, org, user_id)
+        if name in DOCUMENT_STEPS and name != "chunk_vectors.drop":
+            await _step(name, _beside_holds_by_user, fn, org, user_id)
+        else:
+            await _step(name, fn, org, user_id)
 
     # External backends fail closed: they raise ErasureBackendError on a
     # transient failure and return 0 only for "nothing to erase". `_do_step`
@@ -941,10 +961,34 @@ async def _saga_user_id(
             user_id,
             stub=isinstance(backend, StubBackend),
         )
+    # The held documents the steps skipped, kept until their holds are released.
+    await _step(
+        "erasure_hold_waits.record",
+        _record_waits,
+        org,
+        "user_id",
+        user_id,
+        row,
+    )
     # Verified forgetting: the census is the last step and the
     # only one that can fail the saga on its own evidence.
     await _step("verify.residue", _step_verify_residue, org, "user_id", user_id, verify)
     return results
+
+
+async def _beside_holds_by_user(
+    fn: Callable[[str, str], Awaitable[int]], org: str, user_id: str
+) -> int:
+    return await beside_holds(org, "user_id", user_id, lambda: fn(org, user_id), user_id=user_id)
+
+
+async def _record_waits(
+    org: str, scope_type: str, scope: str | Sequence[str], row: RequestRow
+) -> int:
+    erasure_id = str(row.get("id") or "")
+    stored = str(row.get("scope_type") or scope_type)
+    user_id = str(scope) if scope_type == "user_id" else ""
+    return await record_held_waits(org, stored, scope, erasure_id=erasure_id, user_id=user_id)
 
 
 async def _saga_namespace(
@@ -971,8 +1015,17 @@ async def _saga_namespace(
             await _mark_mirrored(row, scope, completed)
             return await fn(org, scope)
 
+    def _held(fn: Callable[..., Awaitable[int]]) -> Callable[..., Awaitable[int]]:
+        async def run(o: str, scope: str | Sequence[str]) -> int:
+            return await beside_holds(o, "namespace", scope, lambda: fn(o, scope))
+
+        return run
+
     for name, fn in authority_steps(NAMESPACE_STEPS):
-        await _step(name, _marked, fn)
+        if name in DOCUMENT_STEPS and name != "chunk_vectors.drop":
+            await _step(name, _marked, _held(fn))
+        else:
+            await _step(name, _marked, fn)
 
     # External backends fail closed — see _saga_user_id. A namespace_list erasure may
     # run loom-only (`external=false`): the backends erase per namespace — Langfuse
@@ -996,6 +1049,12 @@ async def _saga_namespace(
             _delete_each,
             stub=isinstance(backend, StubBackend),
         )
+    # The held documents the steps skipped, kept until their holds are released.
+    await _step(
+        "erasure_hold_waits.record",
+        _marked,
+        lambda o, ns: _record_waits(o, "namespace", ns, row),
+    )
     # Verified forgetting: the census is the last step and the
     # only one that can fail the saga on its own evidence.
     await _step(

@@ -459,6 +459,7 @@ TABLE_MODULES: dict[str, str] = {
     "server/erasure/store/predicates.py": "erasure",
     "server/erasure/store/org_deletions.py": "erasure",
     "server/erasure/store/stamped.py": "erasure",
+    "server/erasure/store/steps_held.py": "erasure",
     "server/erasure/store/steps_index_vectors.py": "erasure",
     "server/erasure/store/steps_living_documents.py": "erasure",
     "server/erasure/store/steps_memory.py": "erasure",

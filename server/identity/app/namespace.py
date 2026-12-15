@@ -1206,6 +1206,12 @@ async def delete_namespace(org: str, namespace: str) -> NamespaceDeleteOutput:
     ch = get_client()
     # The sources lease first, as code.repo.remove takes it, so an add sees the delete.
     async with sources_lease(org, namespace), account_change(org, namespace):
+        # Read under the lock a placement writes under: a hold placed first refuses the
+        # delete, and one placed after finds the namespace removed (`namespace_gc` then
+        # skips it while the hold is active).
+        from server.knowledge.app.legal_holds import assert_namespace_not_held
+
+        await assert_namespace_not_held(org, namespace, removal="delete")
         # SELECT * so the soft-delete row mirrors EVERY column forward; a
         # partial RMT insert would reset omitted columns to schema defaults.
         existing = await namespaces_repo.fetch_row(org, namespace, ch=ch)

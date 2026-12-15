@@ -31,8 +31,10 @@ from server.erasure.domain.step_claims import StepClaimBusy, step_holder
 from server.erasure.store.ledger import open_user_erasures
 from server.erasure.store.mutations import (
     count_then_mutate,
+    current_doc_filter,
     current_saga,
     delete_scoped,
+    doc_filter_sql,
     namespaces_of,
     ns_list_predicate,
     run_lightweight_delete,
@@ -810,9 +812,10 @@ async def delete_namespace_chunk_terms(
         params={"ns": namespace},
         ch=ch,
     )
+    held, held_params = doc_filter_sql("loom.chunk_terms")
     left = await _term_rows_left(
-        f"org = {{org:String}} AND {NS_IN} AND {TERM_ROWS}",
-        {"org": org, "ns": namespaces_of(namespace)},
+        f"org = {{org:String}} AND {NS_IN} AND {TERM_ROWS}{held}",
+        {"org": org, "ns": namespaces_of(namespace), **held_params},
         ch=ch,
     )
     if left:
@@ -855,11 +858,13 @@ async def delete_chunk_terms_by_user(
     between the two deletes, or whose term rows stayed, finds the chunk rows again.
     Returns the chunks whose postings were deleted."""
     ch = ch or _default_client()
+    # A held document's versions are never read, so none of their rows is deleted.
+    kept, kept_params = doc_filter_sql("loom.chunk_terms")
     after: tuple[Any, Any, Any] = ("", 0, 0)
     total = 0
     while True:
         page = await ch.query_all(
-            _USER_CHUNK_ROWS,
+            _USER_CHUNK_ROWS.replace(" ORDER BY", f"{kept} ORDER BY", 1),
             params={
                 "org": org,
                 "uid": user_id,
@@ -867,19 +872,23 @@ async def delete_chunk_terms_by_user(
                 "after_id": after[1],
                 "after_idx": after[2],
                 "page": _CHUNK_TERMS_PAGE,
+                **kept_params,
             },
         )
         for namespace, held in groupby(page, key=lambda r: r["namespace"]):
             for pairs in chunks([(r["version_id"], r["chunk_idx"]) for r in held]):
-                params = {"org": org, "ns": namespace, "pairs": pairs}
-                term_rows = f"{ORG_NS} AND {TERM_ROWS} AND {_CHUNKS_IN}"
+                params = {"org": org, "ns": namespace, "pairs": pairs, **kept_params}
+                term_rows = f"{ORG_NS} AND {TERM_ROWS} AND {_CHUNKS_IN}{kept}"
                 await run_lightweight_delete(
                     "loom.chunk_terms", where=term_rows, params=params, ch=ch
                 )
                 if await _term_rows_left(term_rows, params, ch=ch):
                     continue
                 await run_lightweight_delete(
-                    "loom.chunk_terms", where=f"{ORG_NS} AND {_CHUNKS_IN}", params=params, ch=ch
+                    "loom.chunk_terms",
+                    where=f"{ORG_NS} AND {_CHUNKS_IN}{kept}",
+                    params=params,
+                    ch=ch,
                 )
                 total += len(pairs)
         if len(page) < _CHUNK_TERMS_PAGE:
@@ -1559,8 +1568,9 @@ async def supersede_replaced_by_user(
     """Supersede another writer's versions that one of the user's replaced, so none reads
     as live again once the user's rows are deleted. With `stamped_before`, only where the
     user's version was superseded by then (`stamped.delete_stamped`)."""
-    newest = _USERS_DOCUMENTS
-    params: dict[str, Any] = {"org": org, "uid": user_id}
+    held, held_params = doc_filter_sql("loom.documents")
+    newest = _USERS_DOCUMENTS + held  # a held document's hash is never bound
+    params: dict[str, Any] = {"org": org, "uid": user_id, **held_params}
     if stamped_before is not None:
         newest += " AND superseded_at <= {cut:DateTime}"
         params["cut"] = stamped_before
@@ -1626,6 +1636,16 @@ _USERS_OWN_ORIGINALS = (
     " WHERE org = {org:String} AND user_id != {uid:String}"
     " AND state IN ('pending', 'processing'))"
 )
+
+
+def _users_own_originals() -> tuple[str, dict[str, Any]]:
+    """`_USERS_OWN_ORIGINALS` with the legal-hold filter of the block on its outer
+    WHERE, whose `sha` is the union's alias: the originals a hold keeps are never read,
+    so neither their objects nor their catalog rows are deleted."""
+    held, params = doc_filter_sql("loom.document_blobs", sha="sha")
+    return _USERS_OWN_ORIGINALS + held, params
+
+
 # The catalog rows of those originals, by the pairs bound: reading the subquery
 # again could name rows whose objects the step did not delete.
 _USERS_OWN_BLOBS = (
@@ -1905,10 +1925,11 @@ async def _still_own(
     parked) may name one; it is read before ClickHouse, so a row it publishes in
     between is read there."""
     owed = await _others_owed_originals(org, user_id, pairs)
+    sql, held_params = _users_own_originals()
     rows = await ch.query_all(
-        f"SELECT namespace, sha FROM ({_USERS_OWN_ORIGINALS})"
+        f"SELECT namespace, sha FROM ({sql})"
         " WHERE (namespace, sha) IN {pairs:Array(Tuple(String, String))}",
-        params={"org": org, "uid": user_id, "pairs": pairs},
+        params={"org": org, "uid": user_id, "pairs": pairs, **held_params},
     )
     return sorted(pair for r in rows if (pair := (str(r["namespace"]), str(r["sha"]))) not in owed)
 
@@ -1947,7 +1968,8 @@ async def _erase_user_originals_by_batch(org: str, user_id: str, ch: _CHClient) 
     With a bucket, its objects go before and after its rows, but for the writes other
     users' upload records locate, which keep their objects and rows; a row left naming
     a deleted object goes last."""
-    rows = await ch.query_all(_USERS_OWN_ORIGINALS, params={"org": org, "uid": user_id})
+    sql, held_params = _users_own_originals()
+    rows = await ch.query_all(sql, params={"org": org, "uid": user_id, **held_params})
     pairs = sorted((str(r["namespace"]), str(r["sha"])) for r in rows)
     n = 0
     # As many originals per statement as one bound parameter carries.
@@ -1990,10 +2012,17 @@ async def delete_document_blobs_by_namespace(
         bucket = await _erasure_bucket(scope, {"org": org, "ns": names}, ch)
     if bucket:
         own = set(names)
+        f = current_doc_filter()
+
+        def _kept(key: str) -> bool:
+            s = object_store.scope_of(key)
+            return f is not None and s is not None and f.keeps_object(s[1], s[2])
+
+        def _owned(key: str) -> bool:
+            return object_store.in_namespaces(key, org, own) and not _kept(key)
+
         await object_store.delete_under(
-            bucket,
-            [object_store.namespace_prefix(org, n) for n in names],
-            owned=lambda key: object_store.in_namespaces(key, org, own),
+            bucket, [object_store.namespace_prefix(org, n) for n in names], owned=_owned
         )
     return await delete_scoped(
         "loom.document_blobs", org=org, scope_where=NS_EQ, params={"ns": namespace}, ch=ch
@@ -2064,12 +2093,16 @@ _KEEP_OTHERS_CANCELS = (
 
 async def delete_ingestions_by_user(org: str, user_id: str, *, ch: _CHClient | None = None) -> int:
     ch = ch or _default_client()
+    f = current_doc_filter()
     # Sequential: a replica behind the cancel or the job would copy nothing, and the
-    # delete below still takes the cancel.
-    with sequential_reads():
-        await ch.execute(
-            _KEEP_OTHERS_CANCELS, params={"org": org, "uid": user_id, "open": list(OPEN_STATES)}
-        )
+    # delete below still takes the cancel. A release runner or an erasable page deletes
+    # no cancel (the pending tables take ` AND 0` under its filter), so it copies none.
+    if f is None or f.mode != "include":
+        with sequential_reads():
+            await ch.execute(
+                _KEEP_OTHERS_CANCELS,
+                params={"org": org, "uid": user_id, "open": list(OPEN_STATES)},
+            )
     n = 0
     for table in _INGESTION_TABLES:
         n += await count_then_mutate(

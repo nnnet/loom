@@ -453,12 +453,12 @@ class PreconditionFailedError(LoomServerError):
     `knowledge.draft_decide` answers it with `reason: "draft_decided"` and the `state` of
     a draft already decided the other way, and with `reason: "draft_live"` for a draft
     whose text the live revision already holds: reject it with a note.
-    `knowledge.legal_hold.place`, and `update` with `add_targets`, answer it on a build
-    that cannot place holds (`reason: "holds_not_in_release"`): this release reads and
-    releases holds; a later one places them. `knowledge.legal_hold.update` and `release`
-    answer it with `confirm` and a `preview_sha256` that no longer matches what the change
-    lets run (`reason: "preview_stale"`, a fresh `would_run`, no hash): show the new counts
-    and preview again.
+    `knowledge.legal_hold.place`, and `update` with `add_targets`, answer it from a
+    server of an older release that cannot place holds (`reason:
+    "holds_not_in_release"`): it reads and releases holds; a later release places them.
+    `knowledge.legal_hold.update` and `release` answer it with `confirm` and a
+    `preview_sha256` that no longer matches what the change lets run (`reason:
+    "preview_stale"`, a fresh `would_run`, no hash): show the new counts and preview again.
     Any other op that answers it names the precondition in its own description, and the
     message says which one failed."""
 
@@ -991,7 +991,9 @@ class LegalHoldError(LoomServerError):
     document of the call (`held`, `held_count`) and their namespace (`namespace`, a
     move's destination for a deleted document there); a namespace admin's answer also
     names the holds (`hold_ids`), anyone else's none. Leave the documents out and call
-    again; a namespace admin releases a hold when its matter closes."""
+    again; a namespace admin releases a hold when its matter closes. namespace.delete,
+    collection.delete and code.repo.remove refuse the same way while a legal hold is active
+    on the namespace (`hold_ids` names the holds); nothing is removed."""
 
     code = "LEGAL_HOLD"
     status_code = 423

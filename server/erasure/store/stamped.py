@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any
 
 from server.core.repo_base import _CHClient, _default_client
-from server.erasure.store import census, steps_graph, steps_ledgers, steps_memory
+from server.erasure.store import census, steps_graph, steps_held, steps_ledgers, steps_memory
 from server.erasure.store.mutations import (
     TOMBSTONED_BY,
     delete_scoped,
@@ -95,20 +95,23 @@ async def count_stamped(
     before: datetime,
     ch: _CHClient | None = None,
 ) -> dict[str, int]:
-    """Per table in `STAMPED` the scope reaches, its rows stamped at or before `before`."""
+    """Per table in `STAMPED` the scope reaches, its rows stamped at or before `before`,
+    but those a legal hold keeps."""
     ch = ch or _default_client()
     params: dict[str, Any] = {"org": org, "cut": before}
     if scope_type == "namespace":
         params["ns"] = namespaces_of(scope_value)
     else:
         params["uid"] = str(scope_value)
+    await steps_held.bind_held(params, org, scope_type, scope_value, ch=ch)
     out: dict[str, int] = {}
     for table, stamped in STAMPED.items():
         pred = _predicate(table, scope_type)
         if pred is None:
             continue
         row = await ch.query_one(
-            f"SELECT count() AS n FROM {table} WHERE org = {{org:String}} AND {pred} AND {stamped}",
+            f"SELECT count() AS n FROM {table} WHERE org = {{org:String}} AND {pred} AND {stamped}"
+            + steps_held.held_exclusion(table, scope_type, params.get("held_ns")),
             params=params,
         )
         out[table] = int((row or {}).get("n") or 0)
@@ -123,7 +126,8 @@ async def delete_stamped(
     before: datetime,
     ch: _CHClient | None = None,
 ) -> int:
-    """Delete what `count_stamped` counts. Returns the rows deleted."""
+    """Delete what `count_stamped` counts. Returns the rows deleted. A caller runs it
+    beside legal holds (`saga_steps.beside_holds`), whose filter keeps the held rows."""
     ch = ch or _default_client()
     if scope_type != "namespace":
         return await _delete_user_stamped(org, str(scope_value), before=before, ch=ch)

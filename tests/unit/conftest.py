@@ -234,9 +234,12 @@ def _no_legal_holds(request: pytest.FixtureRequest) -> Iterator[None]:
     retention on and an admin's document or source read read the active legal holds
     (`server.knowledge.app.legal_holds`), and so does the funnel's backstop; an admin's
     source read and a source removal also read what waits on them, and a sync turn's
-    retirement reads what of its source already waits. The unit fakes hold no hold, so
-    each read finds none unless a test is marked `legal_holds` and answers it. No
-    `monkeypatch`, as above."""
+    retirement reads what of its source already waits. An erasure's document steps and
+    its census read the held namespaces of their scope, its status and list the
+    documents it skipped, and a hold's reads the erasures waiting on it. The unit fakes
+    hold no hold, so each read finds none unless a test is marked `legal_holds` and
+    answers it. No `monkeypatch`, as above."""
+    from server.erasure.store import hold_waits, steps_held
     from server.knowledge.app import document_removals
     from server.knowledge.store import legal_holds
 
@@ -247,9 +250,18 @@ def _no_legal_holds(request: pytest.FixtureRequest) -> Iterator[None]:
         "active_namespaces",
         "deferred_counts",
         "held_count_of_source",
+        "waiting_erasure_counts",
+        "waiting_erasure_of",
+        "would_run_erasures",
+        "still_held_wait_addresses",
     )
     before = {name: getattr(legal_holds, name) for name in names}
     waiting_before = document_removals.deferred_uris
+    erasure_before = (
+        steps_held.held_namespaces,
+        hold_waits.rows_of_erasures,
+        hold_waits.waiting_versions,
+    )
     if not request.node.get_closest_marker("legal_holds"):
 
         async def _none(*_args: Any, **_kwargs: Any) -> list[Any]:
@@ -270,11 +282,23 @@ def _no_legal_holds(request: pytest.FixtureRequest) -> Iterator[None]:
         legal_holds.active_namespaces = _empty_set  # type: ignore[assignment]
         legal_holds.deferred_counts = _no_counts  # type: ignore[assignment]
         legal_holds.held_count_of_source = _zero  # type: ignore[assignment]
+        legal_holds.waiting_erasure_counts = _none  # type: ignore[assignment]
+        legal_holds.waiting_erasure_of = _no_counts  # type: ignore[assignment]
+        legal_holds.would_run_erasures = _none  # type: ignore[assignment]
+        legal_holds.still_held_wait_addresses = _none  # type: ignore[assignment]
         document_removals.deferred_uris = _empty_set  # type: ignore[assignment]
+        steps_held.held_namespaces = _none  # type: ignore[assignment]
+        hold_waits.rows_of_erasures = _none  # type: ignore[assignment]
+        hold_waits.waiting_versions = _no_counts  # type: ignore[assignment]
     yield
     for name, read in before.items():
         setattr(legal_holds, name, read)
     document_removals.deferred_uris = waiting_before
+    (
+        steps_held.held_namespaces,
+        hold_waits.rows_of_erasures,
+        hold_waits.waiting_versions,
+    ) = erasure_before
 
 
 @pytest.fixture(autouse=True)

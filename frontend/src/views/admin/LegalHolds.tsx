@@ -16,8 +16,10 @@ import {
   type HoldTargetInput,
   type LegalHold,
   type LegalHoldList,
+  type WaitingErasure,
   type WouldRun,
 } from "../../api/legalHolds";
+import { PageLink } from "../../components/PageLink";
 import { ScopeBadge } from "../../components/ScopeBadge";
 import { TableSkeleton } from "../../components/Skeleton";
 import { toast } from "../../components/Toast";
@@ -219,6 +221,7 @@ function HoldList({ all }: { all: boolean }) {
               { label: "Coverage" },
               { label: "Placed" },
               { label: "Waiting deletions" },
+              { label: "Waiting erasures" },
             ]}
             rows={(page?.holds ?? []).map((h) => ({
               id: `${h.namespace}/${h.hold_id}`,
@@ -249,6 +252,7 @@ function HoldList({ all }: { all: boolean }) {
                   ),
                 },
                 { label: <WaitingCount hold={h} /> },
+                { label: erasuresCell(h.waiting_erasures) },
               ],
             }))}
           />
@@ -445,6 +449,9 @@ function HoldPanel({ holdId, namespace, all }: { holdId: string; namespace: stri
               {d.deferred_cause && (
                 <span className="text-xs text-text-muted"> · Waits to be deleted: {causeWords(d.deferred_cause)}</span>
               )}
+              {d.waiting_erasure && (
+                <span className="text-xs text-text-muted"> · Waits to be erased: {d.waiting_erasure}</span>
+              )}
             </li>
           ))}
           {cursor && (
@@ -464,6 +471,25 @@ function HoldPanel({ holdId, namespace, all }: { holdId: string; namespace: stri
             {waiting.byCause}).
           </p>
           <WaitingDocuments org={identity.org} hold={hold} also="Also under" />
+        </>
+      )}
+      {!!hold.waiting_erasures?.length && (
+        <>
+          <SectionHeading label="Waiting erasures" />
+          <p className="mb-2 text-sm">Each finishes for these documents when no hold keeps them.</p>
+          <ul className="mb-4 space-y-1">
+            {hold.waiting_erasures.map((e) => (
+              <li key={e.erasure_id} className="text-sm">
+                <PageLink view="admin:activity" query={{ tab: "erasures" }} namespace={identity.namespace}>
+                  {e.reference || e.erasure_id}
+                </PageLink>{" "}
+                <span className="text-text-muted">
+                  · {plural(e.documents, "document")}
+                  {e.turns ? ` · ${plural(e.turns, "turn")}` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
         </>
       )}
       {active && (
@@ -509,6 +535,12 @@ function HoldPanel({ holdId, namespace, all }: { holdId: string; namespace: stri
       )}
     </PageContainer>
   );
+}
+
+/** A list row's waiting erasures, "PRIV-4411 (1)" each; "—" when none or unread. */
+function erasuresCell(erasures: WaitingErasure[] | null | undefined): string {
+  if (!erasures?.length) return "—";
+  return erasures.map((e) => `${e.reference || e.erasure_id.slice(0, 8)} (${e.documents})`).join(", ");
 }
 
 /** A list row's waiting deletions: the total, by cause in its tooltip; "—" when none or

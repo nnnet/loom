@@ -1335,6 +1335,9 @@ def test_only_answers_whole_without_the_namespace_leave_an_unverified_refusal_un
         # A document or source is served either way; this picks whether its legal hold
         # fields are shown.
         ("server/knowledge/app/legal_holds.py", "admin_held_sets", never),
+        # An erasure's status is served either way; this picks whether its legal hold
+        # fields are shown.
+        ("server/erasure/app/hold_waits.py", "admin_namespaces", never),
         # A meeting or chat document is served either way; this picks whether its
         # participants' emails are shown.
         ("server/knowledge/app/discussion_hits.py", "document_discussion", never),

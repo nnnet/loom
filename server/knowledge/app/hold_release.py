@@ -253,10 +253,15 @@ async def run_pass(*, stop_at: float | None = None) -> LegResult:
     started = time.time_ns()
     cursor = parse_cursor(pass_context.resume_cursor())
     await _finish_scrubs(result)
+    from server.erasure.app import hold_waits
+
     deferred = await document_removals.deferred_namespaces()
-    keys = sorted(deferred)
+    waiting = await hold_waits.waiting_versions()
+    keys = sorted({*deferred, *waiting})
     held_versions = await holds_store.holds_versions(keys)
-    versions = {k: max(deferred.get(k, 0), held_versions.get(k, 0)) for k in keys}
+    versions = {
+        k: max(deferred.get(k, 0), waiting.get(k, 0), held_versions.get(k, 0)) for k in keys
+    }
     walk, changed = plan_walk(keys, versions, cursor, started)
     stopped = False
     hot = ""
@@ -265,7 +270,9 @@ async def run_pass(*, stop_at: float | None = None) -> LegResult:
         if time.monotonic() >= stop_at:
             stopped = True
             break
-        unfinished = await _walk_key(key, pass_id=pass_id, result=result)
+        unfinished = await _walk_key(
+            key, pass_id=pass_id, result=result, waits=key in waiting, stop_at=stop_at
+        )
         if key in changed:
             cursor.cafter = digest(key)
             cursor.dirty = cursor.dirty or unfinished is not False
@@ -294,20 +301,35 @@ def _close_round(cursor: Cursor) -> None:
     cursor.round, cursor.cafter, cursor.dirty = 0, "", False
 
 
-async def _walk_key(key: Key, *, pass_id: str, result: LegResult) -> bool | None:
-    """Run one namespace's free records: True when a record left `deferred` (more may run
-    now), False when none did, None when the namespace could not finish: its holds could
-    not be read, a write stayed busy, or a statement failed. A None key keeps the round
-    dirty, so the next round walks it again."""
+async def _walk_key(
+    key: Key,
+    *,
+    pass_id: str,
+    result: LegResult,
+    waits: bool = False,
+    stop_at: float | None = None,
+) -> bool | None:
+    """Run one namespace's free records and, with `waits`, the erasures waiting there on
+    released holds (`hold_waits.run_released`): True when a record left `deferred` or a
+    wait finished (more may run now), False when none did, None when the namespace could
+    not finish: its holds could not be read, a write stayed busy, or a statement failed.
+    A None key keeps the round dirty, so the next round walks it again."""
     org, namespace = key
     set_worker_identity(WORKER, org=org, namespace=namespace)
     result.namespaces += 1
     where = f"{log_value(org)}/{log_value(namespace)}"
     try:
         held = await legal_holds.held_set(org, namespace)
-        return await run_namespace(
+        moved = await run_namespace(
             org, namespace, held, start=secrets.token_hex(32), pass_id=pass_id, result=result
         )
+        if waits:
+            from server.erasure.app import hold_waits
+
+            finished = await hold_waits.run_released(org, namespace, stop_at=stop_at)
+            result.erasures_finished += finished
+            moved = bool(moved) or finished > 0
+        return moved
     except HoldsUnreadable as e:
         result.held_unreadable += 1
         log.warning("%s: legal holds of %s unread, nothing released there: %s", WORKER, where, e)

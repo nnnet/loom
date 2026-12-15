@@ -465,9 +465,13 @@ async def handle_collection_delete(input: CollectionDeleteInput) -> CollectionDe
     leaves the directory and the tree, and its children become top-level. A personal
     collection goes with its user's erasure."""
     from server.erasure.app.handlers import erase_namespace
+    from server.knowledge.app.legal_holds import assert_namespace_not_held
 
     if sharing.is_personal(input.namespace) or not sharing.is_collection(input.namespace):
         raise ValidationError(f"{input.namespace!r} is not a collection that can be deleted")
+    # Before the purge; the binding check is delete_namespace's, under the lock a placement
+    # writes under: a hold placed during the purge keeps its documents and the collection.
+    await assert_namespace_not_held(input.org, input.namespace, removal="delete")
     erasure = await erase_namespace(
         input.org, input.namespace, requester=resolve_subject() or "collection.delete"
     )

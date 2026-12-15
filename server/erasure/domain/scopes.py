@@ -27,6 +27,12 @@ ERASED = "<erased>"
 # (rolling-upgrade rule 3). tests/unit/test_session_migrations.py ties it to the file.
 SESSION_ERASURE_MIGRATION = 205
 
+# The migration that creates loom.erasure_hold_waits. Every erasure step skips documents
+# under legal hold from this build on, so an erasure whose scope holds a held document,
+# and the placement of a hold, wait until every live replica runs it (rolling-upgrade
+# rule 320). tests/unit/test_hold_waits_migration.py ties it to the file.
+HOLD_WAITS_MIGRATION = 252
+
 # The tables a session saga empties, and the column each keys the session by. The census
 # and the rebuild-copy count both read it, so they cannot disagree on what a session holds.
 SESSION_TABLES: dict[str, str] = {

@@ -693,4 +693,31 @@ describe("ErasuresPanel", () => {
     expect(within(dialog).queryByText(/Nothing was retired/)).toBeNull();
     expect(api.listCollections).not.toHaveBeenCalled();
   });
+
+  it("badges an erasure a legal hold keeps documents of, and links the hold from what it left", async () => {
+    const waiting = [{ hold_id: "H-7", namespace: "ns1", documents: 1, turns: 0 }];
+    const navigate = vi.fn();
+    useStore.setState({ navigate } as never);
+    const dialog = await openDetails(
+      { ...ROW, held_skipped: 1, waiting_on_holds: waiting },
+      userStatus({ scope_type: "namespace", scope_value: "ns1", held_skipped: 1, waiting_on_holds: waiting }),
+    );
+    expect(screen.getAllByText("1 on legal hold").length).toBeGreaterThanOrEqual(2);
+    expect(within(dialog).getByText(/Nothing outside legal holds/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/1 document waits on/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open legal hold H-7 in ns1" }));
+    expect(navigate).toHaveBeenCalledWith("admin:legal_holds", { query: { hold: "H-7", hold_ns: "ns1" } });
+  });
+
+  it("says what it counts when the scope reaches namespaces whose holds the caller can't read", async () => {
+    invalidateSharedCollections();
+    vi.mocked(api.listErasures).mockResolvedValueOnce({ rows: [USER_ROW] });
+    vi.mocked(api.getErasureStatus).mockResolvedValueOnce(userStatus({ holds_partial: true }));
+    render(<ErasuresPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: /Details of the erasure of/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Erasure details" });
+    expect(await within(dialog).findByText("Left behind, in namespaces you can read")).toBeInTheDocument();
+    expect(within(dialog).getByText("Nothing")).toBeInTheDocument();
+    expect(screen.queryByText(/on legal hold/)).toBeNull();
+  });
 });

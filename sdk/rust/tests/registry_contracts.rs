@@ -8335,6 +8335,21 @@ fn erasure_status() {
         serde_json::from_str::<serde_json::Value>("false").unwrap(),
         "erasure.status:sources_without_reader_truncated"
     );
+    assert_eq!(
+        encoded["held_skipped"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "erasure.status:held_skipped"
+    );
+    assert_eq!(
+        encoded["waiting_on_holds"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "erasure.status:waiting_on_holds"
+    );
+    assert_eq!(
+        encoded["holds_partial"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "erasure.status:holds_partial"
+    );
 }
 #[test]
 fn erasure_export() {
@@ -15973,6 +15988,11 @@ fn code_repo_remove() {
         serde_json::from_str::<serde_json::Value>("[]").unwrap(),
         "code.repo.remove:sources_deactivated"
     );
+    assert_eq!(
+        encoded["namespace_under_legal_hold"],
+        serde_json::from_str::<serde_json::Value>("false").unwrap(),
+        "code.repo.remove:namespace_under_legal_hold"
+    );
 }
 #[test]
 fn code_repo_remove_all() {
@@ -17322,6 +17342,11 @@ fn tracker_source_remove() {
         encoded["namespaces_retired"],
         serde_json::from_str::<serde_json::Value>("[]").unwrap(),
         "tracker.source.remove:namespaces_retired"
+    );
+    assert_eq!(
+        encoded["namespaces_under_legal_hold"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "tracker.source.remove:namespaces_under_legal_hold"
     );
 }
 #[test]

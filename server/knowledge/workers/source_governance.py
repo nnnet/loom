@@ -27,7 +27,10 @@ async def run_pass() -> dict[str, int]:
         leg = await hold_release.run_pass(stop_at=started + MAX_PASS_SECONDS * RELEASE_SHARE)
         rec.outcome = leg.outcome()
     pass_context.public_counts(
-        released=leg.released, cancelled=leg.cancelled, held_unreadable=leg.held_unreadable
+        released=leg.released,
+        cancelled=leg.cancelled,
+        held_unreadable=leg.held_unreadable,
+        erasures_finished=leg.erasures_finished,
     )
     if leg.behind:
         # The leg's failures are per namespace and caught: one must not stretch the

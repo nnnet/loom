@@ -57,6 +57,7 @@ class GcResult:
     candidate_rows: int = 0
     sagas: int = 0
     erased: int = 0
+    held: int = 0  # candidates kept because a legal hold is active on them
     stopped_on: str = ""
     names: list[str] = field(default_factory=list)
 
@@ -84,6 +85,7 @@ async def run_pass(cfg: GcConfig | None = None, *, ch: Any | None = None) -> GcR
             "candidate_rows": result.candidate_rows,
             "sagas": result.sagas,
             "erased": result.erased,
+            "held": result.held,
             "stopped_on": result.stopped_on,
         }
     if result.candidates:
@@ -113,8 +115,21 @@ def _batches(cands: list[BenchGcCandidate], size: int) -> list[tuple[str, list[s
 async def _erase(cands: list[BenchGcCandidate], cfg: GcConfig, result: GcResult) -> None:
     from server.core import pg
     from server.erasure.app.namespace_purge import erase_namespaces
+    from server.knowledge.app import legal_holds
+    from server.knowledge.domain.legal_holds import HoldsUnreadable
 
     for org, names in _batches(cands, cfg.batch)[: cfg.sagas_per_pass]:
+        # A namespace under legal hold is never collected: its documents stay.
+        try:
+            held = await legal_holds.namespaces_with_active_holds(org, names)
+        except HoldsUnreadable:
+            result.stopped_on = "holds_unreadable"
+            log.warning("namespace_gc: legal holds of an org unread; its candidates wait")
+            continue
+        result.held += len(held)
+        names = [n for n in names if n not in held]
+        if not names:
+            continue
         try:
             out = await erase_namespaces(org, names, requester=cfg.requester, external=cfg.external)
         except pg.PgSessionBusyError:

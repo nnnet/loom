@@ -12,7 +12,7 @@ erasures that waited start within 15 minutes, and they cannot be undone. When so
 waits, --dry-run prints what would run and the exact command that applies it, with the hold
 id and the preview's hash; at a terminal the command previews and asks for the hold id
 instead. When nothing waits, update and release apply at once. show --waiting lists the
-documents whose deletion waits on a hold, and with --if-removed-source or
+documents whose deletion or erasure waits on a hold, and with --if-removed-source or
 --if-removed-document, those that removing these targets lets go.
 The sources a hold can name, and adding one, are the server CLI's `loom knowledge source`
 (`loom knowledge source list --namespace eng`).
@@ -213,7 +213,7 @@ def add_parser(sub: Any) -> None:
         show,
         "--waiting",
         switch=True,
-        help="only documents whose deletion waits on a legal hold (implies --documents)",
+        help="only documents whose deletion or erasure waits on a legal hold (implies --documents)",
     )
     _flag(
         show,
@@ -373,7 +373,18 @@ def render_hold(hold: Mapping[str, Any], namespace: str) -> list[str]:
     if waiting := _waiting(hold.get("deferred_deletions")):
         covers += f" · waiting deletions: {sum(waiting.values())} ({_counts(waiting)})"
     lines.append(covers)
+    if erasures := [e for e in hold.get("waiting_erasures") or [] if isinstance(e, Mapping)]:
+        lines.append("Waiting erasures: " + "; ".join(_erasure_text(e) for e in erasures))
     return lines
+
+
+def _erasure_text(erasure: Mapping[str, Any]) -> str:
+    """An erasure waiting on the hold: its reference (else its id) and what it waits on."""
+    text = f"{_line(erasure.get('reference') or erasure.get('erasure_id'))} ("
+    text += _plural(int(erasure.get("documents") or 0), "document")
+    if turns := int(erasure.get("turns") or 0):
+        text += f", {_plural(turns, 'turn')}"
+    return text + ")"
 
 
 def _waiting(counts: object) -> dict[str, int]:
@@ -496,13 +507,15 @@ def list_line(hold: Mapping[str, Any]) -> str:
 
 
 def document_line(doc: Mapping[str, Any]) -> str:
-    """One held document: address, title, item time, then why its deletion waits and
-    the other holds that keep it after this one is released."""
+    """One held document: address, title, item time, then why its deletion waits, the
+    erasure waiting on it and the other holds that keep it after this one is released."""
     cells = [_line(doc.get("source_uri")), _line(doc.get("title") or "-")]
     if doc.get("item_time"):
         cells.append(_when(doc["item_time"]))
     if cause := doc.get("deferred_cause"):
         cells.append(_line(cause_words(str(cause))))
+    if erasure := doc.get("waiting_erasure"):
+        cells.append(f"erasure {_line(erasure)} waits")
     if also := [_line(h) for h in doc.get("also_held_by") or []]:
         cells.append(f"stays under {', '.join(also)}")
     return " · ".join(cells)

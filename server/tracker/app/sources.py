@@ -23,7 +23,12 @@ from server.auth.context import current_auth, current_caller
 from server.auth.grant_claims import accounts_change, to_its_end_within_claims
 from server.auth.single_user import acting_subject
 from server.core.datetimes import utc_now
-from server.core.errors import AuthInsufficientError, ValidationError, caller_text
+from server.core.errors import (
+    AuthInsufficientError,
+    LegalHoldError,
+    ValidationError,
+    caller_text,
+)
 from server.identity.api.models import NamespaceDeleteInput
 from server.identity.app import namespace as namespace_ops
 from server.observability import degradations
@@ -1249,6 +1254,7 @@ async def handle_tracker_source_remove(
     await qa_intel.forget(name)
     await _forget_feed(input.org, name)
     retired: list[str] = []
+    held: list[str] = []
     for ns in sorted(src.namespaces):
         try:
             out = await namespace_ops.handle_namespace_delete(
@@ -1256,11 +1262,18 @@ async def handle_tracker_source_remove(
             )
             if getattr(out, "deleted", False):
                 retired.append(ns)
+        except LegalHoldError:
+            held.append(ns)  # kept with its documents while the hold is active
         except Exception as e:  # noqa: BLE001 — the source is retired either way
             logger.warning(
                 "tracker.source.remove: namespace %s/%s not retired: %s", input.org, ns, e
             )
-    return TrackerSourceRemoveOutput(name=name, deactivated=deactivated, namespaces_retired=retired)
+    return TrackerSourceRemoveOutput(
+        name=name,
+        deactivated=deactivated,
+        namespaces_retired=retired,
+        namespaces_under_legal_hold=held,
+    )
 
 
 __all__ = [

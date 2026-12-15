@@ -391,13 +391,15 @@ async def test_a_saga_runs_and_checkpoints_only_its_authoritys_steps(
 
     skipped = "authority_copy.forget" if authority == "postgres" else "pg_memory.delete"
     expected = [n for n, _ in steps if n != skipped] + ["verify.residue"]
+    # A checkpoint per step that runs, `erasure_hold_waits.record` included.
+    checkpointed = len(expected) + 1
     row: Any = {"org": "o", "id": "r"}
     # Under Postgres each in_progress checkpoint reopens the saga's ledger row.
-    reopens = [("o", "r")] * 3 if authority == "postgres" else []
+    reopens = [("o", "r")] * checkpointed if authority == "postgres" else []
 
     await saga._saga_user_id("o", "u", completed=set(), row=row, verify={})
     assert ran == expected
-    assert len(checkpoints) == 3
+    assert len(checkpoints) == checkpointed
     assert all(skipped not in names for names in checkpoints)
     assert reopened == reopens
 
@@ -406,11 +408,12 @@ async def test_a_saga_runs_and_checkpoints_only_its_authoritys_steps(
     reopened.clear()
     await saga._saga_namespace("o", "ns", completed=set(), row=row, verify={}, external=False)
     assert ran == expected
-    assert len(checkpoints) == 3
+    assert len(checkpoints) == checkpointed
     assert all(skipped not in names for names in checkpoints)
     assert reopened == reopens
-    # One read per step that runs: `verify.residue` enters the erased scope too.
-    assert len(mirror_reads) == 3
+    # One read per step that runs: `erasure_hold_waits.record` and `verify.residue` enter
+    # the erased scope too.
+    assert len(mirror_reads) == checkpointed
 
 
 def test_a_residue_in_the_copy_reopens_its_step() -> None:

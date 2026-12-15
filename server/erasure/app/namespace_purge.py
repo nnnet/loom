@@ -56,8 +56,8 @@ async def erase_namespaces_detached(
 ) -> str:
     """Start a namespace-list erasure in the background and return its
     erasure_id; erasure_recovery resumes it if the process dies."""
-    from server.erasure.app import saga
+    from server.erasure.app import hold_waits, saga
 
-    return await saga.run_erasure_detached(
-        _namespace_list_request(org, namespaces, requester=requester, external=external)
-    )
+    request = _namespace_list_request(org, namespaces, requester=requester, external=external)
+    await hold_waits.require_holds_rollout(org, request.scope_type, request.scope_value)
+    return await saga.run_erasure_detached(request)

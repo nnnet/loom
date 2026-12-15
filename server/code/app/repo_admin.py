@@ -58,6 +58,7 @@ from server.core.errors import (
     AuthInsufficientError,
     BackendUnavailableError,
     GrantBusyError,
+    LegalHoldError,
     LoomServerError,
     RepoQuotaError,
     RequestDeadlineError,
@@ -797,6 +798,7 @@ async def _deactivate_branch(cfg: Any, *, requester: str) -> tuple[bool, list[st
     and the retirement goes on, as a retry would find no entry."""
     from server.code.app.index import retire
     from server.core.ch import get_client
+    from server.knowledge.app.legal_holds import assert_namespace_not_held
     from server.knowledge.app.sources import deactivate_namespace_sources, sources_lease
 
     org, namespace = cfg.org, cfg.namespace
@@ -819,6 +821,10 @@ async def _deactivate_branch(cfg: Any, *, requester: str) -> tuple[bool, list[st
     try:
         # set_access's account claim: it cannot write the row back to life; busy refuses.
         async with sources_lease(org, namespace), account_change(org, namespace):
+            # First, under the lock a placement writes under: a namespace under legal hold
+            # keeps its links, sources and registry row, so a retry after the release
+            # still finds the repository.
+            await assert_namespace_not_held(org, namespace, removal="code.repo.remove")
             # Past the registry row a retry finds no repository to purge, so the namespace
             # delete and the purge's registration after it start with about a minute in
             # hand. Checked before the first write, so a refused branch keeps its links
@@ -864,19 +870,30 @@ async def _finish_retirement(
 
     org, namespace = cfg.org, cfg.namespace
     await reg.refresh_db_repos(force=True)
-    directory = await handle_namespace_delete(NamespaceDeleteInput(org=org, namespace=namespace))
+    try:
+        directory = await handle_namespace_delete(
+            NamespaceDeleteInput(org=org, namespace=namespace)
+        )
+    except LegalHoldError:
+        # A hold placed after the lock above was released: the namespace stays with its
+        # held documents, and the erasure the caller starts skips them.
+        logger.info("code repo %s retired; its namespace stays under legal hold", cfg.label)
+        deleted, retired_since, held = False, [], True
+    else:
+        deleted, retired_since, held = bool(directory.deleted), directory.sources_retired, False
     return CodeRepoRemoveOutput(
         org=org,
         namespace=namespace,
         repo=cfg.repo,
         branch=cfg.git_branch,
         registry_deactivated=registry_off,
-        directory_deactivated=bool(directory.deleted),
+        directory_deactivated=deleted,
         purged_tables=purged_tables,
         erasure_id="",
         mirror_removed=False,
         # The namespace delete retires a source added after the lease above was released.
-        sources_deactivated=sorted({*sources_off, *directory.sources_retired}),
+        sources_deactivated=sorted({*sources_off, *retired_since}),
+        namespace_under_legal_hold=held,
     )
 
 

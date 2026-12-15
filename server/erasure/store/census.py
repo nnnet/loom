@@ -14,15 +14,19 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from server.core import authority_copy, ch_params, object_store, pg
 from server.core.ch import class_timeout_s, sequential_reads, statement_timeout
-from server.core.repo_base import _CHClient, _default_client
+from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.erasure.domain.scopes import SESSION_TABLES, parse_session_scope
+from server.erasure.store import steps_held
 from server.erasure.store.mutations import (
+    DOC_FILTER_KINDS,
+    doc_filter_scope,
+    doc_filter_sql,
     namespaces_of,
     ns_list_predicate,
     recorded_at,
@@ -910,6 +914,13 @@ STEP_ONLY_TABLES: dict[str, tuple[str, ...]] = {
     # scrubbed to its number and its older versions deleted; an active hold outlives the
     # erasure by design, is marked erased_at and is written scrubbed when it is released.
     "legal_holds.release_erased": ("loom.legal_holds",),
+    # Addresses of held documents an erasure skipped, with the ledger's own scope values:
+    # written by this step, kept while a hold keeps the documents (counting them would
+    # fail the census of every erasure a hold outlives), finished by the release leg's
+    # run_released and deleted with every version by hold_waits.delete_done 90 days after
+    # they finished, once the ledger row they extend has expired; the audit row
+    # erasure.hold_wait.finished (an address hash, no user id) is the lasting record.
+    "erasure_hold_waits.record": ("loom.erasure_hold_waits",),
     # The org's other cache: its cached query vectors (never their text), deleted
     # org-wide beside the replay bodies at both scopes but not counted, since any
     # search in the org refills them between the step and the census.
@@ -1424,9 +1435,31 @@ async def residue_census(
     verify and `evidence_census` add. A session's raw turns are only in ClickHouse."""
     out = await table_residue(org, scope_type, scope_value, ch=ch, spellings=spellings)
     if scope_type != "session":
-        out.update(await pg_residue(org, scope_type, scope_value, spellings=spellings or ()))
+        held = await _pg_held(org, scope_type, scope_value, spellings or (), ch=ch)
+        out.update(
+            await pg_residue(
+                org, scope_type, scope_value, spellings=spellings or (), held_documents=held
+            )
+        )
         out.update(await authority_copy.residue(org, scope_type, scope_value, ch=ch))
     return out
+
+
+async def _pg_held(
+    org: str,
+    scope_type: str,
+    scope_value: str | Sequence[str],
+    spellings: Sequence[str],
+    *,
+    ch: _CHClient | None,
+) -> list[tuple[str, str]]:
+    """The documents a legal hold keeps whose Postgres rows are not residue."""
+    if not pg.enabled() or scope_type == "session":
+        return []
+    _, pairs = await steps_held.held_addresses(
+        org, scope_type, scope_value, spellings=spellings, ch=ch
+    )
+    return pairs
 
 
 async def table_residue(
@@ -1460,6 +1493,8 @@ async def table_residue(
         # Where the count of the user's read receipts and code calls stops
         # (`RECEIPT_READER_UP_TO`, `CODE_CALLER_UP_TO`, `HOOK_CALLER_UP_TO`).
         params["recorded_at"] = recorded_at()
+    # The rows a legal hold keeps are not residue: the document steps skipped them.
+    await steps_held.bind_held(params, org, scope_type, scope_value, ch=ch)
     out: dict[str, int] = {}
     for sub in _CENSUS:
         pred = sub.predicate(scope_type)
@@ -1473,12 +1508,96 @@ async def table_residue(
         ):
             row = await ch.query_one(
                 f"SELECT count() AS n FROM {sub.table} WHERE org = {{org:String}} AND {pred}"
-                + (f" AND NOT ({sub.not_residue})" if sub.not_residue else ""),
+                + (f" AND NOT ({sub.not_residue})" if sub.not_residue else "")
+                + steps_held.held_exclusion(sub.table, scope_type, params.get("held_ns")),
                 params=params,
             )
         out[sub.table] = int((row or {}).get("n") or 0)
     out.update(await copy_residue(org, scope_type, scope_value, ch=ch))
     return out
+
+
+async def document_residue(
+    org: str,
+    scope_type: str,
+    scope: str | Sequence[str],
+    keys: steps_held.ReleaseKeys,
+    *,
+    skip: Sequence[str] = (),
+    spellings: Sequence[str] = (),
+    ch: _CHClient | None = None,
+) -> dict[str, int]:
+    """Rows of a release runner's documents still stored, per address, under its include
+    filter and the scope's census predicate: one grouped count per document table but
+    `skip`. A chunk-term row counts against the document its version belongs to (a
+    posting row stores no address), a catalog or upload row of an original against every
+    document `keys.originals` maps it to."""
+    ch = ch or _default_client()
+    params: dict[str, Any] = {"org": org}
+    if scope_type == "namespace":
+        params["ns"] = scope if isinstance(scope, str) else list(scope)
+    else:
+        params["uid"] = scope
+        params["spellings"] = list(spellings)
+        params["label_actors"] = label_actors(spellings)
+        params["recorded_at"] = recorded_at()
+    out: dict[str, int] = dict.fromkeys((uri for _, uri in keys.filter.docs), 0)
+    seen: set[str] = set()
+    with doc_filter_scope(keys.filter), sequential_reads():
+        for sub in _CENSUS:
+            kind = DOC_FILTER_KINDS.get(sub.table)
+            pred = sub.predicate(scope_type)
+            if kind is None or pred is None or sub.table in skip or sub.table in seen:
+                continue
+            seen.add(sub.table)
+            if not isinstance(params.get("ns", ""), str):
+                pred = ns_list_predicate(pred)
+            if kind == "version":
+                rows = await _versions_left(org, keys, ch=ch)
+                for version_id, n in rows.items():
+                    uri = keys.versions.get(version_id)
+                    if uri is not None:
+                        out[uri] = out.get(uri, 0) + n
+                continue
+            if kind == "pending":
+                continue
+            held, held_params = doc_filter_sql(sub.table)
+            group = "source_uri" if kind == "doc" else "namespace, toString(sha256) AS sha"
+            rows_ = await ch.query_all(
+                f"SELECT {group}, count() AS n FROM {sub.table} "
+                f"WHERE org = {{org:String}} AND {pred}{held} "
+                f"GROUP BY {'source_uri' if kind == 'doc' else 'namespace, sha'}",
+                params={**params, **held_params},
+            )
+            for r in rows_:
+                n = int(r["n"])
+                if kind == "doc":
+                    uri = str(r["source_uri"])
+                    if uri in out:
+                        out[uri] += n
+                    continue
+                for uri in keys.originals.get((str(r["namespace"]), str(r["sha"])), ()):
+                    out[uri] = out.get(uri, 0) + n
+    return out
+
+
+async def _versions_left(
+    org: str, keys: steps_held.ReleaseKeys, *, ch: _CHClient
+) -> dict[int, int]:
+    """Rows of loom.chunk_terms per version of `keys.versions`, chunk and posting rows
+    alike: the chunk-term step deletes both by version id."""
+    if not keys.versions:
+        return {}
+    namespaces = sorted({ns for ns, _ in keys.filter.docs})
+    rows = await query_all_sliced(
+        ch,
+        "SELECT version_id, count() AS n FROM loom.chunk_terms WHERE org = {org:String} "
+        "AND namespace IN {nss:Array(String)} AND version_id IN {v:Array(UInt64)} "
+        "GROUP BY version_id",
+        {"org": org, "nss": namespaces, "v": sorted(keys.versions)},
+        "v",
+    )
+    return {int(r["version_id"]): int(r["n"]) for r in rows}
 
 
 def _count_deadline(scope_type: str) -> contextlib.AbstractContextManager[None]:
@@ -1510,7 +1629,12 @@ async def evidence_census(
     if scope_type == "session":  # a session's raw turns are only in ClickHouse
         return out, errors
     try:
-        out.update(await pg_residue(org, scope_type, scope_value, spellings=spellings or ()))
+        held = await _pg_held(org, scope_type, scope_value, spellings or (), ch=ch)
+        out.update(
+            await pg_residue(
+                org, scope_type, scope_value, spellings=spellings or (), held_documents=held
+            )
+        )
         out.update(await authority_copy.residue(org, scope_type, scope_value, ch=ch))
     except pg.AuthorityMismatch:
         raise  # another deployment's database: a refusal, not a store that failed
@@ -1533,24 +1657,38 @@ async def object_residue(org: str, scope_value: str | Sequence[str]) -> int:
     bucket = settings.document_s3_bucket
     if not bucket:
         return 0
+    held = await steps_held.held_scope(org, "namespace", scope_value)
     left = 0
     for n in namespaces_of(scope_value):
-        left += await _owned_on_first_page(bucket, org, n)
+        left += await _owned_on_first_page(bucket, org, n, kept=held.keeps_object)
     return left
 
 
-async def _owned_on_first_page(bucket: str, org: str, namespace: str) -> int:
+async def _owned_on_first_page(
+    bucket: str, org: str, namespace: str, *, kept: Callable[[str, str], bool] | None = None
+) -> int:
     """The scope's own keys on the first listing page under its prefix that holds
-    any: after a prefix change another scope's keys can fill the pages before them."""
+    any: after a prefix change another scope's keys can fill the pages before them. An
+    original a legal hold keeps (`kept(namespace, sha)`) is not counted."""
     after = ""
     while True:
         page = await object_store.list_page(
             bucket, object_store.namespace_prefix(org, namespace), start_after=after
         )
-        owned = sum(1 for o in page.objects if object_store.in_namespaces(o.key, org, {namespace}))
+        owned = sum(
+            1
+            for o in page.objects
+            if object_store.in_namespaces(o.key, org, {namespace})
+            and not (kept is not None and _kept_key(o.key, kept))
+        )
         if owned or not page.more or not page.objects:
             return owned
         after = page.objects[-1].key
+
+
+def _kept_key(key: str, kept: Callable[[str, str], bool]) -> bool:
+    scope = object_store.scope_of(key)
+    return scope is not None and kept(scope[1], scope[2])
 
 
 async def connected_restore_residue(*, ch: _CHClient | None = None) -> int:

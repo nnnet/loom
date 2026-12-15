@@ -440,6 +440,43 @@ describe("waiting deletions", () => {
     );
   });
 
+  it("names the erasures waiting on a hold in the list and its panel, linking to the Erasures tab", async () => {
+    seed();
+    const held: LegalHold = {
+      ...HOLD,
+      waiting_erasures: [
+        { erasure_id: "6a1f0c3e-0000-4000-8000-000000000001", reference: "PRIV-4411", documents: 1, turns: 3 },
+        { erasure_id: "7b2e1d4f-0000-4000-8000-000000000002", reference: "", documents: 2, turns: 0 },
+      ],
+    };
+    vi.mocked(listLegalHolds).mockResolvedValue(list([held]));
+    page();
+    expect(await screen.findByText("PRIV-4411 (1), 7b2e1d4f (2)")).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Waiting erasures" })).toBeInTheDocument();
+    cleanup();
+
+    window.history.replaceState(null, "", "/admin/legal-holds?hold=H-7&hold_ns=eng");
+    vi.mocked(getLegalHold).mockResolvedValue({
+      hold: held,
+      documents: [
+        {
+          source_uri: "docs://a",
+          title: "A",
+          item_time: null,
+          target: "source:weekly-planning",
+          waiting_erasure: "PRIV-4411",
+        },
+      ],
+      next_cursor: null,
+    });
+    page();
+    expect(await screen.findByRole("heading", { name: "Waiting erasures" })).toBeInTheDocument();
+    const link = screen.getByRole("link", { name: "PRIV-4411" });
+    expect(link.getAttribute("href")).toContain("tab=erasures");
+    expect(screen.getByText(/1 document · 3 turns/)).toBeInTheDocument();
+    expect(await screen.findByText(/Waits to be erased: PRIV-4411/)).toBeInTheDocument();
+  });
+
   it("reads no waiting documents for a hold that has none", async () => {
     seed();
     window.history.replaceState(null, "", "/admin/legal-holds?hold=H-7&hold_ns=eng");

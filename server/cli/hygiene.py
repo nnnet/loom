@@ -663,18 +663,28 @@ async def _living_documents_left(
     if not found or not resume:
         print(f"    parse records, anchors, marks and links before the census: {found}")
         return found
+    from server.erasure.app.saga_steps import beside_holds
+
+    documents: set[tuple[str, str]] = set()
+
+    async def delete() -> int:
+        if scope_type == "namespace":
+            n, docs = await steps_living_documents.delete_by_namespace(
+                org, scope, before=cut, ch=ch
+            )
+        else:
+            n, docs = await steps_living_documents.delete_by_user(org, spellings, before=cut, ch=ch)
+        documents.update(docs)
+        return n
+
     with (
         erasure_mutations.saga_scope(str(row["id"])),
         erasure_mutations.step_scope("living_documents.delete"),
     ):
-        if scope_type == "namespace":
-            deleted, documents = await steps_living_documents.delete_by_namespace(
-                org, scope, before=cut, ch=ch
-            )
-        else:
-            deleted, documents = await steps_living_documents.delete_by_user(
-                org, spellings, before=cut, ch=ch
-            )
+        # A document under legal hold keeps its rows, as the saga's step keeps them.
+        deleted = await beside_holds(
+            org, scope_type, scope, delete, user_id="" if scope_type == "namespace" else str(scope)
+        )
         await anchor_reconcile.focus(org, documents=sorted(documents), live_only=True)
     left = await count()
     print(
@@ -741,6 +751,7 @@ async def _discussion_turns_left(
     """The turn maps in the saga's scope written before its census, which an erasure run
     by a build with no step for them leaves: counted, and with `resume` deleted up to the
     census, so a map written since keeps its own versions. How many are left."""
+    from server.erasure.app.saga_steps import beside_holds
     from server.erasure.store import mutations as erasure_mutations
     from server.erasure.store import steps_discussion_turns
 
@@ -763,12 +774,18 @@ async def _discussion_turns_left(
             else "discussion_turns.delete_by_user"
         ),
     ):
-        if scope_type == "namespace":
-            deleted = await steps_discussion_turns.delete_by_namespace(
-                org, scope, before=cut, ch=ch
-            )
-        else:
-            deleted = await steps_discussion_turns.delete_by_user(org, spellings, before=cut, ch=ch)
+
+        async def delete() -> int:
+            if scope_type == "namespace":
+                return await steps_discussion_turns.delete_by_namespace(
+                    org, scope, before=cut, ch=ch
+                )
+            return await steps_discussion_turns.delete_by_user(org, spellings, before=cut, ch=ch)
+
+        # A document under legal hold keeps its maps, as the saga's step keeps them.
+        deleted = await beside_holds(
+            org, scope_type, scope, delete, user_id="" if scope_type == "namespace" else str(scope)
+        )
     left = await count()
     print(f"    turn maps before the census: deleted {deleted}; left {left}")
     return left
@@ -779,7 +796,7 @@ async def _re_verify_purge(ch: Any, row: Mapping[str, Any], *, resume: bool) -> 
     at or before its census are counted, and with `resume` deleted
     (`server/erasure/store/stamped.py`). What the scope holds from then on, served or
     stamped later, is not the saga's and stays. 1 while any are left, else 0."""
-    from server.erasure.app.saga_steps import erased_scope
+    from server.erasure.app.saga_steps import beside_holds, erased_scope
     from server.erasure.store import mutations as erasure_mutations
     from server.erasure.store import stamped
 
@@ -804,7 +821,14 @@ async def _re_verify_purge(ch: Any, row: Mapping[str, Any], *, resume: bool) -> 
             erasure_mutations.saga_scope(str(row["id"])),
             erasure_mutations.step_scope("stamped.delete"),
         ):
-            deleted = await stamped.delete_stamped(org, scope_type, scope, before=cut, ch=ch)
+            # A document under legal hold keeps its rows, as the saga's steps keep them.
+            deleted = await beside_holds(
+                org,
+                scope_type,
+                scope,
+                lambda: stamped.delete_stamped(org, scope_type, scope, before=cut, ch=ch),
+                user_id="" if scope_type == "namespace" else str(scope),
+            )
         found = await stamped.count_stamped(org, scope_type, scope, before=cut, ch=ch)
     print(f"    deleted {deleted}; left {sum(found.values())}")
     return 1 if any(found.values()) else 0

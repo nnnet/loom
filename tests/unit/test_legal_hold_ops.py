@@ -23,6 +23,7 @@ from server.core.errors import (
     ValidationError,
     error_class,
 )
+from server.erasure.domain.scopes import HOLD_WAITS_MIGRATION
 from server.identity.api.models import NamespaceRegisterInput
 from server.knowledge.api.models_legal_holds import (
     HoldTargetInput,
@@ -72,8 +73,7 @@ def release(hold_id: str = "H-7", **kw: Any) -> Any:
 
 @pytest.fixture
 def placing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A build that places holds, on a fleet that is ready."""
-    monkeypatch.setattr(legal_holds, "PLACES_HOLDS", True)
+    """A fleet that is ready."""
 
     async def ready() -> bool:
         return True
@@ -95,32 +95,28 @@ def corpus(world: HoldsWorld) -> HoldsWorld:
 # ---- the placement gate ----
 
 
-def test_place_on_a_build_that_places_no_hold_is_refused_before_anything(
-    corpus: HoldsWorld,
-) -> None:
-    with pytest.raises(PreconditionFailedError) as e:
-        place(_src("a"))
-    assert e.value.extra["reason"] == "holds_not_in_release"
-    assert e.value.message == legal_holds.PLACE_NOT_IN_RELEASE
-    assert error_class(e.value.code, e.value.status_code) == ("input", False)
-    assert corpus.fleet_reads == [] and corpus.leases_taken == [] and corpus.writes == []
-
-
 def test_update_adding_targets_is_refused_like_a_placement(corpus: HoldsWorld) -> None:
     corpus.seed(7, ("source", "a"))
-    with pytest.raises(PreconditionFailedError) as e:
+    corpus.fleet = False
+    with pytest.raises(OverloadedError) as e:
         update(add_targets=[_src("b")])
-    assert e.value.extra["reason"] == "holds_not_in_release"
+    assert e.value.extra["reason"] == "holds_not_ready"
     assert corpus.writes == []
 
 
-def test_list_answers_not_in_release(corpus: HoldsWorld) -> None:
-    out = asyncio.run(
-        legal_holds.handle_knowledge_legal_hold_list(
-            KnowledgeLegalHoldListInput(org=ORG, namespace=NS)
+def test_list_answers_the_placement(corpus: HoldsWorld) -> None:
+    def listed() -> Any:
+        return asyncio.run(
+            legal_holds.handle_knowledge_legal_hold_list(
+                KnowledgeLegalHoldListInput(org=ORG, namespace=NS)
+            )
         )
-    )
-    assert out.placement == "not_in_release" and out.holds == []
+
+    corpus.fleet = False
+    out = listed()
+    assert out.placement == "rolling_out" and out.holds == []
+    corpus.fleet = True
+    assert listed().placement == "open"
 
 
 def test_removing_a_target_and_release_are_not_refused_by_the_gate(corpus: HoldsWorld) -> None:
@@ -141,14 +137,15 @@ def test_a_place_dry_run_is_answered_without_lease_gate_or_write(corpus: HoldsWo
     assert corpus.leases_taken == [] and corpus.writes == [] and corpus.fleet_reads == []
 
 
-def test_placement_rolling_out_answers_holds_not_ready(
-    corpus: HoldsWorld, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(legal_holds, "PLACES_HOLDS", True)
+def test_placement_rolling_out_answers_holds_not_ready(corpus: HoldsWorld) -> None:
+    corpus.fleet = False
     with pytest.raises(OverloadedError) as e:
         place(_src("a"))
     assert e.value.extra == {"retry_after_s": 30, "reason": "holds_not_ready"}
     assert e.value.message == legal_holds.PLACE_NOT_READY
+    assert error_class(e.value.code, e.value.status_code)[1] is True
+    assert corpus.fleet_reads == [HOLD_WAITS_MIGRATION]
+    assert corpus.leases_taken == [] and corpus.writes == []
     assert asyncio.run(legal_holds.placement()) == "rolling_out"
 
 
