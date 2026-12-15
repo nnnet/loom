@@ -55,9 +55,10 @@ def _authority(control_plane_url: str) -> str:
 
 
 @pytest.fixture
-def claimed(ch_client: Any, control_plane_url: str) -> str | None:
-    """Run ids are claimed: the DSN of the server's Postgres authority, where a claim is a
-    `loom.run_claims` row, or None for the KeeperMap of a ClickHouse with a Keeper."""
+def claims_dsn(ch_client: Any, control_plane_url: str) -> str | None:
+    """The DSN of the Postgres that holds the claims as `loom.run_claims` rows, or None
+    under the ClickHouse authority, where they are KeeperMap keys. Skips without LOOM_PG_DSN
+    under the Postgres authority, and without a Keeper under the ClickHouse one."""
     if _authority(control_plane_url) == "postgres":
         return os.environ.get("LOOM_PG_DSN") or pytest.skip("LOOM_PG_DSN not set")
     if not _has_keeper(ch_client):
@@ -66,9 +67,9 @@ def claimed(ch_client: Any, control_plane_url: str) -> str | None:
 
 
 @pytest.fixture
-def pg_claims(claimed: str | None) -> str:
+def pg_claims(claims_dsn: str | None) -> str:
     """The DSN of the server's Postgres authority; skips under the ClickHouse authority."""
-    return claimed or pytest.skip("the server under test is not of the Postgres authority")
+    return claims_dsn or pytest.skip("the server under test is not of the Postgres authority")
 
 
 async def _claims_left(ch_client: Any, dsn: str | None, org: str) -> int:
@@ -98,7 +99,7 @@ async def _call(c: httpx.AsyncClient, token: str, op: str, body: dict[str, Any])
 
 @pytest.mark.asyncio
 async def test_concurrent_begins_on_one_run_id_keep_both_runs(
-    control_plane_url: str, ch_client: Any, claimed: str | None
+    control_plane_url: str, ch_client: Any, claims_dsn: str | None
 ) -> None:
     org, ns = unique_org("run-claims"), "run-claims"
     toks = {U: _mint(org, ns, read_user_id=U), V: _mint(org, ns, read_user_id=V)}
@@ -124,12 +125,12 @@ async def test_concurrent_begins_on_one_run_id_keep_both_runs(
                 got = await _call(c, wide, "run.get", {"org": org, "namespace": ns, "run_id": rid})
                 assert got["found"], (i, user)
                 assert got["run"]["user_id"] == user and got["run"]["goal"] == f"{user} {i}"
-    assert await _claims_left(ch_client, claimed, org) == 0
+    assert await _claims_left(ch_client, claims_dsn, org) == 0
 
 
 @pytest.mark.asyncio
 async def test_the_owner_re_begins_its_run_under_the_same_id(
-    control_plane_url: str, claimed: str | None
+    control_plane_url: str, claims_dsn: str | None
 ) -> None:
     org, ns = unique_org("run-claims"), "run-claims"
     tok = _mint(org, ns, read_user_id=U)
@@ -143,7 +144,7 @@ async def test_the_owner_re_begins_its_run_under_the_same_id(
 
 @pytest.mark.asyncio
 async def test_a_closed_run_drops_its_claim_and_still_refuses_another_user(
-    control_plane_url: str, ch_client: Any, claimed: str | None
+    control_plane_url: str, ch_client: Any, claims_dsn: str | None
 ) -> None:
     org, ns = unique_org("run-claims"), "run-claims"
     u_tok, v_tok = _mint(org, ns, read_user_id=U), _mint(org, ns, read_user_id=V)
@@ -151,7 +152,7 @@ async def test_a_closed_run_drops_its_claim_and_still_refuses_another_user(
     async with httpx.AsyncClient(base_url=control_plane_url, timeout=60.0) as c:
         await _call(c, u_tok, "run.begin", {**ident, "user_id": U, "goal": "u"})
         await _call(c, u_tok, "run.complete", {**ident, "status": "completed"})
-        assert await _claims_left(ch_client, claimed, org) == 0
+        assert await _claims_left(ch_client, claims_dsn, org) == 0
         out = await _call(c, v_tok, "run.begin", {**ident, "user_id": V, "goal": "v"})
         assert out["run_id"] != "closed"
         wide = _mint(org, ns)
@@ -161,7 +162,7 @@ async def test_a_closed_run_drops_its_claim_and_still_refuses_another_user(
 
 @pytest.mark.asyncio
 async def test_begins_never_completed_leave_no_claims(
-    control_plane_url: str, ch_client: Any, claimed: str | None
+    control_plane_url: str, ch_client: Any, claims_dsn: str | None
 ) -> None:
     org, ns = unique_org("run-claims"), "run-claims"
     tok = _mint(org, ns, read_user_id=U)
@@ -171,7 +172,7 @@ async def test_begins_never_completed_leave_no_claims(
             *(_call(c, tok, "run.begin", {**ident, "run_id": f"open-{i}"}) for i in range(25)),
             *(_call(c, tok, "run.begin", ident) for _ in range(5)),
         )
-    assert await _claims_left(ch_client, claimed, org) == 0
+    assert await _claims_left(ch_client, claims_dsn, org) == 0
 
 
 @pytest.mark.asyncio
