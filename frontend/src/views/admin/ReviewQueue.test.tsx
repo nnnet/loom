@@ -81,9 +81,8 @@ vi.mock("../../api/upstream", () => ({
   countDependents: vi.fn(async () => 0),
 }));
 // The count of the skill drafts that wait is shared with the sidebar too: none waits.
-vi.mock("../../api/skillDrafts", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../api/skillDrafts")>()),
-  countSkillDrafts: vi.fn(async () => 0),
+vi.mock("../../api/reviewDraftCounts", () => ({
+  countReviewDrafts: vi.fn(async () => ({ skillDrafts: 0, documentDrafts: 0 })),
 }));
 // The Stewardship tab's read, which no other tab makes.
 vi.mock("../../api/stewardship", () => ({
@@ -141,7 +140,7 @@ vi.mock("./restates", async (importOriginal) => {
 });
 import { NO_RESTATES, RESTATES_EVENT, restatesFrom, useRestates } from "./restates";
 import { hasAutoResolved } from "../../api/audit";
-import { countSkillDrafts } from "../../api/skillDrafts";
+import { countReviewDrafts, type ReviewDraftCounts } from "../../api/reviewDraftCounts";
 import { readUpstreamProbe } from "../../api/upstreamProbe";
 import { listUpstreamChanges } from "../../api/upstream";
 import { listStewardship } from "../../api/stewardship";
@@ -1439,7 +1438,7 @@ describe("ReviewQueue", () => {
       window.history.replaceState(null, "", QUEUE);
       invalidateShared();
       vi.mocked(countReview).mockClear();
-      vi.mocked(countSkillDrafts).mockClear();
+      vi.mocked(countReviewDrafts).mockClear();
       vi.mocked(countReview).mockResolvedValue(counts);
       vi.mocked(listConflicts).mockResolvedValue({ rows, next_before_version: null });
       render(<ReviewQueue />);
@@ -1449,46 +1448,46 @@ describe("ReviewQueue", () => {
       await waitFor(() => expect(countReview).toHaveBeenCalled(), WAIT);
       await act(async () => {});
     };
-    vi.mocked(countSkillDrafts).mockResolvedValue(2);
+    vi.mocked(countReviewDrafts).mockResolvedValue({ skillDrafts: 2, documentDrafts: 0 });
     onTestFinished(() => {
       vi.mocked(countReview).mockImplementation(async () => ({ total: 0 }));
-      vi.mocked(countSkillDrafts).mockImplementation(async () => 0);
+      vi.mocked(countReviewDrafts).mockImplementation(async () => ({ skillDrafts: 0, documentDrafts: 0 }));
     });
     seed("ns-a", "admin");
     visit({ total: 0, proposals: 0 });
     await waitFor(() => selected(/Skills/), WAIT);
-    expect(countSkillDrafts).toHaveBeenCalledWith({ org: ORG, namespace: "ns-a" });
+    expect(countReviewDrafts).toHaveBeenCalledWith({ org: ORG, namespace: "ns-a" }, { skills: true, documents: true });
     // The page's own move is not a pick: the address names no tab.
     expect(address()).toBe(QUEUE);
 
     // A proposal that waits comes first, and no draft is counted.
     visit({ total: 0, proposals: 1 });
     await waitFor(() => selected(/Proposals/), WAIT);
-    expect(countSkillDrafts).not.toHaveBeenCalled();
+    expect(countReviewDrafts).not.toHaveBeenCalled();
 
     // An open conflict keeps Conflicts.
     visit({ total: 1, proposals: 0 }, [conflict("city")]);
     await screen.findByText("value of city", {}, WAIT);
     await counted();
     selected(/Conflicts/);
-    expect(countSkillDrafts).not.toHaveBeenCalled();
+    expect(countReviewDrafts).not.toHaveBeenCalled();
 
     // A tab picked while the draft count is out stays.
-    let answer: (n: number) => void = () => {};
-    vi.mocked(countSkillDrafts).mockImplementationOnce(() => new Promise<number>((r) => (answer = r)));
+    let answer: (counts: ReviewDraftCounts) => void = () => {};
+    vi.mocked(countReviewDrafts).mockImplementationOnce(() => new Promise<ReviewDraftCounts>((r) => (answer = r)));
     visit({ total: 0, proposals: 0 });
-    await waitFor(() => expect(countSkillDrafts).toHaveBeenCalledTimes(1), WAIT);
+    await waitFor(() => expect(countReviewDrafts).toHaveBeenCalledTimes(1), WAIT);
     await userEvent.click(screen.getByRole("tab", { name: /Duplicates/ }));
-    await act(async () => answer(2));
+    await act(async () => answer({ skillDrafts: 2, documentDrafts: 0 }));
     selected(/Duplicates/);
 
-    // A writer decides on no draft: none is counted, and the page stays on Conflicts.
+    // A writer cannot decide a skill draft, so the page stays on Conflicts.
     seed("ns-a", "writer");
     visit({ total: 0, proposals: 0 });
     await screen.findByText("No conflicts", {}, WAIT);
     await counted();
     selected(/Conflicts/);
-    expect(countSkillDrafts).not.toHaveBeenCalled();
+    expect(countReviewDrafts).not.toHaveBeenCalled();
   });
 
   it("offers no suggestion on a sensitive conflict", async () => {

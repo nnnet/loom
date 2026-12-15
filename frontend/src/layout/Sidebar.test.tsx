@@ -36,17 +36,13 @@ vi.mock("../api", async (importOriginal) => {
     countNewAgents: vi.fn(async () => 0), // The badge asks for a number
   };
 });
-// A writer's badge counts the document drafts that wait: none.
-vi.mock("../api/documentDraftCount", () => ({ countDocumentDrafts: vi.fn(async () => 0) }));
 // The sidebar asks through sharedHasAutoResolved, which calls api/audit.
 vi.mock("../api/audit", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/audit")>()),
   hasAutoResolved: vi.fn(async () => false),
 }));
-// The sidebar asks through sharedSkillDraftCount, which calls api/skillDrafts: no draft waits.
-vi.mock("../api/skillDrafts", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../api/skillDrafts")>()),
-  countSkillDrafts: vi.fn(async () => 0),
+vi.mock("../api/reviewDraftCounts", () => ({
+  countReviewDrafts: vi.fn(async () => ({ skillDrafts: 0, documentDrafts: 0 })),
 }));
 // The Review queue's dot asks through sharedUpstreamProbe: no note waits.
 vi.mock("../api/upstreamProbe", () => ({
@@ -60,7 +56,7 @@ vi.mock("../api/runsNeedYou", async (importOriginal) => ({
 import { getBudgetStatus, countNewAgents, countReview, listMine } from "../api";
 import { readUpstreamProbe } from "../api/upstreamProbe";
 import { hasAutoResolved } from "../api/audit";
-import { countSkillDrafts } from "../api/skillDrafts";
+import { countReviewDrafts } from "../api/reviewDraftCounts";
 import { runsNeedingYou } from "../api/runsNeedYou";
 import { ApiError } from "../lib/errors";
 
@@ -116,7 +112,7 @@ describe("Sidebar admin drawer", () => {
     expect(getBudgetStatus).not.toHaveBeenCalled();
     expect(countNewAgents).not.toHaveBeenCalled();
     expect(hasAutoResolved).not.toHaveBeenCalled();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
+    expect(countReviewDrafts).not.toHaveBeenCalled();
   });
 
   // Fails if a viewer has no rail entry, if its count is not read or not drawn, or if the
@@ -158,7 +154,10 @@ describe("Sidebar admin drawer", () => {
       viewHref("admin:review_queue"),
     ]);
     expect(screen.queryByText("Review")).not.toBeInTheDocument();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
+    expect(countReviewDrafts).toHaveBeenCalledExactlyOnceWith(
+      { org: "dev", namespace: "team-a" },
+      { skills: false, documents: true },
+    );
     expect(getBudgetStatus).not.toHaveBeenCalled();
   });
 
@@ -177,7 +176,7 @@ describe("Sidebar admin drawer", () => {
     await painted();
     expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
     expect(countReview).not.toHaveBeenCalled();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
+    expect(countReviewDrafts).not.toHaveBeenCalled();
     expect(getBudgetStatus).not.toHaveBeenCalled();
   });
 
@@ -368,28 +367,31 @@ describe("Sidebar admin drawer", () => {
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
   });
 
-  // The count adds the skill drafts that wait, from a read made only for a role that decides
-  // on them. Fails if the sum leaves them out, if a count that failed is drawn as a number
-  // or kept from the other counts, or if a role below admin makes the call.
+  // The badge sums the drafts the caller may decide on. A missing draft count leaves
+  // the other badge counts visible.
   it("adds waiting drafts to the Review queue badge", async () => {
     sessionStorage.clear();
     vi.mocked(countReview).mockResolvedValueOnce({ total: 2, proposals: 3 });
-    vi.mocked(countSkillDrafts).mockResolvedValueOnce(4);
+    vi.mocked(countReviewDrafts).mockResolvedValueOnce({ skillDrafts: 4, documentDrafts: 2 });
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     const counted = render(<Sidebar />);
     await painted();
-    expect(countSkillDrafts).toHaveBeenCalledTimes(1);
-    expect(countSkillDrafts).toHaveBeenCalledWith({ org: "dev", namespace: "team-a" });
-    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("9");
+    expect(countReviewDrafts).toHaveBeenCalledTimes(1);
+    expect(countReviewDrafts).toHaveBeenCalledWith(
+      { org: "dev", namespace: "team-a" },
+      { skills: true, documents: true },
+    );
+    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("11");
     expect(useStore.getState().adminBadges?.skillDrafts).toBe(4);
+    expect(useStore.getState().adminBadges?.documentDrafts).toBe(2);
     counted.unmount();
 
     // A count that failed is unknown: the other counts stand, and it is no zero.
     sessionStorage.clear();
     invalidateShared();
     vi.mocked(countReview).mockResolvedValueOnce({ total: 2, proposals: 0 });
-    vi.mocked(countSkillDrafts).mockRejectedValueOnce(new Error("refused"));
+    vi.mocked(countReviewDrafts).mockRejectedValueOnce(new Error("refused"));
     const refused = render(<Sidebar />);
     await painted();
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
@@ -397,25 +399,32 @@ describe("Sidebar admin drawer", () => {
     refused.unmount();
 
     // Alone, it draws no number, and neither does a server that answers no count.
-    for (const unknown of [() => Promise.reject(new Error("refused")), async () => null]) {
+    for (const unknown of [
+      () => Promise.reject(new Error("refused")),
+      async () => ({ skillDrafts: null, documentDrafts: null }),
+    ]) {
       sessionStorage.clear();
       invalidateShared();
-      vi.mocked(countSkillDrafts).mockImplementationOnce(unknown);
+      vi.mocked(countReviewDrafts).mockImplementationOnce(unknown);
       const alone = render(<Sidebar />);
       await painted();
       expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
       alone.unmount();
     }
 
-    // A writer's poll counts no draft: with no conflict or proposal its entry has no number.
+    // A writer counts the document drafts alone.
     sessionStorage.clear();
     invalidateShared();
-    vi.mocked(countSkillDrafts).mockClear();
+    vi.mocked(countReviewDrafts).mockClear();
+    vi.mocked(countReviewDrafts).mockResolvedValueOnce({ skillDrafts: null, documentDrafts: 3 });
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "writer")]);
     render(<Sidebar />);
     await painted();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
-    expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
+    expect(countReviewDrafts).toHaveBeenCalledWith(
+      { org: "dev", namespace: "team-a" },
+      { skills: false, documents: true },
+    );
+    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("3");
     // Five draws of the sidebar, each with its badge reads.
   }, 15_000);
 
@@ -446,7 +455,9 @@ describe("Sidebar admin drawer", () => {
   // the Review queue page share.
   it("reads the count again after a decision", async () => {
     sessionStorage.clear();
-    vi.mocked(countSkillDrafts).mockResolvedValueOnce(2).mockResolvedValueOnce(1);
+    vi.mocked(countReviewDrafts)
+      .mockResolvedValueOnce({ skillDrafts: 2, documentDrafts: 0 })
+      .mockResolvedValueOnce({ skillDrafts: 1, documentDrafts: 0 });
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
@@ -454,7 +465,7 @@ describe("Sidebar admin drawer", () => {
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
     act(() => useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 })));
     await painted();
-    expect(countSkillDrafts).toHaveBeenCalledTimes(2);
+    expect(countReviewDrafts).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("1");
   });
 

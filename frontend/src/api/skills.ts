@@ -3,10 +3,6 @@
 // skill: a save of a draft, a fork of another namespace's skill, a delete and a decision.
 import { post } from "../api";
 import type { Coverage, Identity, RequestOpts } from "../api";
-import { WAITING_DRAFTS } from "./skillDrafts";
-
-// The badge's count of the drafts that wait, which the boot chunk holds.
-export { countSkillDrafts } from "./skillDrafts";
 
 // ===== Skills =====
 
@@ -100,8 +96,15 @@ export async function listSkills(
   );
 }
 
-/** One page of the skills of `id.namespace` whose draft waits for review: the read
- *  `countSkillDrafts` counts, with its rows. `cursor` is the previous page's `next_cursor`. */
+const WAITING_DRAFTS = {
+  namespace_scope: "this",
+  kind: "team",
+  state: "all",
+  open_draft_only: true,
+} as const;
+
+/** List the namespace's skill drafts that wait for review.
+ *  `cursor` is the previous page's `next_cursor`. */
 export async function listSkillDrafts(
   id: Pick<Identity, "org" | "namespace">,
   opts: { cursor?: string } & RequestOpts = {},

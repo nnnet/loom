@@ -29,7 +29,7 @@ import {
   storedToken,
 } from "../api";
 import { hasAutoResolved } from "../api/audit";
-import { countSkillDrafts } from "../api/skillDrafts";
+import { countReviewDrafts, type ReviewDraftCounts, type ReviewDraftKinds } from "../api/reviewDraftCounts";
 import { readUpstreamProbe, type UpstreamProbe } from "../api/upstreamProbe";
 import { isRecord } from "./guards";
 
@@ -118,14 +118,16 @@ export function sharedHasAutoResolved(id: Pick<Identity, "org" | "namespace">): 
   );
 }
 
-/** How many skill drafts wait in the namespace (null when the server answers no count),
- *  once per 25 s for every asker: the sidebar's Review queue badge and the Review queue
- *  page's first tab ask for the same number. `fresh` drops the answer held, for the read
- *  after a decision. A static import, as `sharedHasAutoResolved`'s is. */
-export function sharedSkillDraftCount(id: Pick<Identity, "org" | "namespace">, fresh = false): Promise<number | null> {
-  const key = `skill_drafts:${id.org}/${id.namespace}`;
-  if (fresh) invalidateShared(key);
-  return shared(key, 25_000, () => countSkillDrafts({ org: id.org, namespace: id.namespace }));
+/** Share the badge's draft counts with the Review queue's first tab. The next read
+ *  after a decision discards the cached count. */
+export function sharedReviewDraftCounts(
+  id: Pick<Identity, "org" | "namespace">,
+  kinds: ReviewDraftKinds,
+  fresh = false,
+): Promise<ReviewDraftCounts> {
+  const key = `review_drafts:${id.org}/${id.namespace}:${kinds.skills}:${kinds.documents}`;
+  if (fresh) cache.delete(key);
+  return shared(key, 25_000, () => countReviewDrafts(id, kinds));
 }
 
 /** The namespace's Review queue counts (`countReview`), once per 25 s for every asker: the

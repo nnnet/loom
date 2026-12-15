@@ -1587,9 +1587,17 @@ export async function installApi(page: Page, options: InstallOptions = {}): Prom
         return json(agentSessionsFixture());
       case "/v1/code.session_timeline":
         return json(sessionTimelineFixture());
+      case "/v1/namespace.worklist":
+        if (body.count_only && Array.isArray(body.kinds)) {
+          return json({
+            kinds: body.kinds
+              .filter((kind) => kind === "skill_draft" || kind === "document_draft")
+              .map((kind) => ({ kind, total: 0 })),
+          });
+        }
+        break;
       case "/v1/skill.list":
-        // The built-in skills hold no draft: the Review queue's count of the drafts that
-        // wait is zero here.
+        // The built-in skills hold no draft.
         if (body.open_draft_only) return json({ skills: [], total: 0, next_cursor: "" });
         return json({
           skills: ["loom", "loom-code", "loom-memory"].map((name) => ({

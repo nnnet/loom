@@ -75,7 +75,7 @@ import { canCall } from "../../lib/canCall";
 import {
   sharedHasAutoResolved,
   sharedReviewCount,
-  sharedSkillDraftCount,
+  sharedReviewDraftCounts,
   sharedUpstreamProbe,
 } from "../../lib/sharedReads";
 import { useRowNav } from "../../lib/useRowNav";
@@ -251,6 +251,7 @@ export function ReviewQueue() {
   const definitionsReason = callReason("memory.definitions.list", queueRole, whoami, identity.namespace);
   // A role that decides on a skill draft: the first count asks how many wait only for it.
   const decidesSkills = canCall("skill.decide", role, whoami);
+  const decidesDocuments = canCall("knowledge.draft_decide", role, whoami);
   // The name the Definitions tab's differing names are filtered to (`?term=`). Clearing it
   // rewrites the address in place, which draws nothing: the count draws the page again.
   const term = useUrlParam("term");
@@ -286,14 +287,17 @@ export function ReviewQueue() {
     (_signal, live) => {
       if (quiet?.scope !== scopeKey || !decidesSkills) return;
       // The number the sidebar's badge reads, so the page and the sidebar share one read.
-      sharedSkillDraftCount({ org: identity.org, namespace: identity.namespace })
-        .then((waiting) => {
+      sharedReviewDraftCounts(
+        { org: identity.org, namespace: identity.namespace },
+        { skills: decidesSkills, documents: decidesDocuments },
+      )
+        .then(({ skillDrafts }) => {
           // A tab picked while the count was out stays.
-          if (live() && waiting && picks.current === quiet.picks) setTab("skills");
+          if (live() && skillDrafts && picks.current === quiet.picks) setTab("skills");
         })
         .catch(() => {});
     },
-    [quiet, scopeKey, decidesSkills],
+    [quiet, scopeKey, decidesSkills, decidesDocuments],
   );
   // A link or browser history can change the tab without remounting the page. An address
   // that asks for none leaves the tab as it is.

@@ -6,14 +6,13 @@ import { Tip } from "../components/ui/Tooltip";
 import { useStore, viewHref, type AdminBadges, type View } from "../lib/state";
 import { countNewAgents, storedToken, type MyNamespaceEntry, type WhoAmI } from "../api";
 import { memoryReadLimits } from "../lib/readScope";
-import { countDocumentDrafts } from "../api/documentDraftCount";
 import { runsBadgeLabel } from "../api/runsNeedYou";
 import { readSession, useAfterPaint, writeSession } from "../lib/afterPaint";
 import {
   sharedBudgetStatus,
   sharedHasAutoResolved,
   sharedReviewCount,
-  sharedSkillDraftCount,
+  sharedReviewDraftCounts,
   sharedUpstreamProbe,
 } from "../lib/sharedReads";
 import { canAdministerOrgs, hasOrgAdminClaim, hasPlatformAdminClaim, isNamespaceAdmin } from "../lib/role";
@@ -370,27 +369,14 @@ export function Sidebar() {
             }),
         );
       }
-      // The skill drafts that wait, counted only for a role that decides on them. A read
-      // that fails or answers no count leaves the number unknown, which adds nothing.
-      if (wholeNamespace && canCall("skill.decide", roleHere, whoami)) {
+      const skills = canCall("skill.decide", roleHere, whoami);
+      const documents = canCall("knowledge.draft_decide", roleHere, whoami);
+      if (wholeNamespace && (skills || documents)) {
         tasks.push(
-          // Shared with the Review queue page, whose first tab asks for the same number.
-          sharedSkillDraftCount({ org: identity.org, namespace: identity.namespace }, fresh)
-            .then((count) => {
-              next.skillDrafts = count;
-            })
-            .catch(() => {
-              /* hide */
-            }),
-        );
-      }
-      // The document drafts that wait, counted for a role that publishes them (a writer):
-      // the badge alone asks, and each tick counts again.
-      if (wholeNamespace && canCall("knowledge.draft_decide", roleHere, whoami)) {
-        tasks.push(
-          countDocumentDrafts({ org: identity.org, namespace: identity.namespace })
-            .then((count) => {
-              next.documentDrafts = count;
+          sharedReviewDraftCounts({ org: identity.org, namespace: identity.namespace }, { skills, documents }, fresh)
+            .then(({ skillDrafts, documentDrafts }) => {
+              next.skillDrafts = skillDrafts;
+              next.documentDrafts = documentDrafts;
             })
             .catch(() => {
               /* hide */
