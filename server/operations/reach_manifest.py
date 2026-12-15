@@ -1516,6 +1516,7 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
     "question.ask": ("sdk_method",),
     "run.active": (
         "sdk_method",
+        "sdk_example",
         "dashboard",
     ),
     "run.begin": (

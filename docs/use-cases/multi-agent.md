@@ -53,6 +53,10 @@ Do not pick ClickHouse Loom when one developer on one machine does not want a se
   a claimed task has one owner at a time. [Tasks, decisions and policies](../features/tasks-and-decisions.md)
 - **Decisions.** What was decided in a case like this, why, and whether it worked.
   [Decisions](../features/tasks-and-decisions.md#decisions)
+- **Parallel coding agents.** What each active run is doing, the checks it ran against
+  its task's requirements, overlaps before two runs change the same code, and the
+  questions an unattended agent asks a person.
+  [Parallel coding agents on one repository](parallel-coding-agents.md)
 - **Working memory.** Text an agent is given every time instead of finding it by
   search, separate from long-term memory. [Working memory and profiles](../features/memory/working-memory-and-profiles.md)
 - **Context packs.** `context.pack` builds the bounded bundle an agent loads at the start

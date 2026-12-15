@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from tests.integration._eventually import eventually
-from tests.integration._guide_commands import LoomCall, printed_calls
+from tests.integration._guide_commands import LoomCall, filled, printed_calls
 from tests.integration._resources import past_rate_limit, unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -114,10 +114,13 @@ async def test_the_recipe_grades_a_sessions_run_and_the_revision_read_shows_it(
         "run.grade",
         "run.list",
         "run.revision_runs",
+        # Post checks from CI, run by the next test.
+        "run.list",
+        "run.progress",
         "run.list",
     ]
     by_marker, graded, checked, revisions, ungraded = [
-        await session.loom.run(line) for line in session.lines
+        await session.loom.run(line) for line in session.lines[:4] + session.lines[6:]
     ]
 
     # The marker in the first prompt finds the run.
@@ -170,3 +173,24 @@ async def test_an_open_run_is_skipped_and_the_answer_says_so(session: _Session) 
 
     assert (answer["graded"], answer["run_ids"]) == (0, [])
     assert (answer["skipped_active"], answer["unchanged"]) == (1, 0)
+
+
+async def test_a_check_from_ci_lands_on_the_closed_run_once(session: _Session) -> None:
+    """The section on checks from CI: its list finds the session's closed run, and its
+    check, posted twice as a re-run of the job would, is stored once with the requirement
+    it names."""
+    await session.close()
+    found, post = session.lines[4:6]
+    assert (await session.loom.run(found))["runs"] == [{"run_id": RUN, "status": "completed"}]
+    line = filled(post, {"run_id": RUN})
+    for _ in range(2):
+        assert (await session.loom.run(line))["checks_recorded"] == 1
+
+    run = await session.post("run.get", HOME, run_id=RUN)
+    (check,) = run["check_runs"]
+    assert (check["check_id"], check["result"], check["source"]) == (
+        "build-4821-pytest",
+        "pass",
+        "ci",
+    )
+    assert (check["requirement"], check["actor"]) == ("R2", "process:sa:pipeline")

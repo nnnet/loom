@@ -27,6 +27,7 @@ does for that need and where to start.
 | A local memory server with no Docker (coming soon)                                                       | [Loom Lite](loom-lite.md)                                                           |
 | Lower model cost for coding agents                                                                       | [Coding-agent cost](coding-agent-cost.md)                                           |
 | Software-factory memory and handoffs between implementation and review agents                            | [Software factory memory](multi-agent.md)                                           |
+| See and coordinate parallel coding agents on one repository                                              | [Parallel coding agents](parallel-coding-agents.md)                                 |
 | Hand work to another agent through a durable task inbox (experimental API)                               | [Task inboxes](../features/tasks-and-decisions.md#task-inbox)                       |
 | Memory, recall, audit and erasure for autonomous agents                                                  | [Autonomous agents](autonomous-agents.md)                                           |
 | Inspect agent runs, memory provenance, request latency and model costs                                   | [AI agent observability](runs-and-pr-history.md#observe-an-ai-agent-run)            |

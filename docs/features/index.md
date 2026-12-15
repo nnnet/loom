@@ -26,8 +26,8 @@ Loom gives agents memory, source material, and records of prior work in a namesp
 ## Track work across sessions
 
 - [Conversations and sessions](conversations-and-sessions.md) cover transcript capture and session briefs.
-- [Runs](runs.md) record task execution and the memories it used.
-- [Tasks and decisions](tasks-and-decisions.md) give agents a shared inbox and a decision record.
+- [Runs](runs.md) record task execution and the memories it used, and an active run's live state, checks and overlaps with other runs.
+- [Tasks and decisions](tasks-and-decisions.md) give agents a shared inbox, a decision record, and questions an agent asks a person.
 - [Plans and handoffs](plans-and-handoffs.md) show where a plan, a progress note and a handoff go.
 - [Tracker](tracker/overview.md) connects issues, pull requests, and CI history.
 - [Entity graph](entity-graph.md) relates entities from namespace data.

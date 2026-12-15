@@ -111,6 +111,61 @@ async def test_ledger_run_credits_the_fact_it_relied_on(monkeypatch: pytest.Monk
     assert "run.begin" in ops(calls) and ops(calls)[-1] == "run.complete"
 
 
+# ---- run_coordination_loop --------------------------------------------------
+
+
+async def test_run_coordination_loop_reports_checks_and_asks(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The worker begins its run with the task and its requirements, reports each check
+    with the requirement it covers, asks one question and waits on it in its inbox, and
+    closes the run with a summary; the orchestrator polls for stuck and waiting runs."""
+    asked = {"question_id": "q-1a2b3c4d5e", "inbox": "questions-examples", "run_id": "run-1"}
+    answer = {"choice": "retry", "label": "Retry twice, then fail"}
+
+    def handler(op: str, body: dict[str, Any]) -> dict[str, Any] | None:
+        if op == "run.begin":
+            return {"run_id": "run-1", "status": "active"}
+        if op == "question.ask" and "question_id" in body:
+            return {**asked, "status": "answered", "answer": answer}
+        if op == "question.ask":
+            return {**asked, "status": "open"}
+        if op == "run.active":
+            return {
+                "runs": [{"run_id": "run-1", "state": "waiting_on_person", "reason": "question"}]
+            }
+        return None
+
+    calls = serve(monkeypatch, handler)
+    example = load("run_coordination_loop")
+    await example.main()
+    assert {"run.begin", "run.progress", "question.ask", "run.complete", "run.active"} == set(
+        ops(calls)
+    )
+    assert {(b["org"], b["namespace"]) for _, b in calls} == {("dev", "examples")}
+    begin = next(b for op, b in calls if op == "run.begin")
+    assert (begin["task_id"], begin["requirements"]) == (example.TASK_ID, example.REQUIREMENTS)
+    checks = [c for op, b in calls if op == "run.progress" for c in b.get("checks", [])]
+    assert [(c["name"], c["result"], c["requirement"]) for c in checks] == [
+        ("pytest", "fail", "R1"),
+        ("pytest", "pass", "R1"),
+        ("ruff", "pass", "R2"),
+    ]
+    ask, poll = (b for op, b in calls if op == "question.ask")
+    assert (ask["run_id"], ask["recommended"]) == ("run-1", "retry")
+    assert [o["id"] for o in ask["options"]] == ["retry", "fail"]
+    assert (poll["question_id"], poll["to"]) == (asked["question_id"], asked["inbox"])
+    active = next(b for op, b in calls if op == "run.active")
+    assert active["namespaces"] == ["examples"]
+    assert (active["states"], active["stuck_idle_seconds"]) == (example.WATCHED, 3600)
+    complete = next(b for op, b in calls if op == "run.complete")
+    assert complete["status"] == "completed"
+    assert answer["label"] in complete["summary"]["done"]
+    out = capsys.readouterr().out
+    assert "loom questions answer q-1a2b3c recommended --namespace examples" in out
+    assert "orchestrator: run-1 is waiting_on_person (question)" in out
+
+
 # ---- onboarding_walkthrough -------------------------------------------------
 
 

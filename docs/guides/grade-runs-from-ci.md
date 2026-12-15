@@ -108,7 +108,15 @@ The job posts each check it ran to a run of the session with `run.progress` and
 
 ```console
 $ loom call run.list namespace=alice-home agent='*' session_id=build-4821 fields:='["run_id","status"]'
-$ loom call run.progress namespace=alice-home run_id=<run_id> checks:='[{"check_id":"build-4821-pytest","name":"pytest","result":"pass","command":"pytest -q","summary":"212 passed","source":"ci"}]'
+$ loom call run.progress namespace=alice-home run_id=<run_id> checks:='[{"check_id":"build-4821-pytest","name":"pytest","result":"pass","command":"pytest -q","summary":"212 passed","source":"ci","requirement":"R2"}]'
+```
+
+A job that builds a pull request finds the runs that produced it instead, each with its
+`run_id` and `namespace`, and posts to each run in its own namespace
+([runs of a pull request](../features/runs.md#runs-of-a-pull-request)):
+
+```console
+$ loom runs --pr 851 --repo github.com/acme/api --json
 ```
 
 - **One check per id.** A `check_id` the job derives from its build and the check's
@@ -120,7 +128,8 @@ $ loom call run.progress namespace=alice-home run_id=<run_id> checks:='[{"check_
   a check names the one it covers, and `run.get` marks the requirement covered once a
   check naming it passed and no later check of the same name failed.
 - **The token.** It needs the `writer` role on the namespace that holds the run; a run
-  the token cannot read answers 404.
+  the token cannot read answers 404, and so does one the list shows only as presence
+  (`presence_only` true).
 
 `run.get` lists the run's checks by name with the newest result and how many in a row
 ended the same, and its newest checks with the principal that posted each

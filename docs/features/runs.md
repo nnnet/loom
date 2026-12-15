@@ -2634,4 +2634,7 @@ See [configuration: dedup and expiry](../reference/configuration.md#dedup-and-ex
 - [Read receipts](../architecture/read-receipts.md) — the revision of an item a run's
   read carried.
 - [Run coordination](../architecture/run-coordination.md) — the live-state table, its
-  version rule, the state rules and their erasure.
+  version rule, the state rules, their erasure and the statements that
+  [measure use](../architecture/run-coordination.md#measuring-use).
+- [Parallel coding agents on one repository](../use-cases/parallel-coding-agents.md) —
+  the journeys that use runs, overlaps and questions together.

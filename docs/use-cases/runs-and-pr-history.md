@@ -84,6 +84,9 @@ request ID for any slow operation so you can inspect both records.
 
 - **Runs.** `run.begin` and `run.complete` record a task's goal, status, the memories the
   agent relied on and what it wrote. [Runs](../features/runs.md)
+- **Runs while they work.** An active run's state, its checks, its overlaps with other
+  runs and its questions to a person, and the run behind a line of merged code.
+  [Parallel coding agents on one repository](parallel-coding-agents.md)
 - **Conversations and session briefs.** Recorded sessions are searchable, and a session
   brief lets the next session resume. Recording is off until the namespace owner turns it
   on with `conversation.set_logging(enabled=true)`. [Conversations and sessions](../features/conversations-and-sessions.md) ·

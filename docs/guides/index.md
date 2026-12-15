@@ -28,6 +28,9 @@ Choose a task to connect an agent, put shared context to work, or evaluate a wor
   Keep both, or import the notes into Loom and switch the client's memory off.
 - [Pass decisions between coding and review agents](../use-cases/multi-agent.md).
   Give the next session the decision, source revision, and checks it needs.
+- [Coordinate parallel coding agents on one repository](../use-cases/parallel-coding-agents.md).
+  See what each session is doing, warn agents before they change the same code, and
+  answer the questions they ask.
 - [Build a knowledge factory](../use-cases/knowledge-factory.md). Turn source documents
   and agent lessons into knowledge a later session can verify.
 - [Run the other cases of the knowledge factory example](knowledge-factory-cases.md).

@@ -114,6 +114,7 @@ SURFACE_SENTENCES = (
     "Couldn't read this run's checks, or which requirements they cover.",
     "Edited paths are kept for 30 days.",
     "It waits on a question in an inbox you do not read.",
+    "PR history is off on this deployment: an operator sets LOOM_CODE_PR_HISTORY_ENABLED=true.",
 )
 # Where a surface prints them: the Python SDK's commands, the dashboard and the plugin.
 _SURFACE_SOURCES = (
@@ -126,6 +127,9 @@ _HOOKS = ROOT / "integrations" / "claude-code-plugin" / "hooks" / "HOOKS.md"
 # The dashboard's sidebar, which names each admin page, and the client of its admin routes.
 _SIDEBAR = ROOT / "frontend" / "src" / "layout" / "Sidebar.tsx"
 _ADMIN_API = ROOT / "frontend" / "src" / "api" / "admin.ts"
+# The use-case page, which links each feature page's table, and the loop example it holds.
+USE_CASE = DOCS / "use-cases" / "parallel-coding-agents.md"
+_LOOP_EXAMPLE = ROOT / "examples" / "run_coordination_loop.py"
 
 
 def _rows(page: str) -> list[dict[str, str]]:
@@ -324,8 +328,8 @@ def test_settings_the_pages_name_exist() -> None:
         for name in re.findall(r"`(LOOM_[A-Z_]+)`", line.split("|")[1])
     }
     known = {f"LOOM_{name.upper()}" for name in Settings.model_fields} | NON_SETTINGS_ENV | plugin
-    for page in [*PAGES.values(), _ARCHITECTURE]:
-        named = set(re.findall(r"LOOM_RUN_[A-Z_]+", page.read_text()))
+    for page in [*PAGES.values(), _ARCHITECTURE, USE_CASE]:
+        named = set(re.findall(r"LOOM_(?:RUN|QUESTION)_[A-Z_]+", page.read_text()))
         assert named <= known, f"{page.name}: {sorted(named - known)}"
 
 
@@ -367,8 +371,44 @@ def _surface_literals() -> str:
 
 def test_quoted_sentences_are_printed_by_a_surface() -> None:
     printed = _surface_literals()
-    for page in PAGES.values():
+    for page in [*PAGES.values(), USE_CASE]:
         text = " ".join(page.read_text(encoding="utf-8").split())
         for sentence in SURFACE_SENTENCES:
             if sentence in text:
                 assert sentence in printed, f"{page.name}: no surface prints {sentence!r}"
+
+
+def test_the_runs_page_names_both_presence_switches() -> None:
+    """Who sees a run names the deployment's scope with its values, and the run's own
+    choice with the plugin's option and variable that turn it off."""
+    text = section(PAGES["runs"], "## Who sees a run")
+    for word in (
+        "LOOM_RUN_PRESENCE_SCOPE",
+        "`maintainers`",
+        "`readers`",
+        "`off`",
+        "`presence: on`",
+    ):
+        assert word in text, word
+    assert re.search(r"`run_presence\b", text) and re.search(r"`LOOM_RUN_PRESENCE=", text)
+
+
+def test_the_use_case_page_links_each_table_and_copies_none() -> None:
+    """The use-case page links each feature page's section that lists its surfaces and
+    holds no table of actions of its own."""
+    text = USE_CASE.read_text()
+    for target in (
+        "../features/runs.md#every-action-on-every-surface",
+        "../features/code-index/history-and-prs.md#every-action-on-every-surface",
+        "../features/tasks-and-decisions.md#questions",
+        "../features/runs.md#client-coverage",
+    ):
+        assert f"]({target})" in text, target
+    assert not [line for line in text.splitlines() if line.startswith("| Action")]
+
+
+def test_the_use_case_page_holds_the_loop_example_whole() -> None:
+    """The page's python block is the example file, byte for byte, so the loop the page
+    shows is the one the smoke test runs."""
+    blocks = re.findall(r"^```python\n(.*?)^```$", USE_CASE.read_text(), re.DOTALL | re.MULTILINE)
+    assert blocks == [_LOOP_EXAMPLE.read_text()]
