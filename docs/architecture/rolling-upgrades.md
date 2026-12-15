@@ -44,8 +44,11 @@ first boot copies each one's live ClickHouse rows before the process serves or l
 workers (`server/core/pg_copy.py`, [how a table
 moves](storage-layout.md#how-a-table-moves)). The copy runs once, a page per transaction
 from the last key copied, so a boot cut short goes on where it stopped and processes booting
-together share it; `loom migrate` runs it too. ClickHouse-only reads and writes those tables
-in ClickHouse as before.
+together share it; `loom migrate` runs it too. A KeeperMap (`oauth_signin_state`) is read
+once instead, by one streamed statement each booting process cuts into pages, since every
+read of it lists the whole table in Keeper, and each page's keys are dropped from Keeper
+once Postgres holds them, so a resumed copy reads only the keys not yet moved.
+ClickHouse-only reads and writes those tables in ClickHouse as before.
 
 ## The rules
 

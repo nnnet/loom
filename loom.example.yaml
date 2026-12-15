@@ -989,6 +989,14 @@ settings:
   # bounds the rows unseen addresses write; ClickHouse-only has no such bound. [live]
   # auth_attempts_new_keys_per_window: 500000
 
+  # Under the Postgres authority, the device sign-ins (`loom login`) the deployment
+  # starts per 15 minutes: the only sign-in state written before anyone has
+  # authenticated. Past it a new device sign-in answers 429 (slow_down) and /v1/health
+  # reports `oauth_signin_state_full`; codes, sessions and browser sign-ins are never
+  # refused by it. ClickHouse-only bounds its sign-in state by the KeeperMap's key limit
+  # instead. [live]
+  # oauth_device_starts_per_window: 500000
+
   # Workload-token exchanges (RFC 8693) one trust may make in 10 minutes,
   # deployment-wide; past it /oauth/token answers 429 until older ones age out.
   # [restart]

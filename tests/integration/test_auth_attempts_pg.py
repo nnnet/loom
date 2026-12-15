@@ -187,7 +187,7 @@ async def test_the_sweeps_keep_each_kind_its_window(admin: Any) -> None:
     for i, ago in enumerate((3700, 86000, 86500)):
         await _seed_bucket(admin, "invite.mail.address", f"d{i}", ago)
     await _seed_bucket(admin, "invite.mail.address.ok", "d1", 86500)
-    hour, day = pg_retention_sweep.sweeps()
+    hour, day, _ = pg_retention_sweep.sweeps()
     assert await hour.due_age(None) == pytest.approx(3900 - 3610, abs=5)
     # Oldest first, in batches from the cursor.
     n, last = await hour.delete(2, None)
@@ -442,5 +442,9 @@ async def test_the_auth_sweep_worker_runs_a_pass(admin: Any) -> None:
         result = await pg_retention_sweep.run_pass()
     finally:
         pass_context.clear()
-    assert result.deleted == {"expired_attempts": 1, "expired_day_attempts": 0}
+    assert result.deleted == {
+        "expired_attempts": 1,
+        "expired_day_attempts": 0,
+        "expired_signin_state": 0,
+    }
     assert await _rows(admin) == []

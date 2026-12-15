@@ -2673,10 +2673,7 @@ expiry cannot prove that every process is stopped.
   not tell apart.
 - `loom cell limit --cell <cell> --closed` closes a cell to new orgs, `--open` reopens
   a serving cell, and `--placements-max <n>` sets its placement quota (`--placements-max none`
-  clears it). A cell past half of its [sign-in state
-  limit](../operations/sso.md#sign-in-state-in-clickhouse-keeper) is limited by the steps
-  for its kind of cell in [when a cell nears its
-  budget](../operations/postgres.md#when-a-cell-nears-its-budget).
+  clears it).
 - `loom cell remove --cell <cell>` removes the directory row of an `attaching` cell
   with no placement. For both first and later cells, keep `LOOM_CELL=<cell>` and the
   registered store settings on the control client. Removal takes the direct marked

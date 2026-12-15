@@ -22,6 +22,7 @@ from server.auth.attempts import Attempts, address_key, client_address
 from server.auth.jwt import new_jti
 from server.auth.oauth_store import CodeReplayed, Device, token_id
 from server.auth.org_connections import DEPLOYMENT_IDP, Via
+from server.core import pg
 from server.core.ttl_cache import TtlCache
 from server.observability import audit
 from server.settings import settings
@@ -71,6 +72,19 @@ async def _look_up_counted(code_id: str, key: str) -> Device | None:
         raise _TooManyWrong from e
 
 
+async def _start_admitted() -> bool:
+    """Under Postgres, one of the deployment's device starts per window, the bound on the
+    one sign-in state write nobody has authenticated (`claims.DEVICE_STARTS`); a start
+    refused writes no key. ClickHouse-only bounds the keys instead (the KeeperMap's limit)."""
+    if not pg.enabled():
+        return True
+    return await attempts.admit_new(
+        claims.DEVICE_STARTS,
+        _requests_by_address.window_s,
+        settings.oauth_device_starts_per_window,
+    )
+
+
 def _polled_too_soon(device_id: str) -> bool:
     if device_id in _last_polls:
         return True
@@ -106,6 +120,8 @@ async def device_authorization(request: Request) -> JSONResponse:
     address = client_address(request)
     if not await _requests_by_address.allow(address_key(address)):
         oauth.log_refused("device start", address)
+        raise oauth.OAuthError("slow_down", 429, headers={"Retry-After": "900"})
+    if not await _start_admitted():  # /v1/health names the bound
         raise oauth.OAuthError("slow_down", 429, headers={"Retry-After": "900"})
     device_code = secrets.token_urlsafe(32)
     user_code = _new_user_code()
