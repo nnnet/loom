@@ -150,6 +150,14 @@ async def recorded_authority(ch: Any) -> dict[str, Any] | None:
     return await _recorded_matching(ch, warn=False)
 
 
+async def check_migrating(ch: Any) -> None:
+    """`check_configured` for `loom authority migrate`, which runs while ClickHouse records
+    `migrating` and judges the record itself: that record passes too."""
+    recorded = await ch_record_if_migrated(ch, warn=False)
+    if recorded is not None and recorded["authority"] not in (pg.authority(), "migrating"):
+        raise _other_authority(recorded)
+
+
 async def check_configured(ch: Any) -> None:
     """Refuse a CLI command configured for another deployment than the one recorded: an
     erasure or an import run against the wrong store would leave or write another's rows.
@@ -191,11 +199,19 @@ async def _ch_holds_memory(ch: Any) -> bool:
     return bool(row and int(row["n"]))
 
 
-async def _ch_write(ch: Any, authority: str, epoch: int, deployment_id: str) -> None:
+async def write_ch_record(
+    ch: Any, authority: str, epoch: int, deployment_id: str, *, quorum: bool = False
+) -> None:
+    """Record `authority` in ClickHouse at `epoch`: the highest epoch is the record.
+    `quorum`: the insert lands on a majority of the replicas before it returns, so a
+    sequentially consistent read on any replica sees it (the mover's freeze and thaw)."""
+    write = committed_insert_settings()
+    if quorum:
+        write |= {"insert_quorum": "auto", "insert_quorum_parallel": 0}
     await ch.insert(
         "loom.storage_authority",
         [{"authority": authority, "epoch": epoch, "deployment_id": deployment_id}],
-        settings=committed_insert_settings(),
+        settings=write,
     )
 
 
@@ -268,7 +284,8 @@ async def _recorded_matching(ch: Any, *, warn: bool = True) -> dict[str, Any] | 
 
 MIGRATING = (
     "this deployment's memory authority is being moved to Postgres (`migrating`, epoch "
-    "{epoch}): finish with `loom authority migrate --apply`"
+    "{epoch}): finish with `loom authority migrate --apply`, or undo with "
+    "`loom authority migrate --abort`"
 )
 MOVE_IT = (
     "moving it to Postgres is `loom authority migrate` (docs/architecture/authority-migration.md)"
@@ -291,7 +308,7 @@ async def _require_authority(ch: Any) -> None:
     recorded = await _ch_record(ch)
     if not pg.enabled():
         if recorded is None:
-            await _ch_write(ch, "clickhouse", 1, str(uuid.uuid4()))
+            await write_ch_record(ch, "clickhouse", 1, str(uuid.uuid4()))
         elif recorded["authority"] != "clickhouse":
             raise _other_authority(recorded)
         return
@@ -322,7 +339,7 @@ async def _require_authority(ch: Any) -> None:
                 "and this ClickHouse records no authority: it is another deployment's, "
                 "or it was not restored"
             )
-        await _ch_write(ch, "postgres", int(held["epoch"]), str(held["deployment_id"]))
+        await write_ch_record(ch, "postgres", int(held["epoch"]), str(held["deployment_id"]))
         return
     if held is None:
         raise AuthorityMismatch(

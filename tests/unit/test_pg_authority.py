@@ -1198,16 +1198,39 @@ async def test_a_replica_refuses_a_move_in_progress_naming_how_to_end_it(
     monkeypatch: pytest.MonkeyPatch, authority: dict[str, object], configured: str
 ) -> None:
     """Fails when a replica boots while ClickHouse records `migrating`, or its refusal does
-    not name how the move ends, or names `--abort`, which refuses that record in this build.
-    """
+    not name both ways the move ends: `--apply`, and `--abort`, which undoes the freeze."""
     from server.core.pg import AuthorityMismatch
     from server.core.pg_profile import _require_authority
 
     _configure(monkeypatch, configured)
-    with pytest.raises(AuthorityMismatch, match="finish with `loom authority migrate --apply`$"):
+    with pytest.raises(AuthorityMismatch, match="migrate --apply.*migrate --abort`$"):
         await _require_authority(
             _AuthorityCH({"authority": "migrating", "epoch": 2, "deployment_id": "d"})
         )
+
+
+@pytest.mark.asyncio
+async def test_only_the_mover_connects_while_clickhouse_records_migrating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a CLI command connects to a deployment whose move is under way, when `loom
+    authority migrate --abort` cannot connect to undo it, or when the mover connects to a
+    deployment already switched."""
+    from server.core.pg import AuthorityMismatch
+    from server.core.pg_profile import check_configured, check_migrating
+
+    _configure(monkeypatch, "clickhouse")
+    moving = _AuthorityCH({"authority": "migrating", "epoch": 2, "deployment_id": "d"})
+    with pytest.raises(AuthorityMismatch, match="migrate --apply.*migrate --abort"):
+        await check_configured(moving)
+    await check_migrating(moving)
+    await check_migrating(
+        _AuthorityCH({"authority": "clickhouse", "epoch": 1, "deployment_id": "d"})
+    )
+    await check_migrating(_AuthorityCH(None))
+    switched = _AuthorityCH({"authority": "postgres", "epoch": 3, "deployment_id": "d"})
+    with pytest.raises(AuthorityMismatch, match="authority is postgres"):
+        await check_migrating(switched)
 
 
 @pytest.mark.asyncio

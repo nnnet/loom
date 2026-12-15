@@ -13,19 +13,21 @@ cannot be undone.
 
 ## Status
 
-| Part                                                                         | In this build |
-| ---------------------------------------------------------------------------- | ------------- |
-| Preconditions, scope fingerprint, `--precopy`, `--status`                    | yes           |
-| The copy of the memory heads and revisions                                   | yes           |
-| The copy of `knowledge_heads`, `knowledge_datasets` and `memory_refusals`    | yes           |
-| `--abort` before `--apply`, `loom ch-setup` refusing on a `migrating` record | yes           |
-| `--apply` (freeze, fence, delta, switch) and `--abort` after a freeze        | no            |
+| Part                                                                      | In this build |
+| ------------------------------------------------------------------------- | ------------- |
+| Preconditions, scope fingerprint, `--precopy`, `--status`                 | yes           |
+| The copy of the memory heads and revisions                                | yes           |
+| The copy of `knowledge_heads`, `knowledge_datasets` and `memory_refusals` | yes           |
+| `--apply`'s freeze and fence, and `--abort` before or after them          | yes           |
+| `loom ch-setup` refusing on a `migrating` record                          | yes           |
+| `--apply` as a command (the fence wait, delta, switch)                    | no            |
 
 A build refuses to boot, and a CLI command that connects to the stores for the org it writes
 refuses to run, on a ClickHouse record of an authority other than the configured one. On a
-`migrating` record, every refusal says to finish with `--apply`. Every other mismatch says
-to set `LOOM_STORAGE_AUTHORITY` to match, and a process configured for the Postgres
-authority also names this command on a `clickhouse` record.
+`migrating` record, every refusal says to finish with `--apply` or undo with `--abort`, the
+only commands that connect past it. Every other mismatch says to set
+`LOOM_STORAGE_AUTHORITY` to match, and a process configured for the Postgres authority also
+names this command on a `clickhouse` record.
 
 ## Command
 
@@ -33,15 +35,19 @@ authority also names this command on a `clickhouse` record.
 loom authority migrate --precopy    # online, repeatable; writes its marker and pass event
 loom authority migrate --apply      # fences writes, copies the changed units, switches
 loom authority migrate --status
-loom authority migrate --abort      # undoes a pre-copy: empties it, deletes the marker
+loom authority migrate --abort      # undoes a pre-copy, and --apply's freeze and fence
 ```
 
 The mover runs under a ClickHouse user of its own and the deployment's `LOOM_PG_DSN`.
 `--abort` also deletes the marker's row, which takes `ALTER DELETE` on
-`loom.authority_copy`, and on several replicas reads each of them, which takes
-`READ ON REMOTE`; it checks both before it changes anything. `loom instance export` and
-`import` are not a mover: they rewrite `source_class` and `actor`, and they admit through
-`memory.bulk_set`.
+`loom.authority_copy`, and on several replicas `--precopy` and `--abort` read each of them,
+which takes `READ ON REMOTE`; each command checks what it needs before it changes anything.
+Besides what the copy reads, that user holds `ALTER USER` for the fence and its lift,
+`DROP USER` for the switch, on a cluster `CLUSTER` to run them `ON CLUSTER`,
+`SYSTEM FLUSH LOGS`, and `SELECT` on `system.users`, `system.processes` and
+`system.query_log`; `--apply` and `--abort` check `ALTER USER` and `CLUSTER` before they
+change anything. `loom instance export` and `import` are not a mover: they rewrite
+`source_class` and `actor`, and they admit through `memory.bulk_set`.
 
 ## Preconditions
 
@@ -54,11 +60,20 @@ The mover runs under a ClickHouse user of its own and the deployment's `LOOM_PG_
   lock).
 - **A second ClickHouse user exists for the Postgres deployment.** It is SQL-managed and
   holds the same `loom.*` privileges. The mover connects as it and checks that
-  `CHECK GRANT INSERT ON loom.memory` returns 1. The switch never grants back to the
-  fenced user, so the deployment starts on Postgres with the second user's credentials.
-- **Loom's ClickHouse user can be fenced.** It is SQL-managed (not defined in XML),
-  holds no access-management privilege, holds its `loom.*` privileges directly rather
-  than through a role, and is not the mover's user.
+  `CHECK GRANT INSERT ON loom.memory` returns 1. The switch never unlocks the fenced
+  user, so the deployment starts on Postgres with the second user's credentials.
+- **Loom's ClickHouse user can be locked.** On every server it is SQL-managed, in local
+  or replicated access storage (not XML, LDAP or another storage `ALTER USER` cannot
+  change), may insert into Loom's database (`INSERT` or `ALL` there or on `*.*`, held
+  directly, with no partial revoke of it there), holds no privilege that changes users
+  (`ALL`, `ACCESS MANAGEMENT`, `ROLE ADMIN`, `ALTER USER`, `CREATE USER` or `DROP USER`
+  on `*.*`, or `IMPERSONATE` on any user), holds no role, which could carry one, and is
+  not the mover's user: a user that can alter users could give itself its hosts back.
+  The cluster the mover reads every replica through does not log in to its servers as
+  that user (`system.clusters`): it uses an interserver secret or another user, as the
+  lock would otherwise refuse the reads that check and undo it. A `Shared` database
+  needs `LOOM_CH_CLUSTER`: with no cluster the mover would reach the connected server
+  alone.
 - **One Postgres primary holds everything the copy fills.** The mover estimates the
   bytes from ClickHouse's uncompressed bytes of each copied table (`loom.memory`,
   `loom.memory_versions`, `loom.documents`, `loom.datasets`, `loom.memory_refusals`),
@@ -94,39 +109,39 @@ pre-copy only makes its scopes copy again.
 Every table the Postgres migrations create has a class, and a unit test
 (`tests/unit/test_authority_mover.py`) fails when a table has none.
 
-| Postgres table                                                                           | Class                          | Source                                                                                                                                                                                                                                                                                                |
-| ---------------------------------------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `authority`                                                                              | mover record                   | `migrating` from the first pre-copy, `aborting` from an `--abort`'s emptying until its last step, then `postgres` at the switch                                                                                                                                                                       |
-| `scope_generations`                                                                      | derived at the switch          | each namespace's row is its highest seq; each org's `'*'` row and the global `''` row are 0                                                                                                                                                                                                           |
-| `memory_current`                                                                         | copied, scope unit             | `loom.memory FINAL` heads, live and deleted, every column, the usage counters raised to the usage totals; `seq` points at the head's revision                                                                                                                                                         |
-| `memory_revisions`                                                                       | copied, scope unit             | `loom.memory_versions FINAL`, `seq` 1..n per namespace in `(version, memory_id, agent, user_id, session_id, memory_key)` order; `committed_at` from the version's time; `audit` `{"migrated": true}`; the payload kept only where `CLEARABLE` excludes the row; the typed metadata columns always set |
-| `memory_deliveries`                                                                      | empty by design                | a delivered revision has no row                                                                                                                                                                                                                                                                       |
-| `memory_journal`, `memory_journal_floor`, `memory_vector_stage`, `memory_redactions`     | empty by design                | a migrated revision is delivered and its vectors are in ClickHouse, no journal partition was dropped, and a redaction under the ClickHouse authority scrubbed its history there                                                                                                                       |
-| `memory_usage_counters`                                                                  | empty by design                | the usage fold writes it under the Postgres authority only; each copied head carries its counts                                                                                                                                                                                                       |
-| `content_keys`                                                                           | empty by design                | the copy stores its rows plain, and a plain row has no key                                                                                                                                                                                                                                            |
-| `namespace_write_stamps`                                                                 | empty by design                | a stamp is raised by a write under the Postgres authority only                                                                                                                                                                                                                                        |
-| `org_usage_counts`                                                                       | empty by design                | a count is raised by a commit under the Postgres authority only; the `org_usage_recount` worker counts each org after the switch                                                                                                                                                                      |
-| `org_oidc_connections`, `org_token_issuers`                                              | empty by design                | an org's admin sets a row with `org.sso.set` or `org.issuers.set`, and both refuse under the ClickHouse authority                                                                                                                                                                                     |
-| `graph_inflight`, `graph_writes`                                                         | empty by design                | each projection and graph write after the switch records its own row; the switch runs with every writer fenced, so no projection is in flight                                                                                                                                                         |
-| `org_scan_slots`                                                                         | empty by design                | a search claims its scan slot rows under the Postgres authority only, and a claim that finds none adds them                                                                                                                                                                                           |
-| `leases`                                                                                 | empty by design                | a lease row is taken under the Postgres authority only, and a lease holds no state a switch copies                                                                                                                                                                                                    |
-| `budget_warning_claims`                                                                  | empty by design                | a warning is claimed under the Postgres authority only, and its sender still reads the stored event, so a warning stored before the switch is not sent again                                                                                                                                          |
-| `suite_revisions`, `suite_result_sets`, `suite_drafts`, `suites_backfill`, `suite_sends` | empty by design                | the switch runs with every writer fenced; the first boot under the Postgres authority copies the ClickHouse suite rows before it serves                                                                                                                                                               |
-| `idempotency`                                                                            | copied in the window           | rows unexpired at the read                                                                                                                                                                                                                                                                            |
-| `idempotency_fences`                                                                     | empty by design                |                                                                                                                                                                                                                                                                                                       |
-| `erased_memories`, `erased_documents`                                                    | empty by design                | every writer is stopped and fenced before the switch, so no removal of the Postgres authority has run                                                                                                                                                                                                 |
-| `erasure_ledger`                                                                         | copied in the window, org unit | finished requests unexpired at the read                                                                                                                                                                                                                                                               |
-| `audit_outbox`                                                                           | empty by design                | the audit trail stays in ClickHouse                                                                                                                                                                                                                                                                   |
-| `knowledge_heads`                                                                        | copied, scope unit             | `loom.documents FINAL`, the row as a commit stores it; `committed_at` from the version's time; no chunks recorded; a deleted head an erasure reached left out ([document heads](#document-heads))                                                                                                     |
-| `knowledge_deliveries`                                                                   | empty by design                |                                                                                                                                                                                                                                                                                                       |
-| `knowledge_jobs`                                                                         | drained first                  | `--apply` refuses while one is unfinished                                                                                                                                                                                                                                                             |
-| `jobs`, `job_users`, `job_memories`                                                      | empty by design                | a queue moves onto `jobs` under the Postgres authority only                                                                                                                                                                                                                                           |
-| `knowledge_datasets`                                                                     | copied, scope unit             | `loom.datasets FINAL`, the row as `pg_datasets.upsert` stores it                                                                                                                                                                                                                                      |
-| `memory_refusals`                                                                        | copied, org unit               | `loom.memory_refusals`, one row per Postgres key, only added; the org's deletion removes the org's ([refusals](#refusals-an-org-unit-only-added))                                                                                                                                                     |
-| cell and tenancy tables                                                                  | empty by design                | a migrated deployment is a single deployment                                                                                                                                                                                                                                                          |
-| MCP worker tables                                                                        | empty by design                | the feature is off under the ClickHouse authority                                                                                                                                                                                                                                                     |
-| `authority_mover_scopes`                                                                 | mover state                    | each unit's fingerprint at its last copy, a scope's or an org's refusals'; the switch truncates it                                                                                                                                                                                                    |
-| `authority_mover_copy`                                                                   | mover state                    | the id of the pre-copy this Postgres holds, which the ClickHouse marker names                                                                                                                                                                                                                         |
+| Postgres table                                                                           | Class                          | Source                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `authority`                                                                              | mover record                   | `migrating` from the first pre-copy, `aborting` from an `--abort`'s emptying until its last step, then `postgres` at the switch                                                                                                                                                                                       |
+| `scope_generations`                                                                      | derived at the switch          | each namespace's row is its highest seq; each org's `'*'` row and the global `''` row are 0                                                                                                                                                                                                                           |
+| `memory_current`                                                                         | copied, scope unit             | `loom.memory FINAL` heads, live and deleted, every column, the usage counters raised to the usage totals; `seq` points at the head's revision                                                                                                                                                                         |
+| `memory_revisions`                                                                       | copied, scope unit             | `loom.memory_versions FINAL`, `seq` 1..n per namespace in `(version, memory_id, agent, user_id, session_id, memory_key)` order; `committed_at` from the version's time; `audit` `{"migrated": true}`; the payload kept only where `CLEARABLE` excludes the row; the typed metadata columns always set                 |
+| `memory_deliveries`                                                                      | empty by design                | a delivered revision has no row                                                                                                                                                                                                                                                                                       |
+| `memory_journal`, `memory_journal_floor`, `memory_vector_stage`, `memory_redactions`     | empty by design                | a migrated revision is delivered and its vectors are in ClickHouse, no journal partition was dropped, and a redaction under the ClickHouse authority scrubbed its history there                                                                                                                                       |
+| `memory_usage_counters`                                                                  | empty by design                | the usage fold writes it under the Postgres authority only; each copied head carries its counts                                                                                                                                                                                                                       |
+| `content_keys`                                                                           | empty by design                | the copy stores its rows plain, and a plain row has no key                                                                                                                                                                                                                                                            |
+| `namespace_write_stamps`                                                                 | empty by design                | a stamp is raised by a write under the Postgres authority only                                                                                                                                                                                                                                                        |
+| `org_usage_counts`                                                                       | empty by design                | a count is raised by a commit under the Postgres authority only; the `org_usage_recount` worker counts each org after the switch                                                                                                                                                                                      |
+| `org_oidc_connections`, `org_token_issuers`                                              | empty by design                | an org's admin sets a row with `org.sso.set` or `org.issuers.set`, and both refuse under the ClickHouse authority                                                                                                                                                                                                     |
+| `graph_inflight`, `graph_writes`                                                         | empty by design                | each projection and graph write after the switch records its own row; the switch runs with every writer fenced, so no projection is in flight                                                                                                                                                                         |
+| `org_scan_slots`                                                                         | empty by design                | a search claims its scan slot rows under the Postgres authority only, and a claim that finds none adds them                                                                                                                                                                                                           |
+| `leases`                                                                                 | empty by design                | a lease row is taken under the Postgres authority only, and a lease holds no state a switch copies                                                                                                                                                                                                                    |
+| `budget_warning_claims`                                                                  | empty by design                | a warning is claimed under the Postgres authority only, and its sender still reads the stored event, so a warning stored before the switch is not sent again                                                                                                                                                          |
+| `suite_revisions`, `suite_result_sets`, `suite_drafts`, `suites_backfill`, `suite_sends` | empty by design                | the switch runs with every writer fenced; the first boot under the Postgres authority copies the ClickHouse suite rows before it serves                                                                                                                                                                               |
+| `idempotency`                                                                            | copied in the window           | rows unexpired at the read                                                                                                                                                                                                                                                                                            |
+| `idempotency_fences`                                                                     | empty by design                |                                                                                                                                                                                                                                                                                                                       |
+| `erased_memories`, `erased_documents`                                                    | empty by design                | every writer is stopped and fenced before the switch, so no removal of the Postgres authority has run                                                                                                                                                                                                                 |
+| `erasure_ledger`                                                                         | copied in the window, org unit | finished requests unexpired at the read                                                                                                                                                                                                                                                                               |
+| `audit_outbox`                                                                           | empty by design                | the audit trail stays in ClickHouse                                                                                                                                                                                                                                                                                   |
+| `knowledge_heads`                                                                        | copied, scope unit             | `loom.documents FINAL`, the row as a commit stores it; `committed_at` from the version's time; no chunks recorded; a deleted head an erasure reached left out ([document heads](#document-heads))                                                                                                                     |
+| `knowledge_deliveries`                                                                   | empty by design                |                                                                                                                                                                                                                                                                                                                       |
+| `knowledge_jobs`                                                                         | drained first                  | `--apply` refuses while one is unfinished                                                                                                                                                                                                                                                                             |
+| `jobs`, `job_users`, `job_memories`                                                      | empty by design                | a queue moves onto `jobs` under the Postgres authority only                                                                                                                                                                                                                                                           |
+| `knowledge_datasets`                                                                     | copied, scope unit             | `loom.datasets FINAL`, the row as `pg_datasets.upsert` stores it                                                                                                                                                                                                                                                      |
+| `memory_refusals`                                                                        | copied, org unit               | `loom.memory_refusals`, one row per Postgres key, only added; the org's deletion removes the org's ([refusals](#refusals-an-org-unit-only-added))                                                                                                                                                                     |
+| cell and tenancy tables                                                                  | empty by design                | a migrated deployment is a single deployment                                                                                                                                                                                                                                                                          |
+| MCP worker tables                                                                        | empty by design                | the feature is off under the ClickHouse authority                                                                                                                                                                                                                                                                     |
+| `authority_mover_scopes`                                                                 | mover state                    | each unit's fingerprint at its last copy, a scope's or an org's refusals'; the switch truncates it                                                                                                                                                                                                                    |
+| `authority_mover_copy`                                                                   | mover state                    | the id of the pre-copy this Postgres holds, which the ClickHouse marker names; once `--apply` froze the deployment, the epoch it wrote `migrating` at (`frozen_epoch`); once it fenced Loom's user, that user, the host lists it could connect from, and the ClickHouse time every server had locked it (`fenced_at`) |
 
 Vectors, chunks, history projections, audit and analytics stay in ClickHouse.
 
@@ -446,32 +461,51 @@ written since the last pass.
 
 ## `--apply`
 
-1. **Freeze.** Write ClickHouse's record as `migrating` at the next epoch. Both builds of a
-   rolling upgrade already refuse to boot on an authority other than the configured one,
-   and a CLI command that connects to the stores for the org it writes refuses to run, so
-   no new memory writer starts.
-2. **Fence.** Revoke `INSERT` and `ALTER` on every copied ClickHouse table from Loom's user.
-   Record in Postgres the privileges that user held on those tables and its host list, then
-   lock it (`ALTER USER … HOST NONE`) on every server. ClickHouse authenticates every HTTP
-   request, so from then on no statement of the old user runs, whatever is granted to it
-   later: an admin who runs `loom ch-setup --print-sql`'s grants during the move changes
-   nothing, and `loom ch-setup` itself refuses while ClickHouse records `migrating`, as it
-   would change users and grants under the lock; a pre-copy writes no record, so
-   `loom ch-setup` still runs during one. The mover checks the revoke and the lock on every
-   replica through `system.grants` and `system.users`. Then:
-   - wait out a write lease;
+1. **Freeze.** Check that the mover may run the fence's `ALTER USER`, and on a cluster
+   `CLUSTER` for `ON CLUSTER`. Record the next epoch on the copy's row, then, holding
+   `loom.authority` `FOR SHARE` (an `--abort` that took it first leaves no copy to freeze
+   for), write ClickHouse's record as `migrating` at that epoch on a majority of the
+   replicas (`insert_quorum = 'auto'`), and read it back. A run after a stop keeps a
+   `migrating` record at the copy's epoch, and refuses one at another epoch, which another
+   Postgres's `--apply` wrote. Both builds of a rolling upgrade already refuse to boot on an
+   authority other than the configured one, and a CLI command that connects to the stores
+   for the org it writes refuses to run, so no new memory writer starts.
+2. **Fence.** Record on the copy's row, in a transaction of its own, Loom's user and the
+   host lists it can connect from, read on every server and the same on each, once the mover
+   gave the user those lists again and read them back unchanged: ClickHouse lists some
+   networks in a form it does not parse back (`::ffff:0.0.0.0/96` as `::ffff:/96`), and a
+   list the lift could not give back refuses here, before the lock. A user with no host is
+   refused, as a lock already. Then, in a second transaction holding `loom.authority`
+   `FOR SHARE`, lock it (`ALTER USER … HOST NONE`) on every server; its grants stay. The
+   record commits before the lock, so a lock that lands and then fails to answer
+   (`ON CLUSTER`'s wait, the client's deadline) is given back by `--abort` or a run again,
+   and a run after a stop keeps the lists the first run recorded. Loom's clients speak HTTP,
+   and ClickHouse authenticates every HTTP request, so from then on no new statement of the
+   old user starts, whatever is granted to it later: an admin who runs
+   `loom ch-setup --print-sql`'s grants during the move changes nothing, and `loom ch-setup`
+   itself refuses while ClickHouse records `migrating`, as it would change users and grants
+   under the lock; a pre-copy writes no record, so `loom ch-setup` still runs during one.
+   The mover checks on every replica, through `system.users`, that the user has no host
+   left, then records ClickHouse's time on the copy's row (`fenced_at`). A statement that
+   was running at the lock, or a native-protocol session opened before it, is what the wait
+   and the switch's checks cover. Then:
+   - wait out a write lease, then until no statement of the old user runs on any replica
+     (`system.processes`, by `user` or `initial_user`); past a bound it refuses, naming the
+     replica and the query id, and never kills one;
    - require `system.asynchronous_inserts` to be empty on every replica;
    - sync the replicated copied tables on the server the mover reads.
 3. **Delta.** Check the mutation and erasure preconditions, then run one fingerprint pass
    per table. Copy again and verify every unit that changed since its last verification.
    Copy the window-only tables, then run the answer check.
-4. **Switch.** Check that the old user is still locked on every replica. Then, in one
-   Postgres transaction, write `loom.authority` as `postgres` at the epoch after the freeze,
-   seed `scope_generations`, and truncate the mover's table. After that:
+4. **Switch.** Check on every replica that the old user still has no host, that no statement
+   of it runs, and, after `SYSTEM FLUSH LOGS`, that `system.query_log` holds none of it
+   since `fenced_at`; a replica without the log refuses. Then, in one Postgres transaction,
+   write `loom.authority` as `postgres` at the epoch after the freeze, seed
+   `scope_generations`, and truncate the mover's table. After that:
    - write ClickHouse's record as `postgres` at the same epoch;
-   - drop the old user once `--status` shows no query from it since the lock. A process
-     the operator missed then fails on every statement instead of writing through the
-     ClickHouse authority's path.
+   - drop the old user on every server (`DROP USER IF EXISTS`). A session of it still open
+     then fails on its next statement instead of writing through the ClickHouse authority's
+     path.
 5. The operator starts the deployment configured for the Postgres authority, with the
    second ClickHouse user's credentials.
 
@@ -485,33 +519,36 @@ again on the Postgres authority. This is the ClickHouse authority's own rule for
 idempotency row whose insert fails.
 
 **`--abort`** undoes a move that has not switched. It refuses when ClickHouse or Postgres
-records `postgres`, when `loom.authority` names another deployment, and when the ClickHouse
-marker names a copy this Postgres does not hold, or several copies none of them its own; of
-several, it undoes its own and leaves the others. A Postgres without Loom's tables holds
-nothing to undo. It checks only the settings it needs (the ClickHouse authority configured
-and `LOOM_PG_DSN`), and holds the pass lock, so no `--precopy` or `--apply` runs beside it
-on this Postgres. Before it changes anything, it reads which replicas step 2 waits for,
-checks the mover's grants and runs step 2's read once, so a replica down or a login the
-replicas refuse stops it there, and runs step 2's delete once for a copy id no row holds, so
-a profile or a replica that would refuse it (read-only, or without its Keeper session, which
-still answers reads) stops it there too; a missing grant, or a statement that ClickHouse
-refuses or does not answer, refuses with nothing changed. It applies no Postgres migration,
-which could build an index on a full copy, or fail on a full disk, before the copy empties.
-Then:
+records `postgres`, when `loom.authority` names another deployment, when ClickHouse records
+`migrating` at an epoch this Postgres's copy did not freeze, or this Postgres holds no
+pre-copy (another Postgres's `--apply` froze it), and when the ClickHouse marker names a
+copy this Postgres does not hold, or several copies none of them its own; of several, it
+undoes its own and leaves the others. A Postgres without Loom's tables holds nothing to
+undo. It checks only the settings it needs (the ClickHouse authority configured and
+`LOOM_PG_DSN`), and holds the pass lock, so no `--precopy` or `--apply` runs beside it on
+this Postgres. Before it changes anything, it reads which replicas step 2 waits for, checks
+the mover's grants, with `ALTER USER` and on a cluster `CLUSTER` when the copy's row records
+a fence, and runs step 2's read once, so a replica down or a login the replicas refuse stops
+it there, and runs step 2's delete once for a copy id no row holds, so a profile or a
+replica that would refuse it (read-only, or without its Keeper session, which still answers
+reads) stops it there too; a missing grant, or a statement that ClickHouse refuses or does
+not answer, refuses with nothing changed. It applies no Postgres migration, which could
+build an index on a full copy, or fail on a full disk, before the copy empties. Then:
 
 1. in one Postgres transaction, it truncates every copied table, the derived ones, the
    mover's scope rows and `memory_deliveries` (empty before the switch, its rows reference
    the revisions), each that exists (a Postgres an earlier build bound lacks the later ones,
    which hold nothing to undo), and records `aborting` in `loom.authority`, which keeps the
-   deployment's id, refusing if this Postgres holds another copy than the one it read first.
-   It waits for the record's lock without a bound, until no removal from the copy holds it:
-   one that starts while it waits goes ahead of it, so removals that keep overlapping hold
-   it back. It waits at most 5 s for another session holding a table, such as a dump, as
-   every erasure step, redaction and org deletion waits on the record meanwhile: past that
-   it refuses with nothing changed. An erasure step, a redaction or an org deletion that
-   meets the copy from then on fails closed, saying the abort has not finished, and the
-   erasure's step and the org deletion retry: an org deletion that fails three passes in a
-   row goes stuck, and `loom org erase` runs it again once the abort has finished;
+   deployment's id, refusing if this Postgres holds another copy than the one it read first,
+   and reads the fence on the copy's row under the record's lock. It waits for the record's
+   lock without a bound, until no removal from the copy holds it: one that starts while it
+   waits goes ahead of it, so removals that keep overlapping hold it back. It waits at most
+   5 s for another session holding a table, such as a dump, as every erasure step, redaction
+   and org deletion waits on the record meanwhile: past that it refuses with nothing
+   changed. An erasure step, a redaction or an org deletion that meets the copy from then on
+   fails closed, saying the abort has not finished, and the erasure's step and the org
+   deletion retry: an org deletion that fails three passes in a row goes stuck, and
+   `loom org erase` runs it again once the abort has finished;
 2. it deletes the copy's marker row on every replica, whether or not it read one (a pass
    that lost its lock may have written it since, and on several replicas a row short of its
    quorum is one the wait reads and an erasure, a redaction or an org deletion does not),
@@ -525,11 +562,17 @@ Then:
    past the wait is named; a delete or a read that a replica does not answer, or that times
    out, refuses with the error, and the run again goes on. Erasures, redactions and org
    deletions then leave the copy alone;
-3. if the fence ran, it gives the old user back exactly the privileges and host list the
-   fence recorded;
-4. if ClickHouse records `migrating`, it writes `clickhouse` at the next epoch;
-5. it deletes the copy's id, the fence record and `loom.authority`, leaving the Postgres
-   empty.
+3. if the fence ran, it gives the old user back exactly the host lists the fence recorded,
+   on every server, and checks them on every replica through `system.users`, refusing while
+   one differs;
+4. if the copy's row records a freeze, it writes `clickhouse` at the epoch after it on a
+   majority of the replicas (`insert_quorum = 'auto'`) and reads it back, so the deployment
+   boots on the ClickHouse authority again. It writes also while ClickHouse still reads the
+   record from before the freeze, as a freeze whose write did not answer can land later and
+   the later epoch outranks it; a record above the freeze is a run before's thaw, and
+   `migrating` at another epoch refuses;
+5. it deletes the copy's row, its id and the fence with it, and `loom.authority`, leaving
+   the Postgres empty.
 
 The copy goes before the marker, so no moment passes in which an erasure, a redaction or an
 org deletion skips a copy that still holds memory. Each step can repeat: after a crash the
@@ -540,8 +583,10 @@ only its own copy's row. A `--precopy` and `--status` refuse the Postgres a stop
 `--abort` leaves until `--abort` has run to the end. When the copy's Postgres is gone,
 neither command can run on it, and every erasure, redaction and org deletion fails closed
 while the marker names the copy: the operator deletes the marker's row by its copy id, as
-for two markers. This build's `--abort` refuses once ClickHouse records `migrating`; steps 3
-and 4, and the fence record of step 5, come with `--apply`.
+for two markers. After a freeze, the operator also inserts `clickhouse` into
+`loom.storage_authority` at the epoch after the freeze's, and after a fence gives Loom's
+user back the host lists the runbook had them record. The user's host lists go back before
+the record, so a deployment that boots on `clickhouse` again finds its user able to connect.
 
 ## The window
 
@@ -579,11 +624,14 @@ The runbook's order:
    it: an administrator creates it and runs the grants `loom ch-setup --print-sql` prints
    for it;
 4. pre-copy passes;
-5. stop the deployment;
+5. stop the deployment, close every native-protocol session as Loom's user, and record its
+   host lists (`SHOW CREATE USER`), which give it back its hosts by hand if the copy's
+   Postgres is lost;
 6. `--apply` (not in this build; see [Status](#status)).
 
 From the first `--precopy` until the move ends: no grant to Loom's ClickHouse user, and no
-change to its host list.
+change to its host list. The fence's lift and `--abort` give back the lists the fence
+recorded, and a privilege that changes users would let the user give itself its hosts back.
 
 After the switch, a document's older revisions that a `knowledge.add` without `replace`
 kept serving are served no more ([document heads](#document-heads)).

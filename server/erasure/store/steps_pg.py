@@ -932,7 +932,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "each scope's fingerprint at its last pre-copy (counts and hashes, no content); "
         "truncated at the authority switch."
     ),
-    "loom.authority_mover_copy": "the id of the pre-copy this Postgres holds; no tenant data.",
+    "loom.authority_mover_copy": (
+        "the id of the pre-copy this Postgres holds, the epoch of its freeze, and the "
+        "fence on Loom's ClickHouse user (its name, host lists and lock time); no tenant "
+        "data."
+    ),
     "loom.cell_first": "whether this cell is the deployment's first, and its name; no tenant data.",
     "loom.tenancy_mode": "the cell's tenancy mode (recording or enforced); no tenant data.",
     "loom.cell_probe": "a nonce `loom cell prepare` writes and deletes; no tenant data.",

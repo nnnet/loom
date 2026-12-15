@@ -3,6 +3,7 @@ after a stop, and the command around it."""
 
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -12,7 +13,7 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server.cli import _ch, authority_migrate
 from server.cli import authority_mover as mover
-from server.core import authority_copy, cell_ch, pg
+from server.core import authority_copy, cell_ch, pg, pg_profile
 from server.core.ch import current_query_tag
 from server.core.errors import BackendTimeoutError, BackendUnavailableError, OverloadedError
 from server.settings import settings
@@ -40,6 +41,9 @@ class _PG:
         self.took_lock = False
         self.sessions: list[dict[str, Any]] = []  # the arguments of each dedicated session
         self.contended = False  # another session holds a table past the TRUNCATE's wait
+        # The copy's row as `to_jsonb` reads it: no fence columns, as a pass of an earlier
+        # build left it, unless a test sets them.
+        self.row: dict[str, Any] = {"id": True, "copy_id": copy}
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
         if sql == mover._EXISTING:
@@ -54,6 +58,9 @@ class _PG:
     async def fetchrow(self, sql: str, *args: Any) -> Any:
         assert self.migrated, "loom.authority does not exist"
         self.events.append(("pg", sql))
+        if sql == mover._COPY_ROW:
+            assert args == (self.copy,)
+            return {"r": self.row} if self.copy else None
         if sql.endswith(" FOR UPDATE"):
             self.took_lock = True
             if self.locked is not None:
@@ -122,6 +129,11 @@ class _CH:
         self.unprobed: Exception | None = None
         self.deletes: list[str] = []  # the copy id of each marker delete, in order
         self.tags: set[str] = set()  # the query tag of each statement
+        self.record: dict[str, Any] = dict(_RECORD)  # the authority record ClickHouse holds
+        self.record_unread: Exception | None = None  # what a read of the record raises
+        self.record_unwritten: Exception | None = None  # what a write of it raises
+        self.record_lost = False  # a write of it acknowledged and not read back
+        self.hosts = dict(_NO_HOSTS)  # where Loom's user `u` may connect from
 
     async def query_one(self, sql: str, params: Any = None) -> dict[str, Any] | None:
         self.tags.add(current_query_tag())
@@ -145,8 +157,11 @@ class _CH:
         return b"0\n" if sql.removeprefix("CHECK GRANT ") in self.denied else b"1\n"
 
     async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-        self.events.append(("ch", sql, params))
         self.tags.add(current_query_tag())
+        if "FROM system.users" in sql:
+            self.events.append(("ch", "read users"))
+            return [{"h": "r1", "n": 1, **self.hosts}]
+        self.events.append(("ch", sql, params))
         assert len(self.events) < 100, "a wait that never ends"
         if self.down:
             raise self.down
@@ -159,7 +174,7 @@ class _CH:
         self.lagging -= 1 if lags else 0
         return [{"h": h} for h in hosts]
 
-    async def execute(self, sql: str, params: Any = None) -> None:
+    async def execute(self, sql: str, params: Any = None, *, settings: Any = None) -> None:
         self.events.append(("ch", sql))
         self.tags.add(current_query_tag())
         if sql == _UNMARK:
@@ -167,6 +182,9 @@ class _CH:
         if sql == _UNMARK and params["copy"] == "":
             if self.unprobed:
                 raise self.unprobed
+            return
+        if sql == _LIFT:
+            self.hosts = dict(_HOSTS)
             return
         if sql == _UNMARK and self.undeleted:
             raise self.undeleted
@@ -200,7 +218,25 @@ def _deployment(
     async def sleep(_s: float) -> None:
         store.events.append(("sleep",))
 
+    async def ch_record_if_migrated(ch: Any, *, warn: bool = True) -> Any:
+        if ch.record_unread:
+            raise ch.record_unread
+        return dict(ch.record)
+
+    async def write_ch_record(
+        ch: Any, authority: str, epoch: int, deployment_id: str, *, quorum: bool = False
+    ) -> None:
+        # On a majority of the replicas, as `--apply`'s freeze: a read elsewhere finds it.
+        assert quorum
+        if ch.record_unwritten:
+            raise ch.record_unwritten
+        ch.events.append(("ch", f"record {authority} at {epoch} for {deployment_id}"))
+        if not ch.record_lost:
+            ch.record = {"authority": authority, "epoch": epoch, "deployment_id": deployment_id}
+
     monkeypatch.setattr(pg, "enabled", lambda: False)  # the mover refuses otherwise
+    monkeypatch.setattr(pg_profile, "ch_record_if_migrated", ch_record_if_migrated)
+    monkeypatch.setattr(pg_profile, "write_ch_record", write_ch_record)
 
     @asynccontextmanager
     async def dedicated(**kwargs: Any) -> Any:
@@ -231,6 +267,10 @@ _UNMARK = (
 _DROP_ID = "DELETE FROM loom.authority_mover_copy WHERE copy_id = $1"
 _ABORTING = "UPDATE loom.authority SET authority = 'aborting'"
 _DROP_RECORD = "DELETE FROM loom.authority WHERE authority = 'aborting'"
+_NO_HOSTS = {c: [] for c in mover.HOST_LISTS}
+_HOSTS = {**_NO_HOSTS, "host_ip": ["10.0.0.0/8"], "host_names": ["a.example"]}
+_LIFT = "ALTER USER `u` HOST IP '10.0.0.0/8', NAME 'a.example'"
+_FROZEN = {"authority": "migrating", "epoch": 5, "deployment_id": "d1"}
 _TWO_SERVERS = (("a", 9000), ("b", 9000))
 _ONE_SERVER = (
     f"SELECT DISTINCT hostName() AS h FROM {authority_copy.MARKER} "
@@ -244,7 +284,7 @@ _EVERY_REPLICA = (
 # What `--abort` runs before it changes anything, on one server (the wait's read, then the
 # marker's delete of no copy, last), then what it changes first.
 _FIRST_STEPS = [
-    *[_HELD, _TOPOLOGY, _REPLICATED, _DELETE_GRANT, _ONE_SERVER, _UNMARK],
+    *[_HELD, mover._COPY_ROW, _TOPOLOGY, _REPLICATED, _DELETE_GRANT, _ONE_SERVER, _UNMARK],
     *["BEGIN", _NO_LOCK_WAIT],
 ]
 
@@ -267,10 +307,11 @@ async def test_an_abort_empties_the_copy_before_it_unmarks_it_and_drops_its_id_l
     store = _PG(events, "c1", dict(_MIGRATING))
     _deployment(monkeypatch, store)
     ch = _CH(events, [("d1", "c1")], lagging=1)
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     assert _steps(events) == [
         *_FIRST_STEPS,
         _HELD + " FOR UPDATE",
+        mover._COPY_ROW,  # under the record's lock: a fence `--apply` set holding it is seen
         _LOCK_WAIT,
         _TRUNCATE,
         _ABORTING,
@@ -288,8 +329,10 @@ async def test_an_abort_empties_the_copy_before_it_unmarks_it_and_drops_its_id_l
     # The delete before the emptying names no copy: the marker stays until the copy is
     # empty.
     assert ch.deletes == ["", "c1"]
-    # The wait reads the connected server (no cluster) for this copy's id alone.
-    assert events[4][2] == events[14][2] == {"c": "", "copy": "c1"}
+    # The read before the emptying and the wait's two read the connected server (no cluster)
+    # for this copy's id alone.
+    reads = [e[2] for e in events if e[0] == "ch" and len(e) == 3]
+    assert reads == [{"c": "", "copy": "c1"}] * 3
     # Short places with no statement timeout: the emptying waits for a removal from the copy
     # to commit.
     assert store.sessions == [{}, {}]
@@ -327,7 +370,7 @@ async def test_an_abort_deletes_a_marker_its_first_read_did_not_see(
         _marked_after_the_read(ch, [("d1", "c1")])
     else:
         ch = _CH(events, [("d1", "c1")], unquorate=True)
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     assert _UNMARK in _steps(events)
     assert ch.marked == []
 
@@ -344,7 +387,7 @@ async def test_an_abort_deletes_only_the_marker_of_the_copy_it_emptied(
     _deployment(monkeypatch, _PG(events, "c1", dict(_MIGRATING)))
     ch = _CH(events, [("d1", "c1")])
     _marked_after_the_read(ch, [("d1", "c1"), ("d1", "c2")])
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     assert ch.marked == [("d1", "c2")]
 
 
@@ -381,7 +424,7 @@ async def test_an_abort_refuses_a_delete_the_replicas_would_refuse_before_it_cha
     assert "BEGIN" not in _steps(events) and _steps(events)[-1] == _UNMARK
     assert store.copy == "c1" and store.held == _MIGRATING and ch.marked == [("d1", "c1")]
     ch.unprobed = None
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
 
 
 @pytest.mark.asyncio
@@ -404,9 +447,9 @@ async def test_a_stopped_abort_run_again_against_another_deployment_is_refused(
     # Against its own deployment, the run again finishes without reading the marker.
     events.clear()
     ch.unread = AssertionError("a run again after the emptying reads the marker")
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     assert store.copy is None and store.held is None
-    assert _steps(events)[:2] == [_HELD, _TOPOLOGY]
+    assert _steps(events)[:3] == [_HELD, mover._COPY_ROW, _TOPOLOGY]
 
 
 @pytest.mark.asyncio
@@ -464,7 +507,7 @@ async def test_an_abort_whose_marker_delete_fails_refuses_and_finishes_when_run_
     assert store.copy == "c1" and store.held == _ABORTING_RECORD
     assert ch.marked == [("d1", "c1")]
     ch.undeleted = None
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     assert store.copy is None and ch.marked == []
 
 
@@ -529,7 +572,7 @@ async def test_an_abort_on_several_replicas_waits_for_every_one(
     steps = _steps(events)
     first = steps[: steps.index("BEGIN")]
     assert first[-4:] == [_DELETE_GRANT, _REMOTE_GRANT, _EVERY_REPLICA, _UNMARK]
-    assert first[1:-4] == ([_TOPOLOGY] if topology.multi else [_TOPOLOGY, _REPLICATED])
+    assert first[2:-4] == ([_TOPOLOGY] if topology.multi else [_TOPOLOGY, _REPLICATED])
 
 
 @pytest.mark.asyncio
@@ -544,7 +587,7 @@ async def test_an_abort_on_a_shared_database_with_no_cluster_reads_the_connected
     _deployment(monkeypatch, _PG(events, "c1", dict(_MIGRATING)), topology=_NO_CLUSTER)
     ch = _CH(events, [("d1", "c1")], database=("loom", "Shared"))
     ch.denied = {"READ ON REMOTE"}
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     reads = [e[1:] for e in events if e[0] == "ch" and len(e) == 3]
     assert reads == [(_ONE_SERVER, {"c": "", "copy": "c1"})] * 2
     assert _REMOTE_GRANT not in _steps(events)
@@ -601,10 +644,10 @@ async def test_an_abort_refuses_a_user_without_its_grants_before_it_changes_anyt
         "was changed: grant what it lacks and run --abort again$",
     ):
         await mover.abort(ch, _RECORD)
-    assert [e for e in events if e[0] == "pg"] == [("pg", _HELD)]
+    assert [e for e in events if e[0] == "pg"] == [("pg", _HELD), ("pg", mover._COPY_ROW)]
     assert store.copy == "c1" and store.held == _MIGRATING and ch.marked == [("d1", "c1")]
     ch.denied = set()
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
 
 
 @pytest.mark.asyncio
@@ -626,7 +669,7 @@ async def test_an_abort_refuses_once_a_replica_reads_the_marker_past_the_wait(
     # Run again: the marker is gone, and r2 lags still; the id waits for it.
     events.clear()
     monkeypatch.setattr(mover, "UNMARK_WAIT_S", 60.0)
-    assert await mover.abort(_CH(events, [], lagging=1), _RECORD) == "c1"
+    assert await mover.abort(_CH(events, [], lagging=1), _RECORD) == mover.Aborted("c1")
     assert _steps(events)[-7:] == [
         _ONE_SERVER,
         "sleep",
@@ -694,7 +737,7 @@ async def test_an_abort_finishes_beside_another_copys_marker(
     store = _PG(events, "c1", dict(held))
     _deployment(monkeypatch, store)
     ch = _CH(events, list(marked))
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     assert store.copy is None and ch.marked == [m for m in marked if m[1] != "c1"]
     # A run again's statements too, though it reads no marker.
     assert ch.tags == {"authority.migrate.abort"}
@@ -735,6 +778,309 @@ def test_a_copy_refusal_names_the_marker_in_the_configured_database(
         mover._check_copy("c1", authority_copy.Marker("d1", "c2"))
 
 
+def _stopping_at(execute: Any, statement: str) -> Any:
+    async def stopping(sql: str, *args: Any) -> str:
+        if sql == statement:
+            raise RuntimeError("stopped")
+        return str(await execute(sql, *args))
+
+    return stopping
+
+
+def _frozen(store: _PG) -> None:
+    """The copy's row as `--apply`'s freeze leaves it: the epoch it wrote `migrating` at."""
+    store.row["frozen_epoch"] = _FROZEN["epoch"]
+
+
+def _fenced(store: _PG) -> None:
+    store.row.update(fenced_user="u", fenced_hosts=_HOSTS, fenced_at="2026-01-01T00:00:00+00:00")
+
+
+@pytest.mark.asyncio
+async def test_an_abort_after_the_freeze_lifts_the_fence_then_thaws_then_drops_the_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an abort after `--apply`'s freeze and fence leaves Loom's ClickHouse user
+    locked, gives it other hosts than the fence recorded, records `clickhouse` before the
+    user can connect (a process booting on it would fail), at the epoch of `migrating` (the
+    older record could win), or drops the copy's row, and the fence with it, before both: a
+    run that stopped could not finish them."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _fenced(store)
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    _frozen(store)
+    assert await mover.abort(ch, _FROZEN) == mover.Aborted("c1", "u", 6)
+    assert _steps(events)[-8:] == [
+        _ONE_SERVER,
+        _LIFT,
+        "read users",
+        "record clickhouse at 6 for d1",
+        "BEGIN",
+        _DROP_ID,
+        _DROP_RECORD,
+        "COMMIT",
+    ]
+    assert ch.hosts == _HOSTS and store.copy is None and store.held is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["lift", "thaw"])
+async def test_an_abort_after_the_freeze_that_stopped_finishes_when_run_again(
+    monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """Fails when an abort that stopped after lifting the fence, or after recording
+    `clickhouse`, cannot be finished by running it again, or writes the record twice, moving
+    the epoch."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _fenced(store)
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    _frozen(store)
+
+    async def stopped(*_: Any, **__: Any) -> None:
+        raise RuntimeError("stopped")
+
+    with monkeypatch.context() as m:
+        if stop == "lift":
+            m.setattr(mover, "_thaw", stopped)
+        else:
+            m.setattr(store, "execute", _stopping_at(store.execute, _DROP_ID))
+        with pytest.raises(RuntimeError, match="stopped"):
+            await mover.abort(ch, _FROZEN)
+    assert store.copy == "c1" and ch.hosts == _HOSTS
+    assert ch.record["authority"] == ("migrating" if stop == "lift" else "clickhouse")
+    again = await mover.abort(ch, ch.record)
+    assert again == mover.Aborted("c1", "u", 6 if stop == "lift" else None)
+    assert ch.record == {"authority": "clickhouse", "epoch": 6, "deployment_id": "d1"}
+    assert store.copy is None and store.held is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _UNANSWERED, ids=_UNANSWERED_IDS)
+@pytest.mark.parametrize(
+    ("step", "what"),
+    [
+        ("record_unread", "the read of its authority record"),
+        ("record_unwritten", "the write of `clickhouse`"),
+    ],
+)
+async def test_an_abort_whose_thaw_clickhouse_does_not_answer_refuses_and_finishes_again(
+    monkeypatch: pytest.MonkeyPatch, step: str, what: str, error: Exception
+) -> None:
+    """Fails when a read or a write of ClickHouse's record that is not answered ends the
+    abort with the error alone instead of saying to run it again, drops the copy's row
+    before the record says `clickhouse`, or when the run again does not finish."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _fenced(store)
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    _frozen(store)
+    setattr(ch, step, error)
+    with pytest.raises(
+        mover.Refused,
+        match=f"^ClickHouse refused or did not answer {what} "
+        + r"\(.+\): fix what the error names, or wait until it answers, then run the command "
+        "again$",
+    ):
+        await mover.abort(ch, _FROZEN)
+    assert store.copy == "c1" and ch.hosts == _HOSTS and ch.record == _FROZEN
+    setattr(ch, step, None)
+    assert await mover.abort(ch, ch.record) == mover.Aborted("c1", "u", 6)
+    assert ch.record["authority"] == "clickhouse" and store.copy is None
+
+
+@pytest.mark.asyncio
+async def test_an_abort_whose_record_does_not_read_back_refuses_and_finishes_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an abort drops the copy's row while ClickHouse does not read back the
+    `clickhouse` record it wrote: the deployment would still record `migrating`, with no
+    copy left for a run again to finish from."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _fenced(store)
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    _frozen(store)
+    ch.record_lost = True
+    with pytest.raises(
+        mover.Refused,
+        match="^ClickHouse does not read back the `clickhouse` record just written: run "
+        "--abort again$",
+    ):
+        await mover.abort(ch, _FROZEN)
+    assert store.copy == "c1" and ch.record == _FROZEN
+    ch.record_lost = False
+    assert await mover.abort(ch, ch.record) == mover.Aborted("c1", "u", 6)
+    assert ch.record["authority"] == "clickhouse" and store.copy is None
+
+
+@pytest.mark.asyncio
+async def test_an_abort_after_a_freeze_with_no_fence_thaws_and_lifts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an abort lifts a fence no `--apply` recorded (a copy a pass of an earlier
+    build bound has no fence columns), or leaves the freeze of an `--apply` that stopped
+    before its fence."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    _frozen(store)
+    assert await mover.abort(ch, _FROZEN) == mover.Aborted("c1", None, 6)
+    assert not [e for e in events if str(e[1]).startswith("ALTER USER")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frozen", [None, 4], ids=["none", "another epoch"])
+async def test_an_abort_refuses_a_freeze_its_copy_did_not_write_before_it_changes_anything(
+    monkeypatch: pytest.MonkeyPatch, frozen: int | None
+) -> None:
+    """Fails when an abort thaws a `migrating` record its copy's `--apply` did not write
+    (another Postgres's `--apply` froze the deployment for its own copy, which would then
+    switch on a deployment booting on ClickHouse), or refuses only after the copy emptied.
+    """
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    store.row["frozen_epoch"] = frozen
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    ch.record = dict(_FROZEN)
+    with pytest.raises(
+        mover.Refused,
+        match="^ClickHouse records `migrating` at epoch 5, which this Postgres's copy did not "
+        "write: point LOOM_PG_DSN at the Postgres whose `--apply` froze the deployment$",
+    ):
+        await mover.abort(ch, _FROZEN)
+    assert "BEGIN" not in _steps(events) and store.copy == "c1" and ch.record == _FROZEN
+    # The thaw checks it too, at the end: a record ClickHouse holds then at another epoch.
+    with pytest.raises(mover.Refused, match="at epoch 5, which this Postgres's copy did not"):
+        await mover._thaw(ch, "d1", 4)
+    assert ch.record == _FROZEN
+
+
+@pytest.mark.asyncio
+async def test_an_abort_thaws_a_freeze_clickhouse_does_not_read_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an abort drops the row of a copy whose freeze ClickHouse does not read yet
+    (its quorum write failed to answer and can land later) without recording `clickhouse`
+    above it: the late `migrating` would hold every process off with no copy left to undo
+    it. Or when it drops the row although that write failed (a quorum still pending refuses
+    it)."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    _frozen(store)  # ClickHouse still reads `clickhouse` at 4
+    ch.record_unwritten = DatabaseError(
+        "Code: 286. DB::Exception: Quorum for previous write has not been satisfied yet"
+    )
+    with pytest.raises(
+        mover.Refused, match=r"^ClickHouse refused or did not answer the write of `clickhouse`"
+    ):
+        await mover.abort(ch, _RECORD)
+    assert store.copy == "c1" and ch.record == _RECORD
+    ch.record_unwritten = None
+    assert await mover.abort(ch, ch.record) == mover.Aborted("c1", None, 6)
+    assert ch.record == {"authority": "clickhouse", "epoch": 6, "deployment_id": "d1"}
+    assert store.copy is None
+    # Once above the freeze, a run again writes nothing.
+    assert await mover._thaw(ch, "d1", 5) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since", ["freeze", "fence"])
+async def test_an_abort_refuses_a_freeze_or_a_fence_recorded_after_its_first_read(
+    monkeypatch: pytest.MonkeyPatch, since: str
+) -> None:
+    """Fails when an abort goes on with what it read of the copy's row before it locked the
+    record: an `--apply` whose pass lock went with its connection can freeze or fence the
+    copy in between, and the abort would then thaw nothing, or lift with no check that it
+    may (`ALTER USER`)."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _deployment(monkeypatch, store)
+    ch = _CH(events, [("d1", "c1")])
+    read = store.fetchrow
+
+    async def recorded_meanwhile(sql: str, *args: Any) -> Any:
+        if sql.endswith(" FOR UPDATE"):
+            (_frozen if since == "freeze" else _fenced)(store)
+        return await read(sql, *args)
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "fetchrow", recorded_meanwhile)
+        with pytest.raises(
+            mover.Refused,
+            match="^`--apply` froze or fenced the pre-copy c1 while this run read it, and "
+            "nothing was changed: run --abort again$",
+        ):
+            await mover.abort(ch, _RECORD)
+    assert not [e for e in events if str(e[1]).startswith("TRUNCATE")]
+    assert store.copy == "c1" and store.held == _MIGRATING and ch.marked == [("d1", "c1")]
+    # Run again, it reads the freeze or the fence first, and undoes it.
+    thawed, lifted = (6, None) if since == "freeze" else (None, "u")
+    assert await mover.abort(ch, ch.record) == mover.Aborted("c1", lifted, thawed)
+    assert store.copy is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entries", "denied"),
+    [((), "ALTER USER ON *.*"), (_TWO_SERVERS, "CLUSTER ON *.*")],
+    ids=["alter user", "on cluster"],
+)
+async def test_an_abort_of_a_fence_refuses_a_mover_that_could_not_lift_it(
+    monkeypatch: pytest.MonkeyPatch, entries: tuple[Any, ...], denied: str
+) -> None:
+    """Fails when an abort of a copy `--apply` fenced empties it with a mover user that may
+    not give Loom's user its hosts back (`ALTER USER`, and on a cluster `CLUSTER` for `ON
+    CLUSTER`): the abort would stop at the lift with the copy gone, and every Loom process
+    locked out."""
+    events: list[Any] = []
+    store = _PG(events, "c1", dict(_MIGRATING))
+    _fenced(store)
+    _deployment(monkeypatch, store, entries=entries)
+    ch = _CH(events, [("d1", "c1")])
+    ch.denied = {denied}
+    with pytest.raises(
+        mover.Refused,
+        match=f"^the mover's ClickHouse user lacks {re.escape(denied)}, which --abort needs, "
+        "and nothing was changed: grant what it lacks and run --abort again$",
+    ):
+        await mover.abort(ch, _RECORD)
+    assert "BEGIN" not in _steps(events) and store.copy == "c1"
+    if not entries:  # granted, the run again finishes
+        ch.denied = set()
+        assert await mover.abort(ch, _RECORD) == mover.Aborted("c1", "u", None)
+
+
+@pytest.mark.asyncio
+async def test_an_abort_refuses_a_freeze_with_no_copy_on_this_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an abort on a Postgres holding no copy ends well while ClickHouse records
+    `migrating`: the freeze, and any fence, belong to the copy `--apply` bound, which
+    another Postgres holds, and nothing would undo them."""
+    events: list[Any] = []
+    _deployment(monkeypatch, _PG(events, None, None))
+    ch = _CH(events, [])
+    ch.record = dict(_FROZEN)
+    with pytest.raises(mover.Refused, match="records `migrating`, and this Postgres holds no"):
+        await mover.abort(ch, _FROZEN)
+    assert ch.record == _FROZEN
+
+
 @pytest.mark.asyncio
 async def test_an_abort_refuses_a_table_another_session_holds_past_its_wait(
     monkeypatch: pytest.MonkeyPatch,
@@ -756,10 +1102,16 @@ async def test_an_abort_refuses_a_table_another_session_holds_past_its_wait(
         await mover.abort(ch, _RECORD)
     # The bound comes after the record's lock, which waits for a removal from the copy (an
     # erasure's, a redaction's or an org deletion's).
-    assert _steps(events) == [*_FIRST_STEPS, _HELD + " FOR UPDATE", _LOCK_WAIT, _TRUNCATE]
+    assert _steps(events) == [
+        *_FIRST_STEPS,
+        _HELD + " FOR UPDATE",
+        mover._COPY_ROW,
+        _LOCK_WAIT,
+        _TRUNCATE,
+    ]
     assert store.held == _MIGRATING and store.copy == "c1" and ch.marked == [("d1", "c1")]
     store.contended = False
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
 
 
 @pytest.mark.asyncio
@@ -788,7 +1140,7 @@ async def test_an_abort_empties_only_the_tables_its_postgres_has(
     store.tables -= {"knowledge_heads", "knowledge_datasets", "memory_refusals"}
     _deployment(monkeypatch, store)
     ch = _CH(events, [("d1", "c1")])
-    assert await mover.abort(ch, _RECORD) == "c1"
+    assert await mover.abort(ch, _RECORD) == mover.Aborted("c1")
     kept = [t for t in mover.ABORT_TABLES if t in store.tables]
     assert "TRUNCATE " + ", ".join(f"loom.{t}" for t in kept) in _steps(events)
     assert store.copy is None and ch.marked == []
@@ -851,7 +1203,7 @@ async def test_an_abort_refuses_a_statement_clickhouse_does_not_answer_before_it
         "what the error names, or wait until it answers, then run --abort again$",
     ):
         await mover.abort(ch, _RECORD)
-    assert [e for e in events if e[0] == "pg"] == [("pg", _HELD)]
+    assert [e for e in events if e[0] == "pg"] == [("pg", _HELD), ("pg", mover._COPY_ROW)]
     assert store.copy == "c1" and store.held == _MIGRATING and ch.marked == [("d1", "c1")]
 
 
@@ -880,19 +1232,23 @@ def test_an_abort_empties_every_table_a_move_fills_and_keeps_the_copy_id() -> No
             assert (table in mover.ABORT_TABLES) == (kind in emptied or table in referencing), table
 
 
+_UNDONE = mover.Aborted("c1")
+
+
 def _command(
     monkeypatch: pytest.MonkeyPatch,
     calls: list[str],
     record: Any,
-    undone: str | None = "c1",
+    undone: mover.Aborted | None = _UNDONE,
 ) -> None:
-    async def ch_record(_ch: Any) -> Any:
+    async def ch_record(_ch: Any, *, migrating: bool = False) -> Any:
+        assert migrating  # `--abort` undoes the freeze too
         calls.append("ch_record")
         if isinstance(record, Exception):
             raise record
         return record
 
-    async def abort(_ch: Any, ch_authority: Any) -> str | None:
+    async def abort(_ch: Any, ch_authority: Any) -> mover.Aborted | None:
         calls.append("abort")
         assert ch_authority is record
         return undone
@@ -918,8 +1274,9 @@ async def test_the_abort_command_checks_its_settings_and_the_record_then_aborts_
 ) -> None:
     """Fails when `--abort` runs without the pass lock, where a `--precopy` beside it could
     mark a copy it empties; reads the record or checks its settings after it changed
-    something; asks for a pass's settings (a read timeout or a TTL), which nothing it does
-    depends on; or reports what it did not do."""
+    something, or refuses the `migrating` record it undoes; asks for a pass's settings (a
+    read timeout or a TTL), which nothing it does depends on; or reports what it did not do,
+    or leaves out the fence it lifted and the record it wrote."""
     calls: list[str] = []
     _command(monkeypatch, calls, _RECORD)
     assert await authority_migrate._abort(None) == 0
@@ -927,6 +1284,15 @@ async def test_the_abort_command_checks_its_settings_and_the_record_then_aborts_
     assert capsys.readouterr().out == (
         "abort: the pre-copy c1 undone: this Postgres holds none of it, and ClickHouse "
         "marks it no more\n"
+    )
+    calls.clear()
+    _command(monkeypatch, calls, _FROZEN, mover.Aborted("c1", "u", 6))
+    assert await authority_migrate._abort(None) == 0
+    assert capsys.readouterr().out == (
+        "abort: the pre-copy c1 undone: this Postgres holds none of it, and ClickHouse "
+        "marks it no more\n"
+        "abort: u may connect from the hosts it could before the fence\n"
+        "abort: ClickHouse records clickhouse again, at epoch 6\n"
     )
     calls.clear()
     _command(monkeypatch, calls, _RECORD, None)
@@ -953,16 +1319,17 @@ async def test_the_abort_command_refused_by_the_record_changes_nothing(
 async def test_abort_runs_connected_as_a_write_of_every_org(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when `--abort` does not reach `_abort`, or runs as a read or for no org: on a
-    cell it must be refused on another cell's stores, as a write is. Its Postgres pool is
-    closed after it."""
+    """Fails when `--abort` does not reach `_abort`, runs as a read or for no org (on a cell
+    it must be refused on another cell's stores, as a write is), or cannot connect while
+    ClickHouse records `migrating`, the freeze it undoes. Its Postgres pool is closed after
+    it."""
     import argparse
 
     seen: dict[str, Any] = {}
     calls: list[Any] = []
 
-    def run_connected(work: Any, *, org_free: _ch.OrgFree) -> int:
-        seen["org_free"], seen["work"] = org_free, work("ch")
+    def run_connected(work: Any, *, org_free: _ch.OrgFree, migrating: bool) -> int:
+        seen["org_free"], seen["work"], seen["migrating"] = org_free, work("ch"), migrating
         return 0
 
     async def abort(ch: Any) -> int:
@@ -980,5 +1347,6 @@ async def test_abort_runs_connected_as_a_write_of_every_org(
     args = parser.parse_args(["authority", "migrate", "--abort"])
     assert args.func(args) == 0
     assert seen["org_free"] == _ch.writes("empties the pre-copy of every org's memory")
+    assert seen["migrating"]  # it connects while ClickHouse records `migrating`
     assert await seen["work"] == 0
     assert calls == [("abort", "ch"), "closed"]

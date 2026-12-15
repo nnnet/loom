@@ -1162,7 +1162,7 @@ def test_ch_setup_refuses_while_the_authority_is_being_moved(
 
         err = capsys.readouterr().err
         assert f"✗ {MIGRATING.format(epoch=2)}, before `loom ch-setup`\n" in err
-        assert "--abort" not in MIGRATING  # which this build refuses for `migrating`
+        assert "--abort" in MIGRATING  # which undoes the freeze
 
 
 def test_ch_setup_prints_the_admin_sql_for_a_user_that_cannot_read_the_record(

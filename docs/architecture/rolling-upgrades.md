@@ -2738,10 +2738,13 @@ full stop covers it.
      move, N-1's `loom cell` scan refuses a Postgres N migrated, whose
      `loom.authority_mover_scopes` has an `org` column its classification lacks, so
      `loom cell` runs from N from then on; the ClickHouse marker has no `org` column,
-     which the scan does not list. N-1 reads neither table. A document head the mover
-     copies records no chunks (`chunks_revision` and `chunks_version` NULL) until its
-     next write that inserts chunks, a state that lasts: every later build serves such a
-     head by its revision alone (`server/knowledge/domain/serving.py`).
+     which the scan does not list. N-1 reads neither table, nor the fence's columns that
+     Postgres migration `051_authority_mover_fence.sql` adds to
+     `loom.authority_mover_copy`, all nullable; the mover reads the row as a whole
+     (`to_jsonb`), so a copy a pass left before them reads as unfenced. A document head
+     the mover copies records no chunks (`chunks_revision` and `chunks_version` NULL)
+     until its next write that inserts chunks, a state that lasts: every later build
+     serves such a head by its revision alone (`server/knowledge/domain/serving.py`).
      `tests/unit/test_authority_copy.py` checks the erasure step and the org's removal,
      `tests/unit/test_authority_mover.py` the refusal and
      `tests/unit/test_authority_mover_knowledge.py` the migrated head; the mixed-version

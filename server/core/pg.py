@@ -574,18 +574,18 @@ def idle_across_ch_read_ms() -> int:
     return idle_across_ch_ms(reads=1)
 
 
-def idle_across_ch_ms(*, reads: int = 0, writes: int = 0) -> int:
-    """How long a transaction may sit idle while `reads` ClickHouse reads and `writes`
-    inserts run one after another: every attempt the client makes of each
-    (`ch_replica_bound_retries` more after the first, each up to its class's timeout) and
-    10 s for its reconnects, never below the pool's own limit; 0 (none) when a class they
-    use is unbounded. A process that stops mid-transaction then releases its locks within
-    that time."""
+def idle_across_ch_ms(*, reads: int = 0, writes: int = 0, ddls: int = 0) -> int:
+    """How long a transaction may sit idle while `reads` ClickHouse reads, `writes` inserts
+    and `ddls` DDL statements run one after another: every attempt the client makes of each
+    (`ch_replica_bound_retries` more after the first, each up to its class's timeout) and 10
+    s for its reconnects, never below the pool's own limit; 0 (none) when a class they use
+    is unbounded. A process that stops mid-transaction then releases its locks within that
+    time."""
     from server.core.ch import class_timeout_s
 
     attempts = 1 + settings.ch_replica_bound_retries
     total_s = 0.0
-    for cls, calls in (("read", reads), ("write", writes)):
+    for cls, calls in (("read", reads), ("write", writes), ("ddl", ddls)):
         if not calls:
             continue
         timeout_s = class_timeout_s(cls)

@@ -21275,7 +21275,7 @@
            "nargs": 0,
            "type": null,
            "required": false,
-           "help": "undo the pre-copy: empty its Postgres copy, then delete its ClickHouse marker; repeatable after a stop",
+           "help": "undo the pre-copy, and --apply's freeze and fence before the switch: empty its Postgres copy, delete its ClickHouse marker, give Loom's ClickHouse user back the hosts it could connect from, record clickhouse again; repeatable after a stop",
            "metavar": null
           },
           {

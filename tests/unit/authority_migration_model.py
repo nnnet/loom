@@ -5,9 +5,9 @@ processes that run beside them.
 
 A breadth-first search over every interleaving of the actors' atomic steps, with a crash of
 the mover possible before each of its steps. A crashed mover keeps only durable state
-(ClickHouse and Postgres contents, grants, the two authority records); the operator then
-runs a command again. Each invariant is a named predicate. `explore` returns the first
-violation with its shortest trace, or none.
+(ClickHouse and Postgres contents, the old user's lock, the two authority records); the
+operator then runs a command again. Each invariant is a named predicate. `explore` returns
+the first violation with its shortest trace, or none.
 
 Actors
   mover     --precopy, --apply (steps 1-5), --abort, and the run after a crash
@@ -19,9 +19,11 @@ Actors
             N-1 have the same boot rule, so one actor stands for both builds.
   B_pg      a replica booting build N configured `postgres` with the new user
   CLI       a `loom` CLI write configured `clickhouse` (checks the record first)
-  admin     an administrator, at any time and reading no record: granting Loom's
-            ClickHouse user `loom.*`, as the SQL `loom ch-setup --print-sql` prints, and
-            creating the second ClickHouse user (`CREATE USER`, then that SQL's grants)
+  admin     an administrator creating the second ClickHouse user (`CREATE USER`, then
+            the grants `loom ch-setup --print-sql` prints) at any time, reading no
+            record
+  role      a session of Loom's ClickHouse user open since before the lock, giving the
+            user its hosts back with ALTER USER, which a role it holds could carry
   operator  stops replicas or misses one, restarts them, starts B_pg, picks the
             mover's commands
   E         one erasure request (delete key b, or redact key b by ALTER UPDATE) run by a
@@ -39,7 +41,10 @@ redaction). The answer check's fixed sample is key a.
 
 What it leaves out: one mover runs at a time, so it has no pass lock, and it has no
 ClickHouse marker, copy id or fence record; an erasure reaches Postgres only after the
-switch. Its `--abort` empties the copy, gives the old user back what the fence took and
+switch. Every Loom client logs in for each statement over HTTP, so the lock refuses the old
+user's next statement: a statement already running when the lock lands, or a native-protocol
+session open since before it, is outside the model (the fence wait and the switch's check
+rule them out). Its `--abort` empties the copy, gives the old user back its host lists and
 records `clickhouse` again, with no marker to delete and wait out and no copy id to drop,
 and it deletes `loom.authority` with the emptying, where the code records `aborting` until
 its last step: a `--precopy` or an `--apply` after a crash there binds Postgres again in the
@@ -81,8 +86,9 @@ from collections import deque
 # the page's own.
 # ---------------------------------------------------------------------------
 DESIGN = {
-    # Preconditions: "Loom's ClickHouse user can be fenced." It "holds its `loom.*`
-    # privileges directly rather than through a role"; checked by --precopy and --apply.
+    # Preconditions: "Loom's ClickHouse user can be locked": SQL-managed, with no privilege
+    # that changes users and no role, which could carry one; checked by --precopy and
+    # --apply.
     "fence_precondition": True,
     # Preconditions: "A second ClickHouse user exists for the Postgres deployment." "The
     # mover connects as it and checks that `CHECK GRANT INSERT ON loom.memory` returns 1";
@@ -96,13 +102,10 @@ DESIGN = {
     # --apply 1: builds "refuse to boot, and the CLI refuses to run, on an authority other
     # than the configured one".
     "cli_check": True,
-    # --apply 2 Fence: revoke INSERT and ALTER on every copied ClickHouse table from Loom's
-    # ClickHouse user.
-    "fence_revoke": True,
-    # --apply 2: "The mover checks the revoke and the lock on every replica through
-    # `system.grants` and `system.users`."
+    # --apply 2: "The mover checks on every replica, through `system.users`, that the user
+    # has no host left."
     "fence_verify": True,
-    # --apply 2: "wait out a write lease", so every send admitted before the revoke has
+    # --apply 2: "wait out a write lease", so every send admitted before the lock has
     # finished.
     "fence_wait": True,
     # --apply 2: require system.asynchronous_inserts empty on every replica.
@@ -112,8 +115,8 @@ DESIGN = {
     "mutation_check": True,
     # Preconditions checked by --apply only: no erasure queued, in_progress or failed.
     "erasure_check": True,
-    # Same paragraph: --apply then lifts the fence (grant back, record back to `clickhouse`)
-    # and says to start the deployment and let the erasures finish.
+    # Same paragraph: --apply then lifts the fence (host lists back, record back to
+    # `clickhouse`) and says to start the deployment and let the erasures finish.
     "drain_lifts_fence": True,
     # Copy unit, the order: "The fingerprint recorded for a scope is the one computed before
     # its copy read."
@@ -152,17 +155,17 @@ DESIGN = {
     # --apply 4: one Postgres transaction writes `loom.authority` as `postgres` at epoch+2
     # first, then "write ClickHouse's record as `postgres` at the same epoch".
     "switch_pg_first": True,
-    # --apply 2: "Record in Postgres the privileges that user held on those tables and its
-    # host list, then lock it (`ALTER USER … HOST NONE`) on every server": a GRANT made
-    # since then gives a locked user nothing. Lifting the fence and --abort restore both.
+    # --apply 2: "Record on the copy's row where that user could connect from, then lock it
+    # (`ALTER USER … HOST NONE`) on every server": its grants stay, and a locked user cannot
+    # log in. Lifting the fence and --abort give back the host lists.
     "fence_lock": True,
     # After a crash: "Step 4 reads `loom.authority` first. If that already says `postgres`,
     # it only writes ClickHouse's record."
     "recovery_reads_pg": True,
     # --abort: "It refuses when ClickHouse or Postgres records `postgres`".
     "abort_refuses_postgres": True,
-    # --abort 3: "if the fence ran, it gives the old user back exactly the privileges and
-    # host list the fence recorded".
+    # --abort 3: "if the fence ran, it gives the old user back the host lists the fence
+    # recorded".
     "abort_grant_back": True,
 }
 AS_DESIGNED = dict(DESIGN)
@@ -179,10 +182,9 @@ ENV = {
     "ABORT_MAX": 1,  # --abort runs
     "FAULT_MAX": 1,  # copies whose commit writes a differing row set
     "ASYNC": 1,  # async inserts (acknowledged once queued)
-    "ROLE_USER": 1,  # also start from an old user whose grants come through a role
+    "ROLE_USER": 1,  # also start from an old user holding a role (it may carry ALTER USER)
     "ERASURE": 1,  # one erasure (delete key b, or redact its live row)
     "MERGE": 1,  # a background merge collapses the memory_versions duplicate
-    "ADMIN_GRANT": 1,  # an administrator may grant Loom's user `loom.*` at any time
     # A hazard outside the design, off by default (the `hazard_*` scenario):
     "STRICT_IDEM": 0,  # flag a re-execution even when the first try's idempotency
     # insert failed open (refused by the fence after its memory insert landed)
@@ -205,9 +207,8 @@ LIVE, DELETED, REDACTED = 0, 1, 2
 FIELDS = (
     "ch_auth",  # ClickHouse loom.storage_authority: clickhouse | migrating | postgres
     "ch_epoch",
-    "old_ins",  # old user's INSERT and ALTER on the copied tables (effective)
     "old_locked",  # old user locked: ALTER USER ... HOST NONE
-    "via_role",  # the old user's privileges come through a role: REVOKE is a no-op
+    "via_role",  # the old user holds a role, which could carry ALTER USER
     "ch_rows",  # per scope: frozenset of rows, the FINAL view (memory, memory_versions)
     "dup",  # memory_versions holds an unmerged duplicate of ('a', 1)
     "gen",  # per scope: generation of the partition's active part set
@@ -237,7 +238,6 @@ FIELDS = (
 (
     F_CH_AUTH,
     F_CH_EPOCH,
-    F_OLD_INS,
     F_OLD_LOCKED,
     F_VIA_ROLE,
     F_CH_ROWS,
@@ -303,7 +303,7 @@ def initial_states():
     out = []
     for role in (False, True) if ENV["ROLE_USER"] else (False,):
         s = (
-            "clickhouse", 1, True, False, role,
+            "clickhouse", 1, False, role,
             (rows_a, rows_b), True, (0, 0), frozenset(),
             ("none", None, 0, frozenset()), (), (),
             None, ((), ()), frozenset(), frozenset(), (None, None),
@@ -326,8 +326,9 @@ def initial_states():
 # Helpers
 # ---------------------------------------------------------------------------
 def eff_ins(s):
-    """Loom's old ClickHouse user can insert and alter right now."""
-    return s[F_OLD_INS] and not s[F_OLD_LOCKED]
+    """Loom's old ClickHouse user can connect, so insert and alter, right now: the fence
+    leaves its grants."""
+    return not s[F_OLD_LOCKED]
 
 
 def ch_server(s):
@@ -644,15 +645,20 @@ def i_steps(s):
 
 
 def admin_steps(s):
-    """An administrator's statements, which read no record: creating the second ClickHouse
-    user (`ch_setup._moving` guards only what `loom ch-setup` runs itself), and a GRANT to
-    Loom's user."""
+    """An administrator's statement, which reads no record: creating the second ClickHouse
+    user (`ch_setup._moving` guards only what `loom ch-setup` runs itself)."""
     out = []
     if not s[F_NEW_USER]:
         out.append(("admin: CREATE USER for the new ClickHouse user", rep(s, new_user=True)))
-    if ENV["ADMIN_GRANT"] and not s[F_OLD_INS]:
-        out.append(("admin: GRANT loom.* TO Loom's user", rep(s, old_ins=True)))
     return out
+
+
+def role_steps(s):
+    """A session of Loom's user open since before the lock giving the user its hosts back
+    through a role that carries ALTER USER, which nothing the fence does takes away."""
+    if s[F_VIA_ROLE] and s[F_OLD_LOCKED]:
+        return [("role: Loom's user ALTER USER itself HOST ANY", rep(s, old_locked=False))]
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -690,7 +696,7 @@ def start_cmd(s, cmd):
     if pg_auth == "postgres":
         return "refuses: Postgres records postgres", end_run(s, "refused")
     if s[F_VIA_ROLE] and DESIGN["fence_precondition"]:
-        return "refuses: Loom's user holds its grants through a role", end_run(s, "refused")
+        return "refuses: Loom's user holds a role", end_run(s, "refused")
     if not s[F_NEW_USER] and DESIGN["new_user_precondition"]:
         return "refuses: the new ClickHouse user is missing", end_run(s, "refused")
     first = "f" if cmd == "precopy" else "freeze"
@@ -821,24 +827,13 @@ def mover_steps(s, allow_fault=True):
     # ---- --apply ----
     if pc == "freeze":
         if not DESIGN["freeze"]:
-            return [(lab + " skipped (mutation)", rep(s, mv=mvr(mv, "revoke")))]
+            return [(lab + " skipped (mutation)", rep(s, mv=mvr(mv, "lockf")))]
         if s[F_CH_AUTH] == "migrating":
-            return [(lab + " ClickHouse record already migrating", rep(s, mv=mvr(mv, "revoke")))]
+            return [(lab + " ClickHouse record already migrating", rep(s, mv=mvr(mv, "lockf")))]
         return [
             (
                 lab + " ClickHouse record migrating",
-                rep(write_ch_record(s, "migrating"), mv=mvr(mv, "revoke")),
-            )
-        ]
-    if pc == "revoke":
-        if not DESIGN["fence_revoke"]:
-            return [(lab + " skipped (mutation)", rep(s, mv=mvr(mv, "lockf")))]
-        if s[F_VIA_ROLE]:
-            return [(lab + " REVOKE runs, but the role still grants", rep(s, mv=mvr(mv, "lockf")))]
-        return [
-            (
-                lab + " REVOKE INSERT, ALTER from Loom's user",
-                rep(s, old_ins=False, mv=mvr(mv, "lockf")),
+                rep(write_ch_record(s, "migrating"), mv=mvr(mv, "lockf")),
             )
         ]
     if pc == "lockf":
@@ -846,14 +841,14 @@ def mover_steps(s, allow_fault=True):
             return [(lab + " skipped (mutation)", rep(s, mv=mvr(mv, "fcheck")))]
         return [
             (
-                lab + " record its host list and grants, ALTER USER old HOST NONE",
+                lab + " record its host lists on the copy's row, ALTER USER old HOST NONE",
                 rep(s, old_locked=True, mv=mvr(mv, "fcheck")),
             )
         ]
     if pc == "fcheck":
         if DESIGN["fence_verify"] and eff_ins(s):
-            return [(lab + " CHECK GRANT still 1: refuse", end_run(s, "stopped"))]
-        return [(lab + " CHECK GRANT 0, probe refused", rep(s, mv=mvr(mv, "wait")))]
+            return [(lab + " system.users: a host left: refuse", end_run(s, "stopped"))]
+        return [(lab + " system.users: no host on any replica", rep(s, mv=mvr(mv, "wait")))]
     if pc == "wait":
         if DESIGN["fence_wait"] and s[F_EXECQ]:
             return []  # an admitted send finishes within lease_ttl_s
@@ -883,8 +878,8 @@ def mover_steps(s, allow_fault=True):
     if pc == "lift1":
         return [
             (
-                lab + " restore the old user's grants and host list",
-                rep(s, old_ins=True, old_locked=False, mv=mvr(mv, "lift2")),
+                lab + " give the old user back its host lists",
+                rep(s, old_locked=False, mv=mvr(mv, "lift2")),
             )
         ]
     if pc == "lift2":
@@ -940,10 +935,8 @@ def mover_steps(s, allow_fault=True):
         )
         return [(lab + " truncate copies, delete loom.authority", s2)]
     if pc == "grant":
-        s2 = rep(s, old_ins=True, old_locked=False) if DESIGN["abort_grant_back"] else s
-        return [
-            (lab + " restore the old user's grants and host list", rep(s2, mv=mvr(mv, "chrec")))
-        ]
+        s2 = rep(s, old_locked=False) if DESIGN["abort_grant_back"] else s
+        return [(lab + " give the old user back its host lists", rep(s2, mv=mvr(mv, "chrec")))]
     if pc == "chrec":
         return [
             (
@@ -994,6 +987,7 @@ def successors(s):
     out += cli_steps(s)
     out += i_steps(s)
     out += admin_steps(s)
+    out += role_steps(s)
     out += operator_steps(s)
     return out
 
@@ -1220,7 +1214,7 @@ def check_converges(s):
 # ---------------------------------------------------------------------------
 def describe(s):
     keys = (
-        "ch_auth", "ch_epoch", "old_ins", "old_locked", "pg_auth", "ch_rows", "dup",
+        "ch_auth", "ch_epoch", "old_locked", "pg_auth", "ch_rows", "dup",
         "pg_rows", "mtab", "ch_idem", "pg_idem", "er", "execq", "asyncq", "srv",
         "acked", "erased", "redacted", "outcome",
     )  # fmt: skip
@@ -1233,9 +1227,9 @@ def rebuild(inits, parent, choice, idx):
         chain.append(idx)
         idx = parent[idx]
     s = inits[idx]
-    grants = "through a role" if s[F_VIA_ROLE] else "direct"
+    role = "holds a role" if s[F_VIA_ROLE] else "holds no role"
     new_user = "exists" if s[F_NEW_USER] else "missing"
-    labels = [f"(initial state {idx}: old user's grants {grants}, new ClickHouse user {new_user})"]
+    labels = [f"(initial state {idx}: old user {role}, new ClickHouse user {new_user})"]
     for j in reversed(chain):
         lab, s = successors(s)[choice[j]]
         labels.append(lab)
@@ -1324,7 +1318,7 @@ SCENARIOS = {
     ),
     "verification": (
         "faulty copies, the memory_versions duplicate and its merge, an old user "
-        "whose grants come through a role, the new user created late, P and the CLI writing",
+        "holding a role, the new user created late, P and the CLI writing",
         dict(_NONE, FAULT_MAX=1, MERGE=1, ROLE_USER=1, NEW_USER_LATE=1, P_WRITES=1, CLI_RUNS=1),
     ),
 }

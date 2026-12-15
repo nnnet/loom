@@ -36,8 +36,9 @@ def add_parser(sub: Any) -> None:
     mode.add_argument(
         "--abort",
         action="store_true",
-        help="undo the pre-copy: empty its Postgres copy, then delete its ClickHouse "
-        "marker; repeatable after a stop",
+        help="undo the pre-copy, and --apply's freeze and fence before the switch: empty "
+        "its Postgres copy, delete its ClickHouse marker, give Loom's ClickHouse user back "
+        "the hosts it could connect from, record clickhouse again; repeatable after a stop",
     )
     mode.add_argument(
         "--status",
@@ -98,6 +99,7 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
             return run_connected(
                 lambda ch: _closing_pg(_abort(ch)),
                 org_free=writes("empties the pre-copy of every org's memory"),
+                migrating=True,
             )
         missing = [
             flag
@@ -186,16 +188,20 @@ async def _abort(ch: Any) -> int:
     from server.cli import authority_mover as mover
 
     mover.check_postgres_settings()
-    ch_authority = await mover.ch_record(ch)
+    ch_authority = await mover.ch_record(ch, migrating=True)
     async with mover.pass_lock():
         undone = await mover.abort(ch, ch_authority)
     if undone is None:
         print("abort: no pre-copy to undo: this Postgres holds none and ClickHouse marks none")
-    else:
-        print(
-            f"abort: the pre-copy {undone} undone: this Postgres holds none of it, and "
-            "ClickHouse marks it no more"
-        )
+        return 0
+    print(
+        f"abort: the pre-copy {undone.copy_id} undone: this Postgres holds none of it, and "
+        "ClickHouse marks it no more"
+    )
+    if undone.lifted is not None:
+        print(f"abort: {undone.lifted} may connect from the hosts it could before the fence")
+    if undone.thawed_at is not None:
+        print(f"abort: ClickHouse records clickhouse again, at epoch {undone.thawed_at}")
     return 0
 
 

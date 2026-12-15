@@ -1237,9 +1237,7 @@ async def test_an_abort_empties_the_copy_and_a_later_pass_starts_a_new_one(store
     other = authority_copy.Marker(held.deployment_id, "other")
     await authority_copy.mark(stores, other)  # a first pass on another Postgres raced it
 
-    async with mover.pass_lock():
-        done = await mover.abort(stores, await mover.ch_record(stores))
-    assert done == held.copy_id
+    assert await _abort(stores) == held.copy_id
     assert await authority_copy.marker(stores) == other
     await stores.execute(
         "DELETE FROM loom.authority_copy WHERE copy_id = 'other'",
@@ -1249,8 +1247,7 @@ async def test_an_abort_empties_the_copy_and_a_later_pass_starts_a_new_one(store
     async with pg.connection() as conn:
         for table in (*mover.ABORT_TABLES, "authority", "authority_mover_copy"):
             assert await conn.fetchval(f"SELECT count(*) FROM loom.{table}") == 0, table
-    async with mover.pass_lock():
-        assert await mover.abort(stores, await mover.ch_record(stores)) is None
+    assert await _abort(stores) is None
 
     again = await _pass(stores)
     assert (again.scopes, again.orgs) == (first.scopes, first.orgs)
@@ -1259,8 +1256,10 @@ async def test_an_abort_empties_the_copy_and_a_later_pass_starts_a_new_one(store
 
 
 async def _abort(ch: Any) -> str | None:
+    """`--abort` as the command runs it, answering the copy it undid."""
     async with mover.pass_lock():
-        return await mover.abort(ch, await mover.ch_record(ch))
+        undone = await mover.abort(ch, await mover.ch_record(ch, migrating=True))
+    return None if undone is None else undone.copy_id
 
 
 @pytest.mark.asyncio
@@ -1341,6 +1340,62 @@ async def test_a_stopped_abort_runs_again_and_a_precopy_refuses_until_it_has(
     assert await pg.fetchval("SELECT authority FROM loom.authority") == "aborting"
     assert await _abort(stores) == held.copy_id
     await _postgres_empty()
+
+
+async def _connects(ch: Any, user: str, password: str) -> bool:
+    """Whether `user` may log in: a refused login answers False."""
+    try:
+        with ch_core.as_analyst(user, password, {}):
+            return (await ch.raw_bytes("SELECT 1")).strip() == b"1"
+    except Exception as e:  # a refused login is the answer; anything else raises
+        if "AUTHENTICATION_FAILED" not in str(e):
+            raise
+        return False
+
+
+@pytest.mark.asyncio
+async def test_an_abort_after_the_freeze_and_the_fence_gives_everything_back(
+    stores: Any,
+) -> None:
+    """Fails when `--apply`'s freeze and fence, on real stores, leave Loom's ClickHouse user
+    able to log in, or when `--abort` after them does not give the user back the host list
+    it had, record `clickhouse` again at the epoch after `migrating`'s, delete the marker
+    and leave the Postgres empty."""
+    org = unique_org("mover-fence")
+    await _write(org)
+    await _pass(stores)
+    copy = await authority_copy.marker(stores)
+    assert copy is not None
+    user, password = f"loom_fence_{uuid.uuid4().hex[:8]}", uuid.uuid4().hex
+    await stores.execute(f"CREATE USER {user} IDENTIFIED BY '{password}' HOST ANY")
+    try:
+        assert await _connects(stores, user, password)
+        before = await mover.ch_record(stores)
+        frozen = await mover.freeze(stores, copy)
+        assert (frozen["authority"], frozen["epoch"]) == ("migrating", before["epoch"] + 1)
+        # The epoch goes on the copy's row, so the abort thaws only this copy's freeze.
+        assert await pg.fetchval("SELECT frozen_epoch FROM loom.authority_mover_copy") == (
+            before["epoch"] + 1
+        )
+        async with mover.pass_lock():
+            fenced = await mover.fence(stores, copy, user)
+        assert fenced == mover.Fence(user, dict(mover.NO_HOSTS, host_ip=("::/0",)))
+        assert not await _connects(stores, user, password)
+        async with mover.pass_lock():
+            aborted = await mover.abort(stores, await mover.ch_record(stores, migrating=True))
+        assert aborted == mover.Aborted(copy.copy_id, user, before["epoch"] + 2)
+        assert await _connects(stores, user, password)
+        after = await mover.ch_record(stores)
+        assert (after["authority"], after["epoch"]) == ("clickhouse", before["epoch"] + 2)
+        assert await authority_copy.marker(stores) is None
+        await _postgres_empty()
+    finally:
+        recorded = await pg_profile.ch_record_if_migrated(stores, warn=False)
+        if recorded is not None and recorded["authority"] == "migrating":
+            await pg_profile.write_ch_record(
+                stores, "clickhouse", int(recorded["epoch"]) + 1, str(recorded["deployment_id"])
+            )
+        await stores.execute(f"DROP USER IF EXISTS {user}")
 
 
 @pytest.mark.asyncio
@@ -1472,44 +1527,50 @@ async def _head_keys(org: str) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_a_loom_user_a_revoke_cannot_fence_is_refused(
+async def test_a_loom_user_the_lock_cannot_hold_is_refused(
     stores: Any, clickhouse_databases: tuple[str, str]
 ) -> None:
-    """Fails when the fence check, over real ClickHouse grants, admits a user a REVOKE
-    leaves able to write (through a role, or by granting itself back) or refuses the
-    grant `loom ch-setup` gives; or when the next user's check reads another user's
-    grants than the next user's."""
+    """Fails when the fence check, over real ClickHouse grants, admits a user that could
+    give itself its hosts back (a privilege that changes users, or a role that could carry
+    one) or one that may not write memory (a reader, or a writer with a partial revoke on
+    Loom's database), or refuses the grant `loom ch-setup` gives; or when the next user's
+    check reads another user's grants than the next user's."""
     db, suffix = clickhouse_databases[0], uuid.uuid4().hex[:12]
     direct, roled, admin = (f"loom_it_{k}_{suffix}" for k in ("direct", "roled", "admin"))
+    alterer, partial = f"loom_it_alterer_{suffix}", f"loom_it_partial_{suffix}"
     role, reader = f"loom_it_role_{suffix}", f"loom_it_reader_{suffix}"
     try:
         await stores.execute(f"CREATE ROLE {role}")
         await stores.execute(f"GRANT INSERT ON {db}.* TO {role}")
-        for user in (direct, roled, admin):
+        for user in (direct, roled, admin, alterer, partial, reader):
             await stores.execute(f"CREATE USER {user} IDENTIFIED BY '{suffix}'")
         await stores.execute(f"GRANT CURRENT GRANTS ON {db}.* TO {direct}")
         await stores.execute(f"GRANT SELECT ON {db}.* TO {roled}")
         await stores.execute(f"GRANT {role} TO {roled}")
         await stores.execute(f"GRANT INSERT ON {db}.* TO {admin}")
         await stores.execute(f"GRANT ROLE ADMIN ON *.* TO {admin}")
+        await stores.execute(f"GRANT INSERT ON {db}.* TO {alterer}")
+        await stores.execute(f"GRANT ALTER USER ON *.* TO {alterer}")
+        await stores.execute(f"GRANT INSERT ON {db}.* TO {partial}")
+        await stores.execute(f"REVOKE INSERT ON {db}.memory FROM {partial}")
+        await stores.execute(f"GRANT SELECT ON {db}.* TO {reader}")
         await mover.check_fenceable(stores, direct)
-        with pytest.raises(mover.Refused, match="holds no INSERT directly"):
-            await mover.check_fenceable(stores, roled)
-        await stores.execute(f"GRANT INSERT ON {db}.* TO {roled}")
+        for user in (reader, partial):
+            with pytest.raises(mover.Refused, match=f"{user} may not insert into {db}"):
+                await mover.check_fenceable(stores, user)
         with pytest.raises(mover.Refused, match="holds roles"):
             await mover.check_fenceable(stores, roled)
-        with pytest.raises(mover.Refused, match="can manage access"):
-            await mover.check_fenceable(stores, admin)
+        for user in (admin, alterer):
+            with pytest.raises(mover.Refused, match="can change users"):
+                await mover.check_fenceable(stores, user)
         # The next user's check connects as it: the mover's own user holds INSERT.
         await mover.check_next_user(stores, direct, admin, suffix)
-        await stores.execute(f"CREATE USER {reader} IDENTIFIED BY '{suffix}'")
-        await stores.execute(f"GRANT SELECT ON {db}.* TO {reader}")
         with pytest.raises(mover.Refused, match=f"{reader} lacks INSERT"):
             await mover.check_next_user(stores, direct, reader, suffix)
         with pytest.raises(mover.Refused, match=f"cannot connect as {admin}"):
             await mover.check_next_user(stores, direct, admin, "not-its-password")
     finally:
-        for user in (direct, roled, admin, reader):
+        for user in (direct, roled, admin, alterer, partial, reader):
             await stores.execute(f"DROP USER IF EXISTS {user}")
         await stores.execute(f"DROP ROLE IF EXISTS {role}")
 

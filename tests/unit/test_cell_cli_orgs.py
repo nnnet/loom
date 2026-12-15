@@ -1079,6 +1079,47 @@ def test_a_command_for_an_org_the_cell_does_not_hold_never_runs(
     assert ran == [] and disconnected == [1]
 
 
+@pytest.mark.usefixtures("stub_model_command")
+def test_only_a_migrating_command_connects_past_a_migrating_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `run_connected(..., migrating=True)` checks the record as any command
+    does, which refuses `migrating` and so the `--abort` that undoes it, or when every other
+    command skips that check."""
+    checks: list[str] = []
+
+    class _Client:
+        connected = False
+
+        async def connect(self) -> None:
+            return None
+
+    def check(name: str) -> Any:
+        async def checked(_ch: Any) -> None:
+            checks.append(name)
+
+        return checked
+
+    async def _disconnect(_c: Any) -> None:
+        return None
+
+    async def _held(orgs: Any) -> None:
+        return None
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _Client())
+    monkeypatch.setattr("server.core.pg_profile.check_configured", check("configured"))
+    monkeypatch.setattr("server.core.pg_profile.check_migrating", check("migrating"))
+    monkeypatch.setattr(_ch, "disconnect", _disconnect)
+    monkeypatch.setattr(_ch, "check_orgs", _held)
+
+    async def _work(_c: Any) -> int:
+        return 0
+
+    assert _ch.run_connected(_work, org_free=_ch.writes("moves memory"), migrating=True) == 0
+    assert _ch.run_connected(_work, org_free=_ch.writes("moves memory")) == 0
+    assert checks == ["migrating", "configured"]
+
+
 @pytest.mark.parametrize(
     "arg_org,code_org,dry_run,declared",
     [

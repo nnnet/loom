@@ -521,12 +521,18 @@ class _Checked:
         self.sql.append(sql)
         if "currentUser()" in sql:
             return [{"u": "mover"}]
+        if "AS users" in sql:
+            return [{"h": "h", "users": 1, "storage": "local_directory"}]
         if "system.users" in sql:
             return [{"storage": "local_directory"}]
         if "system.grants" in sql:
-            return [{"access_type": "ALL", "database": "loom", "own": 1}]
+            return [{"h": "h", "writes": 1, "revoked": 0, "changes": 0}]
         if "system.role_grants" in sql:
-            return [{"n": 0}]
+            return [{"h": "h", "roles": 0}]
+        if "engine = 'Replicated'" in sql:
+            return []
+        if "system.databases" in sql:
+            return [{"engine": "Atomic"}]
         if authority_copy.MARKER in sql:
             return [{"m": []}]
         if "system.mutations" in sql:
@@ -567,7 +573,7 @@ async def test_every_check_reads_its_whole_answer(monkeypatch: pytest.MonkeyPatc
     await mover.pending_mutations(ch, mover.ServerPin())
     assert await mover.last_rate(ch) is None
     assert await authority_copy.marker(ch) is None
-    assert len(ch.sql) == 13
+    assert len(ch.sql) == 16
     for sql in ch.sql:
         assert " SETTINGS " in sql and sql.rstrip().endswith(cell_ch.WHOLE_SETTINGS), sql
 
@@ -895,34 +901,67 @@ async def test_a_copy_error_is_not_retried_as_a_verification(
 # ---- preconditions ----------------------------------------------------------------------
 
 
+# What every server answers for a user the fence can lock (`check_fenceable`).
+_LOCKABLE_USER = {
+    "users": 1,
+    "storage": "local_directory",
+    "writes": 1,
+    "revoked": 0,
+    "changes": 0,
+    "roles": 0,
+}
+
+
 class _GrantsCH:
+    """The answers to the fence's checks and the next user's: `servers` maps each host to
+    what differs there from a user the fence can lock, `cluster` is the one the mover reads
+    every replica through (a Replicated database's), and `login` whether that cluster logs
+    in as Loom's user."""
+
     def __init__(
         self,
-        grants: list[tuple[Any, ...]],
+        servers: dict[str, dict[str, Any]] | None = None,
         *,
-        roles: int = 0,
-        users: dict[str, str] | None = None,
         me: str = "loom_mover",
+        cluster: str = "",
+        login: bool = False,
+        engine: str = "Atomic",
+        users: dict[str, str] | None = None,
         granted: bytes = b"1\n",
     ) -> None:
-        self.grants, self.roles, self.me, self.granted = grants, roles, me, granted
+        self.servers = {"h1": {}} if servers is None else servers
+        self.me, self.cluster, self.login, self.engine = me, cluster, login, engine
+        self.granted = granted
         self.users = {"loom_app": "local_directory", "loom_next": "local_directory"}
         self.users.update(users or {})
 
     async def query_one(self, sql: str, params: dict[str, Any] | None = None) -> Any:
         if "currentUser" in sql:
             return {"u": self.me}
-        if "system.users" in sql:
-            storage = self.users.get((params or {})["u"])
-            return None if storage is None else {"storage": storage}
-        return {"n": self.roles}
+        if "engine = 'Replicated'" in sql:
+            return {"name": self.cluster} if self.cluster else None
+        if "system.databases" in sql:
+            return {"engine": self.engine}
+        if "system.clusters" in sql:
+            assert params == {"c": self.cluster, "u": "loom_app"}, params
+            return {"n": int(self.login)}
+        storage = self.users.get((params or {})["u"])
+        return None if storage is None else {"storage": storage}
 
     async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        # A grant's third field marks a partial revoke, which the query leaves out.
-        grants = [(*g, False)[:3] for g in self.grants]
-        if "AND NOT is_partial_revoke" in sql:
-            grants = [g for g in grants if not g[2]]
-        return [{"access_type": a, "database": d, "own": d == "loom"} for a, d, _ in grants]
+        if "FROM system.clusters" in sql:
+            # The configured cluster lists one server: the cluster is the Replicated
+            # database's.
+            return [{"host_name": "h1", "port": 9000, "shard_num": 1}]
+        # Each server's row of the columns this read selects, so a read left out leaves its
+        # columns unread.
+        assert params["u"] == "loom_app" and params["d"] == settings.ch_database, params
+        assert ("clusterAllReplicas" in sql) == bool(self.cluster), sql
+        columns = re.findall(r" AS (\w+)", sql)
+        return [
+            {"h": host} | {c: ({**_LOCKABLE_USER, **diff})[c] for c in columns if c != "h"}
+            for host, diff in self.servers.items()
+        ]
 
     async def raw_bytes(self, sql: str) -> bytes:
         return self.granted
@@ -930,48 +969,127 @@ class _GrantsCH:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "grants",
+    "ch",
     [
-        [("INSERT", "loom")],
-        [("ALL", "loom")],
-        [("SELECT", "loom"), ("INSERT", None)],
-        # A REVOKE of one table from `ALL` on the database lists a partial revoke.
-        [("ALL", "loom"), ("ALL", None, True)],
+        _GrantsCH(),
+        _GrantsCH({"h1": {"storage": "replicated"}}),
+        # A `Shared` database with a cluster to check every replica through.
+        _GrantsCH({"h1": {}, "h2": {}}, cluster="loom", engine="Shared"),
     ],
 )
-async def test_a_user_holding_insert_directly_can_be_fenced(grants: Any) -> None:
-    await mover.check_fenceable(_GrantsCH(grants), "loom_app")
+async def test_a_user_that_cannot_change_users_can_be_locked(ch: _GrantsCH) -> None:
+    await mover.check_fenceable(ch, "loom_app")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ch", "reason"),
     [
-        (_GrantsCH([("INSERT", "loom"), ("ROLE ADMIN", None)]), "manage access"),
-        (_GrantsCH([("ALL", None)]), "manage access"),
-        (_GrantsCH([("INSERT", "loom"), ("ACCESS MANAGEMENT", None)]), "manage access"),
-        (_GrantsCH([("INSERT", "other")]), "no INSERT directly"),
-        (_GrantsCH([("INSERT", "loom")], roles=1), "holds roles"),
-        (_GrantsCH([("INSERT", "loom")], users={"loom_app": "users_xml"}), "defined in XML"),
-        (_GrantsCH([("INSERT", "loom")], me="loom_app"), "the user it fences"),
+        (_GrantsCH({"h1": {"users": 0}}), "no user loom_app on h1"),
+        (_GrantsCH({"h1": {"storage": "users_xml"}}), "stored in users_xml on h1"),
+        (_GrantsCH({"h1": {"storage": "ldap"}}), "stored in ldap on h1"),
+        (_GrantsCH(engine="Shared"), "`Shared` database with no cluster"),
+        # Replicated access storage reaches the other replicas late: the check reads them.
+        (_GrantsCH({"h1": {"storage": "replicated"}}, engine="Shared"), "`Shared` database"),
+        (_GrantsCH({"h1": {"writes": 0}}), "may not insert into loom on h1"),
+        (_GrantsCH({"h1": {"revoked": 1}}), "may not insert into loom on h1"),
+        (_GrantsCH({"h1": {"changes": 1}}), "can change users on h1"),
+        (_GrantsCH({"h1": {"roles": 1}}), "holds roles on h1"),
+        # A writer through a role holds roles, whatever it may write.
+        (_GrantsCH({"h1": {"roles": 1, "writes": 0}}), "holds roles on h1"),
+        (_GrantsCH(me="loom_app"), "the user it locks"),
+        (_GrantsCH({"h1": {}, "h2": {}}, cluster="loom", login=True), "logs in to its servers"),
+        # One server of several differs, and the refusal names it.
+        (_GrantsCH({"h1": {}, "h2": {"users": 0}}, cluster="loom"), "no user loom_app on h2"),
+        (_GrantsCH({"h1": {}, "h2": {"changes": 1}}, cluster="loom"), "change users on h2"),
+        (_GrantsCH({"h1": {}, "h2": {"storage": "ldap"}}, cluster="loom"), "ldap on h2"),
+        # The reads of every replica need READ ON REMOTE, checked before them.
+        (
+            _GrantsCH({"h1": {}, "h2": {}}, cluster="loom", granted=b"0\n"),
+            "lacks READ ON REMOTE, which --precopy needs",
+        ),
     ],
 )
-async def test_a_user_a_revoke_cannot_fence_is_refused(ch: _GrantsCH, reason: str) -> None:
+async def test_a_user_the_lock_cannot_hold_is_refused(ch: _GrantsCH, reason: str) -> None:
+    """Fails when the fence's check admits, on any server, a user that could give itself its
+    hosts back (a privilege that changes users, or a role that could carry one), one ALTER
+    USER cannot lock (not stored in SQL-managed storage), one that is not the deployment's
+    writer, one the mover checks on the connected server alone where the others cannot be
+    read, the mover's own user, or the one the cluster logs in as."""
     with pytest.raises(mover.Refused, match=reason):
         await mover.check_fenceable(ch, "loom_app")
-    with pytest.raises(mover.Refused, match="no user loom_gone"):
-        await mover.check_fenceable(_GrantsCH([]), "loom_gone")
+
+
+@pytest.mark.asyncio
+async def test_a_check_of_the_user_clickhouse_does_not_answer_is_refused() -> None:
+    """Fails when a read of the replicas that ClickHouse refuses (a login the replicas
+    refuse, a grant the mover lacks) ends `--precopy` with a traceback, not a refusal naming
+    the error."""
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    ch = _GrantsCH({"h1": {}, "h2": {}}, cluster="loom")
+
+    async def refused(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        raise DatabaseError("Code: 497. DB::Exception: Not enough privileges")
+
+    ch.query_all = refused  # type: ignore[method-assign]
+    with pytest.raises(
+        mover.Refused, match=r"^ClickHouse refused or did not answer what loom_app may do \("
+    ):
+        await mover.check_fenceable(ch, "loom_app")
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="needs the clickhouse binary")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grants", "reason"),
+    [
+        ("GRANT INSERT ON loom.* TO u", None),
+        ("GRANT ALL ON loom.* TO u", None),
+        # What `loom ch-setup --print-sql` grants Loom's user on its database.
+        ("GRANT CURRENT GRANTS ON loom.* TO u", None),
+        ("GRANT SELECT ON loom.*, INSERT ON *.* TO u", None),
+        ("GRANT INSERT ON loom.*, SELECT ON system.* TO u", None),
+        ("GRANT INSERT ON *.* TO u; REVOKE INSERT ON other.t FROM u", None),
+        # The reader `loom ch-setup` creates, and writers elsewhere or of one table.
+        ("GRANT SELECT ON loom.* TO u", "may not insert"),
+        ("GRANT INSERT ON other.* TO u", "may not insert"),
+        ("GRANT INSERT ON loom.memory TO u", "may not insert"),
+        ("GRANT INSERT ON *.* TO u; REVOKE INSERT ON loom.memory FROM u", "may not insert"),
+        ("GRANT INSERT ON loom.* TO u; REVOKE INSERT ON loom.memory FROM u", "may not insert"),
+        ("GRANT INSERT ON loom.*, ALTER USER ON *.* TO u", "can change users"),
+        ("GRANT INSERT ON loom.*, ACCESS MANAGEMENT ON *.* TO u", "can change users"),
+        ("GRANT INSERT ON loom.*, ROLE ADMIN ON *.* TO u", "can change users"),
+        ("GRANT INSERT ON loom.*, CREATE USER ON *.* TO u", "can change users"),
+        ("GRANT INSERT ON loom.*, DROP USER ON *.* TO u", "can change users"),
+        ("CREATE USER o; GRANT INSERT ON loom.* TO u; GRANT IMPERSONATE ON o TO u", "change users"),
+        ("CREATE ROLE r; GRANT INSERT ON loom.* TO u; GRANT r TO u", "holds roles"),
+    ],
+)
+async def test_the_fence_checks_read_clickhouses_own_grants(
+    monkeypatch: pytest.MonkeyPatch, grants: str, reason: str | None
+) -> None:
+    """Fails when the checks misread `system.grants` as ClickHouse writes it: `ALL` and
+    `ACCESS MANAGEMENT` listed as the privileges they hold, a partial revoke as a row of its
+    own, `IMPERSONATE` on a user with no database."""
+    monkeypatch.setattr(settings, "ch_database", "loom")
+    ch = LocalCH("CREATE USER u", *grants.split("; "))
+    if reason is None:
+        await mover.check_fenceable(ch, "u")
+    else:
+        with pytest.raises(mover.Refused, match=reason):
+            await mover.check_fenceable(ch, "u")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ch", "next_user", "reason"),
     [
-        (_GrantsCH([]), "loom_app", "a user of its own"),
-        (_GrantsCH([], me="loom_next"), "loom_next", "a user of its own"),
-        (_GrantsCH([], users={"loom_next": "users_xml"}), "loom_next", "defined in XML"),
-        (_GrantsCH([]), "loom_none", "no user loom_none"),
-        (_GrantsCH([], granted=b"0\n"), "loom_next", "lacks INSERT"),
+        (_GrantsCH(), "loom_app", "a user of its own"),
+        (_GrantsCH(me="loom_next"), "loom_next", "a user of its own"),
+        (_GrantsCH(users={"loom_next": "users_xml"}), "loom_next", "defined in XML"),
+        (_GrantsCH(), "loom_none", "no user loom_none"),
+        (_GrantsCH(granted=b"0\n"), "loom_next", "lacks INSERT"),
     ],
 )
 async def test_a_next_user_the_switch_cannot_start_on_is_refused(
@@ -983,7 +1101,7 @@ async def test_a_next_user_the_switch_cannot_start_on_is_refused(
 
 @pytest.mark.asyncio
 async def test_a_next_user_that_writes_memory_passes() -> None:
-    await mover.check_next_user(_GrantsCH([]), "loom_app", "loom_next", "pw")
+    await mover.check_next_user(_GrantsCH(), "loom_app", "loom_next", "pw")
 
 
 class _OneCH:
@@ -1109,8 +1227,8 @@ async def test_the_pre_copy_needs_a_clickhouse_record(
     monkeypatch: pytest.MonkeyPatch, record: Any, reason: str
 ) -> None:
     """Fails when a pass starts without ClickHouse recording `clickhouse`, or when a refusal
-    of a `migrating` record sends the operator to `--abort`, which refuses that record too
-    in this build."""
+    of a `migrating` record does not send the operator to `--abort`, which undoes the
+    freeze."""
     from server.core import pg_profile
 
     async def recorded(ch: Any, *, warn: bool = True) -> Any:
@@ -1119,7 +1237,13 @@ async def test_the_pre_copy_needs_a_clickhouse_record(
     monkeypatch.setattr(pg_profile, "ch_record_if_migrated", recorded)
     with pytest.raises(mover.Refused, match=reason) as refused:
         await mover.ch_record(None)
-    assert "--abort" not in str(refused.value)
+    if record and record["authority"] == "migrating":
+        assert "--abort" in str(refused.value)  # which undoes the freeze
+        # `--apply` and `--abort` read past it.
+        assert await mover.ch_record(None, migrating=True) == record
+    else:
+        with pytest.raises(mover.Refused, match=reason):
+            await mover.ch_record(None, migrating=True)
 
 
 @pytest.mark.parametrize(
