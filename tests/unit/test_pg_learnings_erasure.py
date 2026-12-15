@@ -164,10 +164,10 @@ def test_a_namespace_run_reads_each_page_outside_a_transaction_and_deletes_it_by
     assert len(pages) == 4  # three pages and the last transaction
     first, second, third, last = pages
     assert first == [
-        (steps_pg._LEARNINGS_WALK[0][2], ("o", "a", *map(list, zip(*full, strict=True))))
+        (steps_pg._DROP_NAMESPACE_SUPPORTERS, ("o", "a", *map(list, zip(*full, strict=True))))
     ]
     assert second[0][1][1] == "a" and len(second[0][1][2]) == 3
-    assert third == [(steps_pg._LEARNINGS_WALK[1][2], ("o", "a", [UUID(int=7)]))]
+    assert third == [(steps_pg._DROP_NAMESPACE_CANDIDATES, ("o", "a", [UUID(int=7)]))]
     assert last == [("MARK", ("o",))]
 
 
@@ -258,24 +258,50 @@ def test_the_reports_read_binds_pairs_cut_to_one_parameter_in_sequence(
 
 
 @pytest.mark.parametrize("bad", ["u\x00", "u\ud800"])
-def test_a_scope_postgres_cannot_store_sends_no_statement(
+def test_an_org_or_namespace_postgres_cannot_store_sends_no_statement(
     monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:
-    async def _never(*_a: Any, **_k: Any) -> Any:
+    def _never(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("sent to Postgres")
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "dedicated", _never)
 
     async def _check() -> None:
-        assert await steps_pg.delete_pg_learnings_by_user("o", bad) == 0
         assert await steps_pg.delete_pg_learnings_by_user(bad, "u") == 0
         assert await steps_pg.delete_pg_learnings_by_namespace("o", [bad]) == 0
         assert await steps_pg.delete_pg_learnings_by_namespace(bad, "n") == 0
-        user = await steps_pg.pg_residue("o", "user_id", bad)
-        assert user["pg:loom.learning_candidates"] == user["pg:loom.learning_supporters"] == 0
+        for residue in (
+            await steps_pg.pg_residue(bad, "user_id", "u"),
+            await steps_pg.pg_residue("o", "namespace", [bad]),
+        ):
+            assert residue["pg:loom.learning_candidates"] == 0
+            assert residue["pg:loom.learning_supporters"] == 0
 
     asyncio.run(_check())
+
+
+@pytest.mark.parametrize("bad", ["u\x00", "u\ud800"])
+def test_a_user_id_postgres_cannot_store_still_takes_and_counts_the_orphan_drafts(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    """Postgres holds no supporter row of such a user, but ClickHouse held the user's
+    reports, which the reports' step deleted: the step and the census still take and count
+    the drafts that answered them, and no statement names the user."""
+    drafts = [{"namespace": "a", "candidate_id": UUID(int=1), "source_resource_id": "report:r1"}]
+    conn = _Conn({steps_pg._REPORT_DRAFTS: [drafts, drafts]})
+    _run(monkeypatch, conn, set())
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+
+    residue = asyncio.run(steps_pg.pg_residue("o", "user_id", bad))
+    zero = dict.fromkeys(steps_pg.pg_census("user_id"), 0)
+    assert residue == {**zero, "pg:loom.learning_candidates": 1}
+    assert asyncio.run(steps_pg.delete_pg_learnings_by_user("o", bad)) == 1
+
+    assert not [sql for sql, args, _ in conn.sent if bad in args]
+    drafts_tx, last = (_locked(tx) for tx in conn.transactions)
+    assert drafts_tx == [(steps_pg._DROP_ORPHAN_DRAFTS, ("o", ["a"], [UUID(int=1)]))]
+    assert last == [("MARK", ("o",))]
 
 
 def test_the_census_counts_both_tables_in_both_scopes_for_the_step(

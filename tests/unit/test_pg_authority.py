@@ -963,7 +963,7 @@ def test_an_erasure_of_a_scope_postgres_cannot_store_finds_nothing_there(
         assert await steps_pg.delete_pg_idempotency(bad) == 0
         zero = dict.fromkeys(steps_pg.PG_CENSUS, 0)
         user_zero = dict.fromkeys(steps_pg.pg_census("user_id"), 0)
-        assert await steps_pg.pg_residue("o", "user_id", bad) == user_zero
+        assert await steps_pg.pg_residue(bad, "user_id", "u") == user_zero
         assert await steps_pg.pg_residue("o", "namespace", [bad]) == zero
         assert await steps_pg.pg_residue(bad, "namespace", "n") == zero
 

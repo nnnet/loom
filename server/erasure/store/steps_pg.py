@@ -36,17 +36,9 @@ write built from them (`loom.erased_documents`), and waits out the removed deliv
 publishers.
 
 `pg_learnings.delete` erases the learnings queue (`loom.learning_candidates`,
-`loom.learning_supporters`) after the ClickHouse step `learnings_queue.delete`. Every
-write of the two tables holds the org's definition lock shared (`pg.DEFINITION_LOCK_KEY`)
-and each transaction here holds it alone, deleting or blanking at most one page of rows
-by key; each page's keys are read before it, with no transaction open, so no transaction
-under the lock scans the dead entries of what an earlier page or run deleted. A row
-committed behind a read is left to the census, which runs the step again. A namespace's
-scope deletes its supporters, then its candidates. A user's scope deletes the user's
-supporters, takes their candidates' support counters down and removes the assistant rules
-left with no supporter, then the curator drafts whose missing-knowledge report the org no
-longer holds (ClickHouse's `loom.knowledge_reports`, whose step runs before). The last
-transaction takes the lock once more and marks the step.
+`loom.learning_supporters`) after the ClickHouse step `learnings_queue.delete`, a page of
+rows per transaction under the org's definition lock (docs/architecture/storage-layout.md,
+the Postgres tables).
 """
 
 from __future__ import annotations
@@ -478,13 +470,14 @@ async def _mark_step(conn: Any, org: str) -> None:
         await pg_ledger.mark_step(conn, org, saga, step)
 
 
+def _storable(namespace: str | Sequence[str]) -> list[str]:
+    """The namespace names Postgres can store: a name it cannot holds no row there."""
+    names = [namespace] if isinstance(namespace, str) else namespace
+    return [n for n in names if not pg.unstorable(n)]
+
+
 async def delete_pg_memory_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    # A name Postgres cannot store holds no row there.
-    names = [
-        n
-        for n in ([namespace] if isinstance(namespace, str) else namespace)
-        if not pg.unstorable(n)
-    ]
+    names = _storable(namespace)
     if pg.unstorable(org) or not names:
         return 0
     return await _erase(org, names, None)
@@ -720,11 +713,7 @@ async def _lock_user_knowledge(conn: Any, org: str, user_id: str) -> None:
 
 
 async def delete_pg_knowledge_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    names = [
-        n
-        for n in ([namespace] if isinstance(namespace, str) else namespace)
-        if not pg.unstorable(n)
-    ]
+    names = _storable(namespace)
     if pg.unstorable(org) or not names:
         return 0
     return await _erase_knowledge(org, names, None)
@@ -757,11 +746,7 @@ async def _erase_cell_jobs(org: str, namespaces: list[str] | None, user_id: str 
 
 
 async def delete_pg_cell_jobs_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    names = [
-        n
-        for n in ([namespace] if isinstance(namespace, str) else namespace)
-        if not pg.unstorable(n)
-    ]
+    names = _storable(namespace)
     if pg.unstorable(org) or not names:
         return 0
     return await _erase_cell_jobs(org, sorted(set(names)), None)
@@ -882,20 +867,14 @@ def _delete_by_keys(table: str, cols: tuple[str, ...], types: tuple[str, ...]) -
     )
 
 
-# The tables a namespace run walks, supporters first, each with its primary key after
-# (org, namespace) and the statement that deletes a page of it.
+# A namespace's supporter rows and candidates by their key after (org, namespace), and
+# the statement that deletes a page of each.
 _SUPPORTER_ROW = ("candidate_id", "user_id", "session_id")
-_LEARNINGS_WALK = (
-    (
-        "loom.learning_supporters",
-        _SUPPORTER_ROW,
-        _delete_by_keys("loom.learning_supporters", _SUPPORTER_ROW, ("uuid", "text", "text")),
-    ),
-    (
-        "loom.learning_candidates",
-        ("candidate_id",),
-        _delete_by_keys("loom.learning_candidates", ("candidate_id",), ("uuid",)),
-    ),
+_DROP_NAMESPACE_SUPPORTERS = _delete_by_keys(
+    "loom.learning_supporters", _SUPPORTER_ROW, ("uuid", "text", "text")
+)
+_DROP_NAMESPACE_CANDIDATES = _delete_by_keys(
+    "loom.learning_candidates", ("candidate_id",), ("uuid",)
 )
 # A user's supporter rows, by the key after (org, user_id) of their index.
 _SUPPORTER_KEY = ("namespace", "candidate_id", "session_id")
@@ -919,30 +898,19 @@ def _page_sql(table: str, cols: tuple[str, ...], scope: str, *, after: bool) -> 
     )
 
 
-async def _learnings_walk(
-    conn: Any,
-    org: str,
-    table: str,
-    cols: tuple[str, ...],
-    scope: tuple[str, str],
-    erase: Callable[[list[tuple[Any, ...]]], Awaitable[int]],
-) -> int:
-    """`erase` on each page of `table`'s keys `cols` in the scope (`scope`: its column and
-    value after `org`), in key order. Each page is read with no transaction open and
-    erased in a transaction of its own under the org's definition lock, so no transaction
-    under the lock scans what an earlier page or run deleted; a row committed behind the
-    read is left to the census, which runs the step again."""
-    removed, after = 0, None
+async def _key_pages(
+    conn: Any, org: str, table: str, cols: tuple[str, ...], scope: str, value: str
+) -> AsyncIterator[list[tuple[Any, ...]]]:
+    """Each page of `table`'s keys `cols` where `scope` is `value`, in key order, read with
+    no transaction open: a row committed behind a read is left to the census."""
+    after: list[Any] = []
     while True:
-        sql = _page_sql(table, cols, scope[0], after=after is not None)
-        rows = await conn.fetch(sql, org, scope[1], *(after or []))
-        keys = [tuple(r) for r in rows]
+        sql = _page_sql(table, cols, scope, after=bool(after))
+        keys = [tuple(r) for r in await conn.fetch(sql, org, value, *after)]
         if keys:
-            async with conn.transaction():
-                await _lock_learnings(conn, org)
-                removed += await erase(keys)
+            yield keys
         if len(keys) < _LEARNINGS_BATCH:
-            return removed
+            return
         after = list(keys[-1])
 
 
@@ -960,30 +928,23 @@ def _columns(keys: list[tuple[Any, ...]]) -> list[list[Any]]:
 
 
 async def delete_pg_learnings_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
-    """The namespaces' learning candidates and their supporters."""
-    names = sorted(
-        {
-            n
-            for n in ([namespace] if isinstance(namespace, str) else namespace)
-            if not pg.unstorable(n)
-        }
-    )
+    """The namespaces' supporter rows, then their candidates."""
+    names = sorted(set(_storable(namespace)))
     if pg.unstorable(org) or not names:
         return 0
     removed = 0
     async with pg.dedicated(session_class="long") as conn:
         for ns in names:
-            for table, cols, sql in _LEARNINGS_WALK:
-                erase = functools.partial(_count_deleted, conn, sql, org, ns)
-                removed += await _learnings_walk(conn, org, table, cols, ("namespace", ns), erase)
+            for table, cols, drop in (
+                ("loom.learning_supporters", _SUPPORTER_ROW, _DROP_NAMESPACE_SUPPORTERS),
+                ("loom.learning_candidates", ("candidate_id",), _DROP_NAMESPACE_CANDIDATES),
+            ):
+                async for keys in _key_pages(conn, org, table, cols, "namespace", ns):
+                    async with conn.transaction():
+                        await _lock_learnings(conn, org)
+                        removed += int(await conn.fetchval(drop, org, ns, *_columns(keys)))
         await _end_learnings(conn, org)
     return removed
-
-
-async def _count_deleted(
-    conn: Any, sql: str, org: str, ns: str, keys: list[tuple[Any, ...]]
-) -> int:
-    return int(await conn.fetchval(sql, org, ns, *_columns(keys)))
 
 
 def _drop_or_blank(orphans: str) -> str:
@@ -1063,13 +1024,20 @@ async def delete_pg_learnings_by_user(org: str, user_id: str) -> int:
     assistant rule no supporter backs, in the transaction that deleted its last supporter,
     and a curator draft whose missing-knowledge report the reports' step deleted. A
     pending one is deleted; a decided one keeps its decision with its text blanked."""
-    if pg.unstorable((org, user_id)):
+    if pg.unstorable(org):
         return 0  # no row holds what Postgres cannot store
+    removed = 0
     async with pg.dedicated(session_class="long") as conn:
-        erase = functools.partial(_drop_supporters, conn, org, user_id)
-        removed = await _learnings_walk(
-            conn, org, "loom.learning_supporters", _SUPPORTER_KEY, ("user_id", user_id), erase
-        )
+        # Postgres holds no supporter row of a user id it cannot store, but ClickHouse
+        # held that user's reports, so the drafts that answered them are still taken.
+        if not pg.unstorable(user_id):
+            supporters = _key_pages(
+                conn, org, "loom.learning_supporters", _SUPPORTER_KEY, "user_id", user_id
+            )
+            async for keys in supporters:
+                async with conn.transaction():
+                    await _lock_learnings(conn, org)
+                    removed += await _drop_supporters(conn, org, user_id, keys)
         async for orphans in _orphan_drafts(conn, org):
             async with conn.transaction():
                 await _lock_learnings(conn, org)
@@ -1401,35 +1369,43 @@ async def pg_residue(
     hidden-passage reviewer (`PERSON_COLUMNS`)."""
     if not pg.enabled():
         return {}
+    census = pg_census(scope_type)
+    out = dict.fromkeys(census, 0)  # no row holds what Postgres cannot store
     arg: Any
     if scope_type == "namespace":
-        names = [scope_value] if isinstance(scope_value, str) else scope_value
-        arg = [n for n in names if not pg.unstorable(n)]
-        pred = "namespace = ANY($2::text[])"
+        pred, arg = "namespace = ANY($2::text[])", _storable(scope_value)
         held = bool(arg)
     else:
         pred, arg = "user_id = $2", scope_value
         held = not pg.unstorable(scope_value)
-    if pg.unstorable(org) or not held:
-        return dict.fromkeys(pg_census(scope_type), 0)  # no row holds what Postgres cannot store
-    out: dict[str, int] = {}
+    if pg.unstorable(org) or (scope_type == "namespace" and not held):
+        return out
     # Its own connection, with no statement timeout: the evidence of a large erasure
     # takes as long to count back as the erasure took to write.
     # A memory the erasure removed under another identity (a user's consolidated
     # dependents) cannot come back while its evidence is kept: a commit of the id into its
     # namespace is refused (`pg_memory.MemoryErased`), so the scope's own rows are the
     # residue.
-    census = pg_census(scope_type)
     names = [s for s in spellings if not pg.unstorable(s)]
     async with pg.dedicated(session_class="long") as conn:
-        # The journal's and the redactions' rows count though neither holds a namespace in
-        # use. A job is counted below, and so are a user scope's learning candidates: a
-        # candidate has no user column.
-        below = {"loom.jobs"}
         if scope_type != "namespace":
-            below.add("loom.learning_candidates")
+            # A candidate has no user column: a user scope counts the org's curator drafts
+            # whose report is gone, whatever the user id, as the user's step takes them.
+            out["pg:loom.learning_candidates"] = sum(
+                [len(page) async for page in _orphan_drafts(conn, org)]
+            )
+        if not held:
+            return out
+        # The journal's and the redactions' rows count though neither holds a namespace in
+        # use. A job is counted by its own statement below, and a user scope's candidates
+        # above.
+        skip = (
+            {"loom.jobs"}
+            if scope_type == "namespace"
+            else {"loom.jobs", "loom.learning_candidates"}
+        )
         for table in (*PG_IN_USE_TABLES, "loom.memory_journal", "loom.memory_redactions"):
-            if "pg:" + table not in census or table in below:
+            if "pg:" + table not in census or table in skip:
                 continue
             if scope_type != "namespace" and table in _PG_DOCUMENT_TABLES:
                 in_scope = await conn.fetchval(
@@ -1456,10 +1432,6 @@ async def pg_residue(
         out["pg:loom.memory_unconfirmed"] = int(marked or 0)
         jobs_residue = jobs.NAMESPACE_RESIDUE if scope_type == "namespace" else jobs.USER_RESIDUE
         out["pg:loom.jobs"] = int(await conn.fetchval(jobs_residue, org, arg) or 0)
-        if scope_type != "namespace":
-            # What the user's step leaves of the candidates: the drafts whose report is gone.
-            orphans = [len(page) async for page in _orphan_drafts(conn, org)]
-            out["pg:loom.learning_candidates"] = sum(orphans)
         out["pg:loom.idempotency"] = int(
             await conn.fetchval(
                 # Answers claimed before the step last ran (a takeover restarts
