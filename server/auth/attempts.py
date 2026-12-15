@@ -57,7 +57,7 @@ DAY_KINDS = frozenset({"invite.mail.address", "signup.org.identity", "signup.org
 # The kinds whose rows are kept a day: DAY_KINDS and their releases.
 DAY_KINDS_KEPT = sorted(DAY_KINDS | {f"{k}.ok" for k in DAY_KINDS})
 # How long a refused take of new-key admissions stays a health problem.
-_FULL_FOR_S = 900.0
+_FULL_FOR_S = 900.0  # not a setting: a health hint, as long as the sign-in state's
 
 
 class Busy(Exception):

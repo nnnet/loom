@@ -13,11 +13,11 @@ from server.core import pg
 
 # Seconds an attempt's bucket spans. A count reads the buckets that end inside the window,
 # so it counts up to one bucket more than the window holds: stricter, never looser.
-BUCKET_S = 10
+BUCKET_S = 10  # not a setting: the stored rows are buckets of this span
 # The longest window any kind counts over, and that of the kinds `attempts.DAY_KINDS`
 # lists: the sweeps keep each row as long as its kind's window may still count it.
-HOUR_S = 3600
-DAY_S = 86400
+HOUR_S = 3600  # not a setting: the kinds' windows are in the code
+DAY_S = 86400  # not a setting: the kinds' windows are in the code
 
 _BUCKET = f"date_bin('{BUCKET_S} seconds', t.at, TIMESTAMPTZ 'epoch')"
 _IN_WINDOW = f"bucket > {{now}} - make_interval(secs => {{window}} + {BUCKET_S})"

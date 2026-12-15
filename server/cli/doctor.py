@@ -259,7 +259,7 @@ _ADDRESS_KINDS = ("login.address", "signup.human", "signup.agent")
 _PROXY_MIN_ATTEMPTS = 20
 # Under Postgres, the attempt buckets the doctor sums at most: the count only has to
 # reach _PROXY_MIN_ATTEMPTS.
-_PROXY_COUNT_ROWS = 1000
+_PROXY_COUNT_ROWS = 1000  # not a setting: bounds a diagnostic read, not a pass
 _LOOPBACK = ("127.0.0.1", "::1")
 
 
