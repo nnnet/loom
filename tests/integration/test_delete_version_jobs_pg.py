@@ -4,7 +4,8 @@ inserts its job and a refused one leaves none, a retry finds the check's job rea
 running, a finished check deletes only its ready jobs no run may still send under, both
 statements use `jobs_delete_checks_open` under a generic plan, the retention worker
 deletes finished and expired checks whatever the delete_version_check switch says, each
-from its own cursor, and the erasure step reaches the kind's jobs with no residue."""
+from its own cursor, the finished checks' backlog counts from when the sweep may delete one,
+and the erasure step reaches the kind's jobs with no residue."""
 
 from __future__ import annotations
 
@@ -242,6 +243,29 @@ async def test_retention_deletes_finished_and_expired_checks_with_the_worker_off
     assert sorted(await _job_users()) == ["u-held", "u-sending", "u-young"]
     assert not await steps_pg.pg_holds_namespace("o", "ns-expired")
     assert not await steps_pg.pg_holds_namespace("o", "ns-finished")
+
+
+async def test_the_finished_backlog_counts_from_when_the_sweep_may_delete(dsn: str) -> None:
+    await _enqueue(_check())
+    _, (run,) = await jobs.claim(KIND, limit=1, lease_s=60)
+    # Cancelled while running, so its run's lease outlives the finish.
+    assert await jobs.cancel("o", run.id)
+    assert await pg_delete_checks.finished_age() == 0
+    assert await pg_delete_checks.sweep_finished(10) == (0, None)
+    await pg.execute(
+        "UPDATE loom.jobs SET finished_at = now() - interval '1 hour', "
+        "lease_until = now() - interval '30 seconds' WHERE id = $1",
+        run.id,
+    )
+    assert await pg_delete_checks.finished_age() == 0
+    assert await pg_delete_checks.sweep_finished(10) == (0, None)
+    await pg.execute(
+        "UPDATE loom.jobs SET lease_until = now() - interval '1 hour' WHERE id = $1", run.id
+    )
+    deletable = 3600 - pg.insert_bound_s()
+    assert deletable - 5 < await pg_delete_checks.finished_age() < deletable + 5
+    assert (await pg_delete_checks.sweep_finished(10))[0] == 1
+    assert await pg_delete_checks.finished_age() == 0
 
 
 @pytest.mark.parametrize("scope", ["namespace", "user_id"])

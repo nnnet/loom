@@ -172,7 +172,7 @@ async def run(worker: str, sweeps: Sequence[Sweep], batch: int, until: float) ->
     now = int(_now())
     states = decode(pass_context.resume_cursor(), [s.name for s in sweeps])
     walks = {}
-    # Each table's readings, one a sweep of it (None: none).
+    # One reading for each sweep of the table, None where the sweep has none.
     rescans: dict[str, list[int | None]] = {}
     ages: dict[str, list[float | None]] = {}
     for s in sweeps:
@@ -250,9 +250,9 @@ async def _batch(
 
 
 def _export(rescans: dict[str, list[int | None]], ages: dict[str, list[float | None]]) -> None:
-    """The gauges, one reading a table: a table two sweeps delete from reads the older
-    rescan and the larger backlog, and nothing while one of its sweeps has no reading, as a
-    table of one sweep does."""
+    """Export one rescan and one backlog reading per table: for a table that two sweeps
+    delete from, the older rescan and the larger backlog, and nothing while either sweep has
+    no reading."""
     for table, done in rescans.items():
         known = [d for d in done if d is not None]
         if len(known) == len(done):

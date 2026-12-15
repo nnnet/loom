@@ -47,10 +47,12 @@ WITH gone AS (
     RETURNING 1)
 SELECT count(*) FROM gone
 """
-# Seconds since the first job a retention sweep deletes from its cursor became deletable.
+# Seconds since the first job a retention sweep deletes from its cursor became deletable:
+# once its last run's lease is past the insert bound, $1 (`jobs.QUIET`).
 _FINISHED_AGE = (
-    "SELECT extract(epoch FROM now() - finished_at) FROM loom.jobs "
-    "WHERE kind = 'delete_version_check' AND finished_at >= coalesce($1::timestamptz, "
+    "SELECT greatest(extract(epoch FROM now() - greatest(finished_at, "
+    "lease_until + make_interval(secs => $1))), 0) FROM loom.jobs "
+    "WHERE kind = 'delete_version_check' AND finished_at >= coalesce($2::timestamptz, "
     "'-infinity') ORDER BY finished_at LIMIT 1"
 )
 _EXPIRED_AGE = (
@@ -139,9 +141,9 @@ async def sweep_expired(limit: int, after: datetime | None = None) -> tuple[int,
 
 
 async def finished_age(after: datetime | None = None) -> float:
-    """Seconds since the first check `sweep_finished` deletes from `after` finished; 0 for
-    none."""
-    return float(await pg.fetchval(_FINISHED_AGE, after) or 0)
+    """Seconds since the first check `sweep_finished` deletes from `after` became deletable;
+    0 for none."""
+    return float(await pg.fetchval(_FINISHED_AGE, pg.insert_bound_s(), after) or 0)
 
 
 async def expired_age(after: datetime | None = None) -> float:

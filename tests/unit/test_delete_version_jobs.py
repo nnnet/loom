@@ -587,7 +587,8 @@ async def test_each_sweeps_backlog_is_read_from_its_cursor(monkeypatch: pytest.M
         sent.append(args)
 
     monkeypatch.setattr(pg, "fetchval", fetchval)
+    monkeypatch.setattr(pg, "insert_bound_s", lambda: 80.0)
     after = datetime(2026, 1, 1, tzinfo=UTC)
     assert await pg_delete_checks.finished_age(after) == 0
     assert await pg_delete_checks.expired_age(after) == 0
-    assert sent == [(after,), (30 * 86400.0, after)]
+    assert sent == [(80.0, after), (30 * 86400.0, after)]
