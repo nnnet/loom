@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+import math
+from typing import Any, Literal, NoReturn
 
 # The `role` column's Enum8 values.
 ConversationRole = Literal["user", "assistant", "system", "tool"]
@@ -17,10 +18,26 @@ LISTED_MARGIN_CHARS = 1024  # not a setting: security bound on the sensitivity c
 THREAD_EXCERPT_CHARS = 240  # not a setting: the thread list's wire excerpt length
 
 
+def _not_json(token: str) -> NoReturn:
+    raise ValueError(f"{token} is not JSON")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"{token} does not fit a double")
+    return value
+
+
 def metadata_object(raw: object) -> dict[str, Any]:
-    """The metadata JSON object as a dict; `{}` when it is empty or not a JSON object."""
+    """The metadata JSON object as a dict; `{}` when it is empty or not a JSON object.
+    ClickHouse's JSON functions, which `TITLED_ROW` uses, reject a whole document that
+    holds NaN, Infinity, a number past a double's range or a lone UTF-16 surrogate, so
+    this does too: Python's json reads them, and the request path stores such documents."""
     try:
-        meta = json.loads(str(raw or "{}"))
+        meta = json.loads(str(raw or "{}"), parse_constant=_not_json, parse_float=_finite_float)
+        # A lone surrogate does not encode as UTF-8.
+        json.dumps(meta, ensure_ascii=False).encode()
     except ValueError:
         return {}
     return meta if isinstance(meta, dict) else {}

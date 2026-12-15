@@ -105,6 +105,14 @@ _TITLER_WORK = [
     ("", '{"title_refused": 18446744073709551616}', False),
     ("", '{"title_refused": 1.0}', False),
     ("", '{"title_refused": "true"}', False),
+    # Python's json reads each of these; ClickHouse rejects the whole document in the
+    # first four and reads the last two.
+    ("", '{"title_refused": true, "x": NaN}', False),
+    ("", '{"title_refused": true, "x": Infinity}', False),
+    ("", '{"title_refused": true, "x": 1e400}', False),
+    ("", '{"title_refused": true, "x": "\\ud800"}', False),
+    ("", '{"title_refused": true, "x": "\\ud83d\\ude00"}', True),
+    ("", '{"title_refused": true, "x": 1e-400, "y": 100000000000000000000000}', True),
     ("", "not json", False),
     ("", "[1]", False),
 ]
