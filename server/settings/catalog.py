@@ -6564,9 +6564,10 @@ class StorageSettings(BaseModel):
     # Postgres sessions a process opens outside the pool for work the pool's statement
     # timeout would cut short (an erasure's steps, an erasure's or redaction's removal from
     # a pre-copy and its census count, an org deletion's removal from a pre-copy and its
-    # count, the boot migration, a pre-copy pass's lock) at once; more wait. An org
-    # deletion's removal takes its statement timeout from the time left in the org's share
-    # of its pass, and its count from the time left in its pass.
+    # count, the boot migration, the lock of `loom authority migrate --precopy` or
+    # `--abort`) at once; more wait. An org deletion's removal takes its statement timeout
+    # from the time left in the org's share of its pass, and its count from the time left in
+    # its pass.
     pg_dedicated_long_max_sessions: int = Field(default=1, ge=1)
     # pg_pool_max_size of the workers child this process starts (server/workers/child.py):
     # 0 = this process's own, else at least 2.

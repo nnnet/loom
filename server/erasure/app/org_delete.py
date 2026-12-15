@@ -309,7 +309,8 @@ async def _delete(work: _Pass) -> int:
 # The warnings before the stuck line name the failure.
 _COPY_FIRST = (
     "fix what keeps this worker from the `loom authority migrate` pre-copy first (most "
-    "often LOOM_PG_DSN unset or naming another Postgres), then `loom org erase` runs it again"
+    "often LOOM_PG_DSN unset or naming another Postgres, or an unfinished `--abort`), then "
+    "`loom org erase` runs it again"
 )
 
 # A ClickHouse-only deployment reads the marker whether or not a pre-copy ever ran.

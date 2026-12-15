@@ -1,6 +1,6 @@
 """`loom authority migrate`: move a deployment's memory authority from ClickHouse to
-Postgres (docs/architecture/authority-migration.md). This build runs the pre-copy and
-the status; `server/cli/authority_mover.py` holds the work."""
+Postgres (docs/architecture/authority-migration.md). This build runs the pre-copy, the
+status and the abort; `server/cli/authority_mover.py` holds the work."""
 
 from __future__ import annotations
 
@@ -32,6 +32,12 @@ def add_parser(sub: Any) -> None:
         help="copy every scope, and every org's refusals, changed since its last copy into "
         "Postgres and verify it; online and repeatable; it writes only its marker and pass "
         "event to ClickHouse",
+    )
+    mode.add_argument(
+        "--abort",
+        action="store_true",
+        help="undo the pre-copy: empty its Postgres copy, then delete its ClickHouse "
+        "marker; repeatable after a stop",
     )
     mode.add_argument(
         "--status",
@@ -88,6 +94,11 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
                 lambda ch: _closing_pg(_status(ch, args)),
                 org_free=reads("fingerprints every scope"),
             )
+        if args.abort:
+            return run_connected(
+                lambda ch: _closing_pg(_abort(ch)),
+                org_free=writes("empties the pre-copy of every org's memory"),
+            )
         missing = [
             flag
             for flag, value in (
@@ -122,7 +133,6 @@ async def _closing_pg(work: Awaitable[int]) -> int:
 
 async def _precopy(ch: Any, args: argparse.Namespace) -> int:
     from server.cli import authority_mover as mover
-    from server.core import authority_copy
 
     mover.check_settings()
     ch_authority = await mover.ch_record(ch)
@@ -133,26 +143,23 @@ async def _precopy(ch: Any, args: argparse.Namespace) -> int:
     )
     await mover.check_live_builds(ch)
     estimate = await mover.check_capacity(ch, args.pg_capacity_gb)
-    try:
-        marked = await authority_copy.marker(ch)
-    except authority_copy.TwoMarkers as e:
-        raise mover.Refused(str(e)) from e
-    copy = await mover.bind_postgres(ch_authority, marked)
-    if marked is None:
-        # Before the copy holds any memory: erasures, redactions and org deletions reach it
-        # from now on.
-        await authority_copy.mark(ch, copy)
-        # Read again: another first pass, on another Postgres, may have marked too.
-        try:
-            again = await authority_copy.marker(ch)
-        except authority_copy.TwoMarkers as e:
-            raise mover.Refused(str(e)) from e
-        if again != copy:
-            raise mover.Refused(
-                f"ClickHouse marks {again.copy_id if again else 'no pre-copy'}, not the "
-                f"pre-copy {copy.copy_id} this pass bound"
-            )
-    report = await mover.precopy(ch, args.threads, args.fingerprint_timeout)
+    # From the first look at the copy to the pass's last write to it: an `--abort`
+    # beside it could empty a copy this pass then marks.
+    async with mover.pass_lock():
+        marked = await mover.one_marker(ch)
+        copy = await mover.bind_postgres(ch_authority, marked)
+        if marked is None:
+            # Before the copy holds any memory: erasures, redactions and org deletions
+            # reach it from now on.
+            await mover.mark(ch, copy)
+            # Read again: another first pass, on another Postgres, may have marked too.
+            again = await mover.one_marker(ch)
+            if again != copy:
+                raise mover.Refused(
+                    f"ClickHouse marks {again.copy_id if again else 'no pre-copy'}, not the "
+                    f"pre-copy {copy.copy_id} this pass bound"
+                )
+        report = await mover.precopy(ch, copy, args.threads, args.fingerprint_timeout)
     await mover.record_pass(ch, report)
     changed = ", ".join(f"{t} {n}" for t, n in report.changed.items())
     print(
@@ -172,6 +179,23 @@ async def _precopy(ch: Any, args: argparse.Namespace) -> int:
         f"copied with '-': {report.replaced} refusals read with text Postgres cannot store "
         "in a column no match reads, that column stored as '-' where new"
     )
+    return 0
+
+
+async def _abort(ch: Any) -> int:
+    from server.cli import authority_mover as mover
+
+    mover.check_postgres_settings()
+    ch_authority = await mover.ch_record(ch)
+    async with mover.pass_lock():
+        undone = await mover.abort(ch, ch_authority)
+    if undone is None:
+        print("abort: no pre-copy to undo: this Postgres holds none and ClickHouse marks none")
+    else:
+        print(
+            f"abort: the pre-copy {undone} undone: this Postgres holds none of it, and "
+            "ClickHouse marks it no more"
+        )
     return 0
 
 

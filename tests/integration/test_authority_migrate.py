@@ -1,11 +1,13 @@
 """`loom authority migrate --precopy` against a real ClickHouse and Postgres: memory,
-documents, datasets and refusals written through the ClickHouse-authority write path are
-copied into an empty Postgres; `memory.get`, the document heads and what they serve, the
-dataset catalog and the refusal check over the copy, under the Postgres authority, answer
-what they answered over ClickHouse, and the copied revisions equal ClickHouse's history
-field by field. A second pass copies only what changed, a lightweight UPDATE counts as a
-change, an erased document head is left out, an erasure and a redaction reach the copy, and
-verification catches each wrong copy.
+documents, datasets and refusals written through the ClickHouse-authority write path
+are copied into an empty Postgres; `memory.get`, the document heads and what they
+serve, the dataset catalog and the refusal check over the copy, under the Postgres
+authority, answer what they answered over ClickHouse, and the copied revisions equal
+ClickHouse's history field by field. A second pass copies only what changed, a
+lightweight UPDATE counts as a change, an erased document head is left out, an erasure
+and a redaction reach the copy, and verification catches each wrong copy. `--abort`
+empties the copy and deletes its marker, also when run again after a stop, and a pass
+that lost its lock writes nothing after it.
 
 The test owns its ClickHouse database pair and its Postgres database: a pass reads the whole
 deployment and binds the Postgres it fills to it."""
@@ -136,12 +138,14 @@ async def stores(
 
 
 async def _pass(ch: Any) -> mover.Report:
-    ch_authority = await mover.ch_record(ch)
-    marked = await authority_copy.marker(ch)
-    copy = await mover.bind_postgres(ch_authority, marked)
-    if marked is None:
-        await authority_copy.mark(ch, copy)
-    return await mover.precopy(ch, threads=2)
+    """A pass as `--precopy` runs it: under the pass lock, the copy bound and marked."""
+    async with mover.pass_lock():
+        ch_authority = await mover.ch_record(ch)
+        marked = await authority_copy.marker(ch)
+        copy = await mover.bind_postgres(ch_authority, marked)
+        if marked is None:
+            await mover.mark(ch, copy)
+        return await mover.precopy(ch, copy, threads=2)
 
 
 def _set(org: str, ns: str, key: str, value: Any, **more: Any) -> MemorySetInput:
@@ -784,6 +788,8 @@ async def test_verification_names_each_way_a_copy_can_be_wrong(stores: Any) -> N
     await _write(org)
     await _write_knowledge(org, (NAMESPACES[0],))
     await _pass(stores)
+    copy = await authority_copy.marker(stores)
+    assert copy is not None
     scope = (org, NAMESPACES[0])
     pin = mover.ServerPin()
     tampers = [
@@ -834,10 +840,10 @@ async def test_verification_names_each_way_a_copy_can_be_wrong(stores: Any) -> N
         ),
     ]
     for problem, tamper in tampers:
-        copied = await mover.copy_scope(stores, scope, {}, 2, pin)
-        assert await mover.verify_scope(scope, copied) == []
+        copied = await mover.copy_scope(stores, copy, scope, {}, 2, pin)
+        assert await mover.verify_scope(copy, scope, copied) == []
         await pg.execute(tamper, *scope)
-        problems = await mover.verify_scope(scope, copied)
+        problems = await mover.verify_scope(copy, scope, copied)
         assert any(problem in p for p in problems), (problem, problems)
         await pg.execute("DELETE FROM loom.memory_deliveries WHERE org = $1", org)
         await pg.execute("DELETE FROM loom.knowledge_deliveries WHERE org = $1", org)
@@ -845,12 +851,14 @@ async def test_verification_names_each_way_a_copy_can_be_wrong(stores: Any) -> N
 
 @pytest.mark.asyncio
 async def test_a_second_pass_refuses_while_one_runs(stores: Any) -> None:
+    """Fails when a pass starts while another `loom authority migrate` command holds
+    this Postgres's pass lock: two passes would copy into one copy at once."""
     await _pass(stores)
     async with pg.connection() as other:
         assert await other.fetchval("SELECT pg_try_advisory_lock($1)", mover._PASS_LOCK)
         try:
-            with pytest.raises(mover.Refused, match="another `loom authority migrate` pass"):
-                await mover.precopy(stores, threads=2)
+            with pytest.raises(mover.Refused, match="another `loom authority migrate` command"):
+                await _pass(stores)
         finally:
             await other.execute("SELECT pg_advisory_unlock($1)", mover._PASS_LOCK)
 
@@ -1181,16 +1189,23 @@ async def test_an_erasure_saga_reaches_the_copy_and_completes(stores: Any, scope
 
 
 @pytest.mark.asyncio
-async def test_two_markers_refuse_until_the_operator_deletes_one(stores: Any) -> None:
+async def test_two_markers_refuse_until_the_one_whose_postgres_is_gone_is_deleted(
+    stores: Any,
+) -> None:
     """Fails when a pass, or an erasure's reach, picks one of two marked pre-copies, or
-    when deleting the other's row, as the refusal says, does not restore the pass."""
+    when deleting the other's row by hand does not restore the pass. The refusal allows
+    that only for a copy whose Postgres is gone, as no Postgres holds `other` here;
+    another one's operator runs `--abort`."""
     org = unique_org("mover-two")
     await handle_memory_set(_set(org, NAMESPACES[0], "k", "a fact"))
     await _pass(stores)
     kept = await authority_copy.marker(stores)
     assert kept is not None
     await authority_copy.mark(stores, authority_copy.Marker(kept.deployment_id, "other"))
-    with pytest.raises(authority_copy.TwoMarkers, match="delete each other row by its copy_id"):
+    with pytest.raises(
+        authority_copy.TwoMarkers,
+        match="delete a row by its copy_id only when its Postgres is gone",
+    ):
         await authority_copy.marker(stores)
     from server.erasure.app import saga_steps
 
@@ -1207,6 +1222,187 @@ async def test_two_markers_refuse_until_the_operator_deletes_one(stores: Any) ->
 
 
 @pytest.mark.asyncio
+async def test_an_abort_empties_the_copy_and_a_later_pass_starts_a_new_one(stores: Any) -> None:
+    """Fails when `--abort` cannot truncate the Postgres tables as a pass left them (the
+    deliveries reference the revisions), leaves a row of the copy, its record, its scope
+    rows, its id or the marker, refuses or deletes the marker another Postgres's first
+    pass wrote beside it, does not answer on a second run that there is nothing to undo,
+    or leaves a Postgres a later pass cannot take up afresh."""
+    org = unique_org("mover-abort")
+    await _write(org)
+    await _write_knowledge(org)
+    first = await _pass(stores)
+    assert first.scopes >= len(NAMESPACES) and first.orgs >= 1
+    held = await authority_copy.marker(stores)
+    assert held is not None
+    other = authority_copy.Marker(held.deployment_id, "other")
+    await authority_copy.mark(stores, other)  # a first pass on another Postgres raced it
+
+    async with mover.pass_lock():
+        done = await mover.abort(stores, await mover.ch_record(stores))
+    assert done == held.copy_id
+    assert await authority_copy.marker(stores) == other
+    await stores.execute(
+        "DELETE FROM loom.authority_copy WHERE copy_id = 'other'",
+        settings={"mutations_sync": 2},
+    )
+    assert await authority_copy.marker(stores) is None
+    async with pg.connection() as conn:
+        for table in (*mover.ABORT_TABLES, "authority", "authority_mover_copy"):
+            assert await conn.fetchval(f"SELECT count(*) FROM loom.{table}") == 0, table
+    async with mover.pass_lock():
+        assert await mover.abort(stores, await mover.ch_record(stores)) is None
+
+    again = await _pass(stores)
+    assert (again.scopes, again.orgs) == (first.scopes, first.orgs)
+    marked = await authority_copy.marker(stores)
+    assert marked is not None and marked.copy_id != held.copy_id
+
+
+async def _abort(ch: Any) -> str | None:
+    async with mover.pass_lock():
+        return await mover.abort(ch, await mover.ch_record(ch))
+
+
+@pytest.mark.asyncio
+async def test_an_abort_empties_a_postgres_that_lacks_a_later_table(stores: Any) -> None:
+    """Fails when `--abort` truncates a table this Postgres lacks, as one an earlier
+    build bound lacks the tables later migrations create: the TRUNCATE fails and the copy
+    stays, with nothing in the missing table to undo."""
+    await _write(unique_org("mover-abort-early"))
+    await _pass(stores)
+    async with pg.connection() as conn:
+        await conn.execute("DROP TABLE loom.memory_refusals")
+    assert await _abort(stores) is not None
+    assert await authority_copy.marker(stores) is None
+    async with pg.connection() as conn:
+        for table in (*mover.ABORT_TABLES, "authority", "authority_mover_copy"):
+            if table != "memory_refusals":
+                assert await conn.fetchval(f"SELECT count(*) FROM loom.{table}") == 0, table
+
+
+async def _postgres_empty() -> None:
+    async with pg.connection() as conn:
+        for table in (*mover.ABORT_TABLES, "authority", "authority_mover_copy"):
+            assert await conn.fetchval(f"SELECT count(*) FROM loom.{table}") == 0, table
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_abort_runs_again_and_a_precopy_refuses_until_it_has(
+    stores: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when an `--abort` that stopped after emptying the copy, or after deleting
+    the marker, cannot be finished by running it again; when a `--precopy` takes such a
+    copy back up, which the abort going on would unmark under it; or when an erasure's
+    removal from the copy, between the emptied copy and the deleted marker, does not
+    fail."""
+    org = unique_org("mover-resume")
+    await _write(org)
+    await _pass(stores)
+    held = await authority_copy.marker(stores)
+    assert held is not None
+
+    async def stop(*_: Any) -> None:
+        raise RuntimeError("stopped")
+
+    unmark = authority_copy.unmark
+
+    async def stop_unmark(ch: Any, copy_id: str) -> None:
+        if copy_id:  # the delete of no copy, before the emptying, runs as it is
+            raise RuntimeError("stopped")
+        await unmark(ch, copy_id)
+
+    # Stopped after the copy was emptied: the marker still names it.
+    with monkeypatch.context() as m:
+        m.setattr(authority_copy, "unmark", stop_unmark)
+        with pytest.raises(RuntimeError, match="stopped"):
+            await _abort(stores)
+    assert await authority_copy.marker(stores) == held
+    with pytest.raises(RuntimeError, match="a `loom authority migrate --abort` of the pre-copy"):
+        await authority_copy.forget(held, org, [NAMESPACES[0]])
+    unfinished = f"^an `--abort` of the pre-copy {held.copy_id} on this Postgres has not finished"
+    with pytest.raises(mover.Refused, match=unfinished):
+        await _pass(stores)
+    # Stopped after the marker went: the copy's id is left, and a pass refuses still.
+    with monkeypatch.context() as m:
+        m.setattr(mover, "_wait_unmarked", stop)
+        with pytest.raises(RuntimeError, match="stopped"):
+            await _abort(stores)
+    assert await authority_copy.marker(stores) is None
+    with pytest.raises(mover.Refused, match=unfinished):
+        await _pass(stores)
+    # The record keeps the deployment it stopped on.
+    assert await pg.fetchval("SELECT authority FROM loom.authority") == "aborting"
+    assert await _abort(stores) == held.copy_id
+    await _postgres_empty()
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_lost_its_lock_writes_nothing_after_an_abort(
+    stores: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when an `--abort`, run beside a pass whose lock went with its connection,
+    does not wait for the pass's transaction holding the record `FOR SHARE`, or when the
+    pass, after the abort, writes to the Postgres it emptied."""
+    # A place for the abort's session beside the pass's: it waits on the record's lock.
+    monkeypatch.setattr(settings, "pg_dedicated_max_sessions", 2)
+    org = unique_org("mover-lost-lock")
+    await _write(org)
+    await _pass(stores)
+    copy = await authority_copy.marker(stores)
+    assert copy is not None
+    scope = (org, NAMESPACES[0])
+    # A pass's transaction holds the record FOR SHARE: the abort waits for its commit.
+    async with pg.dedicated() as conn, conn.transaction():
+        await mover._check_held(conn, copy)
+        holder = await conn.fetchval("SELECT pg_backend_pid()")
+        aborting = asyncio.create_task(_abort(stores))
+        blocked = "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))"
+        for _ in range(300):
+            if await pg.fetchval(blocked, holder):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            pytest.fail("the abort did not wait for the pass's lock on the record")
+        assert not aborting.done()
+    assert await aborting == copy.copy_id
+    with pytest.raises(mover.Refused, match=f"no longer holds the pre-copy {copy.copy_id}"):
+        await mover.copy_scope(stores, copy, scope, {}, 1, mover.ServerPin())
+    with pytest.raises(mover.Refused, match="no longer holds"):
+        await mover._verified(copy, scope)
+    await _postgres_empty()
+
+
+@pytest.mark.asyncio
+async def test_a_first_pass_whose_lock_went_refuses_and_leaves_no_marker(
+    stores: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a first pass whose lock went with its session, beside an `--abort`
+    that ran in the meantime, marks the copy the abort emptied (a marker no Postgres
+    holds fails every erasure, redaction and org deletion, and both commands refuse
+    it), or ends with its dead session's error instead of the refusal that says to run
+    it again."""
+    # The abort runs in this process too: a long place for each command's lock.
+    monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 2)
+    with pytest.raises(mover.Refused, match="no longer holds the pre-copy .* run `--precopy`"):
+        async with mover.pass_lock():
+            copy = await mover.bind_postgres(await mover.ch_record(stores), None)
+            # The lock's session ends (a failover, an idle timeout), and an abort runs. This
+            # database's lock only; the call returns once the session has ended.
+            await pg.execute(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND granted AND objsubid = 1 "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND (classid::bigint << 32 | objid::bigint) = $1",
+                mover._PASS_LOCK,
+            )
+            assert await _abort(stores) == copy.copy_id
+            await mover.mark(stores, copy)
+    assert await authority_copy.marker(stores) is None
+    await _postgres_empty()
+
+
+@pytest.mark.asyncio
 async def test_a_mutation_the_server_is_applying_holds_the_pass_back(
     stores: Any, monkeypatch: pytest.MonkeyPatch, clickhouse_databases: tuple[str, str]
 ) -> None:
@@ -1217,6 +1413,8 @@ async def test_a_mutation_the_server_is_applying_holds_the_pass_back(
     org = unique_org("mover-mutating")
     await handle_memory_set(_set(org, NAMESPACES[0], "k", "a fact"))
     await _pass(stores)
+    copy = await authority_copy.marker(stores)
+    assert copy is not None
     await handle_memory_set(_set(org, NAMESPACES[0], "k2", "a later fact"))
     db = clickhouse_databases[0]
     monkeypatch.setattr(mover, "MUTATION_WAIT_S", 0.5)
@@ -1230,13 +1428,13 @@ async def test_a_mutation_the_server_is_applying_holds_the_pass_back(
     )
     try:
         with pytest.raises(mover.Refused, match="still waits: mutation .* is applying"):
-            await mover.precopy(stores, threads=1)
+            await mover.precopy(stores, copy, threads=1)
         with pytest.raises(mover.Deferred, match="is applying"):
-            await mover.copy_scope(stores, (org, NAMESPACES[0]), {}, 1, mover.ServerPin())
+            await mover.copy_scope(stores, copy, (org, NAMESPACES[0]), {}, 1, mover.ServerPin())
         assert await _head_keys(org) == ["k"], "the deferred copy changed the scope"
     finally:
         await stores.execute(f"KILL MUTATION WHERE database = '{db}' AND table = 'memory' SYNC")
-    report = await mover.precopy(stores, threads=1)
+    report = await mover.precopy(stores, copy, threads=1)
     assert report.deferred == 0 and await _head_keys(org) == ["k", "k2"], report
 
 
@@ -1355,8 +1553,9 @@ async def test_the_command_copies_and_reports_against_real_stores(
     stores: Any, monkeypatch: pytest.MonkeyPatch, clickhouse_databases: tuple[str, str]
 ) -> None:
     """Fails when `loom authority migrate --precopy`, run as an operator runs it, refuses
-    a deployment its preconditions admit or copies what `memory.get` does not serve, or
-    when `--status` then reports a change."""
+    a deployment its preconditions admit or copies what `memory.get` does not serve,
+    when `--status` then reports a change, or when `--abort` does not leave the Postgres
+    empty and ClickHouse marking no copy."""
     suffix = uuid.uuid4().hex[:12]
     fenced, following, password = f"loom_it_fence_{suffix}", f"loom_it_next_{suffix}", suffix
     db = clickhouse_databases[0]
@@ -1397,6 +1596,13 @@ async def test_the_command_copies_and_reports_against_real_stores(
         # Other tests' erasures share the database, so only the report's form is fixed here;
         # `_over_the_copy` checks this org's heads.
         assert re.search(r"^not copied: \d+ deleted document heads", precopy.stdout, re.M)
+        held = await authority_copy.marker(stores)
+        assert held is not None
+        aborted = _cli("--abort", env=env)
+        assert aborted.returncode == 0, aborted.stderr
+        assert f"abort: the pre-copy {held.copy_id} undone" in aborted.stdout
+        assert await authority_copy.marker(stores) is None
+        await _postgres_empty()
     finally:
         for user in (fenced, following):
             await stores.execute(f"DROP USER IF EXISTS {user}")

@@ -167,11 +167,12 @@ class Topology:
         return out
 
 
-async def read_topology(ch: Any) -> Topology:
+async def read_topology(ch: Any, *, tag: str = TAG) -> Topology:
+    """The configured cluster as `system.clusters` lists it, read under `tag`."""
     cluster = settings.ch_cluster
     if not cluster:
         return Topology("", 0)
-    with query_tag(TAG):
+    with query_tag(tag):
         rows = await ch.query_all(
             "SELECT host_name, port, shard_num FROM system.clusters WHERE cluster = {c:String} "
             + WHOLE_SQL,

@@ -277,6 +277,8 @@ GENERIC_SQL_EXCLUSIONS = {
         ("_forget", "DELETE FROM", "loom.{table}"): 1,
         ("_batch_sql", "DELETE FROM", "loom.{table}"): 1,
         ("_batch_sql", "UPDATE", "loom.{table}"): 1,
+        # The marker `--abort` deletes, a fixed ClickHouse table.
+        ("unmark", "DELETE FROM", "{MARKER}"): 1,
     },
     # Worker metadata erasure binds the scope and iterates a fixed list of worker metadata
     # tables; an erasure page deletes its memories' rows of a fixed list of memory tables.

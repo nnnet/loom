@@ -18,12 +18,15 @@ from uuid import UUID
 import pytest
 
 from server.cli import authority_mover as mover
-from server.core import ch_params, pg
+from server.core import authority_copy, ch_params, pg
 from server.knowledge.domain.serving import Serving, serves
 from server.knowledge.store import datasets, pg_datasets, pg_documents
 from server.knowledge.store.documents import DOCUMENT_COLUMNS, build_document_row
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl
 from tests.unit.clickhouse_local import LocalCH as _JsonCH
+
+# The pre-copy a pass bound.
+_COPY = authority_copy.Marker("d", "c")
 
 NOW = datetime(2030, 1, 2, 3, 4, 5, 678901)
 VERSION = 1_900_000_000_123_456_789  # 2030-03-17 17:46:40 UTC
@@ -514,6 +517,10 @@ class _AddsOne:
     async def execute(self, sql: str, *args: Any) -> str:
         return "INSERT 0 1" if sql.startswith("INSERT INTO loom.memory_refusals") else "OK"
 
+    async def fetchval(self, sql: str, *args: Any) -> str:
+        assert sql == mover._STILL_HELD  # the pass's binding check
+        return _COPY.copy_id
+
 
 @needs_clickhouse
 @pytest.mark.asyncio
@@ -531,7 +538,7 @@ async def test_a_pass_counts_every_refusal_sent_and_apart_those_postgres_did_not
     monkeypatch.setattr(pg, "dedicated", dedicated)
     rows = [_refusal(), _refusal(units=4)]
     ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
-    copied = await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+    copied = await mover.copy_refusals(ch, _COPY, "o", {}, 1, mover.ServerPin())
     assert (copied.refusals, copied.added, copied.rows) == (2, 1, 2)
 
 
@@ -565,7 +572,7 @@ async def test_each_refusal_page_adds_its_unmarked_hints_in_the_copy_s_transacti
         """The one connection a copy of `rows` opened."""
         opened.clear()
         ch = LocalCH("USE loom", ddl("memory_refusals"), _insert("memory_refusals", *rows))
-        await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+        await mover.copy_refusals(ch, _COPY, "o", {}, 1, mover.ServerPin())
         (conn,) = opened
         return conn
 
@@ -592,6 +599,7 @@ class _ReadBack:
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
+        self.held = False
 
     def transaction(self) -> Any:
         @asynccontextmanager
@@ -601,9 +609,17 @@ class _ReadBack:
         return tx()
 
     async def cursor(self, sql: str, *args: Any, prefetch: int) -> Any:
+        # The record first: an `--abort` takes it before it empties the tables.
+        assert self.held, "read before the binding check"
         for r in self.rows:
             if r.get("kind") != "unmarked" or "kind <> 'unmarked'" not in sql:
                 yield r
+
+    async def fetchval(self, sql: str, *args: Any) -> str:
+        """The binding check: this Postgres holds `_COPY`."""
+        assert sql == mover._STILL_HELD and args == (_COPY.deployment_id,), sql
+        self.held = True
+        return _COPY.copy_id
 
 
 def _read_back(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]]) -> None:
@@ -627,14 +643,14 @@ async def test_a_refusal_key_the_read_lacks_fails_verification(
     copied = mover.Copied(refusals=1, refusal_digest=mover.digest(key))
     # A hint the copy added (`unmarked`) is not a refusal ClickHouse holds.
     _read_back(monkeypatch, [key, key | {"kind": "unmarked"}])
-    assert await mover.verify_refusals("o", copied) == []
+    assert await mover.verify_refusals(_COPY, "o", copied) == []
     _read_back(monkeypatch, [key, key | {"units": 9}])
-    assert await mover.verify_refusals("o", copied) == [
+    assert await mover.verify_refusals(_COPY, "o", copied) == [
         "the copy holds 2 refusal keys and ClickHouse 1 storable ones, or their hashes differ"
     ]
     # As many keys, another one.
     _read_back(monkeypatch, [key | {"units": 9}])
-    assert await mover.verify_refusals("o", copied) == [
+    assert await mover.verify_refusals(_COPY, "o", copied) == [
         "the copy holds 1 refusal keys and ClickHouse 1 storable ones, or their hashes differ"
     ]
 
@@ -651,15 +667,15 @@ async def test_a_lagging_replica_s_missing_refusal_is_read_again_before_the_run_
     verified: list[Any] = []
     sleeps: list[float] = []
 
-    async def copy(ch: Any, org: str, recorded: Any, threads: int, pin: Any) -> Any:
+    async def copy(ch: Any, copy: Any, org: str, recorded: Any, threads: int, pin: Any) -> Any:
         assert recorded == {("memory_refusals", "all"): "f1:1:0:1"}  # the org's tables only
         tries.append(1)
         return mover.Copied(refusals=len(tries), added=1)
 
-    async def verify(org: str, copied: Any) -> list[str]:
+    async def verify(copy: Any, org: str, copied: Any) -> list[str]:
         return [] if copied.refusals >= lag else ["short"]
 
-    async def promote(unit: Any) -> None:
+    async def promote(copy: Any, unit: Any) -> None:
         verified.append(unit)
 
     async def sleep(s: float) -> None:
@@ -675,17 +691,20 @@ async def test_a_lagging_replica_s_missing_refusal_is_read_again_before_the_run_
         for t in ("datasets", "memory_refusals")
     }
     lag = 2
-    copied = await mover._refusals_verified(None, "o", passes, 1, mover.ServerPin())
+    copied = await mover._refusals_verified(None, _COPY, "o", passes, 1, mover.ServerPin())
     assert (copied.refusals, verified, sleeps) == (2, [("o", "")], [mover.TORN_WAIT_S])
     assert copied.added == 2  # the first try's insert committed too
     tries.clear(), verified.clear(), sleeps.clear()
     lag = mover.VERIFY_TRIES + 1
     with pytest.raises(mover.Refused, match="run the pass again once every replica") as e:
-        await mover._refusals_verified(None, "o", passes, 1, mover.ServerPin())
+        await mover._refusals_verified(None, _COPY, "o", passes, 1, mover.ServerPin())
     # No wait after the last try.
     assert (len(tries), verified, len(sleeps)) == (mover.VERIFY_TRIES, [], mover.VERIFY_TRIES - 1)
     # The other cause: an org deleted whose removal from the copy has not run yet.
     assert "or the org was deleted and its deletion has not removed it" in str(e.value)
+    assert str(e.value).endswith(
+        "if neither is the cause, run `loom authority migrate --abort` on it, then `--precopy`"
+    )
     assert "LOOM_PG_DSN set to this Postgres; `loom org erase --org o`" in str(e.value)
 
 
@@ -697,13 +716,13 @@ async def test_a_refusal_try_deferred_after_a_failed_one_carries_what_that_one_a
     deferred: they are committed, and the next pass finds them held and counts none."""
     tries: list[int] = []
 
-    async def copy(ch: Any, org: str, recorded: Any, threads: int, pin: Any) -> Any:
+    async def copy(ch: Any, copy: Any, org: str, recorded: Any, threads: int, pin: Any) -> Any:
         tries.append(1)
         if len(tries) == 2:
             raise mover.Deferred("mutation 1 is applying")
         return mover.Copied(refusals=1, added=3)
 
-    async def verify(org: str, copied: Any) -> list[str]:
+    async def verify(copy: Any, org: str, copied: Any) -> list[str]:
         return ["short"]
 
     async def sleep(s: float) -> None:
@@ -714,7 +733,7 @@ async def test_a_refusal_try_deferred_after_a_failed_one_carries_what_that_one_a
     monkeypatch.setattr(mover.asyncio, "sleep", sleep)
     passes = {"memory_refusals": mover.Pass(scopes={"all": {("o", ""): "f1:1:0:1"}})}
     with pytest.raises(mover.Deferred, match="mutation 1 is applying") as e:
-        await mover._refusals_verified(None, "o", passes, 1, mover.ServerPin())
+        await mover._refusals_verified(None, _COPY, "o", passes, 1, mover.ServerPin())
     assert (len(tries), e.value.added) == (2, 3)
 
 
@@ -731,6 +750,10 @@ async def test_a_refusal_copy_meeting_a_mutation_under_its_lock_is_deferred_havi
         async def execute(self, sql: str, *args: Any) -> str:
             events.append(("pg", sql))
             return "INSERT 0 0"
+
+        async def fetchval(self, sql: str, *args: Any) -> str:
+            assert sql == mover._STILL_HELD
+            return _COPY.copy_id
 
         @asynccontextmanager
         async def transaction(self) -> Any:
@@ -752,7 +775,7 @@ async def test_a_refusal_copy_meeting_a_mutation_under_its_lock_is_deferred_havi
     monkeypatch.setattr(pg, "dedicated", dedicated)
     read = {("memory_refusals", "all"): "f1:1:1:1"}
     with pytest.raises(mover.Deferred, match="mutation 0000000009 .* is applying"):
-        await mover.copy_refusals(_Applying(), "o", read, 1, mover.ServerPin())
+        await mover.copy_refusals(_Applying(), _COPY, "o", read, 1, mover.ServerPin())
     lock = next(i for i, e in enumerate(events) if "pg_advisory_xact_lock" in e[1])
     assert events.index(("ch", "mutations")) > lock  # checked under the org's lock
     assert not [e for e in events if "INSERT" in e[1] or "authority_mover_scopes" in e[1]]
@@ -767,17 +790,6 @@ async def test_a_pass_leaves_an_org_whose_refusal_copy_is_deferred_and_records_n
     org's earlier tries added out of its count."""
     calls: list[Any] = []
 
-    class _Lock:
-        async def fetchval(self, sql: str, *args: Any) -> bool:
-            return True
-
-        async def execute(self, sql: str, *args: Any) -> None:
-            pass
-
-    @asynccontextmanager
-    async def dedicated(**_: Any) -> Any:
-        yield _Lock()
-
     async def nothing(*_: Any) -> None:
         pass
 
@@ -787,18 +799,18 @@ async def test_a_pass_leaves_an_org_whose_refusal_copy_is_deferred_and_records_n
     async def fingerprints(*_: Any) -> dict[str, mover.Pass]:
         return {"memory_refusals": mover.Pass(changed={("o", ""), ("p", "")})}
 
-    async def org(ch: Any, unit: Any, *_: Any) -> mover.Copied:
+    async def org(ch: Any, copy: Any, unit: Any, *_: Any) -> mover.Copied:
         calls.append(unit)
         if unit == "o":
             raise mover.Deferred("mutation 1 is applying", 2)
         return mover.Copied(refusals=4, added=1)
 
-    monkeypatch.setattr(pg, "dedicated", dedicated)
     monkeypatch.setattr(mover, "wait_for_mutations", nothing)
+    monkeypatch.setattr(mover, "_check_still_held", nothing)
     monkeypatch.setattr(mover, "_settle_parts", settle)
     monkeypatch.setattr(mover, "fingerprints", fingerprints)
     monkeypatch.setattr(mover, "_refusals_verified", org)
-    report = await mover.precopy(None, 1)
+    report = await mover.precopy(None, _COPY, 1)
     assert calls == ["o", "p"]
     assert (report.orgs, report.deferred, report.rows, report.added) == (1, 1, 4, 3)
 
@@ -1062,12 +1074,12 @@ async def test_a_refusal_whose_key_postgres_cannot_store_is_skipped_and_counted(
         ddl("memory_refusals"),
         rows.replace("u-nul", "u\\x00").replace("a-nul", "a\\x00"),
     )
-    copied = await mover.copy_refusals(ch, "o", {}, 1, mover.ServerPin())
+    copied = await mover.copy_refusals(ch, _COPY, "o", {}, 1, mover.ServerPin())
     assert (copied.refusals, copied.skipped["memory_refusals"], copied.replaced) == (2, 1, 1)
     # The copy's hash is the one verification takes of the keys Postgres then holds.
     kept = [mover.refusal(_read_refusal(**over))[0] for over in ({}, {"kind": "payload"})]
     _read_back(monkeypatch, [mover.refusal_key(r) for r in kept if r is not None])
-    assert await mover.verify_refusals("o", copied) == []
+    assert await mover.verify_refusals(_COPY, "o", copied) == []
 
 
 @needs_clickhouse
@@ -1341,17 +1353,6 @@ async def test_a_pass_copies_changed_orgs_refusals_after_the_scopes(
     calls: list[Any] = []
     org_unit = ("o", "")
 
-    class _Lock:
-        async def fetchval(self, sql: str, *args: Any) -> bool:
-            return True
-
-        async def execute(self, sql: str, *args: Any) -> None:
-            pass
-
-    @asynccontextmanager
-    async def dedicated(**_: Any) -> Any:
-        yield _Lock()
-
     async def nothing(*_: Any) -> None:
         pass
 
@@ -1361,21 +1362,21 @@ async def test_a_pass_copies_changed_orgs_refusals_after_the_scopes(
             "memory_refusals": mover.Pass(changed={org_unit}, rows={org_unit: 7}),
         }
 
-    async def scope(ch: Any, unit: Any, *_: Any) -> mover.Copied:
+    async def scope(ch: Any, copy: Any, unit: Any, *_: Any) -> mover.Copied:
         calls.append(("scope", unit))
         return mover.Copied(documents=2, left_out=1, skipped=Counter(documents=1))
 
-    async def org(ch: Any, unit: Any, *_: Any) -> mover.Copied:
+    async def org(ch: Any, copy: Any, unit: Any, *_: Any) -> mover.Copied:
         calls.append(("org", unit))
         return mover.Copied(refusals=4, added=3, replaced=1)
 
-    monkeypatch.setattr(pg, "dedicated", dedicated)
     monkeypatch.setattr(mover, "wait_for_mutations", nothing)
+    monkeypatch.setattr(mover, "_check_still_held", nothing)
     monkeypatch.setattr(mover, "_settle_parts", nothing)
     monkeypatch.setattr(mover, "fingerprints", fingerprints)
     monkeypatch.setattr(mover, "_copy_verified", scope)
     monkeypatch.setattr(mover, "_refusals_verified", org)
-    report = await mover.precopy(None, 1)
+    report = await mover.precopy(None, _COPY, 1)
     assert calls == [("scope", ("o", "n")), ("org", "o")]
     # Every refusal sent counts toward the copy rate, the ones Postgres held included.
     assert (report.scopes, report.orgs, report.rows, report.added) == (1, 1, 6, 3)
@@ -1383,7 +1384,7 @@ async def test_a_pass_copies_changed_orgs_refusals_after_the_scopes(
     assert report.changed == {"documents": 1, "memory_refusals": 1}
     calls.clear()
     org_unit = ("o\x00", "")
-    report = await mover.precopy(None, 1)
+    report = await mover.precopy(None, _COPY, 1)
     assert calls == [("scope", ("o", "n"))]
     assert (report.orgs, report.unstorable_orgs, report.skipped) == (0, 1, {"documents": 1})
     assert report.changed == {"documents": 1, "memory_refusals": 0}

@@ -22,15 +22,24 @@ import re
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence, Set
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from server.core import authority_copy, ch_params, pg, usage_counters
+from clickhouse_connect.driver.exceptions import DatabaseError
+
+from server.core import authority_copy, cell_ch, ch_names, ch_params, pg, usage_counters
 from server.core.cell_ch import WHOLE_SETTINGS
 from server.core.ch import as_analyst, set_query_tag, statement_timeout
-from server.core.errors import ValidationError
+from server.core.ch_errors import error_line
+from server.core.errors import (
+    BackendTimeoutError,
+    BackendUnavailableError,
+    OverloadedError,
+    ValidationError,
+)
 from server.erasure.app.ledger_reads import LEDGER_CLOCK_MARGIN_S
 from server.erasure.domain.scopes import may_cover
 from server.knowledge.store import datasets, pg_datasets, pg_documents
@@ -148,18 +157,25 @@ async def ch_record(ch: Any) -> dict[str, Any]:
     if ch_authority["authority"] == "migrating":
         raise Refused(
             "ClickHouse records `migrating`: the switch has begun; finish it with "
-            "`loom authority migrate --apply`, or undo it with `--abort`"
+            "`loom authority migrate --apply`"
         )
     if ch_authority["authority"] != "clickhouse":
         raise Refused(f"this deployment's memory authority is already {ch_authority['authority']}")
     return ch_authority
 
 
-def check_settings() -> None:
+def check_postgres_settings() -> None:
+    """What every mover command needs: the ClickHouse authority's settings, and the
+    Postgres it moves to."""
     if pg.enabled():
         raise Refused("run the mover with the deployment's LOOM_STORAGE_AUTHORITY=clickhouse")
     if not settings.pg_dsn:
         raise Refused("LOOM_PG_DSN must name the Postgres that will hold the memory")
+
+
+def check_settings() -> None:
+    """What a pass needs too: bounded reads, and no ClickHouse TTL."""
+    check_postgres_settings()
     if not 0 < settings.ch_timeout_read_s < math.inf:
         raise Refused(
             "LOOM_CH_TIMEOUT_READ_S must bound ClickHouse reads: it bounds how long a copy "
@@ -416,7 +432,19 @@ def _check_copy(held: str | None, marked: authority_copy.Marker | None) -> None:
     if marked is not None and held != marked.copy_id:
         raise Refused(
             f"ClickHouse marks the pre-copy {marked.copy_id}, and this Postgres holds "
-            f"{held or 'none'}: point LOOM_PG_DSN at the Postgres that holds it"
+            f"{held or 'none'}: point LOOM_PG_DSN at the Postgres that holds it, or, if that "
+            f"Postgres is gone, delete its row of {ch_names.qualify(authority_copy.MARKER)} by "
+            "its copy_id"
+        )
+
+
+def _check_aborting(held: Mapping[str, Any] | None, copy_id: str | None) -> None:
+    """Refuse a Postgres whose `--abort` has not finished: it records `aborting`, and the
+    abort's run again finishes it."""
+    if held is not None and held["authority"] == authority_copy.ABORTING:
+        raise Refused(
+            f"an `--abort` of the pre-copy {copy_id} on this Postgres has not finished; run "
+            "`loom authority migrate --abort` again"
         )
 
 
@@ -428,36 +456,41 @@ async def _check_unmarked(held: str | None, marked: authority_copy.Marker | None
         raise Refused(
             f"this Postgres holds the pre-copy {held} with copied rows, and ClickHouse marks no "
             "pre-copy: erasures, redactions and org deletions since the marker went did not "
-            "reach it; start from an empty Postgres"
+            "reach it; run `loom authority migrate --abort` on it, then `--precopy`"
         )
 
 
 async def bind_postgres(
     ch_authority: Mapping[str, Any], marked: authority_copy.Marker | None
 ) -> authority_copy.Marker:
-    """Bind this Postgres to the deployment and return the copy it holds: absent and empty,
-    it records `migrating` with the deployment's id and draws a copy id; holding a record,
-    that record must be this mover's own, and its copy the one ClickHouse marks (`marked`).
-    A record, copied rows or a copy already there is checked before the Postgres migrations
-    run, so a wrong LOOM_PG_DSN changes nothing."""
+    """Bind this Postgres to the deployment and return the copy it holds: absent and
+    empty, it records `migrating` with the deployment's id and draws a copy id; holding
+    a record, that record must be this mover's own, and its copy the one ClickHouse
+    marks (`marked`). A record, copied rows or a copy already there is checked before
+    the Postgres migrations run, so a wrong LOOM_PG_DSN changes nothing. The caller
+    holds `pass_lock`: two first passes would both find no record to lock."""
     from server.core.schema import pg_migrate
 
     deployment = str(ch_authority["deployment_id"])
     if marked is not None and marked.deployment_id != deployment:
         raise Refused(f"ClickHouse marks a pre-copy of deployment {marked.deployment_id}")
-    if await pg.fetchval("SELECT to_regclass('loom.authority') IS NOT NULL"):
-        await _check_binding(await pg.fetchrow(_HELD), deployment, pg.fetchval)
+    record = None
     async with pg.connection() as conn:
         held_copy = await authority_copy.copy_id(conn)
+    if await pg.fetchval("SELECT to_regclass('loom.authority') IS NOT NULL"):
+        record = await pg.fetchrow(_HELD)
+        _check_aborting(record, held_copy)
+        await _check_binding(record, deployment, pg.fetchval)
     _check_copy(held_copy, marked)
     await _check_unmarked(held_copy, marked)
-    await pg_migrate.migrate()
+    # On a short place: the pass lock holds the process's long one.
+    await pg_migrate.migrate(connect=pg.dedicated)
     async with pg.transaction() as conn:
-        # Two first passes would both find no record to lock; one binds at a time.
-        if not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1)", _PASS_LOCK):
-            raise Refused(_PASS_HELD)
         held = await conn.fetchrow(_HELD + " FOR UPDATE")
+        copy_id = await authority_copy.copy_id(conn)
+        _check_aborting(held, copy_id)
         await _check_binding(held, deployment, conn.fetchval)
+        _check_copy(copy_id, marked)
         if held is None:
             await conn.execute(
                 "INSERT INTO loom.authority (authority, epoch, deployment_id) "
@@ -465,8 +498,6 @@ async def bind_postgres(
                 int(ch_authority["epoch"]),
                 deployment,
             )
-        copy_id = await authority_copy.copy_id(conn)
-        _check_copy(copy_id, marked)
         if copy_id is None:
             copy_id = str(uuid4())
             await conn.execute(
@@ -1538,6 +1569,7 @@ async def _record_pending(conn: Any, scope: Scope, recorded: Mapping[tuple[str, 
 
 async def copy_scope(
     ch: Any,
+    copy: authority_copy.Marker,
     scope: Scope,
     fingerprints_read: Mapping[tuple[str, str], str],
     threads: int,
@@ -1559,6 +1591,7 @@ async def copy_scope(
     # timeout has passed.
     async with pg.dedicated() as conn, conn.transaction():
         await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
+        await _check_held(conn, copy)
         # Held to the commit: a removal from the copy waits for this copy, which may have
         # read ClickHouse before the erasure or the org's deletion did (`authority_copy`).
         await authority_copy.lock_org(conn, org)
@@ -1594,7 +1627,12 @@ async def copy_scope(
 
 
 async def copy_refusals(
-    ch: Any, org: str, recorded: Mapping[tuple[str, str], str], threads: int, pin: ServerPin
+    ch: Any,
+    copy: authority_copy.Marker,
+    org: str,
+    recorded: Mapping[tuple[str, str], str],
+    threads: int,
+    pin: ServerPin,
 ) -> Copied:
     """Add the org's refusals Postgres does not hold yet, one per key, in one transaction,
     with its mover rows (namespace '') pending. Only the org's deletion deletes a refusal,
@@ -1607,6 +1645,7 @@ async def copy_refusals(
     async with pg.dedicated() as conn, conn.transaction():
         # As in `copy_scope`: the bound ends the transaction when a mover stops mid-copy.
         await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
+        await _check_held(conn, copy)
         await authority_copy.lock_org(conn, org)
         ch = _Touching(ch, conn)
         if why := _held_back(await pending_mutations(ch, pin)):
@@ -1641,15 +1680,16 @@ async def _read_back_digest(conn: Any, sql: str, scope: Sequence[str]) -> tuple[
     return n, total
 
 
-async def verify_scope(scope: Scope, copied: Copied) -> list[str]:
-    """What the Postgres copy of `scope` gets wrong, read back after its commit a page at a
-    time: the rows hash as the ones the copy stored, the revisions are numbered in
-    `SEQ_ORDER`, each head's seq is a revision of its memory and version, and no delivery is
-    owed."""
+async def verify_scope(copy: authority_copy.Marker, scope: Scope, copied: Copied) -> list[str]:
+    """What the Postgres copy of `scope` gets wrong, read back after its commit a page
+    at a time: the rows hash as the ones the copy stored, the revisions are numbered in
+    `SEQ_ORDER`, each head's seq is a revision of its memory and version, and no
+    delivery is owed."""
     org, namespace = scope
     problems: list[str] = []
     where = "WHERE org = $1 AND namespace = $2"
     async with pg.dedicated() as conn, conn.transaction():
+        await _check_held(conn, copy)
         revisions = await _read_back_digest(
             conn, f"SELECT {', '.join(REVISION_COLUMNS)} FROM loom.memory_revisions {where}", scope
         )
@@ -1703,12 +1743,13 @@ async def verify_scope(scope: Scope, copied: Copied) -> list[str]:
     return problems
 
 
-async def verify_refusals(org: str, copied: Copied) -> list[str]:
-    """What the copy of the org's refusals gets wrong: the keys Postgres holds are the ones
-    the copy read. The copy only adds, so a key Postgres holds that the read lacks is one
-    the server this pass read has not fetched yet, or one of a deleted org whose removal
-    from the copy has not run yet."""
+async def verify_refusals(copy: authority_copy.Marker, org: str, copied: Copied) -> list[str]:
+    """What the copy of the org's refusals gets wrong: the keys Postgres holds are the
+    ones the copy read. The copy only adds, so a key Postgres holds that the read lacks
+    is one the server this pass read has not fetched yet, or one of a deleted org whose
+    removal from the copy has not run yet."""
     async with pg.dedicated() as conn, conn.transaction():
+        await _check_held(conn, copy)
         held = await _read_back_digest(
             conn,
             f"SELECT {', '.join(('org', *REFUSAL_KEY))} FROM loom.memory_refusals "
@@ -1723,12 +1764,13 @@ async def verify_refusals(org: str, copied: Copied) -> list[str]:
     return []
 
 
-async def _verified(scope: Scope) -> None:
-    """The unit's pending mover rows become its fingerprints, and a pending empty one, a
-    partition the unit left, goes. Under the org's lock, as a removal from the copy marks
-    the same rows (an erasure's a scope's, the org's deletion every one): without it the two
-    can deadlock."""
+async def _verified(copy: authority_copy.Marker, scope: Scope) -> None:
+    """The unit's pending mover rows become its fingerprints, and a pending empty one,
+    a partition the unit left, goes. Under the org's lock, as a removal from the copy
+    marks the same rows (an erasure's a scope's, the org's deletion every one): without
+    it the two can deadlock."""
     async with pg.dedicated() as conn, conn.transaction():
+        await _check_held(conn, copy)
         await authority_copy.lock_org(conn, scope[0])
         await conn.execute(
             "DELETE FROM loom.authority_mover_scopes WHERE org = $1 AND namespace = $2 "
@@ -1830,11 +1872,12 @@ def _changed_counts(passes: Mapping[str, Pass], unstorable: set[Scope]) -> dict[
     return {t: len(p.changed - unstorable) for t, p in passes.items()}
 
 
-async def _settle_parts(passes: Mapping[str, Pass]) -> None:
-    """Record the part set each recomputed partition was read at, once every changed unit of
-    the pass verified, so the next pass skips the partitions nothing changed in since. One
-    org at a time, under its lock, as a removal from the copy (an erasure's, a redaction's
-    or an org deletion's) marks the same rows: without it the two can deadlock."""
+async def _settle_parts(copy: authority_copy.Marker, passes: Mapping[str, Pass]) -> None:
+    """Record the part set each recomputed partition was read at, once every changed
+    unit of the pass verified, so the next pass skips the partitions nothing changed
+    in since. One org at a time, under its lock, as a removal from the copy (an
+    erasure's, a redaction's or an org deletion's) marks the same rows: without it the
+    two can deadlock."""
     read = [
         (t, partition, parts) for t, p in passes.items() for partition, parts in p.parts.items()
     ]
@@ -1851,6 +1894,7 @@ async def _settle_parts(passes: Mapping[str, Pass]) -> None:
         )
         for org in sorted(r["org"] for r in orgs):
             async with conn.transaction():
+                await _check_held(conn, copy)
                 await authority_copy.lock_org(conn, org)
                 await conn.execute(
                     "UPDATE loom.authority_mover_scopes s SET parts = v.parts "
@@ -1865,7 +1909,12 @@ async def _settle_parts(passes: Mapping[str, Pass]) -> None:
 
 
 async def _copy_verified(
-    ch: Any, scope: Scope, passes: Mapping[str, Pass], threads: int, pin: ServerPin
+    ch: Any,
+    copy: authority_copy.Marker,
+    scope: Scope,
+    passes: Mapping[str, Pass],
+    threads: int,
+    pin: ServerPin,
 ) -> Copied:
     """Copy and verify the scope, again after a failure; `VERIFY_TRIES` failures in a
     row stop the run, the scope's mover rows pending, or as they were when no copy
@@ -1874,15 +1923,17 @@ async def _copy_verified(
     problems: list[str] = []
     for attempt in range(VERIFY_TRIES):
         try:
-            copied = await copy_scope(ch, scope, _fingerprints_for(scope, passes), threads, pin)
-            problems = await verify_scope(scope, copied)
+            copied = await copy_scope(
+                ch, copy, scope, _fingerprints_for(scope, passes), threads, pin
+            )
+            problems = await verify_scope(copy, scope, copied)
         except Torn as e:
             problems = [str(e)]
             torn = True
         else:
             torn = False
         if not problems:
-            await _verified(scope)
+            await _verified(copy, scope)
             return copied
         log.warning("scope %s/%s failed verification (%s)", *scope, "; ".join(problems))
         if torn and attempt < VERIFY_TRIES - 1:
@@ -1894,7 +1945,12 @@ async def _copy_verified(
 
 
 async def _refusals_verified(
-    ch: Any, org: str, passes: Mapping[str, Pass], threads: int, pin: ServerPin
+    ch: Any,
+    copy: authority_copy.Marker,
+    org: str,
+    passes: Mapping[str, Pass],
+    threads: int,
+    pin: ServerPin,
 ) -> Copied:
     """Copy and verify the org's refusals, again after `TORN_WAIT_S` when Postgres holds a
     key the read lacked: a replica that has not fetched a refusal's part yet (an earlier
@@ -1907,13 +1963,13 @@ async def _refusals_verified(
     for attempt in range(VERIFY_TRIES):
         try:
             copied = await copy_refusals(
-                ch, org, _fingerprints_for(unit, passes, ORG_SOURCES), threads, pin
+                ch, copy, org, _fingerprints_for(unit, passes, ORG_SOURCES), threads, pin
             )
         except Deferred as e:
             raise Deferred(str(e), added) from None
         added += copied.added
-        if not (problems := await verify_refusals(org, copied)):
-            await _verified(unit)
+        if not (problems := await verify_refusals(copy, org, copied)):
+            await _verified(copy, unit)
             copied.added = added
             return copied
         log.warning("org %s's refusals failed verification (%s)", org, "; ".join(problems))
@@ -1927,14 +1983,74 @@ async def _refusals_verified(
         "was deleted and its deletion has not removed it from the copy yet: run the pass "
         "again once every replica has caught up, or once the deletion has run (the org_delete "
         f"worker needs LOOM_PG_DSN set to this Postgres; `loom org erase --org {org}` runs a "
-        "stuck one again), and start from an empty Postgres only if neither is the cause"
+        "stuck one again); if neither is the cause, run `loom authority migrate --abort` on "
+        "it, then `--precopy`"
     )
 
 
-# One pass at a time: two interleaved passes could record one's older copy over the
-# other's newer one.
+# One command at a time: two interleaved passes could record one's older copy over the
+# other's newer one, and a pass beside `--abort` could bind and mark a copy it empties.
 _PASS_LOCK = 0x6C6F6F6D_6D6F7665  # "loommove"
-_PASS_HELD = "another `loom authority migrate` pass holds this Postgres"
+_PASS_HELD = "another `loom authority migrate` command holds this Postgres"
+
+
+@asynccontextmanager
+async def pass_lock() -> AsyncIterator[None]:
+    """Hold this Postgres for one `--precopy` or `--abort`, from its first check of the
+    copy to its last write to the copy: a session lock, which takes no table. Held through
+    the whole ClickHouse copy, so on a connection of its own, whose closing frees it: no
+    unlock, which on a connection that went would replace the command's refusal with
+    the connection's error. A long place, so the command's own short sessions, its
+    migrations included, still open under a cap of 1. A pass whose connection went (an
+    idle timeout, a failover) holds the lock no more, so each of its writes to the copy
+    and its marker also checks `_check_held`."""
+    async with pg.dedicated(session_class="long") as lock:
+        if not await lock.fetchval("SELECT pg_try_advisory_lock($1)", _PASS_LOCK):
+            raise Refused(_PASS_HELD)
+        yield
+
+
+# The pass's copy, read with the record held FOR SHARE, as an erasure's removal from the
+# copy takes it before the org's lock.
+_STILL_HELD = (
+    "SELECT c.copy_id FROM loom.authority a, loom.authority_mover_copy c "
+    "WHERE a.authority = 'migrating' AND a.deployment_id = $1 FOR SHARE OF a"
+)
+
+
+async def mark(ch: Any, copy: authority_copy.Marker) -> None:
+    """Set the marker of `copy` while this Postgres still holds it bound, with the record
+    held `FOR SHARE` until the marker is written: an `--abort` that took the record first
+    leaves nothing to mark, and one that waits for it deletes the marker after. Idle while
+    the insert waits for its quorum, every try of it included, without Postgres ending
+    the transaction and freeing the record first."""
+    async with pg.dedicated() as conn, conn.transaction():
+        # Before the insert, the client reads the schema guard's ledger and the table's
+        # columns (`DESCRIBE TABLE`), each read with its own tries; an insert that fails
+        # after that read runs once more, the driver describing the table inside it.
+        await conn.execute(_IDLE_BOUND.format(ms=pg.idle_across_ch_ms(reads=2, writes=2)))
+        await _check_held(conn, copy)
+        await authority_copy.mark(ch, copy)
+
+
+async def _check_held(conn: Any, copy: authority_copy.Marker) -> None:
+    """Refuse, first in each of a pass's transactions, when this Postgres no longer
+    holds the pass's copy: `--abort` takes the record FOR UPDATE, empties the copy and
+    records `aborting`, so a pass that lost its lock with its connection writes nothing
+    after it."""
+    if await conn.fetchval(_STILL_HELD, copy.deployment_id) != copy.copy_id:
+        raise Refused(
+            f"this Postgres no longer holds the pre-copy {copy.copy_id} this pass bound: "
+            "an `--abort` ran after the pass's lock went with its connection; run "
+            "`--precopy` again"
+        )
+
+
+async def _check_still_held(copy: authority_copy.Marker) -> None:
+    """`_check_held` outside the pass's transactions, as its last step: with no statement
+    timeout, as an `--abort` may hold the record longer than the pool's allows."""
+    async with pg.dedicated() as conn:
+        await _check_held(conn, copy)
 
 
 def check_storable(scopes: set[Scope]) -> None:
@@ -1949,53 +2065,49 @@ def check_storable(scopes: set[Scope]) -> None:
 
 
 async def precopy(
-    ch: Any, threads: int, fingerprint_timeout_s: float = FINGERPRINT_TIMEOUT_S
+    ch: Any,
+    copy: authority_copy.Marker,
+    threads: int,
+    fingerprint_timeout_s: float = FINGERPRINT_TIMEOUT_S,
 ) -> Report:
-    """One pre-copy pass: fingerprint every table, then copy and verify each scope that
-    changed and each org whose refusals changed, then record the part sets read."""
+    """One pre-copy pass into `copy`: fingerprint every table, then copy and verify each
+    scope that changed and each org whose refusals changed, then record the part sets
+    read. The caller holds `pass_lock`."""
     started = time.monotonic()
-    # The session lock is held through the whole ClickHouse copy, so it is taken on a
-    # connection of its own: closing it frees the lock even if the unlock never runs.
-    # A long place, so the pass's own short sessions still open under a cap of 1.
-    async with pg.dedicated(session_class="long") as lock:
-        if not await lock.fetchval("SELECT pg_try_advisory_lock($1)", _PASS_LOCK):
-            raise Refused(_PASS_HELD)
+    pin = ServerPin()
+    await wait_for_mutations(ch, pin)
+    passes = await fingerprints(ch, threads, pin, fingerprint_timeout_s)
+    scopes, orgs, unstorable = _units(passes)
+    check_storable(scopes)
+    report = Report(changed=_changed_counts(passes, unstorable), unstorable_orgs=len(unstorable))
+    copying = time.monotonic()
+    for scope in sorted(scopes):
         try:
-            pin = ServerPin()
-            await wait_for_mutations(ch, pin)
-            passes = await fingerprints(ch, threads, pin, fingerprint_timeout_s)
-            scopes, orgs, unstorable = _units(passes)
-            check_storable(scopes)
-            report = Report(
-                changed=_changed_counts(passes, unstorable), unstorable_orgs=len(unstorable)
-            )
-            copying = time.monotonic()
-            for scope in sorted(scopes):
-                try:
-                    copied = await _copy_verified(ch, scope, passes, threads, pin)
-                except Deferred as e:
-                    log.info("scope %s/%s left for the next pass (%s)", *scope, e)
-                    report.deferred += 1
-                    continue
-                report.scopes += 1
-                report.add(copied)
-            for org, _none in sorted(orgs):
-                try:
-                    copied = await _refusals_verified(ch, org, passes, threads, pin)
-                except Deferred as e:
-                    log.info("org %s's refusals left for the next pass (%s)", org, e)
-                    report.deferred += 1
-                    report.added += e.added
-                    continue
-                report.add(copied)
-                report.orgs += 1
-            report.copy_seconds = time.monotonic() - copying
-            # A deferred unit may hold the fingerprints of an older copy, verified: its
-            # partitions must be read again.
-            if not report.deferred:
-                await _settle_parts(passes)
-        finally:
-            await lock.execute("SELECT pg_advisory_unlock($1)", _PASS_LOCK)
+            copied = await _copy_verified(ch, copy, scope, passes, threads, pin)
+        except Deferred as e:
+            log.info("scope %s/%s left for the next pass (%s)", *scope, e)
+            report.deferred += 1
+            continue
+        report.scopes += 1
+        report.add(copied)
+    for org, _none in sorted(orgs):
+        try:
+            copied = await _refusals_verified(ch, copy, org, passes, threads, pin)
+        except Deferred as e:
+            log.info("org %s's refusals left for the next pass (%s)", org, e)
+            report.deferred += 1
+            report.added += e.added
+            continue
+        report.add(copied)
+        report.orgs += 1
+    report.copy_seconds = time.monotonic() - copying
+    # A deferred unit may hold the fingerprints of an older copy, verified: its partitions
+    # must be read again.
+    if not report.deferred:
+        await _settle_parts(copy, passes)
+    # A pass with nothing to write read the record nowhere: an `--abort` may have emptied
+    # its copy once its lock went.
+    await _check_still_held(copy)
     report.seconds = time.monotonic() - started
     return report
 
@@ -2083,15 +2195,13 @@ async def status(
     held = None
     if await pg.fetchval("SELECT to_regclass('loom.authority') IS NOT NULL"):
         held = await pg.fetchrow(_HELD)
+    async with pg.connection() as conn:
+        held_copy = await authority_copy.copy_id(conn)
+    _check_aborting(held, held_copy)
     if held is None:
         raise Refused("no pre-copy pass has run: start with `loom authority migrate --precopy`")
     await _check_binding(held, deployment, pg.fetchval)
-    try:
-        marked = await authority_copy.marker(ch)
-    except authority_copy.TwoMarkers as e:
-        raise Refused(str(e)) from e
-    async with pg.connection() as conn:
-        held_copy = await authority_copy.copy_id(conn)
+    marked = await one_marker(ch)
     _check_copy(held_copy, marked)
     await _check_unmarked(held_copy, marked)
     started = time.monotonic()
@@ -2109,3 +2219,249 @@ async def status(
         unstorable=sorted(s for s in scopes if pg.unstorable(s)),
         unstorable_orgs=sorted(org for org, _none in unstorable),
     )
+
+
+# ---- --abort ------------------------------------------------------------------------------
+
+
+# What `--abort` empties: every table a pass, the window or the switch fills, and
+# `memory_deliveries`, empty before the switch, which a TRUNCATE of the revisions its rows
+# reference must name too. The copy's id (`authority_mover_copy`) goes last, so a run that
+# stopped knows its Postgres again.
+ABORT_TABLES = tuple(
+    t
+    for t, c in authority_copy.TABLE_CLASSES.items()
+    if c.startswith("copied") or c == "derived at the switch"
+) + ("authority_mover_scopes", "memory_deliveries")
+
+# Which of the tables `$1` names exist in `loom`, in its order.
+_EXISTING = (
+    "SELECT coalesce(array_agg(t ORDER BY o), '{}') "
+    "FROM unnest($1::text[]) WITH ORDINALITY AS u(t, o) "
+    "WHERE to_regclass('loom.' || t) IS NOT NULL"
+)
+
+# How long `--abort` waits for every replica to stop reading the marker it deleted.
+# not a setting: a bound on one command-line run, not on serving
+UNMARK_WAIT_S = 60.0
+# How long `--abort`'s TRUNCATE waits for a session outside Loom that holds a table of the
+# copy (a dump, an open query), while every erasure step, redaction and org deletion waits
+# on the record it holds.
+# not a setting: a bound on one command-line run, not on serving
+EMPTY_LOCK_WAIT = "5s"
+
+# What a ClickHouse statement of `--abort` that is not answered raises: ClickHouse's error,
+# or the client's own when the statement runs past its deadline, the server is gone, or the
+# pool or the server's memory stays busy.
+_UNANSWERED = (DatabaseError, BackendTimeoutError, BackendUnavailableError, OverloadedError)
+
+
+def _check_abortable(held: Mapping[str, Any] | None, deployment: str) -> None:
+    if held is not None and (
+        held["authority"] not in ("migrating", authority_copy.ABORTING)
+        or held["deployment_id"] != deployment
+    ):
+        raise Refused(
+            f"this Postgres records {held['authority']} for deployment "
+            f"{held['deployment_id']}: there is no pre-copy of {deployment} to undo"
+        )
+
+
+async def abort(ch: Any, ch_authority: Mapping[str, Any]) -> str | None:
+    """Undo the pre-copy this Postgres holds, and answer its id, None when it holds
+    none: empty the copy and record `aborting` in one transaction, then delete the copy's
+    marker and wait until no replica reads it, then drop the copy's id and the record. The
+    copy goes before the marker, so no erasure, redaction or org deletion skips a copy
+    that holds memory; between the two their steps fail and retry. Each step can run
+    again: a run that stopped resumes from what it finds, and the record still names the
+    deployment. Once it reads `aborting`, what is left in ClickHouse is the marker rows
+    naming the copy's id, a random one, which only the copy this Postgres held can have
+    written; the run again deletes those whatever else ClickHouse marks by then. The
+    caller holds `pass_lock`."""
+    import asyncpg
+
+    set_query_tag("authority.migrate.abort")
+    deployment = str(ch_authority["deployment_id"])
+    held = None
+    async with pg.connection() as conn:
+        if await conn.fetchval("SELECT to_regclass('loom.authority') IS NOT NULL"):
+            held = await conn.fetchrow(_HELD)
+            _check_abortable(held, deployment)
+        held_copy = await authority_copy.copy_id(conn)
+    # Not for a run that stopped after the copy emptied: a first pass on another Postgres
+    # may have marked its own copy since, and this run deletes only its own.
+    try:
+        if held is None or held["authority"] != authority_copy.ABORTING:
+            marked = await one_marker(ch, own=held_copy)
+            if marked is not None and marked.deployment_id != deployment:
+                raise Refused(f"ClickHouse marks a pre-copy of deployment {marked.deployment_id}")
+            _check_copy(held_copy, marked)
+        if held_copy is None:
+            return None
+        # Before the copy empties: the wait reads every replica through it.
+        cluster = await replica_cluster(ch)
+        await _check_grants(ch, cluster)
+        # The wait's own read, once: a replica down, or a login the replicas refuse (a
+        # Replicated database's cluster credentials), refuses here, with nothing changed.
+        sql, params = _unmarked_read(held_copy, cluster)
+        await ch.query_all(sql, params=params)
+        # Step 2's delete itself, of a copy id no row holds: a profile or a replica that
+        # would refuse it (read-only, without its Keeper session) refuses here, with nothing
+        # changed, not after the copy emptied.
+        await authority_copy.unmark(ch, "")
+    except _UNANSWERED as e:
+        raise Refused(
+            f"ClickHouse refused or did not answer ({error_line(e)}), and nothing was "
+            "changed: fix what the error names, or wait until it answers, then run --abort "
+            "again"
+        ) from e
+    # With no statement timeout: it waits for a removal from the copy (an erasure's, a
+    # redaction's or an org deletion's) to commit.
+    try:
+        async with pg.dedicated() as conn, conn.transaction():
+            # Whatever the role sets: only the TRUNCATE's wait below is bounded.
+            await conn.execute("SET LOCAL lock_timeout = 0")
+            # The record first, as a removal from the copy and a pass's transaction take it
+            # FOR SHARE before the tables: neither waits on the other's locks, and a pass
+            # that lost its lock finds no `migrating` record once this commits.
+            _check_abortable(await conn.fetchrow(_HELD + " FOR UPDATE"), deployment)
+            # An `--abort` beside this one, its lock gone with its session, may have
+            # finished this copy since the read above, and a `--precopy` bound another.
+            if (now := await authority_copy.copy_id(conn)) != held_copy:
+                raise Refused(
+                    f"this Postgres holds the pre-copy {now or 'none'} now, not {held_copy}: "
+                    "another `loom authority migrate` ran beside this one; run --abort again"
+                )
+            # The tables that exist: a Postgres an earlier build bound lacks the later ones,
+            # which hold nothing to undo. No migration runs here, which could build an index
+            # on a full copy, or fail on a full disk, before the copy empties.
+            tables = await conn.fetchval(_EXISTING, list(ABORT_TABLES))
+            await conn.execute(f"SET LOCAL lock_timeout = '{EMPTY_LOCK_WAIT}'")
+            await conn.execute("TRUNCATE " + ", ".join(f"loom.{t}" for t in tables))
+            await conn.execute(f"UPDATE loom.authority SET authority = '{authority_copy.ABORTING}'")
+    except asyncpg.exceptions.LockNotAvailableError as e:
+        raise Refused(
+            f"another session (a dump, an open query) held a table of the pre-copy "
+            f"{held_copy} past {EMPTY_LOCK_WAIT} ({error_line(e)}), and nothing was changed: "
+            "end it and run --abort again"
+        ) from e
+    # Whether or not the read above saw it: a pass that lost its lock may have marked the
+    # copy since (`mark` holds the record until it has), and on several replicas a row short
+    # of its quorum is one the wait reads and `marker` does not.
+    try:
+        await authority_copy.unmark(ch, held_copy)
+    except _UNANSWERED as e:
+        # A replica down, read-only or with no Keeper session since the check: the delete
+        # may have reached some replicas or none, and a run again sends it again.
+        raise Refused(
+            f"the marker of {held_copy} was not deleted on every replica ({error_line(e)}): "
+            "fix what the error names, or wait until ClickHouse answers, then run --abort "
+            "again"
+        ) from e
+    # Also when a run that stopped deleted the marker: the wait may be what stopped it.
+    await _wait_unmarked(ch, held_copy, cluster)
+    async with pg.dedicated() as conn, conn.transaction():
+        await conn.execute("DELETE FROM loom.authority_mover_copy WHERE copy_id = $1", held_copy)
+        await conn.execute(
+            f"DELETE FROM loom.authority WHERE authority = '{authority_copy.ABORTING}'"
+        )
+    return held_copy
+
+
+# What `--abort` needs that a pass does not: the marker's delete, and on several replicas
+# the wait's reads through `clusterAllReplicas`.
+_DELETE_GRANT = f"ALTER DELETE ON {authority_copy.MARKER}"
+_REMOTE_GRANT = "READ ON REMOTE"
+
+
+async def _check_grants(ch: Any, cluster: str) -> None:
+    """Refuse, before the copy empties, a mover user that could not delete the marker or
+    read every replica, naming each grant it lacks: the copy would be empty and the marker
+    left, and every erasure, redaction and org deletion would fail until the grant and a
+    run again."""
+    missing = []
+    for grant in [_DELETE_GRANT] + ([_REMOTE_GRANT] if cluster else []):
+        # Its one result column has no name, so it is read as text.
+        if (await ch.raw_bytes(f"CHECK GRANT {grant}")).strip() != b"1":
+            # As the client sends it: in the configured database.
+            missing.append(ch_names.qualify(grant))
+    if missing:
+        raise Refused(
+            f"the mover's ClickHouse user lacks {' and '.join(missing)}, which --abort needs, "
+            "and nothing was changed: grant what it lacks and run --abort again"
+        )
+
+
+async def one_marker(ch: Any, own: str | None = None) -> authority_copy.Marker | None:
+    """The pre-copy ClickHouse marks, refusing when it marks several, unless one of them
+    is the copy `own`: `--abort` undoes it and leaves the others, as erasures, redactions
+    and org deletions fail closed while ClickHouse marks two anyway."""
+    try:
+        return await authority_copy.marker(ch)
+    except authority_copy.TwoMarkers as e:
+        if mine := [m for m in e.marked if m.copy_id == own]:
+            return mine[0]
+        raise Refused(str(e)) from e
+
+
+async def replica_cluster(ch: Any) -> str:
+    """The cluster to read every replica through: the configured one on several
+    servers, else the one a Replicated database is named after, else '' (the connected
+    server alone)."""
+    topology = await cell_ch.read_topology(ch, tag="authority.migrate.abort")
+    if topology.multi:
+        return topology.cluster
+    row = await ch.query_one(
+        "SELECT name FROM system.databases WHERE name = currentDatabase() "
+        f"AND engine = 'Replicated' SETTINGS {WHOLE_SETTINGS}"
+    )
+    return str(row["name"]) if row else ""
+
+
+def _unmarked_read(copy_id: str, cluster: str) -> tuple[str, dict[str, str]]:
+    """The wait's read: the replicas of `cluster` (`replica_cluster`), or the connected
+    server alone, that read the marker of `copy_id`."""
+    where = "WHERE copy_id = {copy:String} "
+    if cluster:
+        sql = (
+            "SELECT DISTINCT hostName() AS h "
+            f"FROM clusterAllReplicas({{c:String}}, {authority_copy.MARKER}) "
+            + where
+            + cell_ch.CLUSTER_SQL
+        )
+    else:
+        sql = (
+            f"SELECT DISTINCT hostName() AS h FROM {authority_copy.MARKER} {where}"
+            f"SETTINGS select_sequential_consistency = 1, {WHOLE_SETTINGS}"
+        )
+    return sql, {"c": cluster, "copy": copy_id}
+
+
+async def _wait_unmarked(ch: Any, copy_id: str, cluster: str) -> None:
+    """Wait until no replica of `cluster` (`replica_cluster`) reads the marker of
+    `copy_id`: one that still does sends its erasures, redactions and org deletions to a
+    copy that is gone, and they fail until it catches up."""
+    sql, params = _unmarked_read(copy_id, cluster)
+    deadline = time.monotonic() + UNMARK_WAIT_S
+    while hosts := await _marked_on(ch, sql, params):
+        if time.monotonic() > deadline:
+            raise Refused(
+                f"{', '.join(hosts)} still read the marker of {copy_id} after "
+                f"{UNMARK_WAIT_S:.0f} s, and their erasures, redactions and org deletions fail "
+                "until they catch up: run --abort again"
+            )
+        await asyncio.sleep(1.0)
+
+
+async def _marked_on(ch: Any, sql: str, params: dict[str, str]) -> list[str]:
+    """The replicas that still read the marker; a replica that does not answer refuses,
+    since it may read it still."""
+    try:
+        rows = await ch.query_all(sql, params=params)
+    except _UNANSWERED as e:
+        raise Refused(
+            f"a replica did not answer whether it still reads the marker of {params['copy']} "
+            f"({error_line(e)}): fix what the error names, or wait until ClickHouse answers, "
+            "then run --abort again"
+        ) from e
+    return sorted(str(r["h"]) for r in rows)

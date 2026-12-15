@@ -19,7 +19,7 @@ from typing import Any
 
 from clickhouse_connect.driver.exceptions import DatabaseError
 
-from server.core import pg
+from server.core import ch_names, pg
 from server.core.cell_ch import WHOLE_SETTINGS
 from server.core.ch_errors import error_code
 from server.settings import settings
@@ -136,6 +136,16 @@ class TwoMarkers(RuntimeError):
     and an erasure, a redaction or an org's deletion cannot tell which one the move will
     switch to."""
 
+    def __init__(self, marked: list[Marker]) -> None:
+        super().__init__(
+            f"{ch_names.qualify(MARKER)} names more than one pre-copy "
+            f"({', '.join(m.copy_id for m in marked)}): "
+            "keep the one to move to, and undo each other one with `loom authority migrate "
+            "--abort` and LOOM_PG_DSN naming its Postgres; delete a row by its copy_id only "
+            "when its Postgres is gone"
+        )
+        self.marked = marked
+
 
 async def marker(ch: Any | None = None) -> Marker | None:
     """The pre-copy an erasure, a redaction or an org's deletion must also reach, when the
@@ -149,7 +159,7 @@ async def marker(ch: Any | None = None) -> Marker | None:
         ch = get_client()
     try:
         row = await ch.query_one(
-            "SELECT groupUniqArray(3)((deployment_id, copy_id)) AS m "
+            "SELECT groupUniqArray((deployment_id, copy_id)) AS m "
             f"FROM {MARKER} SETTINGS select_sequential_consistency = 1, {WHOLE_SETTINGS}"
         )
     except DatabaseError as e:
@@ -159,12 +169,21 @@ async def marker(ch: Any | None = None) -> Marker | None:
     assert row is not None  # an aggregate answers one row
     marked = sorted(Marker(str(d), str(c)) for d, c in row["m"])
     if len(marked) > 1:
-        raise TwoMarkers(
-            f"{MARKER} names more than one pre-copy ({', '.join(m.copy_id for m in marked)}): "
-            "keep the one to move to and delete each other row by its copy_id; their "
-            "Postgres databases are discarded"
-        )
+        raise TwoMarkers(marked)
     return marked[0] if marked else None
+
+
+async def unmark(ch: Any, copy_id: str) -> None:
+    """Delete the marker of `copy_id`, once `--abort` emptied that copy: no erasure,
+    redaction or org deletion skips one that holds memory. A row short of its quorum goes
+    too; another copy's marker, a first pass on another Postgres meanwhile, stays. Every
+    replica has applied it when it returns. Whatever the user's profile sets, a
+    lightweight delete is enabled."""
+    await ch.execute(
+        f"DELETE FROM {MARKER} WHERE copy_id = {{copy:String}} "
+        "SETTINGS lightweight_deletes_sync = 2, enable_lightweight_delete = 1",
+        params={"copy": copy_id},
+    )
 
 
 async def copy_id(conn: Any) -> str | None:
@@ -175,16 +194,29 @@ async def copy_id(conn: Any) -> str | None:
     return None if held is None else str(held)
 
 
+# What `loom.authority` records from `--abort`'s emptying of the copy until it drops the
+# copy's id: the record keeps the deployment, which a run again checks ClickHouse against.
+ABORTING = "aborting"
+
+
 async def _bound(conn: Any, copy: Marker) -> None:
     """Refuse a Postgres that is not the marked pre-copy: a LOOM_PG_DSN naming another
-    database, or another copy of the deployment, must delete nothing there."""
+    database, or another copy of the deployment, must delete nothing there. A copy an
+    `--abort` emptied and has not finished with refuses too, naming the abort."""
     record = None
     if await conn.fetchval("SELECT to_regclass('loom.authority') IS NOT NULL"):
         record = await conn.fetchrow(
             "SELECT authority, deployment_id FROM loom.authority FOR SHARE"
         )
     held = (record["authority"], record["deployment_id"]) if record else None
-    if held != ("migrating", copy.deployment_id) or await copy_id(conn) != copy.copy_id:
+    bound = await copy_id(conn) == copy.copy_id
+    if held == (ABORTING, copy.deployment_id) and bound:
+        raise RuntimeError(
+            f"a `loom authority migrate --abort` of the pre-copy {copy.copy_id} has emptied "
+            "it and not finished: run it again, and this erasure, redaction or org deletion "
+            "then leaves the copy alone"
+        )
+    if held != ("migrating", copy.deployment_id) or not bound:
         raise RuntimeError(
             f"LOOM_PG_DSN does not name the `loom authority migrate` pre-copy "
             f"{copy.copy_id} of deployment {copy.deployment_id}: set it to the mover's "

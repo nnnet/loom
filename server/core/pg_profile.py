@@ -268,8 +268,7 @@ async def _recorded_matching(ch: Any, *, warn: bool = True) -> dict[str, Any] | 
 
 MIGRATING = (
     "this deployment's memory authority is being moved to Postgres (`migrating`, epoch "
-    "{epoch}): finish with `loom authority migrate --apply`, or undo with "
-    "`loom authority migrate --abort`"
+    "{epoch}): finish with `loom authority migrate --apply`"
 )
 MOVE_IT = (
     "moving it to Postgres is `loom authority migrate` (docs/architecture/authority-migration.md)"

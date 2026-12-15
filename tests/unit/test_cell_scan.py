@@ -138,6 +138,24 @@ async def test_the_topology_reads_the_configured_cluster(monkeypatch: pytest.Mon
     assert await cell_ch.read_topology(FakeCH()) == Topology("", 0)
 
 
+async def test_the_topology_read_carries_its_callers_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when the cluster read is filed under the scan's tag whoever reads it: a
+    `loom authority migrate --abort` would log one of its reads as `cell.scan`."""
+    from server.core.ch import current_query_tag
+
+    monkeypatch.setattr(cell_ch.settings, "ch_cluster", "main")
+    tags: list[str] = []
+
+    class _Tagged:
+        async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+            tags.append(current_query_tag())
+            return [{"host_name": "ch-0", "port": 9000, "shard_num": 1}]
+
+    await cell_ch.read_topology(_Tagged())
+    await cell_ch.read_topology(_Tagged(), tag="authority.migrate.abort")
+    assert tags == [cell_ch.TAG, "authority.migrate.abort"]
+
+
 async def test_two_servers_under_one_host_name_are_two_and_refuse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

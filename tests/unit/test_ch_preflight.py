@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from server.cli import ch_setup
+from server.core.cell_ch import WHOLE_SETTINGS
 from server.core.schema import preflight
 
 # The real ones, for the tests of them; fixtures stand in for them elsewhere.
@@ -1109,3 +1110,77 @@ def test_an_unknown_owner_gets_the_recreate_hint_only_for_a_reader_that_exists(
     monkeypatch.setattr(ch_setup, "reader_status", lambda r: (logged_in, problem))
     assert ch_setup._set_up(FakeCH(), "loom_app", "loom_reader") == 1
     assert ("recreate Loom" in capsys.readouterr().err) is hint
+
+
+class _Recorded(FakeCH):
+    """A ClickHouse whose `loom.storage_authority` holds `record`, or raises `error`."""
+
+    def __init__(
+        self, record: tuple[str, int] | None = None, error: int | None = None, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.record, self.error = record, error
+
+    def query(self, sql: str, **kwargs: Any) -> Any:
+        if "storage_authority" not in sql:
+            return super().query(sql, **kwargs)
+        assert "storage_authority FINAL" in sql and "select_sequential_consistency" in sql
+        assert sql.endswith(WHOLE_SETTINGS)  # a profile's filter could hide the record
+        if self.error is not None:
+            from clickhouse_connect.driver.exceptions import DatabaseError
+
+            raise DatabaseError(f"Code: {self.error}. DB::Exception: missing")
+        return SimpleNamespace(result_rows=[self.record] if self.record else [])
+
+
+@pytest.mark.parametrize(
+    ("ch", "refused"),
+    [
+        (_Recorded(("migrating", 2)), True),
+        (_Recorded(("clickhouse", 1)), False),
+        (_Recorded(("postgres", 3)), False),
+        (_Recorded(), False),
+        (_Recorded(error=60), False),
+        (_Recorded(error=81), False),
+    ],
+)
+def test_ch_setup_refuses_while_the_authority_is_being_moved(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ch: Any, refused: bool
+) -> None:
+    """Fails when ch-setup writes a user or a grant while ClickHouse records `migrating`,
+    where `loom authority migrate --apply` holds Loom's user fenced and a setup would
+    change users and grants under it, or when it refuses a fresh service or another
+    record."""
+    monkeypatch.setattr(ch_setup, "reader_status", lambda r: (True, "its profile does not match"))
+    monkeypatch.setattr(ch_setup, "reader_objects", lambda ch, r: "user")
+    analyst: list[str] = []
+    monkeypatch.setattr(ch_setup, "_write_analyst", lambda: analyst.append("written"))
+    assert ch_setup._set_up(ch, "loom", "loom_reader") == (2 if refused else 0)
+    users = [sql for sql in ch.ran if sql.startswith(("CREATE USER", "GRANT", "ALTER USER"))]
+    assert (not users and not analyst) is refused
+    if refused:
+        from server.core.pg_profile import MIGRATING
+
+        err = capsys.readouterr().err
+        assert f"✗ {MIGRATING.format(epoch=2)}, before `loom ch-setup`\n" in err
+        assert "--abort" not in MIGRATING  # which this build refuses for `migrating`
+
+
+def test_ch_setup_prints_the_admin_sql_for_a_user_that_cannot_read_the_record(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fails when the record is read before the grants are checked: a user without
+    Loom's grants, such as one created for the move, may not read it, and ch-setup
+    would fail on that read instead of printing the SQL an admin runs."""
+    denied = "Code: 497. DB::Exception: Not enough privileges. (ACCESS_DENIED)"
+    ch = _Recorded(error=497, replica_error=denied)
+    assert ch_setup._set_up(ch, "loom_app", "loom_reader") == 1
+    assert "GRANT READ ON REMOTE" in capsys.readouterr().err
+
+
+def test_ch_setup_raises_an_unexpected_record_error() -> None:
+    """Fails when an error other than a missing table or database reads as no record."""
+    from clickhouse_connect.driver.exceptions import DatabaseError
+
+    with pytest.raises(DatabaseError):
+        ch_setup._moving(_Recorded(error=241))
