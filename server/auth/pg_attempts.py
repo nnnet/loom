@@ -108,9 +108,10 @@ async def take(kind: str, want: int, limit: int, slot_s: float) -> tuple[int, fl
 # -- the copy at the upgrade's boot --------------------------------------------------------
 
 
-async def copy_rows(conn: Any, rows: Sequence[dict[str, Any]]) -> None:
-    """Insert a page of ClickHouse's buckets; one Postgres holds already is newer."""
-    await conn.execute(
+async def copy_rows(conn: Any, rows: Sequence[dict[str, Any]]) -> int:
+    """Insert a page of ClickHouse's buckets; one Postgres holds already is newer. The
+    buckets inserted."""
+    status = await conn.execute(
         "INSERT INTO loom.auth_attempts (kind, key_sha256, bucket, n) "
         "SELECT * FROM unnest($1::text[], $2::text[], $3::timestamptz[], $4::bigint[]) "
         "ON CONFLICT DO NOTHING",
@@ -119,6 +120,7 @@ async def copy_rows(conn: Any, rows: Sequence[dict[str, Any]]) -> None:
         [r["bucket"] for r in rows],
         [int(r["n"]) for r in rows],
     )
+    return int(status.split()[-1])
 
 
 # -- the retention sweeps (`server.auth.pg_retention_sweep`) -------------------------------

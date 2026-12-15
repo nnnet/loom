@@ -335,7 +335,9 @@ async def test_reseal_reads_the_sealing_keys_from_postgres_by_prefix_in_pages(
     ]
 
 
-async def test_reseal_refuses_while_the_copy_is_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_in_flight_raises_copy_pending_while_the_copy_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(claims, "_copied", False)
 
@@ -381,8 +383,30 @@ def test_the_sweeps_move_to_postgres() -> None:
     assert row.runs_under == "clickhouse"
 
 
-def test_the_boot_copies_the_keeper_map() -> None:
-    from server import boot
+def test_the_keeper_map_is_copied_by_a_stream_with_no_cursor() -> None:
+    assert claims.COPY.stream is not None and claims.COPY.after_page is not None
+    assert claims.COPY.page is None and claims.COPY.key is None
+    # A stream resumes from the rows its source has left, so it names no key to go on from.
+    with pytest.raises(ValueError, match="stream"):
+        pg_copy.Copy(
+            "x",
+            None,
+            pg_claims.copy_rows,
+            lambda r: r,
+            stream=claims._keeper_keys,
+            after_page=claims._forget,
+        )
 
-    assert claims.COPY in boot.table_copies()
-    assert claims.COPY.stream is not None and claims.COPY.page is None
+
+async def test_the_copy_drops_a_page_from_keeper_500_keys_to_a_plain_delete() -> None:
+    """One process walks the copy and nothing else changes the keys during the full stop,
+    so the delete checks no version."""
+    sent: list[tuple[str, list[str]]] = []
+
+    class Keeper:
+        async def execute(self, sql: str, params: dict[str, Any]) -> None:
+            sent.append((sql, params["keys"]))
+
+    await claims._forget(Keeper(), [{"claim_key": f"k{i}"} for i in range(1200)])
+    assert [len(keys) for _, keys in sent] == [500, 500, 200]
+    assert all("strict" not in sql and "DELETE" in sql for sql, _ in sent)

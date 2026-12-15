@@ -2,20 +2,21 @@
 ClickHouse with a Keeper (LOOM_CH_HOST), each test in a Postgres database of its own: of
 concurrent changes of one key one lands, in either store; a session, a code and a device
 grant are spent once and a session ends once; the upgrade's copy of the KeeperMap moves its
-unexpired keys and leaves Keeper empty, cut short or shared by processes booting together,
-and a session signed in before it keeps refreshing; device starts are bounded across
-processes and keys are not; `loom secrets reseal` reads the keys in flight a page at a
-time; and the retention sweep deletes expired keys on the expiry index
-(`server/auth/claims.py`, `server/auth/pg_claims.py`)."""
+unexpired keys and leaves Keeper empty, cut short or with processes booting together, one of
+which reads the KeeperMap by one stream, and a session signed in before it keeps refreshing;
+device starts are bounded across processes and keys are not; `loom secrets reseal` reads the
+keys in flight a page at a time; and the retention sweep deletes expired keys on the expiry
+index (`server/auth/claims.py`, `server/auth/pg_claims.py`)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from typing import Any
 
 import httpx
@@ -216,7 +217,8 @@ async def test_the_copy_moves_the_live_keys_and_empties_keeper(
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 7)
     prefix = f"test:{uuid.uuid4().hex}:"
     live = await _seed_keeper(ch, prefix, 40)
-    assert await pg_copy.copy_at_boot(ch, [claims.COPY]) == 40
+    # The live keys alone are inserted; the expired ones only leave Keeper.
+    assert await pg_copy.copy_at_boot(ch, [claims.COPY]) == len(live) == 30
     assert await _postgres_keys(admin, prefix) == live
     expiries = await admin.fetch(
         "SELECT extract(epoch FROM expires_at)::bigint - extract(epoch FROM now())::bigint AS s "
@@ -244,16 +246,7 @@ def _failing_after_page(fail_on: int) -> tuple[pg_copy.Copy, list[int]]:
             raise ConnectionError("the boot stopped")
         await claims._forget(ch, rows)
 
-    copy = pg_copy.Copy(
-        name=claims.COPY.name,
-        page=None,
-        stream=claims.COPY.stream,
-        insert=claims.COPY.insert,
-        key=claims.COPY.key,
-        after_page=after_page,
-        after_copy=claims.COPY.after_copy,
-    )
-    return copy, pages
+    return dataclasses.replace(claims.COPY, after_page=after_page), pages
 
 
 async def test_a_copy_stopped_mid_walk_goes_on_with_the_keys_left(
@@ -267,7 +260,8 @@ async def test_a_copy_stopped_mid_walk_goes_on_with_the_keys_left(
         await pg_copy.copy_at_boot(ch, [stopped])
     # The first page left Keeper; the second is in Postgres and still in Keeper.
     assert pages == [10, 10] and await _keeper_count(ch, prefix) == 35
-    assert await pg_copy.copy_at_boot(ch, [claims.COPY]) == 35
+    first = len(await _postgres_keys(admin, prefix))
+    assert await pg_copy.copy_at_boot(ch, [claims.COPY]) == len(live) - first
     assert await _postgres_keys(admin, prefix) == live
     assert await _keeper_count(ch) == 0
 
@@ -292,15 +286,86 @@ async def test_a_copy_stopped_after_its_last_page_drops_the_keys_left(
     assert await _postgres_keys(admin, prefix) == live
 
 
-async def test_processes_booting_together_share_the_keeper_walk(
+async def test_processes_booting_together_read_the_keeper_map_by_one_stream(
     admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Three boots copy the KeeperMap and a paged table: one reads the KeeperMap by one
+    stream from start to end and takes no other page between, so the stream is never left
+    unread; the others copy the paged table meanwhile."""
     monkeypatch.setattr(pg_copy, "PAGE_ROWS", 10)
     # Three boots in this process, each with the session a process's boot holds.
     monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 3)
     prefix = f"test:{uuid.uuid4().hex}:"
     live = await _seed_keeper(ch, prefix, 200)
-    await asyncio.gather(*(pg_copy.copy_at_boot(ch, [claims.COPY]) for _ in range(3)))
+    pages: list[tuple[str, Any]] = []  # each page's copy and boot, in the order read
+    streams = 0
+
+    async def stream(source: Any) -> AsyncGenerator[dict[str, Any], None]:
+        nonlocal streams
+        streams += 1
+        async for r in claims._keeper_keys(source):
+            yield r
+
+    async def after_page(source: Any, rows: Sequence[dict[str, Any]]) -> None:
+        pages.append(("keeper", asyncio.current_task()))
+        await claims._forget(source, rows)
+
+    async def page(_ch: Any, after: Any, limit: int) -> list[dict[str, Any]]:
+        pages.append(("table", asyncio.current_task()))
+        await asyncio.sleep(0.02)
+        start = 0 if after is None else after + 1
+        return [{"id": i} for i in range(start, min(start + limit, 100))]
+
+    async def insert(conn: Any, rows: Sequence[dict[str, Any]]) -> int:
+        status = await conn.execute(
+            "INSERT INTO copied_table SELECT unnest($1::bigint[]) ON CONFLICT DO NOTHING",
+            [r["id"] for r in rows],
+        )
+        return int(status.split()[-1])
+
+    await admin.execute("CREATE TABLE copied_table (id bigint PRIMARY KEY)")
+    # "a_table" sorts first, so a boot that finds it free takes it before the KeeperMap.
+    copies = [
+        pg_copy.Copy("a_table", page, insert, lambda r: r["id"]),
+        dataclasses.replace(claims.COPY, stream=stream, after_page=after_page),
+    ]
+    counts = await asyncio.gather(*(pg_copy.copy_at_boot(ch, copies) for _ in range(3)))
+    assert sum(counts) == len(live) + 100
+    assert await _postgres_keys(admin, prefix) == live
+    assert await _keeper_count(ch) == 0
+    assert streams == 1
+    (walker,) = {boot for name, boot in pages if name == "keeper"}
+    walked = [name for name, boot in pages if boot is walker]
+    first, last = walked.index("keeper"), len(walked) - walked[::-1].index("keeper")
+    assert set(walked[first:last]) == {"keeper"}, walked
+    # The other boots copied the table while the KeeperMap was walked.
+    assert {boot for name, boot in pages if name == "table"} - {walker}
+
+
+async def test_a_boot_waiting_on_a_walk_that_stops_walks_it_on(
+    admin: Any, ch: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pg_copy, "PAGE_ROWS", 10)
+    monkeypatch.setattr(settings, "pg_dedicated_long_max_sessions", 2)
+    prefix = f"test:{uuid.uuid4().hex}:"
+    live = await _seed_keeper(ch, prefix, 45)
+    stopped, pages = _failing_after_page(2)
+    walking = asyncio.Event()
+
+    async def after_page(source: Any, rows: Sequence[dict[str, Any]]) -> None:
+        walking.set()
+        assert stopped.after_page is not None
+        await stopped.after_page(source, rows)
+
+    first = asyncio.ensure_future(
+        pg_copy.copy_at_boot(ch, [dataclasses.replace(stopped, after_page=after_page)])
+    )
+    await walking.wait()  # the first boot holds the walk
+    # The second waits for the first's walk, which stops when its session ends.
+    await pg_copy.copy_at_boot(ch, [claims.COPY])
+    with pytest.raises(ConnectionError):
+        await first
+    assert pages == [10, 10]
     assert await _postgres_keys(admin, prefix) == live
     assert await _keeper_count(ch) == 0
 
@@ -323,7 +388,7 @@ async def test_a_session_signed_in_before_the_upgrade_keeps_refreshing(
         await store.take_refresh(token, "loom-cli")
 
 
-async def test_a_command_before_the_copy_refuses(admin: Any, ch: Any) -> None:
+async def test_a_read_and_in_flight_raise_copy_pending_before_the_copy(admin: Any, ch: Any) -> None:
     with pytest.raises(pg_copy.CopyPending, match="loom migrate"):
         await claims.get(ch, "family:x")
     with pytest.raises(pg_copy.CopyPending):

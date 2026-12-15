@@ -80,10 +80,10 @@ async def live_under(prefix: str, after: str, limit: int) -> list[Any]:
 # -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
 
 
-async def copy_rows(conn: Any, rows: Sequence[dict[str, Any]]) -> None:
+async def copy_rows(conn: Any, rows: Sequence[dict[str, Any]]) -> int:
     """Insert the unexpired keys of a page the KeeperMap streamed; a key Postgres holds
-    already was written by the new build, so it is newer."""
-    await conn.execute(
+    already was written by the new build, so it is newer. The keys inserted."""
+    status = await conn.execute(
         f"INSERT INTO loom.oauth_signin_state {_COLUMNS} "
         "SELECT k, v, to_timestamp(e) FROM unnest($1::text[], $2::text[], $3::bigint[]) "
         "AS u(k, v, e) WHERE to_timestamp(e) > clock_timestamp() ON CONFLICT DO NOTHING",
@@ -91,17 +91,16 @@ async def copy_rows(conn: Any, rows: Sequence[dict[str, Any]]) -> None:
         [r["value"] for r in rows],
         [int(r["expires_at"]) for r in rows],
     )
+    return int(status.split()[-1])
 
 
 # -- the retention sweep (`server.auth.pg_retention_sweep`) --------------------------------
 
-_DUE = "expires_at < now() AND expires_at >= coalesce($1::timestamptz, '-infinity')"
-
 EXPIRE_SQL = (
     "WITH gone AS (DELETE FROM loom.oauth_signin_state WHERE ctid IN ("
-    "SELECT ctid FROM loom.oauth_signin_state WHERE "
-    + _DUE.replace("$1", "$2")
-    + " ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING expires_at)"
+    "SELECT ctid FROM loom.oauth_signin_state "
+    "WHERE expires_at < now() AND expires_at >= coalesce($2::timestamptz, '-infinity') "
+    "ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING expires_at)"
     " SELECT count(*), max(expires_at) FROM gone"
 )
 
@@ -117,7 +116,8 @@ async def expired_age(after: datetime | None) -> float:
     """Seconds since the first key `expire` would delete from `after` expired; 0 for none."""
     age = await pg.fetchval(
         "SELECT extract(epoch FROM now() - expires_at) FROM loom.oauth_signin_state "
-        f"WHERE {_DUE} ORDER BY expires_at LIMIT 1",
+        "WHERE expires_at < now() AND expires_at >= coalesce($1::timestamptz, '-infinity') "
+        "ORDER BY expires_at LIMIT 1",
         after,
     )
     return float(age or 0)

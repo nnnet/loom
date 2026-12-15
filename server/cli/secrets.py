@@ -343,12 +343,10 @@ async def in_flight(ch: Any) -> tuple[int, int]:
     from server.core import pg
 
     if pg.enabled():
-        rows = await _pg_in_flight()
-    else:
-        rows = await ch.query_all(
-            "SELECT value, expires_at FROM loom.oauth_signin_state "
-            "WHERE expires_at > toUInt32(now())"
-        )
+        return await _pg_in_flight()
+    rows = await ch.query_all(
+        "SELECT value, expires_at FROM loom.oauth_signin_state WHERE expires_at > toUInt32(now())"
+    )
     n, last = 0, 0
     for row in rows:
         if _sealed_under_previous(row["value"]):
@@ -356,20 +354,23 @@ async def in_flight(ch: Any) -> tuple[int, int]:
     return n, last
 
 
-async def _pg_in_flight() -> list[Any]:
-    """The unexpired keys of `_SEALING_KEYS`' kinds, read by key prefix a page at a time."""
+async def _pg_in_flight() -> tuple[int, int]:
+    """`in_flight` under Postgres: the unexpired keys of `_SEALING_KEYS`' kinds, read by key
+    prefix a page at a time, each page counted as it arrives."""
     from server.auth import claims
 
-    rows: list[Any] = []
+    n, last = 0, 0
     for prefix in _SEALING_KEYS:
         after = ""
         while True:
             page = await claims.live_under(prefix, after, _PG_BATCH)
-            rows += page
+            for row in page:
+                if _sealed_under_previous(row["value"]):
+                    n, last = n + 1, max(last, int(row["expires_at"]))
             if len(page) < _PG_BATCH:
                 break
             after = page[-1]["claim_key"]
-    return rows
+    return n, last
 
 
 def _sealed_under_previous(value: str) -> bool:

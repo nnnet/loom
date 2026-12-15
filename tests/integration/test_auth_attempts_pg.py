@@ -297,16 +297,17 @@ class _Source:
         return self.rows[start : start + limit]
 
 
-async def _copy_insert(conn: Any, rows: Sequence[dict[str, Any]], table: str) -> None:
-    await conn.execute(
+async def _copy_insert(conn: Any, rows: Sequence[dict[str, Any]], table: str) -> int:
+    status = await conn.execute(
         f"INSERT INTO {table} SELECT unnest($1::bigint[]) ON CONFLICT DO NOTHING",
         [r["id"] for r in rows],
     )
+    return int(status.split()[-1])
 
 
 def _copy(name: str, source: _Source, *, after_copy: Any = None) -> pg_copy.Copy:
-    async def insert(conn: Any, rows: Sequence[dict[str, Any]]) -> None:
-        await _copy_insert(conn, rows, f"copied_{name}")
+    async def insert(conn: Any, rows: Sequence[dict[str, Any]]) -> int:
+        return await _copy_insert(conn, rows, f"copied_{name}")
 
     return pg_copy.Copy(name, f"source_{name}", source.page, insert, lambda r: r["id"], after_copy)
 
