@@ -130,6 +130,15 @@ test("questionsWaiting counts the blocked questions marked for the caller, in qu
   assert.deepEqual(questionsWaiting({ counts: [null, { inbox: 7 }] }), { n: 0, inbox: "", inboxes: 0 });
 });
 
+test("questionsNotice: the use-case page quotes the session-start notice as the plugin words it", () => {
+  // A Windows clone can hold the page with CRLF line ends.
+  const page = fs
+    .readFileSync(new URL("../../../docs/use-cases/parallel-coding-agents.md", import.meta.url), "utf8")
+    .replaceAll("\r\n", "\n");
+  const { text } = questionsNotice({ n: 1, inbox: "questions-my-team", inboxes: 1 }, { systemMessage: true });
+  assert.ok(page.includes(`\n${text}\n`), text);
+});
+
 test("questionsNotice: the person's text, singular and plural, over one, two and three inboxes", () => {
   assert.equal(questionsNotice({ n: 0, inbox: "", inboxes: 0 }), null);
   assert.equal(questionsNotice(undefined), null);

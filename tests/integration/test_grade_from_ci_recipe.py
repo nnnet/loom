@@ -11,7 +11,7 @@ page fails here. The names are the guide's own, in a fresh org.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 import pytest
@@ -29,13 +29,25 @@ REF = "https://ci.example.com/builds/4821"
 NO_GRADES = {"pass": 0, "fail": 0, "ungraded": 0}
 
 
+class _Calls(NamedTuple):
+    """The guide's `$ loom call` lines, in the page's order, each named for what it does."""
+
+    by_marker: list[str]  # run.list
+    grade: list[str]  # run.grade
+    check_grade: list[str]  # run.list
+    revisions: list[str]  # run.revision_runs
+    find_runs: list[str]  # run.list, in "Post checks from CI"
+    post_check: list[str]  # run.progress
+    ungraded: list[str]  # run.list
+
+
 class _Session:
     """The session `build-4821` of a fresh org, opened and with its fact served, and the
-    guide's commands by op."""
+    guide's commands by op and by name."""
 
     def __init__(self, client: httpx.AsyncClient, token: str, org: str, loom: LoomCall) -> None:
         self.client, self.token, self.org, self.loom = client, token, org, loom
-        self.lines = printed_calls(GUIDE)
+        self.calls = _Calls(*printed_calls(GUIDE))
 
     async def post(self, op: str, namespace: str, **body: Any) -> dict[str, Any]:
         r = await past_rate_limit(
@@ -81,7 +93,7 @@ class _Session:
 
     def line(self, op: str) -> list[str]:
         """The one command of the guide that calls `op`."""
-        (only,) = [line for line in self.lines if line[1] == op]
+        (only,) = [line for line in self.calls if line[1] == op]
         return only
 
 
@@ -109,18 +121,26 @@ async def test_the_recipe_grades_a_sessions_run_and_the_revision_read_shows_it(
     session: _Session,
 ) -> None:
     await session.close()
-    assert [line[1] for line in session.lines] == [
+    calls = session.calls
+    assert [line[1] for line in calls] == [
         "run.list",
         "run.grade",
         "run.list",
         "run.revision_runs",
-        # Post checks from CI, run by the next test.
+        # Post checks from CI, run by test_a_check_from_ci_lands_on_the_closed_run_once.
         "run.list",
         "run.progress",
         "run.list",
     ]
     by_marker, graded, checked, revisions, ungraded = [
-        await session.loom.run(line) for line in session.lines[:4] + session.lines[6:]
+        await session.loom.run(line)
+        for line in (
+            calls.by_marker,
+            calls.grade,
+            calls.check_grade,
+            calls.revisions,
+            calls.ungraded,
+        )
     ]
 
     # The marker in the first prompt finds the run.
@@ -180,9 +200,9 @@ async def test_a_check_from_ci_lands_on_the_closed_run_once(session: _Session) -
     check, posted twice as a re-run of the job would, is stored once with the requirement
     it names."""
     await session.close()
-    found, post = session.lines[4:6]
-    assert (await session.loom.run(found))["runs"] == [{"run_id": RUN, "status": "completed"}]
-    line = filled(post, {"run_id": RUN})
+    found = await session.loom.run(session.calls.find_runs)
+    assert found["runs"] == [{"run_id": RUN, "status": "completed"}]
+    line = filled(session.calls.post_check, {"run_id": RUN})
     for _ in range(2):
         assert (await session.loom.run(line))["checks_recorded"] == 1
 

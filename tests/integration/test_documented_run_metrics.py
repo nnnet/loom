@@ -57,7 +57,7 @@ def _versions() -> Callable[[], int]:
     return lambda: base + next(counter)
 
 
-# --- run_state --------------------------------------------------------------------
+# --- run_state, agent_runs --------------------------------------------------------
 
 
 def _run_state(org: str, run_id: str, version: int, **fields: Any) -> Row:
@@ -81,8 +81,30 @@ def _run_state(org: str, run_id: str, version: int, **fields: Any) -> Row:
     return row
 
 
+def _agent_run(org: str, run_id: str, version: int, status: str = "active") -> Row:
+    """The `agent_runs` row a live-state row's status is read from."""
+    return {
+        "org": org,
+        "namespace": NS,
+        "agent": "claude-code",
+        "run_id": run_id,
+        "goal": "Fix the weekly report",
+        "status": status,
+        "version": version,
+    }
+
+
 def _write_run_states(ch: Any, org: str, other_org: str) -> None:
     v = _versions()
+    _insert(
+        ch,
+        "loom.agent_runs",
+        [
+            *(_agent_run(org, rid, v()) for rid in ("cc-1", "cx-1", "py-1", "sa-1", "cc-4")),
+            *(_agent_run(org, rid, v(), "completed") for rid in ("cc-2", "cc-3", "cc-4")),
+            _agent_run(other_org, "cc-1", v()),
+        ],
+    )
     _insert(
         ch,
         "loom.run_state",
@@ -95,6 +117,10 @@ def _write_run_states(ch: Any, org: str, other_org: str) -> None:
             _run_state(org, "cx-1", v(), client="codex", actor="human:dev-b"),
             # Not a coding plugin's run.
             _run_state(org, "py-1", v(), client="sdk-python", actor="human:dev-e"),
+            # A worker under a service account's token: an active run, not a person.
+            _run_state(org, "sa-1", v(), actor="process:sa:orchestrator"),
+            # Its run row closed while its live-state row still reads active: not active.
+            _run_state(org, "cc-4", v(), actor="human:dev-f"),
             # Closed in the week: its person counts, the run is not active.
             _run_state(
                 org,
@@ -119,12 +145,14 @@ def _write_run_states(ch: Any, org: str, other_org: str) -> None:
 
 
 def test_active_plugin_runs_and_the_people_who_run_them(ch_client: Any) -> None:
+    """A run is active when its run row is, whatever its live-state row's copy says; a
+    service account's run is an active run but not a person."""
     org, other_org = unique_org("run-metrics"), unique_org("run-metrics")
     _write_run_states(ch_client, org, other_org)
     assert _read(ch_client, 0, org) == [
-        {"active_plugin_runs": 2, "with_repo_and_branch": 1, "without_live_signal": 1}
+        {"active_plugin_runs": 3, "with_repo_and_branch": 1, "without_live_signal": 2}
     ]
-    assert _read(ch_client, 4, org) == [{"plugin_people": 3}]
+    assert _read(ch_client, 4, org) == [{"plugin_people": 4}]
     assert _read(ch_client, 0, other_org) == [
         {"active_plugin_runs": 1, "with_repo_and_branch": 1, "without_live_signal": 1}
     ]
@@ -298,11 +326,12 @@ def test_people_who_read_the_board(ch_client: Any) -> None:
 
 
 def test_people_who_catch_up_on_two_days(ch_client: Any) -> None:
-    """Two calls of one day are one day; an agent's own call, a failed one and an old one
-    are not counted."""
+    """Two calls of one day are one day; a coding plugin's call, a service account's, a
+    failed one and an old one are not counted. `loom catch-up` sends no agent or consumer,
+    so the server records a person's call as agent `-`, consumer `user`."""
     org, other_org = unique_org("run-metrics"), unique_org("run-metrics")
     yesterday, three_days_ago = NOON - timedelta(days=1), NOON - timedelta(days=3)
-    ui, cli = {"consumer": "loom-ui"}, {"agent": "loom-cli"}
+    ui, cli = {"consumer": "loom-ui"}, {"consumer": "user"}
     _insert(
         ch_client,
         "loom.agent_events",
@@ -332,6 +361,20 @@ def test_people_who_catch_up_on_two_days(ch_client: Any) -> None:
             _event(org, "code.catch_up", "erin", ts=NOON - timedelta(days=40), **ui),
             _event(org, "code.catch_up", "erin", ts=yesterday, **ui),
             _event(org, "code.catch_up", "frank", ts=yesterday, success=False, **ui),
+            _event(
+                org,
+                "code.catch_up",
+                "sa:orchestrator",
+                ts=yesterday,
+                consumer="service-account",
+            ),
+            _event(
+                org,
+                "code.catch_up",
+                "sa:orchestrator",
+                ts=three_days_ago,
+                consumer="service-account",
+            ),
             _event(other_org, "code.catch_up", "gina", ts=yesterday, **ui),
             _event(other_org, "code.catch_up", "gina", ts=three_days_ago, **ui),
         ],

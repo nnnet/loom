@@ -19,10 +19,10 @@ computed, how checks are summed up and cover requirements, how one read lists th
 of several namespaces, how commits are linked to pull requests and a pull request's runs
 are found, how `code.why` reads a line back to the runs behind it, how `code.catch_up`
 lists what merged in an area with those runs, how a decision records the way its answer
-came and whom it was for, how intents meet, who sees a run, the statements that measure use, the erasure of the
-rows and how two builds serve the tables side by side. What a caller sends and reads is in
-[live state](../features/runs.md#live-state), [checks](../features/runs.md#checks),
-[active runs](../features/runs.md#active-runs),
+came and whom it was for, how intents meet, who sees a run, the statements that measure
+use, the erasure of the rows and how two builds serve the tables side by side. What a
+caller sends and reads is in [live state](../features/runs.md#live-state),
+[checks](../features/runs.md#checks), [active runs](../features/runs.md#active-runs),
 [intents and overlaps](../features/runs.md#intents-and-overlaps),
 [who sees a run](../features/runs.md#who-sees-a-run) and
 [commits and pull requests](../features/runs.md#commits-and-pull-requests).
@@ -1264,9 +1264,10 @@ The statements below count how a deployment's people use runs, overlaps, questio
 catch-up. An operator runs them as a ClickHouse user that reads `loom.*`, not with a
 Loom token, so each reads every namespace of the org `{org:String}` names; the third
 reads one repository's code namespace, `{code_ns:String}`. Each is one `SELECT` that
-filters the org first and reads each versioned table with `FINAL`. They count the rows the
-tables hold now: a live-state row expires 30 days after its run last reported, and the
-request ledger keeps what the deployment's retention keeps.
+filters the org first and reads a versioned table with `FINAL` where it counts a row's
+newest version; whether a run reported a check holds for any version of the check. They
+count the rows the tables hold now: a live-state row expires 30 days after its run last
+reported, and the request ledger keeps what the deployment's retention keeps.
 
 | Measure                                                                                                       | Source                                                                                                                                    |
 | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1280,8 +1281,9 @@ request ledger keeps what the deployment's retention keeps.
 | `code.why` verdicts, and the overlaps `run.intent` answered                                                   | the metrics `loom.code_why.verdict` and `loom.run.intent.overlaps` ([telemetry](../features/observability/telemetry.md#run-coordination)) |
 | Time from a `stuck` or `waiting_on_person` state to the run's next prompt                                     | not stored: a run keeps its latest state only                                                                                             |
 
-The active runs of the Claude Code and Codex plugins, those that report a repository and
-a branch, and those with no live signal, which read `unknown`:
+The runs of the Claude Code and Codex plugins that their run row holds active
+([status comes from the run row](#status-comes-from-the-run-row)), those that report a
+repository and a branch, and those with no live signal, which read `unknown`:
 
 ```sql
 SELECT count() AS active_plugin_runs,
@@ -1289,7 +1291,11 @@ SELECT count() AS active_plugin_runs,
        countIf(live_signal_at IS NULL) AS without_live_signal
 FROM loom.run_state FINAL
 PREWHERE org = {org:String}
-WHERE status = 'active' AND client IN ('claude-code', 'codex')
+WHERE client IN ('claude-code', 'codex')
+  AND (namespace, run_id) IN (
+      SELECT namespace, run_id FROM loom.agent_runs FINAL
+      PREWHERE org = {org:String}
+      WHERE status = 'active')
 ```
 
 The pull requests merged in the last 30 days that have a linked run, per repository; of
@@ -1302,7 +1308,7 @@ SELECT repo_id,
        uniqExact(pr_number) AS merged_prs_with_a_run,
        uniqExactIf(pr_number, source = 'branch') AS linked_by_branch,
        uniqExactIf(pr_number, (namespace, run_id) IN (
-           SELECT namespace, run_id FROM loom.run_checks FINAL PREWHERE org = {org:String})) AS with_a_check
+           SELECT namespace, run_id FROM loom.run_checks PREWHERE org = {org:String})) AS with_a_check
 FROM loom.code_run_links FINAL
 PREWHERE org = {org:String}
 WHERE state = 'linked' AND merged AND merged_at >= now64(3) - toIntervalDay(30)
@@ -1338,13 +1344,15 @@ WHERE success AND subject != ''
        OR (operation = 'run.active' AND consumer = 'user'))
 ```
 
-The people whose Claude Code or Codex runs were active in the last 7 days:
+The people whose Claude Code or Codex runs were active in the last 7 days. A run under a
+service account's token, such as a worker an orchestrator starts, carries a `process:`
+actor and is not counted:
 
 ```sql
 SELECT uniqExact(actor) AS plugin_people
 FROM loom.run_state FINAL
 PREWHERE org = {org:String}
-WHERE client IN ('claude-code', 'codex') AND actor != ''
+WHERE client IN ('claude-code', 'codex') AND startsWith(actor, 'human:')
   AND last_activity_at >= now64(3) - toIntervalDay(7)
 ```
 
@@ -1367,8 +1375,11 @@ WHERE is_deleted = 0 AND created_at >= now() - toIntervalDay(30)
 ```
 
 The people who caught up in the last 30 days on the dashboard or with `loom catch-up`,
-and those who did on two days or more. A day counts once, since one visit to the
-**Catch up** tab and its **Mark as caught up** are two calls:
+and those who did on two days or more. The dashboard names `loom-ui`; `loom catch-up`
+names no consumer, so its calls with a person's own token record `user`, and a person's
+own script that names none is counted with them. A service account's call, and one that
+names another consumer, are not. A day counts once, since one visit to the **Catch up**
+tab and its **Mark as caught up** are two calls:
 
 ```sql
 SELECT countIf(days >= 2) AS repeat_people, count() AS people
@@ -1377,7 +1388,7 @@ FROM (
     FROM loom.agent_events
     PREWHERE org = {org:String} AND ts >= now64(3) - toIntervalDay(30)
     WHERE operation = 'code.catch_up' AND success AND subject != ''
-      AND (consumer = 'loom-ui' OR agent = 'loom-cli')
+      AND consumer IN ('loom-ui', 'user')
     GROUP BY subject
 )
 ```

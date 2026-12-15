@@ -27,7 +27,8 @@ does. It never stops, assigns or messages an agent.
   changing the file it edits, or a symbol that file calls. The agent keeps going unless
   its change touches that work, and then tells its person first.
   [Before an edit](../features/runs.md#before-an-edit)
-- **Questions.** An agent with no person attending asks with `question.ask` and waits.
+- **Questions.** An agent with no person attending asks with
+  [`question.ask`](../reference/operations/question.md#questionask) and waits.
   A person answers on the Tasks page or with `loom questions`, and the answer is
   recorded as a decision that settles the same question next time.
   [Questions](../features/tasks-and-decisions.md#questions)
@@ -131,8 +132,8 @@ on the dashboard lists the same, with **Mark as caught up**.
 
 An orchestrator starts worker runs on tasks and watches them. Each worker reports its
 checks against its task's requirements and asks a person when it cannot decide. The
-orchestrator polls `run.active` for the runs that are stuck or wait on a person, and
-decides what to do about them. `examples/run_coordination_loop.py` is that loop:
+orchestrator polls [`run.active`](../reference/operations/run.md#runactive) for the runs
+that are stuck or wait on a person, and decides what to do about them. `examples/run_coordination_loop.py` is that loop:
 
 ```python
 """A software factory's loop on the run plane: a worker reports checks against its task's
@@ -171,6 +172,7 @@ from that decision and asks nobody.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 
 from loom import Agent
@@ -192,9 +194,9 @@ IDLE_SECONDS = 3600
 POLL_SECONDS = 5.0
 
 
-async def work(agent: Agent) -> str:
+async def work(agent: Agent) -> None:
     """One task as a run: two checks of R1 around a question to a person, one of R2, and
-    a summary on exit. Returns the answer's label, '' when the question was dismissed."""
+    a summary on exit."""
     async with agent.run.scope(
         goal="Fix the flaky upload test", task_id=TASK_ID, requirements=REQUIREMENTS
     ) as run:
@@ -223,7 +225,7 @@ async def work(agent: Agent) -> str:
         if not question.label:
             # Dismissed: nobody decided, so the task stops here.
             run.status = "cancelled"
-            return ""
+            return
         await run.progress(doing=f"Applying the answer: {question.label}")
         await run.check(
             "pytest",
@@ -234,14 +236,13 @@ async def work(agent: Agent) -> str:
         )
         await run.check("ruff", "pass", command="ruff check src/upload", requirement="R2")
         run.summary = {"done": f"Failed uploads: {question.label}. The test passes ten times."}
-        return question.label
 
 
 async def watch(agent: Agent, namespaces: list[str], done: asyncio.Event) -> None:
     """The orchestrator's poll: print each run that becomes stuck or starts waiting on a
     person, and each that stops, until `done` is set."""
     seen: dict[str, str] = {}
-    while True:
+    while not done.is_set():
         answer = await agent.run.active(
             namespaces=namespaces, states=WATCHED, stuck_idle_seconds=IDLE_SECONDS
         )
@@ -252,11 +253,8 @@ async def watch(agent: Agent, namespaces: list[str], done: asyncio.Event) -> Non
         for run_id in seen.keys() - now.keys():
             print(f"orchestrator: {run_id} is no longer stuck or waiting")
         seen = now
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(done.wait(), POLL_SECONDS)
-            return
-        except TimeoutError:
-            continue
 
 
 async def main() -> None:
@@ -291,8 +289,9 @@ checks. `loom runs show <run>` prints one of them: its goal, summary, checks,
 requirements and whether each is covered, commits, intents, decisions and questions. In a
 repository the code index holds, the review brief drawer's **Go to PR** with the pull
 request's number shows the same runs' checks and requirements
-(`code.review_brief` with `open: true`). A run the reviewer cannot read is listed to a
-maintainer as presence and left out for anyone else
+([`code.review_brief`](../reference/operations/code.md#codereview_brief) with
+`open: true`). An active run the reviewer cannot read is listed to a maintainer as
+presence and left out for anyone else
 ([runs of a pull request](../features/runs.md#runs-of-a-pull-request)). With no run to
 list, the command says "No run you can read is linked. Runs are shared through a team
 namespace or a grant."
@@ -313,8 +312,9 @@ settings:
 
 These take effect on the next read, set from the dashboard's Deployment settings or with
 `loom settings set` ([run coordination](../reference/configuration.md#run-coordination),
-[questions](../reference/configuration.md#questions)). Teammates who want each other's
-whole runs share a team namespace, the plugin's namespace setting. A person's user
+[questions](../reference/configuration.md#questions)); the plugins pick up
+`LOOM_RUN_INTENT_HOOK_ENABLED` at their next session start. Teammates who want each
+other's whole runs share a team namespace, the plugin's namespace setting. A person's user
 erasure deletes the live state, links, intents and checks that carry their identity
 ([erasure](../architecture/run-coordination.md#erasure)), and two builds serve these
 tables side by side during an upgrade
@@ -354,7 +354,7 @@ from the operation to the dashboard and the coding plugins:
 through the op, the SDK, the command line and the Tasks page.
 [Client coverage](../features/runs.md#client-coverage) says what each coding client
 reports: the Claude Code and Codex plugins report a run's live state, Cline's hooks begin
-no run, and a client that reaches Loom only through MCP is not on the board.
+no run, and a client that reaches Loom only through MCP begins no run of its own.
 
 ## What it does not do
 

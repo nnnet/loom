@@ -34,6 +34,7 @@ from that decision and asks nobody.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 
 from loom import Agent
@@ -55,9 +56,9 @@ IDLE_SECONDS = 3600
 POLL_SECONDS = 5.0
 
 
-async def work(agent: Agent) -> str:
+async def work(agent: Agent) -> None:
     """One task as a run: two checks of R1 around a question to a person, one of R2, and
-    a summary on exit. Returns the answer's label, '' when the question was dismissed."""
+    a summary on exit."""
     async with agent.run.scope(
         goal="Fix the flaky upload test", task_id=TASK_ID, requirements=REQUIREMENTS
     ) as run:
@@ -86,7 +87,7 @@ async def work(agent: Agent) -> str:
         if not question.label:
             # Dismissed: nobody decided, so the task stops here.
             run.status = "cancelled"
-            return ""
+            return
         await run.progress(doing=f"Applying the answer: {question.label}")
         await run.check(
             "pytest",
@@ -97,14 +98,13 @@ async def work(agent: Agent) -> str:
         )
         await run.check("ruff", "pass", command="ruff check src/upload", requirement="R2")
         run.summary = {"done": f"Failed uploads: {question.label}. The test passes ten times."}
-        return question.label
 
 
 async def watch(agent: Agent, namespaces: list[str], done: asyncio.Event) -> None:
     """The orchestrator's poll: print each run that becomes stuck or starts waiting on a
     person, and each that stops, until `done` is set."""
     seen: dict[str, str] = {}
-    while True:
+    while not done.is_set():
         answer = await agent.run.active(
             namespaces=namespaces, states=WATCHED, stuck_idle_seconds=IDLE_SECONDS
         )
@@ -115,11 +115,8 @@ async def watch(agent: Agent, namespaces: list[str], done: asyncio.Event) -> Non
         for run_id in seen.keys() - now.keys():
             print(f"orchestrator: {run_id} is no longer stuck or waiting")
         seen = now
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(done.wait(), POLL_SECONDS)
-            return
-        except TimeoutError:
-            continue
 
 
 async def main() -> None:
