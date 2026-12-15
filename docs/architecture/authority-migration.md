@@ -515,6 +515,7 @@ kept serving are served no more ([document heads](#document-heads)).
 changed-unit count per table (scopes, or orgs for the refusals), the last pass's rate
 and the predicted window. A `--precopy` pass prints the scopes and orgs it copied and
 the scopes and orgs left for the next pass, the deleted document heads it left out, the
-rows Postgres cannot store and the refusals it read with such text (stored with `'-'`
-where new), and records an `authority.migrate.precopy` event in `loom.agent_events` with
-those counts, whose copy rate `--status` reads.
+rows Postgres cannot store and the refusals it read with such text in a column no match
+reads (that column stored as `'-'` where new), and records an
+`authority.migrate.precopy` event in `loom.agent_events` with those counts, whose copy
+rate `--status` reads.

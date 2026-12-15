@@ -1061,11 +1061,11 @@ class Deferred(Exception):
 class Copied:
     """What a unit's copy stored from its ClickHouse read: each table's row count and the
     sum of their `digest`s (`refusals` counts every key read and sent, `added` those
-    Postgres did not hold yet), and the rows it read and did not store: per ClickHouse
-    table, those holding text Postgres cannot store (`skipped`), the deleted document heads
-    an erasure reached (`left_out`), and the refusals read with such text in a column no
-    match reads, stored with it as '-' where Postgres did not hold the key yet (`replaced`).
-    """
+    Postgres did not hold yet); the rows it read and did not store: per ClickHouse table,
+    those holding text Postgres cannot store (`skipped`), and the deleted document heads an
+    erasure reached (`left_out`); and the refusals it read with such text in a column no
+    match reads, which it stored with that column as '-' where Postgres did not hold the key
+    yet (`replaced`)."""
 
     heads: int = 0
     revisions: int = 0
@@ -1210,20 +1210,42 @@ _ERASED_CHUNKS = (
     "WHERE org = {org:String} AND namespace = {ns:String} AND source_uri IN {uris:Array(String)} "
     f"AND doc_superseded_at IS NOT NULL SETTINGS {_READ_SETTINGS}"
 )
-# A document's bytes, for a page's bound: every text column a writer does not bound.
+# A document's bytes, for a page's bound: the length of every text column and list of texts
+# the page reads, which a test holds to the table's columns.
 _DOCUMENT_TEXT = (
-    "content",
+    "org",
+    "namespace",
+    "source_uri",
     "title",
-    "description",
+    "content",
     "metadata",
-    "access_json",
+    "content_sha256",
+    "blob_path",
+    "blob_content_type",
     "original_filename",
-    "coverage",
+    "description",
+    "agent",
+    "user_id",
+    "session_id",
+    "actor",
+    "source_class",
+    "format",
+    "artifact_sha256",
     "parser",
+    "coverage",
+    "ingestion_id",
+    "access_json",
+    "hidden_json",
+    "hidden_visible_by",
+    "protected_by",
+    "protected_channel",
+    "change_note",
+    "published_by",
 )
-_DOCUMENT_BYTES = (
-    " + ".join(f"length({c})" for c in _DOCUMENT_TEXT)
-    + " + arraySum(arrayMap(t -> length(t), tags))"
+_DOCUMENT_LISTS = ("tags", "hidden_visible", "hidden_reviewed")
+_DOCUMENT_BYTES = " + ".join(
+    [f"length({c})" for c in _DOCUMENT_TEXT]
+    + [f"arraySum(arrayMap(t -> length(t), {c}))" for c in _DOCUMENT_LISTS]
 )
 
 KNOWLEDGE_HEAD_COLUMNS = (

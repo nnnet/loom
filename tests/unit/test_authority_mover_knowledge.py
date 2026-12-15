@@ -830,9 +830,10 @@ async def test_a_document_page_stops_at_its_byte_budget(monkeypatch: pytest.Monk
     monkeypatch.setattr(mover, "PAGE_ROWS", 3)
     monkeypatch.setattr(mover, "PAGE_BYTES", 100)
     # The last probe is short and the budget cuts it: the read goes on past its cut. Each
-    # large text column counts: the title, access list and metadata as the content. `a` and
-    # `b` fill the budget exactly, and stay on one page.
-    sizes = {"a": 50, "b": 50, "e": 10, "f": 10, "g": 10, "j": 60}
+    # text column counts: the title, access list and metadata as the content, and each row's
+    # 6 bytes of short text (`o`, `n`, its one-letter key and three `-`). `a` and `b` fill
+    # the budget exactly, and stay on one page.
+    sizes = {"a": 44, "b": 44, "e": 10, "f": 10, "g": 10, "j": 60}
     rows = [_doc_row(u, n) for u, n in sizes.items()] + [
         _doc_row("c", 0, title="x" * 30),
         _doc_row("d", 0, access_json="x" * 200),
@@ -874,14 +875,17 @@ async def test_a_document_page_stops_at_its_byte_budget(monkeypatch: pytest.Monk
         ("original_filename", "x" * 200),
         ("coverage", "x" * 200),
         ("parser", "x" * 200),
+        ("hidden_json", "x" * 200),
         ("tags", ["x" * 100, "y" * 100]),
+        ("hidden_visible", ["x" * 100, "y" * 100]),
+        ("hidden_reviewed", ["x" * 100, "y" * 100]),
     ],
 )
 async def test_each_text_column_a_writer_does_not_bound_counts_in_a_page(
     monkeypatch: pytest.MonkeyPatch, column: str, value: Any
 ) -> None:
-    """Fails when a page's byte budget leaves out a text column a writer accepts at any
-    length: documents large in it alone fill one page past the budget."""
+    """Fails when a page's byte budget leaves out a text column or list a writer accepts at
+    any length: documents large in it alone fill one page past the budget."""
     monkeypatch.setattr(mover, "PAGE_BYTES", 100)
     rows = [_doc_row("a", 10), _doc_row("b", 0, **{column: value}), _doc_row("c", 10)]
     ch = LocalCH("USE loom", ddl("documents"), _insert("documents", *rows))
@@ -898,6 +902,15 @@ async def test_each_text_column_a_writer_does_not_bound_counts_in_a_page(
         )
     )
     assert [[r["source_uri"] for r in p] for p in pages] == [["a"], ["b"], ["c"]]
+
+
+def test_a_page_budget_counts_every_text_column_and_list_the_page_reads() -> None:
+    """Fails when a text column or a list of texts of `loom.documents` that the page reads
+    is left out of the page's byte budget, as a column added to the table would be."""
+    types = dict(re.findall(r"^\s+`(\w+)` ([^\n]+?),?$", ddl("documents"), re.M))
+    read = [(c, types[c]) for c in DOCUMENT_COLUMNS if "String" in types[c]]
+    assert set(mover._DOCUMENT_TEXT) == {c for c, t in read if not t.startswith("Array(")}
+    assert set(mover._DOCUMENT_LISTS) == {c for c, t in read if t.startswith("Array(")}
 
 
 class _Probes(LocalCH):
