@@ -29,21 +29,16 @@ UPLOAD_LEASE_S = 60.0  # not a setting: what an erasure waits for a part in flig
 _KEEP_S = RETENTION_DAYS * 86400.0
 
 # The job created if missing, not due, or the upload lease set on it in whatever state; a
-# cancelled one (an erasure fenced it) or a row of another kind returns nothing. With the
-# job's state and payload, this part's recorded size.
+# cancelled one (an erasure fenced it) or a row of another kind returns nothing.
 _BEGIN = """
-WITH job AS (
-    INSERT INTO loom.jobs AS j (org, id, kind, namespace, fair_key, serial_key, payload,
-        lease_until, fenced_until)
-    VALUES ($1, $2, $3, $4, $4, $4, $5::jsonb, 'infinity',
-        clock_timestamp() + make_interval(secs => $6))
-    ON CONFLICT (org, id) DO UPDATE SET updated_at = clock_timestamp(),
-        fenced_until = GREATEST(j.fenced_until, EXCLUDED.fenced_until)
-    WHERE j.kind = $3 AND j.namespace = $4 AND j.state <> 'cancelled'
-    RETURNING j.org, j.id, j.state, j.payload
-)
-SELECT job.state, job.payload, h.bytes AS seq_bytes FROM job
-LEFT JOIN loom.job_part_hashes h ON h.org = job.org AND h.job_id = job.id AND h.seq = $7
+INSERT INTO loom.jobs AS j (org, id, kind, namespace, fair_key, serial_key, payload,
+    lease_until, fenced_until)
+VALUES ($1, $2, $3, $4, $4, $4, $5::jsonb, 'infinity',
+    clock_timestamp() + make_interval(secs => $6))
+ON CONFLICT (org, id) DO UPDATE SET updated_at = clock_timestamp(),
+    fenced_until = GREATEST(j.fenced_until, EXCLUDED.fenced_until)
+WHERE j.kind = $3 AND j.namespace = $4 AND j.state <> 'cancelled'
+RETURNING 1
 """
 _LOCK = (
     "SELECT state, payload FROM loom.jobs WHERE org = $1 AND id = $2 AND kind = $3 "
@@ -127,16 +122,6 @@ class Batch:
 
 
 @dataclasses.dataclass(frozen=True)
-class Begun:
-    """A job taking a part: its state, the bytes it has recorded, and this part's recorded
-    size (0 for none)."""
-
-    state: str
-    bytes: int
-    seq_bytes: int
-
-
-@dataclasses.dataclass(frozen=True)
 class Status:
     state: str
     payload: dict[str, Any]
@@ -152,21 +137,13 @@ def _id(batch_id: str, namespace: str) -> UUID:
     return job_id(KIND, batch_id, namespace)
 
 
-async def begin_part(
-    org: str, namespace: str, batch: Batch, seq: int, *, lease_s: float = UPLOAD_LEASE_S
-) -> Begun | None:
-    """The batch's job, created if missing, under an upload lease of `lease_s` from now;
-    None when an erasure has cancelled it (or another kind holds its id)."""
+async def begin_part(org: str, namespace: str, batch: Batch) -> bool:
+    """Take a part for the batch's job, created if missing, under an upload lease of
+    `UPLOAD_LEASE_S` from now; False when an erasure has cancelled it (or another kind
+    holds its id)."""
     new = batch.fields() | {"parts_in": "clickhouse", "received": 0, "bytes": 0, "handed_back": 0}
-    args = (org, _id(batch.batch_id, namespace), KIND, namespace, new, float(lease_s), int(seq))
-    row = await pg.fetchrow(_BEGIN, *args)
-    if row is None:
-        return None
-    return Begun(
-        state=str(row["state"]),
-        bytes=int(row["payload"].get("bytes") or 0),
-        seq_bytes=int(row["seq_bytes"] or 0),
-    )
+    args = (org, _id(batch.batch_id, namespace), KIND, namespace, new, float(UPLOAD_LEASE_S))
+    return await pg.fetchval(_BEGIN, *args) is not None
 
 
 async def record_part(
@@ -241,21 +218,20 @@ async def hand_back(job: jobs.Job, reason: str, *, spared: bool) -> None:
 
 async def sweep(limit: int, after: datetime | None) -> tuple[int, datetime | None]:
     """Delete the jobs enqueued more than the retention ago, oldest first from `after`,
-    with their hash rows by the cascade, at most `limit` rows a statement: a job counts
-    itself and its hash rows, and the first is deleted whatever its count. Returns the
-    jobs deleted, or `limit` when the row bound left candidates (the sweep is not caught
-    up), and the latest enqueue deleted."""
+    with their hash rows by the cascade, in one statement that stops taking jobs once their
+    rows reach `limit`: a job counts itself and its hash rows. Returns the rows deleted,
+    which reach `limit` while candidates are left, and the latest enqueue deleted."""
     found = await jobs.enqueued_candidates(KIND, _KEEP_S, after=after, limit=limit)
     chosen: list[jobs.Candidate] = []
     rows = 0
     for candidate in found:
-        if chosen and rows + 1 + candidate.received > limit:
+        if rows >= limit:
             break
         chosen.append(candidate)
         rows += 1 + candidate.received
     deleted = await jobs.delete_quiet(KIND, _KEEP_S, chosen)
-    last = max(deleted) if deleted else None
-    return (limit if len(chosen) < len(found) else len(deleted)), last
+    last = max((d.created_at for d in deleted), default=None)
+    return sum(1 + d.received for d in deleted), last
 
 
 async def due_age(after: datetime | None) -> float:

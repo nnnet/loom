@@ -345,13 +345,14 @@ them:
     are waited out before the saga's ClickHouse steps: a running or cancelled job's
     `lease_until`, or, for a ready job whose last run failed with a retry, `fenced_until`,
     when that run stopped. An upload kind keeps a part's lease in `fenced_until` in any
-    state, so outside `ready` the later of the two is waited out. The step `pg_cell_jobs.delete` waits between two transactions.
-    The first cancels the jobs it deletes and scrubs the rest. The second locks them all in
-    id order, as a fence and a redaction do, deletes the cancelled jobs and, from the
-    scrubbed ones, the index rows of what their payloads no longer hold, and marks the step.
-    A run after a crash between them fences and waits again. A scrubbed job stays claimable
-    during the wait, so a run may save the scope's content again: its index row stays, the
-    residue census counts it, and the saga runs the step again.
+    state, so outside `ready` the later of the two is waited out. The step
+    `pg_cell_jobs.delete` waits between two transactions. The first cancels the jobs it
+    deletes and scrubs the rest. The second locks them all in id order, as a fence and a
+    redaction do, deletes the cancelled jobs and, from the scrubbed ones, the index rows of
+    what their payloads no longer hold, and marks the step. A run after a crash between them
+    fences and waits again. A scrubbed job stays claimable during the wait, so a run may
+    save the scope's content again: its index row stays, the residue census counts it, and
+    the saga runs the step again.
   - _Redaction._ Scrubs the redacted text from the jobs that name the memory, matched by
     namespace and id, since a memory id is not unique within an org, in `pg_memory.redact`'s
     transaction. It waits with its deliveries' leases and keeps the index rows, so a retry
@@ -391,21 +392,22 @@ them:
 - **Compiler-tier uploads.** A `code.scip_ingest` batch is a job of kind `code_scip`
   (`server/code/store/index/pg_scip_jobs.py`), its id `uuid5(batch_id, "code_scip/<ns>")`,
   so one client UUID sent by another upload op or another namespace names another job, and
-  every statement of the kind names it. Its serial and fairness keys are the namespace,
-  so one batch of a namespace applies at a time, the oldest due first, and its payload
-  holds the batch's fields and counts at a fixed size. Each recorded part is a row of
+  every statement of the kind names it. Its serial and fairness keys are the namespace, so
+  one batch of a namespace applies at a time, the oldest due first, and its payload holds
+  the batch's fields and counts at a fixed size. Each recorded part is a row of
   `job_part_hashes (org, job_id, seq)`: its hash and size, never its bytes, which stay in
-  ClickHouse `code_scip_parts`; the rows cascade with the job. An upload takes a 60 s
-  upload lease on the job in whatever state it is in (`fenced_until`), asks the erasure
-  ledger again under it, stores the part before the lease ends, then records it under
-  the job's row lock: a part lands before an erasure's purge or is refused. A ready job
-  is not due until it records every part, then falls due at its `created_at`; a running
-  job keeps its run's lease. The run renews its lease before each write phase and sends
-  the phase's inserts under the renewed lease, hands the job back first in its org when
-  the pass's deadline is near, and fails a batch whose runs stopped three times. The
-  batch's bytes are capped by `code_scip_max_batch_bytes`. `code_pg_retention_sweep`
-  deletes the jobs 30 days after their enqueue, as the batches' TTL does under the
-  ClickHouse authority, which keeps its tables.
+  ClickHouse `code_scip_parts`; the rows cascade with the job. An upload takes a 60 s upload
+  lease on the job in whatever state it is in (`fenced_until`), asks the erasure ledger
+  again under it, stores the part before the lease ends, then records it under the job's row
+  lock: a part lands before an erasure's purge or is refused. A ready job is not due until
+  it records every part, then falls due at its `created_at`; a running job keeps its run's
+  lease. The run renews its lease before each write phase and sends the phase's inserts
+  under the renewed lease, hands the job back first in its org when the pass's deadline is
+  near, runs it again a minute later when Postgres or ClickHouse did not answer, and fails a
+  batch whose runs stopped three times. The batch's bytes are capped by
+  `code_scip_max_batch_bytes`. `code_pg_retention_sweep` deletes the jobs 30 days after
+  their enqueue, as the batches' TTL does under the ClickHouse authority, which keeps its
+  tables.
 
 `memory_code_link_queue` is not merged: in Postgres mode the journal already orders
 every write, so from wave 2 the code-link worker reads `memory_revisions` from its

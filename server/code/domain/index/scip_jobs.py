@@ -8,8 +8,8 @@ from __future__ import annotations
 from uuid import UUID, uuid5
 
 KIND = "code_scip"
-# Main's TTL on loom.code_scip_batches: a job is deleted this long after its enqueue,
-# whatever its state.
+# The TTL of loom.code_scip_batches under the ClickHouse authority: a job is deleted this
+# long after its enqueue, whatever its state.
 RETENTION_DAYS = 30  # not a setting: ClickHouse-only keeps the same TTL
 
 

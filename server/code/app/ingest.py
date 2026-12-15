@@ -415,7 +415,10 @@ def _batch_of(input: CodeScipIngestInput) -> pg_scip_jobs.Batch:
 
 
 def _batch_gone(batch_id: str) -> NotFoundError:
-    return NotFoundError(f"scip batch {batch_id} takes no parts: an erasure has cancelled it")
+    return NotFoundError(
+        f"scip batch {batch_id} takes no parts: an erasure has cancelled it, or a job of "
+        "another kind holds its id"
+    )
 
 
 async def _ingest_job(
@@ -426,17 +429,18 @@ async def _ingest_job(
     the job then records it. An erasure's fence reports the lease, so it waits for a part
     in flight before it purges; one recorded after the fence asked the ledger again
     under the lease, so no part of a namespace being erased lands after its purge. A
-    refused upload leaves the job as it is: a concurrent upload's lease is on its row."""
+    refused upload leaves the job as it is: a concurrent upload's lease is on its row. The
+    batch's bytes are checked against the cap when the part is recorded, under the row
+    lock, where a smaller part count has dropped the parts past it."""
     batch = _batch_of(input)
     what = "the batch's parts"
     await erasing.refuse_erased(org, ns, what)
     cap = settings.code_scip_max_batch_bytes
+    if size > cap:
+        raise _over_cap(cap)  # before the job exists: no batch could take this part
     started = time.monotonic()
-    begun = await pg_scip_jobs.begin_part(org, ns, batch, input.seq)
-    if begun is None:
+    if not await pg_scip_jobs.begin_part(org, ns, batch):
         raise _batch_gone(input.batch_id)
-    if begun.bytes - begun.seq_bytes + size > cap:
-        raise _over_cap(cap)
     ends_at = pg_lease.lease_deadline(pg_scip_jobs.UPLOAD_LEASE_S, started)
     with rmt_carry.under_lease(ends_at):
         await erasing.refuse_erased(org, ns, what)
@@ -465,8 +469,9 @@ async def _ingest_job(
 
 def _over_cap(cap: int) -> ValidationError:
     return ValidationError(
-        f"the batch's parts would pass {cap} bytes (code_scip_max_batch_bytes); "
-        "split the delta into smaller batches"
+        f"the batch's parts would pass {cap} bytes (code_scip_max_batch_bytes); an operator "
+        "can raise LOOM_CODE_SCIP_MAX_BATCH_BYTES, with about 20 times it in the apply "
+        "worker's memory"
     )
 
 

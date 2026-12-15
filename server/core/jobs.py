@@ -212,8 +212,9 @@ WITH gone AS (DELETE FROM loom.jobs WHERE ctid IN (
     SELECT ctid FROM loom.jobs j WHERE j.kind = $1
       AND (j.org, j.id) IN (SELECT o, i FROM unnest($4::text[], $5::uuid[]) AS k(o, i))
       AND j.created_at < now() - make_interval(secs => $3) AND {_QUIET}
-    FOR UPDATE SKIP LOCKED) RETURNING created_at)
-SELECT created_at FROM gone
+    FOR UPDATE SKIP LOCKED)
+    RETURNING org, id, created_at, coalesce((payload->>'received')::bigint, 0) AS received)
+SELECT org, id, created_at, received FROM gone
 """
 _ENQUEUED_AGE = (
     "SELECT extract(epoch FROM now() - j.created_at - make_interval(secs => $2)) "
@@ -699,13 +700,14 @@ async def enqueued_candidates(
     return [Candidate(r["org"], r["id"], r["created_at"], int(r["received"])) for r in rows]
 
 
-async def delete_quiet(kind: str, keep_s: float, keys: Sequence[Candidate]) -> list[datetime]:
+async def delete_quiet(kind: str, keep_s: float, keys: Sequence[Candidate]) -> list[Candidate]:
     """Delete the candidates still of `kind`, enqueued more than `keep_s` ago and quiet, in
-    one statement; returns when each deleted one was enqueued."""
+    one statement; returns those it deleted."""
     if not keys:
         return []
     args = (kind, pg.insert_bound_s(), float(keep_s), [k.org for k in keys], [k.id for k in keys])
-    return [r["created_at"] for r in await pg.fetch(_DELETE_QUIET, *args)]
+    rows = await pg.fetch(_DELETE_QUIET, *args)
+    return [Candidate(r["org"], r["id"], r["created_at"], int(r["received"])) for r in rows]
 
 
 async def enqueued_due_age(kind: str, keep_s: float, after: datetime | None) -> float:
