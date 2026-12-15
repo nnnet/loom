@@ -321,7 +321,8 @@ async def test_the_boot_runs_an_open_step_with_the_ledgers_unfinished_scopes(
     sources: list[_Source] = []
 
     def source(left_out: Unfinished) -> _Source:
-        sources.append(_Source(_rows(2) + _rows(1, user_id="erased"), left_out))
+        erased = {"k": 3, "org": "o", "namespace": "ns", "user_id": "erased", "session_id": "-"}
+        sources.append(_Source([*_rows(2), erased], left_out))
         return sources[-1]
 
     async def open_steps(steps: list[str]) -> list[str]:
@@ -334,7 +335,8 @@ async def test_the_boot_runs_an_open_step_with_the_ledgers_unfinished_scopes(
     monkeypatch.setattr(mode_steps, "open_steps", open_steps)
     monkeypatch.setattr(pg_ledger, "uncompleted_scopes", scopes)
     await boot.carry_moved_queues(object())
-    assert db.copied == [1, 2] and sources[0].clears == 1
+    # The erased user's row is read and left out.
+    assert db.copied == [1, 2] and sources[0].reads == [None, 2, 3] and sources[0].clears == 1
     # A passed step is not made again.
     await boot.carry_moved_queues(object())
     assert len(sources) == 1
@@ -518,6 +520,15 @@ SAGA_ENTRIES = {
     ("server.erasure.app.namespace_purge", "erase_namespaces"),
     ("server.erasure.app.namespace_purge", "erase_namespaces_detached"),
     ("server.identity.workers.namespace_gc", "run_pass"),
+    ("server.erasure.app.replay", "replay"),
+}
+
+# The commands that reach a saga and run without the check, and why.
+UNGATED = {
+    "restore.py:_cmd_reconcile": (
+        "it refuses unless the deployment is stopped, and with --allow-live its serving "
+        "processes have passed their steps"
+    ),
 }
 
 
@@ -541,14 +552,22 @@ def _calls(fn: ast.AST, funcs: dict[str, ast.AST]) -> set[tuple[str, str]]:
     return found
 
 
+def _command_names(func: ast.expr) -> list[str]:
+    """The command a `set_defaults(func=...)` registers: the function it names, or the one
+    a wrapper is called with (`func=_noted(_cmd_list)`)."""
+    names = func.args if isinstance(func, ast.Call) else [func]
+    return [name.id for name in names if isinstance(name, ast.Name)]
+
+
 def test_every_cli_command_that_runs_a_saga_waits_for_the_steps() -> None:
-    """Each command (`set_defaults(func=...)`) whose calls reach a saga calls the check;
-    `test_namespaces_gc_erase_is_refused_while_a_step_is_open` and
-    `test_erasure_re_verify_resume_and_erase_are_refused_while_a_step_is_open` pin which
+    """Each command (`set_defaults(func=...)`) whose calls reach a saga calls the check,
+    unless `UNGATED` names it; `test_namespaces_gc_erase_is_refused_while_a_step_is_open`
+    and `test_erasure_re_verify_resume_and_erase_are_refused_while_a_step_is_open` pin which
     of its runs it holds back."""
     for module, name in SAGA_ENTRIES:
         assert hasattr(importlib.import_module(module), name), (module, name)
     gated: set[str] = set()
+    ungated: set[str] = set()
     for path in sorted((ROOT / "server" / "cli").glob("*.py")):
         tree = ast.parse(path.read_text())
         funcs: dict[str, ast.AST] = {
@@ -560,6 +579,13 @@ def test_every_cli_command_that_runs_a_saga_waits_for_the_steps() -> None:
         # attribute of the module it imported.
         sagas: set[tuple[str, str]] = set()
         for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                sagas.update(
+                    (alias.asname, entry)
+                    for alias in node.names
+                    for mod, entry in SAGA_ENTRIES
+                    if alias.asname and mod == alias.name
+                )
             if isinstance(node, ast.ImportFrom) and node.module:
                 for alias in node.names:
                     local = alias.asname or alias.name
@@ -571,17 +597,25 @@ def test_every_cli_command_that_runs_a_saga_waits_for_the_steps() -> None:
                         if mod == f"{node.module}.{alias.name}"
                     )
         commands = {
-            kw.value.id
+            name
             for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "set_defaults"
             for kw in node.keywords
-            if kw.arg == "func" and isinstance(kw.value, ast.Name)
+            if kw.arg == "func"
+            for name in _command_names(kw.value)
         }
         for command in sorted(commands & funcs.keys()):
             called = _calls(funcs[command], funcs)
-            if called & sagas:
-                assert ("", "check_mode_steps") in called, f"{path.name}:{command}"
-                gated.add(command)
-    assert {"_cmd_namespaces_gc", "_cmd_erasure_re_verify"} <= gated
+            where = f"{path.name}:{command}"
+            if not called & sagas:
+                continue
+            if where in UNGATED:
+                ungated.add(where)
+            else:
+                assert ("", "check_mode_steps") in called, where
+                gated.add(where)
+    assert {"hygiene.py:_cmd_namespaces_gc", "hygiene.py:_cmd_erasure_re_verify"} <= gated
+    # Each exemption names a command that still reaches a saga.
+    assert ungated == UNGATED.keys()
