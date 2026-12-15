@@ -21,11 +21,11 @@ PAGE_SETTINGS: dict[str, Any] = {"select_sequential_consistency": 1}
 
 
 async def page(
-    after: tuple[str, str, str], rows: int, *, ch: _CHClient | None = None
+    after: tuple[str, str, str], limit: int, *, ch: _CHClient | None = None
 ) -> list[dict[str, Any]]:
-    """At most `rows` rows of the table after the key `after`, in key order."""
+    """At most `limit` rows of the table after the key `after`, in key order."""
     return await (ch or _default_client()).query_all(
         PAGE,
-        params={"org": after[0], "ns": after[1], "slot": after[2], "n": rows},
+        params={"org": after[0], "ns": after[1], "slot": after[2], "n": limit},
         settings=PAGE_SETTINGS,
     )
