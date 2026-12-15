@@ -582,6 +582,7 @@ async def _backlog() -> dict[str, dict[str, Any]]:
     fields count in full."""
     from server.knowledge.store import pg_documents
     from server.memory.store import pg_memory
+    from server.tasks.store import pg_task_outbox
 
     now = time.monotonic()
     at = _backlog_cache["at"]
@@ -591,6 +592,7 @@ async def _backlog() -> dict[str, dict[str, Any]]:
             "memory": await pg_memory.backlog(cap),
             "audit_outbox": await pg_memory.outbox_backlog(cap),
             "knowledge": await pg_documents.backlog(cap),
+            "task_outbox": await pg_task_outbox.backlog(cap),
         }
         _backlog_cache["at"] = now
     age = round(now - _backlog_cache["at"], 1)

@@ -186,12 +186,14 @@ def test_health_reads_the_backlog_itself_once_per_cache_period(
     from server import health
     from server.knowledge.store import pg_documents
     from server.memory.store import pg_memory
+    from server.tasks.store import pg_task_outbox
 
     reads: list[str] = []
     reading = _readings_of(reads)
     monkeypatch.setattr(pg_memory, "backlog", reading("memory"))
     monkeypatch.setattr(pg_memory, "outbox_backlog", reading("audit_outbox"))
     monkeypatch.setattr(pg_documents, "backlog", reading("knowledge"))
+    monkeypatch.setattr(pg_task_outbox, "backlog", reading("task_outbox"))
     monkeypatch.setattr(health, "_backlog_cache", {"at": None, "value": None})
     clock = ManualClock(t=50.0)
     monkeypatch.setattr(health, "time", clock)
@@ -204,10 +206,10 @@ def test_health_reads_the_backlog_itself_once_per_cache_period(
         "pending": 1, "parked": 4, "oldest_age_s": 2.0, "capped": False, "reading_age_s": 0.0,
     }  # fmt: skip
     assert cached["memory"]["reading_age_s"] == 9.0
-    assert reads == ["memory", "audit_outbox", "knowledge"]
+    assert reads == ["memory", "audit_outbox", "knowledge", "task_outbox"]
     clock.advance(1)  # the period is over: read again
     asyncio.run(health._backlog())
-    assert len(reads) == 6
+    assert len(reads) == 8
 
 
 def test_the_backlog_gauges_export_this_process_s_fresh_readings_only(

@@ -740,3 +740,26 @@ def test_under_postgres_the_tasks_step_runs_beside_the_jobs_step(
     assert "pg_tasks.delete" in saga_steps.PG_ONLY_STEPS
     monkeypatch.setattr(pg, "enabled", lambda: False)
     assert "pg_tasks.delete" not in [n for n, _ in saga_steps.authority_steps(steps)]
+
+
+def test_under_postgres_the_task_outbox_step_runs_after_the_tasks_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A namespace's `pg_task_outbox.delete` runs right after `pg_tasks.delete`, so no
+    transition of its tasks commits another event, and before `tasks.delete` deletes the
+    events that landed. A user scope has none: a task event names user '-'. A
+    ClickHouse-only saga runs no such step."""
+    from server.core import pg
+    from server.erasure.app import saga_steps
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    names = [name for name, _ in saga_steps.authority_steps(saga_steps.NAMESPACE_STEPS)]
+    outbox = names.index("pg_task_outbox.delete")
+    assert names[outbox - 1] == "pg_tasks.delete"
+    assert outbox < names.index("tasks.delete")
+    assert "pg_task_outbox.delete" in saga_steps.PG_ONLY_STEPS
+    user = [name for name, _ in saga_steps.authority_steps(saga_steps.USER_STEPS)]
+    assert "pg_task_outbox.delete" not in user
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    names = [name for name, _ in saga_steps.authority_steps(saga_steps.NAMESPACE_STEPS)]
+    assert "pg_task_outbox.delete" not in names

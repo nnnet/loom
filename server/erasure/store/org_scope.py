@@ -124,11 +124,13 @@ ORG_LESS: dict[str, tuple[OrgLessClass, str]] = {
 @dataclasses.dataclass(frozen=True)
 class Batch:
     """A Postgres table the deletion walks: its primary key's columns after `org`, each
-    with its type, and whether its rows hold a publisher's lease (deliveries)."""
+    with its type, and whether its rows hold a publisher's lease (deliveries), with the
+    seconds a deleted row's lease has left (`lease_left`, over the deleted row `d`)."""
 
     table: str
     keys: tuple[tuple[str, str], ...]
     leased: bool = False
+    lease_left: str = pg.LEASE_LEFT_S
 
 
 # In the order the job walks them: the revisions first, whose deliveries go with them by
@@ -211,6 +213,14 @@ PG_ORG_BATCHES: tuple[Batch, ...] = (
     Batch("loom.run_claims", (("namespace", "text"), ("run_id", "text"))),
     # The tasks before their counts: each delete of a task subtracts from its counter row.
     Batch("loom.tasks", (("task_id", "uuid"),)),
+    # A task event a send pass holds may still land: its lease is waited out as a
+    # delivery's. A row never claimed (NULL) or parked has no send to wait for.
+    Batch(
+        "loom.task_outbox",
+        (("seq", "bigint"),),
+        leased=True,
+        lease_left="extract(epoch FROM NULLIF(d.lease_until, 'infinity') - now())",
+    ),
     Batch(
         "loom.task_counts",
         (
@@ -415,7 +425,7 @@ def _batch_sql(batch: Batch, after: Sequence[str] | None) -> str:
             "SELECT (SELECT count(*) FROM gone) AS n, (SELECT max(left_s) FROM held) AS left_s, "
             f"{last} AS last"
         )
-    lease = pg.LEASE_LEFT_S if batch.leased else "NULL::float8"
+    lease = batch.lease_left if batch.leased else "NULL::float8"
     return (
         f"WITH {pick}, "
         f"gone AS (DELETE FROM {batch.table} d USING batch b WHERE d.org = $1 AND {joined} "

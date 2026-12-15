@@ -755,6 +755,7 @@ PG_ONLY_STEPS = frozenset(
         "pg_cell_jobs.delete",
         "pg_run_claims.delete",
         "pg_tasks.delete",
+        "pg_task_outbox.delete",
     }
 )
 
@@ -911,6 +912,9 @@ NAMESPACE_STEPS: tuple[NamespaceStep, ...] = (
     ("pg_knowledge.delete", pg_steps.delete_pg_knowledge_by_namespace),
     ("pg_cell_jobs.delete", pg_steps.delete_pg_cell_jobs_by_namespace),
     ("pg_tasks.delete", pg_steps.delete_pg_tasks_by_namespace),
+    # After the tasks, so no transition commits another event: the events not yet sent,
+    # once no send of them can land, before `tasks.delete` deletes those that landed.
+    ("pg_task_outbox.delete", pg_steps.delete_pg_task_outbox_by_namespace),
     ("query_history_sources.delete", ledger_steps.delete_query_history_by_namespace),
     ("memory.tombstone", memory_steps.delete_memory_by_namespace),
     ("memory_embeddings.tombstone", memory_steps.delete_embeddings_by_namespace),
