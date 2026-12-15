@@ -61,9 +61,11 @@ class _CH:
         self.queue = queue
         self.sql: list[tuple[str, dict[str, Any]]] = []
         self.inserted: list[dict[str, Any]] = []
+        self.sequential: list[bool] = []  # whether each read ran under sequential_reads()
 
     async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
         self.sql.append((sql, dict(params or {})))
+        self.sequential.append(sequential_reads_active())
         if "code_index_state" in sql:
             return [{"state_key": "queue", "state_value": json.dumps(self.queue), "version": 9}]
         return []
@@ -104,6 +106,8 @@ async def test_the_scrub_deletes_older_versions_when_the_current_one_names_someo
     # and each cursor read costs a synchronous delete
     assert "startsWith(state_key, {seen:String})" in read
     assert params["seen"] == f"{steps._SEEN_PREFIX}o/"
+    # a stale read sees an older version, and the delete leaves the worker's newer one
+    assert ch.sequential == [True]
 
 
 class _RescanCH(_CH):
@@ -112,7 +116,6 @@ class _RescanCH(_CH):
     def __init__(self, entries: dict[str, Any]) -> None:
         super().__init__()
         self.entries = entries
-        self.sequential: list[bool] = []
 
     async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
         if "{entries:String}" in sql:
@@ -145,8 +148,9 @@ async def test_under_postgres_a_rescan_entry_naming_an_erased_memory_reads_from_
     ]
     read = next(params for sql, params in ch.sql if "{entries:String}" in sql)
     assert read["entries"] == "rescan/o/"  # the erasing org's entries only
-    # a stale read would keep an older version, and the delete drop the worker's last write
-    assert ch.sequential == [True]
+    # both reads, the cursors' and the entries', are sequential: a stale one would keep an
+    # older version, and the delete drop the worker's last write
+    assert ch.sequential == [True, True]
     # every entry read drops its older versions, the one naming bob too, in one delete
     (params,) = [p for sql, p in ch.sql if sql.startswith("DELETE") and "current" in p]
     assert params["keys"] == ["rescan/o/", "rescan/o/other"]

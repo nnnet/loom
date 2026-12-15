@@ -1406,16 +1406,20 @@ async def _scrub_link_cursors(
     does not. Of the per-repository checkpoints it reads `org`'s alone: another org's
     names no memory of this one, and every cursor read costs a synchronous delete."""
     ch = ch or _default_client()
-    rows = await ch.query_all(
-        f"SELECT state_key, state_value, version FROM {_CURSORS} FINAL "
-        "WHERE org = '' AND namespace = {ns:String} "
-        "AND (state_key IN {keys:Array(String)} OR startsWith(state_key, {seen:String}))",
-        params={
-            "ns": _LINK_CURSOR_NS,
-            "keys": list(_LINK_CURSOR_KEYS),
-            "seen": f"{_SEEN_PREFIX}{org}/",
-        },
-    )
+    # The worker writes its cursors under the lease this step holds, and only a sequential
+    # read is sure to see its last write: an older version read here would leave the newest
+    # one naming the erased memory.
+    with sequential_reads():
+        rows = await ch.query_all(
+            f"SELECT state_key, state_value, version FROM {_CURSORS} FINAL "
+            "WHERE org = '' AND namespace = {ns:String} "
+            "AND (state_key IN {keys:Array(String)} OR startsWith(state_key, {seen:String}))",
+            params={
+                "ns": _LINK_CURSOR_NS,
+                "keys": list(_LINK_CURSOR_KEYS),
+                "seen": f"{_SEEN_PREFIX}{org}/",
+            },
+        )
     for r in rows:
         version = int(r["version"])
         value = _scrubbed(str(r["state_key"]), str(r["state_value"]), org, namespaces, user_id)
