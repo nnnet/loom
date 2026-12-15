@@ -2555,16 +2555,13 @@ stewardship reviews and an admin decides. The phone's More sheet lists it in the
 group. The entry opens `/admin/review_queue` with no tab in the address, and the page
 picks the tab as described below. A code or tracker namespace has no entry.
 
-The entry shows a count to a role the dashboard knows on the namespace. That count is the
-review items waiting: open conflicts plus pending proposals, both from the one
-`conflicts.list` count the badge reads (`count_only` answers `total` and `proposals`), plus
-the skill drafts that wait in the namespace, from a `skill.list` count (`open_draft_only`
-with `count_only`, which answers `total` and no row), plus the agents' document drafts
-that wait, from a `namespace.worklist` count (`kinds: ["document_draft"]` with
-`count_only`, which answers the kind's `total` and lists nothing). Each draft count is
-read only for a role that decides on such a draft, so a viewer counts conflicts and
-proposals, a writer adds the document drafts and an admin counts all four. A count that cannot be read adds nothing: it is never shown as
-zero, and the entry stays. A review that is due on the Stewardship tab is not counted, and
+The entry shows a count to a role the dashboard knows on the namespace. It reads open
+conflicts and pending proposals in one `conflicts.list` call with `count_only`. One
+`namespace.worklist` call with `count_only` reads the totals for the draft kinds the caller
+can decide on. A viewer counts conflicts and proposals. A writer also counts document
+drafts (`document_draft`). An admin counts those and skill drafts (`skill_draft`).
+If the memory projection is behind, `skill.list` supplies the skill draft total for an
+admin. An unavailable total stays unknown and contributes nothing to the badge. A review that is due on the Stewardship tab is not counted, and
 neither is a schema check, whatever its state. On the collapsed rail the count is part of the link's name. While the role is being read the
 rail shows no entry. When the role cannot be read, because the membership read failed or
 the caller holds no grant on the namespace, the entry is listed with no count and no
@@ -2592,9 +2589,9 @@ can pass it; the MCP listing does not offer it, so a count read over MCP can be 
 `tests/integration/test_review_counts_across_clients.py` reads one scope over HTTP, MCP,
 the Python SDK and the command line and fails when they differ.
 
-The Skills tab lists the skill drafts that wait in the namespace picked in the header, read
-with the question the badge counts with (`skill.list` with `namespace_scope: "this"`,
-`state: "all"` and `open_draft_only`), so the tab and the badge show one number. Each row
+The Skills tab lists the skill drafts that wait in the namespace picked in the header.
+It reads pages from `skill.list` with `namespace_scope: "this"`, `state: "all"` and
+`open_draft_only`. The badge counts the same drafts through the worklist. Each row
 names the skill, says what the draft is (**New skill**, **Update to revision N**, or
 **Draft of an archived skill**), who saved it and when; a draft a service account saved says
 so, and says **from recorded work** when its save declared the text `derived`. A row opens the

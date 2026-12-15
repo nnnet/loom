@@ -141,6 +141,44 @@ describe("the drafts that wait in a namespace", () => {
     });
   });
 
+  it("keeps the skill count while the memory projection is behind", async () => {
+    const id = { org: "acme", namespace: "team" };
+    const fetchMock = stubFetch();
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ detail: { code: "PROJECTION_BEHIND" } }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ total: 4 }));
+    expect(await countReviewDrafts(id, { skills: true, documents: true })).toEqual({
+      skillDrafts: 4,
+      documentDrafts: null,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/skill.list");
+    expect(sent(fetchMock, 1)).toEqual({
+      ...id,
+      consumer: "loom-ui",
+      namespace_scope: "this",
+      kind: "team",
+      state: "all",
+      open_draft_only: true,
+      count_only: true,
+    });
+  });
+
+  it.each([
+    [503, "PROJECTION_BEHIND", false],
+    [403, "AUTH_INSUFFICIENT", true],
+  ] as const)(
+    "does not fetch a skill count after worklist error %s %s with skills=%s",
+    async (status, code, skills) => {
+      const fetchMock = stubFetch();
+      fetchMock.mockResolvedValueOnce(Response.json({ detail: { code } }, { status }));
+      await expect(
+        countReviewDrafts({ org: "acme", namespace: "team" }, { skills, documents: true }),
+      ).rejects.toMatchObject({ code });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
   // Fails if the next page is asked without the cursor the previous one answered.
   it("sends the cursor of the page before", async () => {
     const fetchMock = stubFetch({ skills: [], total: 0, next_cursor: "" });

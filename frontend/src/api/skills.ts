@@ -3,6 +3,7 @@
 // skill: a save of a draft, a fork of another namespace's skill, a delete and a decision.
 import { post } from "../api";
 import type { Coverage, Identity, RequestOpts } from "../api";
+import { WAITING_SKILL_DRAFTS } from "./reviewDraftCounts";
 
 // ===== Skills =====
 
@@ -96,13 +97,6 @@ export async function listSkills(
   );
 }
 
-const WAITING_DRAFTS = {
-  namespace_scope: "this",
-  kind: "team",
-  state: "all",
-  open_draft_only: true,
-} as const;
-
 /** List the namespace's skill drafts that wait for review.
  *  `cursor` is the previous page's `next_cursor`. */
 export async function listSkillDrafts(
@@ -111,7 +105,7 @@ export async function listSkillDrafts(
 ): Promise<SkillListResponse> {
   return post<SkillListResponse>(
     "/v1/skill.list",
-    { org: id.org, namespace: id.namespace, ...WAITING_DRAFTS, ...(opts.cursor ? { cursor: opts.cursor } : {}) },
+    { org: id.org, namespace: id.namespace, ...WAITING_SKILL_DRAFTS, ...(opts.cursor ? { cursor: opts.cursor } : {}) },
     opts.signal,
   );
 }

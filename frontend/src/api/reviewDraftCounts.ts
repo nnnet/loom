@@ -1,5 +1,12 @@
-import { post } from "../api";
+import { ApiError, post } from "../api";
 import type { Identity } from "../api";
+
+export const WAITING_SKILL_DRAFTS = {
+  namespace_scope: "this",
+  kind: "team",
+  state: "all",
+  open_draft_only: true,
+} as const;
 
 export interface ReviewDraftKinds {
   skills: boolean;
@@ -20,17 +27,28 @@ export async function countReviewDrafts(
   const wanted: string[] = [];
   if (kinds.skills) wanted.push("skill_draft");
   if (kinds.documents) wanted.push("document_draft");
-  const answer = await post<{ kinds?: { kind: string; total: number }[] }>("/v1/namespace.worklist", {
-    org: id.org,
-    namespace: id.namespace,
-    kinds: wanted,
-    limit: 1,
-    count_only: true,
-  });
-  return {
-    skillDrafts: kinds.skills ? (answer.kinds?.find((kind) => kind.kind === "skill_draft")?.total ?? null) : null,
-    documentDrafts: kinds.documents
-      ? (answer.kinds?.find((kind) => kind.kind === "document_draft")?.total ?? null)
-      : null,
-  };
+  const scope = { org: id.org, namespace: id.namespace };
+  try {
+    const answer = await post<{ kinds?: { kind: string; total: number }[] }>("/v1/namespace.worklist", {
+      ...scope,
+      kinds: wanted,
+      limit: 1,
+      count_only: true,
+    });
+    return {
+      skillDrafts: kinds.skills ? (answer.kinds?.find((kind) => kind.kind === "skill_draft")?.total ?? null) : null,
+      documentDrafts: kinds.documents
+        ? (answer.kinds?.find((kind) => kind.kind === "document_draft")?.total ?? null)
+        : null,
+    };
+  } catch (error) {
+    if (!kinds.skills || !(error instanceof ApiError) || error.code !== "PROJECTION_BEHIND") throw error;
+    // Skill drafts do not depend on the memory projection.
+    const answer = await post<{ total?: number | null }>("/v1/skill.list", {
+      ...scope,
+      ...WAITING_SKILL_DRAFTS,
+      count_only: true,
+    });
+    return { skillDrafts: answer.total ?? null, documentDrafts: null };
+  }
 }
