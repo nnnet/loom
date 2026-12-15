@@ -910,7 +910,8 @@ upgrade to v1.4.2 first with the [upgrade procedure](#upgrade-procedure), which 
    seconds, about a minute a million, on one RAM-backed Postgres and ClickHouse, so allow
    several times that on disks under load. Once Postgres holds them the boot drops their
    ClickHouse partition, so they are not left there. The SCIM users are copied whole,
-   deactivated and deleted ones too: 200,000 took 8 seconds on the same stores.
+   deactivated and deleted ones too, each page checked the same way: 200,000 took 8 seconds
+   on the same stores.
 
    The full stop publishes nothing: keep `LOOM_JWT_SECRET` as it is, run no
    `loom deployment publish`, and on Helm leave `mustMatchChange.publish` unchanged. Under

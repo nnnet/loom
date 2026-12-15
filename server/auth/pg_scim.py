@@ -191,7 +191,9 @@ def _time(at: datetime) -> str:
 
 async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
     """Insert a page of ClickHouse's rows under org '', every text escaped, so none is left
-    out; an id Postgres holds already was written by the new build, so it is newer."""
+    out; an id Postgres holds already was written by the new build, so it is newer. Then
+    check that every id of the page is stored: a deactivated user the copy lost would let
+    its email back in, so the boot stops instead."""
     if not page:
         return
     rows = [
@@ -213,3 +215,14 @@ async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
         "jsonb_populate_recordset(NULL::loom.scim_users, $1::jsonb) ON CONFLICT DO NOTHING",
         rows,
     )
+    ids = sorted({str(r["id"]) for r in page})
+    held = await conn.fetchval(
+        "SELECT count(*) FROM loom.scim_users WHERE org = $1 AND id = ANY($2::text[])",
+        CELL,
+        ids,
+    )
+    if held != len(ids):
+        raise RuntimeError(
+            f"the copy of loom.scim_users stored {held} of a page's {len(ids)} users; "
+            "the boot stops so that none is lost"
+        )

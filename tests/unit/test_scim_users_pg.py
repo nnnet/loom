@@ -411,13 +411,19 @@ async def test_the_copy_reads_every_row_in_id_order() -> None:
 
 
 class _Conn:
-    """A copy's connection: records each statement and its arguments."""
+    """A copy's connection: records each statement and its arguments, and finds `held` of
+    a page's users stored (all of them by default)."""
 
-    def __init__(self) -> None:
+    def __init__(self, held: int | None = None) -> None:
         self.sent: list[tuple[str, tuple[Any, ...]]] = []
+        self.held = held
 
     async def execute(self, sql: str, *args: Any) -> None:
         self.sent.append((sql, args))
+
+    async def fetchval(self, sql: str, *args: Any) -> int:
+        self.sent.append((sql, args))
+        return len(args[1]) if self.held is None else self.held
 
 
 async def test_the_copy_keeps_every_row_under_the_cells_org_with_its_text_escaped() -> None:
@@ -433,10 +439,11 @@ async def test_the_copy_keeps_every_row_under_the_cells_org_with_its_text_escape
     ]
     conn = _Conn()
     await pg_scim.copy_rows(conn, page)
-    ((sql, (rows,)),) = conn.sent
+    (sql, (rows,)), (counted, args) = conn.sent
     assert (
         "jsonb_populate_recordset(NULL::loom.scim_users" in sql and "ON CONFLICT DO NOTHING" in sql
     )
+    assert "count(*)" in counted and args == ("", sorted(r["id"] for r in page))
     assert [r["org"] for r in rows] == ["", ""] and "version" not in rows[0]
     bob, carol = rows
     assert bob["user_name"] == pg.escape_text("Bob\ud800")
@@ -446,4 +453,7 @@ async def test_the_copy_keeps_every_row_under_the_cells_org_with_its_text_escape
     assert bob["created_at"] == "2026-01-01T00:00:00+00:00"
     assert not pg.unstorable([list(r.values()) for r in rows])
     await pg_scim.copy_rows(conn, [])
-    assert len(conn.sent) == 1
+    assert len(conn.sent) == 2
+    # A page Postgres did not keep whole stops the boot.
+    with pytest.raises(RuntimeError, match="stored 1 of a page's 2 users"):
+        await pg_scim.copy_rows(_Conn(held=1), page)

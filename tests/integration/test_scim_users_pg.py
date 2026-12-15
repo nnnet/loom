@@ -1,13 +1,13 @@
 """SCIM users under the Postgres authority, on a real Postgres (LOOM_PG_DSN) and ClickHouse
 (LOOM_CH_HOST), each test in a Postgres database of its own: the upgrade's copy moves every
-SCIM user, deactivated and deleted ones too, and a deactivated row whose email and userName
-hold a NUL still keeps that email out and is found by its userName in any case; SCIM's
-create, patch, deactivation, reactivation and delete write Postgres alone; the person check
-of a SCIM-enforced cell admits a person provisioned after the copy and refuses one
-deactivated after it; `_held_by_another_inactive` answers as on ClickHouse with its halves in
-the two stores; the export carries a person deactivated after the upgrade; the cell token's
-deactivation still reaches every org; and the reads use their indexes
-(`server/auth/pg_scim.py`)."""
+SCIM user, deactivated and deleted ones too, and stops the boot when a user did not land; a
+deactivated row whose email and userName hold a NUL still keeps that email out and is found
+by its userName in any case; SCIM's create, patch, deactivation, reactivation and delete
+write Postgres alone; the person check of a SCIM-enforced cell admits a person provisioned
+after the copy and refuses one deactivated after it; `_held_by_another_inactive` answers as
+on ClickHouse with its halves in the two stores; the export carries a person deactivated
+after the upgrade; the cell token's deactivation still reaches every org; and the reads use
+their indexes (`server/auth/pg_scim.py`)."""
 
 from __future__ import annotations
 
@@ -204,6 +204,26 @@ async def test_the_copy_moves_every_user_and_a_deactivated_one_keeps_its_email_o
     assert await scim.find(carol) is None
     assert await scim.deleted_subjects([f"carol-{u}\x00", f"bob-{u}"]) == {f"carol-{u}\x00"}
     assert await pg_copy.copy_at_boot(ch, [scim.COPY]) == 0
+
+
+async def test_a_user_the_copy_lost_stops_the_boot(admin: Any, ch: Any, seeded: list[str]) -> None:
+    u = uuid.uuid4().hex[:8]
+    lost = _row(f"lost-{u}@example.com", active=0)
+    seeded.append(lost["id"])
+    await ch.insert("loom.scim_users", [lost], settings={"async_insert": 0})
+    # Postgres drops the one row, as a lost write would.
+    await admin.execute(
+        "CREATE FUNCTION loom.lose_one() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        f"IF NEW.id = '{lost['id']}' THEN RETURN NULL; END IF; RETURN NEW; END $$"
+    )
+    await admin.execute(
+        "CREATE TRIGGER lose_one BEFORE INSERT ON loom.scim_users "
+        "FOR EACH ROW EXECUTE FUNCTION loom.lose_one()"
+    )
+    with pytest.raises(RuntimeError, match="the boot stops so that none is lost"):
+        await pg_copy.copy_at_boot(ch, [scim.COPY])
+    with pytest.raises(pg_copy.CopyPending):
+        await scim.require_copied()
 
 
 # -- SCIM in Postgres ------------------------------------------------------------------------
