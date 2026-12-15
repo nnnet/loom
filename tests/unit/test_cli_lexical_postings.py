@@ -23,6 +23,7 @@ import pytest
 
 from server.cli import ops
 from server.core.vectors.index import domain as vi
+from server.core.vectors.index import pg_state
 from server.core.vectors.index import state as index_state
 from server.knowledge.domain import chunk_terms as terms
 from server.knowledge.store import chunk_terms as store
@@ -233,7 +234,9 @@ def test_only_the_reset_command_writes_the_reset_slot() -> None:
     one slot, its version is ClickHouse's clock, and `loom lexical-postings-reset` alone
     calls its writer. Fails on a second writer of the slot (a worker or a wire op that
     asks for a reset on its own), on a request that writes another slot of the table,
-    and on a copy of the statement outside the store module."""
+    and on a copy of the statement outside the store module. Under the Postgres authority
+    the slot has its own statement in core's Postgres module, with its slot a literal, and
+    nothing calls its writer yet."""
     sources = _sources()
     rendered = index_state.write_layered_sql("loom.chunk_vector_state", terms.TERMS_RESET)
     assert store.WRITE_TERMS_RESET == rendered
@@ -257,9 +260,22 @@ def test_only_the_reset_command_writes_the_reset_slot() -> None:
     assert body.index("def _cmd_lexical_postings_reset") < body.index("request_terms_reset(")
     assert body.index("request_terms_reset(") < body.index("def _add_lexical_postings_parsers")
     # No other module names the slot, and the store names it in one statement that writes.
+    # Core's Postgres module holds the same slot's statement for the Postgres authority.
     naming = {p for p, text in sources.items() if "TERMS_RESET" in text or "'terms_reset'" in text}
     assert naming == {
+        "server/core/vectors/index/pg_state.py",
         "server/knowledge/domain/chunk_terms.py",
         "server/knowledge/store/chunk_terms.py",
     }
     assert sources["server/knowledge/store/chunk_terms.py"].count("WRITE_TERMS_RESET") == 2
+    written = pg_state.WRITE_TERMS_RESET.split(" FROM ")[0]
+    assert f", '{terms.TERMS_RESET}', " in written
+    assert "clock_timestamp()" in pg_state.WRITE_TERMS_RESET
+    assert not any(f"'{slot}'" in written for slot in (*vi.SLOTS, terms.TERMS))
+    # Postgres's writer of the slot has no caller yet.
+    reset = re.compile(r"(?<![\w.])(?:\w+\.)*write_terms_reset\(")
+    assert not any(
+        reset.search(line) and not line.lstrip().startswith(("async def ", "def "))
+        for text in sources.values()
+        for line in text.splitlines()
+    )

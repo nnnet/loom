@@ -182,7 +182,8 @@ def encoded(detail: str) -> dict[str, Any]:
         raise ValueError("a vector index state detail is a JSON object")
     if _unstorable_key(parsed):
         raise ValueError("a vector index state detail has a key Postgres cannot store")
-    return {k: pg.keep_text(v) for k, v in parsed.items()}
+    kept: dict[str, Any] = pg.keep_text(parsed)
+    return kept
 
 
 def _actor(actor: str) -> str:
