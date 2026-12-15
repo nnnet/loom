@@ -13,6 +13,7 @@ import pytest
 from server.core import pg
 from server.erasure.store import steps_pg
 from server.settings import settings
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 
 
 def test_the_cut_is_the_longest_prefix_within_the_limit() -> None:
@@ -75,9 +76,14 @@ async def test_a_user_page_sends_postgres_a_statement_within_its_idle_limit(
     monkeypatch.setattr(refusals, "_PAGE", 2)
     events: list[tuple[str, str]] = []
     first_reads: list[str] = []
-    identity = {"org": "o", "namespace": "n", "agent": "a", "user_id": "u", "content_key": None}
+    identity = {"org": "o", "namespace": "n", "agent": "a", "user_id": "u"}
     sources = [
-        {**identity, "memory_key": f"notes/decision/{n:06d}", "row": {"value": f'"fact {n}"'}}
+        {
+            **identity,
+            "memory_key": f"notes/decision/{n:06d}",
+            "row": sealed({"value": f'"fact {n}"'}),
+            "content_key": CONTENT_KEY,
+        }
         for n in range(1000)
     ]
 

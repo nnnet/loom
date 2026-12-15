@@ -8,7 +8,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from server.core.seal import SEALED
+from server.knowledge.domain.sealed_documents import CONTENT_BYTES, LISTED, seal_document
 from server.knowledge.store import source_documents as store
+from server.knowledge.store.pg_documents import keep_text
 from tests.unit.ch_fake import RecordingCH
 
 
@@ -68,56 +71,38 @@ async def test_missing_clickhouse_projection_never_fetches_full_content(world, m
     assert len(ch.calls) == 1
 
 
-@pytest.mark.parametrize("preview", [b"Preview", "é".encode() * 109 + b"a\xc3", b"a\x00b"])
-async def test_postgres_projects_only_bounded_preview_and_preserves_other_fields(
-    world, monkeypatch, preview
+# A text, one cut inside a two-byte character at the preview's 220 bytes, and one with a NUL,
+# which Postgres stores in base64 (`pg_documents.keep_text`).
+@pytest.mark.parametrize("text", ["Preview", "é" * 109 + "aé", "a\x00b"])
+async def test_postgres_lists_the_sealed_preview_and_preserves_other_fields(
+    world, monkeypatch, text
 ):
     row, ch = world
     monkeypatch.setattr(store.pg, "enabled", lambda: True)
     saved = {k: v for k, v in row.items() if k != "content_preview"}
     saved["ingested_at"] = row["ingested_at"].isoformat()
     saved["title"] = {"$loom_base64": base64.b64encode(b"a\x00b").decode()}
-    fetch = AsyncMock(
-        return_value={
-            "row": saved,
-            "content_key": None,
-            "preview": base64.b64encode(preview).decode(),
-        }
-    )
+    saved["content"] = keep_text(text)
+    key = bytes(32)
+    # What the statement reads: the plain fields and the preview sealed apart, not the text.
+    listed = {
+        k: v for k, v in seal_document(saved, key).items() if k not in (SEALED, CONTENT_BYTES)
+    }
+    fetch = AsyncMock(return_value={"row": listed, "content_key": key})
     monkeypatch.setattr(store.pg, "fetchrow", fetch)
     result = await store.list_projection("acme", row["namespace"], row["source_uri"], 11, 0)
-    assert result["content_preview"] == preview.decode("utf-8", "replace")
+    assert result["content_preview"] == text.encode()[:220].decode("utf-8", "replace")
     assert result["title"] == "a\x00b" and result["ingested_at"] == row["ingested_at"]
+    assert result["description"] == "Description" and "content" not in result
+    assert LISTED not in result
     sql, *args = fetch.await_args.args
     assert args == ["acme", row["namespace"], row["source_uri"], "11", 0, "0"]
     assert "NOT h.deleted" in sql and "h.row ->> 'version' = $4" in sql
     assert "h.revision = $5" in sql and "h.row ->> 'revision' = $6" in sql
     assert "h.row FROM" not in sql and "SELECT h.row," not in sql
-    assert "for 220" in sql and "$loom_base64" in sql
-    assert not ch.calls
-
-
-async def test_a_sealed_head_lists_its_sealed_preview_without_reading_its_text(world, monkeypatch):
-    import os
-
-    from server.core.seal import SEALED
-    from server.knowledge.domain.sealed_documents import LISTED, seal_document
-
-    row, ch = world
-    monkeypatch.setattr(store.pg, "enabled", lambda: True)
-    key = os.urandom(32)
-    plain = {k: v for k, v in row.items() if k != "content_preview"}
-    plain["ingested_at"] = row["ingested_at"].isoformat()
-    sealed = seal_document({**plain, "content": "a" + "é" * 200}, key)
-    listed = {k: v for k, v in sealed.items() if k not in (SEALED, "content_bytes")}
-    fetch = AsyncMock(return_value={"row": listed, "content_key": key, "preview": ""})
-    monkeypatch.setattr(store.pg, "fetchrow", fetch)
-    result = await store.list_projection("acme", row["namespace"], row["source_uri"], 11, 0)
-    # The preview's 220 bytes end inside a character, as the statement cuts a plain one.
-    assert result["content_preview"] == "a" + "é" * 109 + "\ufffd"
-    assert result["description"] == "Description" and LISTED not in result
-    sql = fetch.await_args.args[0]
-    assert f"h.row -> '{LISTED}'" in sql and f"h.row -> '{SEALED}'" not in sql
+    # The preview and description come sealed apart, opened with the key read beside them.
+    assert f"'{LISTED}', h.row -> '{LISTED}'" in sql and f"h.row -> '{SEALED}'" not in sql
+    assert "'content'" not in sql and "'description'" not in sql
     assert not ch.calls
 
 

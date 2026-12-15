@@ -1,5 +1,6 @@
 """A Postgres head's row as its readers serve it (`server.memory.domain.head_row`): the
-head's typed columns laid over its stored row, whether the row repeats them or not."""
+head's typed columns laid over its stored row, opened, whether the row repeats them or
+not."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ from typing import Any
 
 from server.memory.domain.head_row import TYPED_HEAD_FIELDS, head_row
 from server.memory.store import pg_memory
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 
 MEMORY_ID = uuid.uuid4()
 TYPED = {
@@ -30,7 +32,7 @@ SERVED = {
 
 
 def _head(row: dict[str, Any]) -> dict[str, Any]:
-    return {**TYPED, "seq": 12, "row": row}
+    return {**TYPED, "seq": 12, "row": sealed(row), "content_key": CONTENT_KEY}
 
 
 def test_a_slim_head_reads_as_the_full_head() -> None:

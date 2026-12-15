@@ -36,6 +36,7 @@ from server.memory.domain.redaction_lineage import REDACTED_VALUE
 from server.memory.store import pg_memory
 from server.memory.store.pg_publish import ClaimExpired
 from server.memory.store.rows import MemoryRow, _hydrate, identity_key
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 from tests.unit.memory_store import heads_from
 from tests.unit.test_memory_verify import _row as _memory_head
 
@@ -4219,7 +4220,7 @@ async def test_a_commits_gap_with_erased_seqs_is_checked_on_the_rows_left() -> N
 
     class _Conn:
         async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
-            return [{"row": {"memory_id": "m12"}, "content_key": None}]
+            return [{"row": sealed({"memory_id": "m12"}), "content_key": CONTENT_KEY}]
 
     def _check(rows: list[dict[str, Any]]) -> bool:
         seen.append(rows)
@@ -7255,8 +7256,14 @@ async def test_a_commit_owes_the_retirement_from_the_head_it_locks(
             if "loom.memory_refusals" in sql:
                 return []
             if sql == pg_memory._JUDGE:
-                stored = pg_memory.encode_row(head)
-                return [{**head, "content_sha256": "", "row": stored, "seq": 5, "generations": [5]}]
+                stored = sealed(pg_memory.encode_row(head))
+                head_read = {
+                    **head,
+                    "content_sha256": "",
+                    "row": stored,
+                    "content_key": CONTENT_KEY,
+                }
+                return [{**head_read, "seq": 5, "generations": [5]}]
             return [{"written": True, "idempotency_held": False, "org": None}]
 
         async def fetchval(self, sql: str, *args: Any) -> bool:
@@ -7317,7 +7324,7 @@ class _JudgedConn:
                 for o, n, k in zip(*args, strict=True)
             ]
         if "FROM loom.memory_revisions" in sql:
-            return [{"row": {"memory_id": f"m{args[3]}"}, "content_key": None}]
+            return [{"row": sealed({"memory_id": f"m{args[3]}"}), "content_key": CONTENT_KEY}]
         return []
 
     def writes(self) -> list[pg_memory._WriteArgs]:
@@ -7467,7 +7474,8 @@ async def test_a_judgement_whose_head_is_newer_than_its_generation_reads_it_agai
         async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
             got = await super().fetch(sql, *args)
             if sql == pg_memory._JUDGE:
-                return [{**got[0], **head, "row": pg_memory.encode_row(head)}]
+                stored = sealed(pg_memory.encode_row(head))
+                return [{**got[0], **head, "row": stored, "content_key": CONTENT_KEY}]
             return got
 
         async def fetchval(self, sql: str, *args: Any) -> Any:

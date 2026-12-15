@@ -334,11 +334,6 @@ async def drop_org_answer_keys(conn: Any, org: str) -> int:
     return int(done.split()[-1])
 
 
-def _sealed(body: Any) -> bool:
-    """Whether a stored answer is sealed: an object holding `enc`, which no op answers."""
-    return isinstance(body, dict) and SEALED in body
-
-
 def _seal_answer(body: Any, key: bytes) -> dict[str, str]:
     return {SEALED: seal(body, key)}
 
@@ -348,7 +343,6 @@ ANSWERS = SealedTable(
     table="idempotency",
     key=(("org", "text"), ("key_hash", "text")),
     column="response_body",
-    sealed_sql=f"jsonb_typeof(response_body) = 'object' AND response_body ? '{SEALED}'",
     key_ref=lambda row: _answer_key(str(row["org"]), str(row["key_hash"])),
     seal=_seal_answer,
 )
@@ -461,18 +455,15 @@ async def _pg_renew(org: str, key: str, token: int) -> None:
 
 
 async def _done_hit(conn: Any, owner: Scope, row: Any) -> CacheHit:
-    """The stored answer, a sealed one opened with its key, read in a statement of its
-    own: the row lock may have waited on the commit that stored it and made the key."""
-    body = row["response_body"]
-    if _sealed(body):
-        ref = _answer_key(owner.org, owner.key)
-        key = (await content_keys.stored_keys(conn, [ref])).get(ref)
-        if key is None:
-            raise RuntimeError("a sealed replay answer was read without its content key")
-        body = unseal(body[SEALED], key)
+    """The stored answer, opened with its key, read in a statement of its own: the row
+    lock may have waited on the commit that stored it and made the key."""
+    ref = _answer_key(owner.org, owner.key)
+    key = (await content_keys.stored_keys(conn, [ref])).get(ref)
+    if key is None:
+        raise RuntimeError("a sealed replay answer was read without its content key")
     return CacheHit(
         status_code=int(row["status_code"] or 200),
-        body=body,
+        body=unseal(row["response_body"][SEALED], key),
         headers=dict(row["response_headers"] or {}),
     )
 

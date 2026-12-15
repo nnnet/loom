@@ -15,6 +15,7 @@ from server.core import ch_errors, pg
 from server.core.ch import DEADLINE_MESSAGE, late_send
 from server.core.errors import BackendUnavailableError
 from server.knowledge.app import pg_delivery
+from server.knowledge.domain.sealed_documents import seal_document
 from server.knowledge.store import chunks as chunks_repo
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store import pg_documents
@@ -22,10 +23,13 @@ from server.settings import settings
 from server.workers.registry import _WORKERS
 from tests.unit.ch_fake import server_error
 
+# The content key the deliveries below are sealed under.
+KEY = bytes(32)
+
 
 def _delivery(uri: str, *, targets: int, attempts: int = 0) -> pg_documents.Delivery:
-    row = {"org": "o", "namespace": "n", "source_uri": uri, "version": 7}
-    return pg_documents.Delivery("o", "n", uri, 7, row, targets, 2, attempts)
+    row = seal_document({"org": "o", "namespace": "n", "source_uri": uri, "version": 7}, KEY)
+    return pg_documents.Delivery("o", "n", uri, 7, row, targets, 2, attempts, KEY)
 
 
 @pytest.fixture
@@ -98,7 +102,8 @@ def test_two_deletes_of_a_namespace_keep_their_own_retirement_stamps(
         row = {"org": "o", "namespace": "n", "source_uri": uri, "version": version}
         row["superseded_at"] = at
         targets = pg_documents.DOCUMENT_ROW | pg_documents.RETIRE_OLDER
-        return pg_documents.Delivery("o", "n", uri, version, row, targets, 2, 0)
+        stored = seal_document(row, KEY)
+        return pg_documents.Delivery("o", "n", uri, version, stored, targets, 2, 0, KEY)
 
     first, second = datetime(2026, 5, 1, 10, 0, 1), datetime(2026, 5, 1, 10, 0, 5)
     due = [tomb("a", 7, first), tomb("b", 9, second)]
@@ -144,14 +149,13 @@ def test_a_failing_delivery_holds_back_only_itself_and_parks_at_the_limit(
 def test_a_sealed_delivery_is_opened_in_its_own_publish(store: Any) -> None:
     """A sealed row is opened with its source's key; one that cannot be opened (read
     without its key, or under another) fails alone, as a refused publish does."""
-    from server.core.seal import seal_fields
-
-    key = bytes(32)
+    key = KEY
 
     def sealed(uri: str, content_key: bytes | None) -> pg_documents.Delivery:
-        plain = _delivery(uri, targets=pg_documents.DOCUMENT_ROW)
-        row = seal_fields({**plain.row, "content": f"text of {uri}"}, ("content",), key)
-        return plain._replace(row=row, content_key=content_key)
+        row = {"org": "o", "namespace": "n", "source_uri": uri, "version": 7}
+        stored = seal_document({**row, "content": f"text of {uri}"}, key)
+        delivery = _delivery(uri, targets=pg_documents.DOCUMENT_ROW)
+        return delivery._replace(row=stored, content_key=content_key)
 
     store["due"] += [sealed("keyless", None), sealed("other", bytes([1]) * 32), sealed("a", key)]
     assert asyncio.run(pg_delivery.publish_due(10)) == (3, 1, 2)

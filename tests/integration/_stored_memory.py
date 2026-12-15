@@ -1,6 +1,7 @@
 """Memory rows as Postgres stores them, read in SQL by a test and opened with their
-content keys (storage-authority.md, "Content keys"). A commit stores a row's content
-sealed, so `row->>'value'` reads NULL; a redacted row is stored plain."""
+content keys (storage-authority.md, "Content keys"), and the rows a test stores plain,
+sealed as the boot seals them. Every row holds its content sealed, so `row->>'value'`
+reads NULL."""
 
 from __future__ import annotations
 
@@ -36,3 +37,12 @@ async def stored_row(conn: Any, table: str, where: str, *args: Any) -> dict[str,
     """The row of the one row of `loom.{table}` that `where` selects, opened."""
     (found,) = await stored_rows(conn, table, where, *args)
     return dict(found["row"])
+
+
+async def seal_stored(conn: Any) -> int:
+    """Seal every row a test stored plain, as the boot does before anything serves
+    (`content_keys.seal_tables`): readers open sealed rows only. The rows sealed."""
+    from server import boot
+    from server.core import content_keys
+
+    return await content_keys.seal_tables(conn, boot.sealed_tables())

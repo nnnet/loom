@@ -7,6 +7,7 @@ import pytest
 
 from server.memory.domain.refusals import fingerprint, matches, tokens
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -565,15 +566,15 @@ async def test_a_delete_page_writes_its_twin_rows_before_it_commits(monkeypatch,
         "memory_id": "m",
         "version": 2,
         "content_sha256": "c",
-        "content_key": None,
+        "content_key": CONTENT_KEY,
     }
 
     class Connection:
         async def cursor(self, sql, *args):
             if "loom.memory_revisions" in sql:
-                yield {**head, "row": {"value": '"the old fact"'}}
+                yield {**head, "row": sealed({"value": '"the old fact"'})}
             else:
-                yield {**head, "row": {"value": '"the current fact"'}}
+                yield {**head, "row": sealed({"value": '"the current fact"'})}
 
         @asynccontextmanager
         async def transaction(self):
@@ -632,7 +633,7 @@ async def test_native_erasure_keeps_cleared_revision_identity_without_fingerprin
                 assert "coalesce(r.memory_key, r.row->>'memory_key'" in sql
                 yield {**identity, "row": None, "content_key": None}
             else:
-                yield {**head, "row": payload, "content_key": None}
+                yield {**head, "row": sealed(payload), "content_key": CONTENT_KEY}
 
     async def record(conn, rows, **kwargs):
         assert all(isinstance(row, dict) for row in rows)

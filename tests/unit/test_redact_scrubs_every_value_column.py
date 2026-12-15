@@ -390,67 +390,66 @@ def test_the_record_purge_reaches_every_table_that_holds_a_record() -> None:
 
 def test_every_scrub_writes_the_one_placeholder() -> None:
     """The scrubs spell the placeholder per statement (the mutation inventory reads each
-    rewrite whole); they all write the module's constant."""
-    from server.memory.store import pg_memory
+    rewrite whole); they all write the module's constant, and the authority's seals it."""
+    from server.memory.domain.sealed_memory import SCRUBBED
 
-    for sql in (
-        redaction._MEMORY_SCRUB,
-        redaction._VERSIONS_SCRUB,
-        redaction._SHARED_SCRUB,
-        pg_memory._SCRUBBED,
-    ):
+    for sql in (redaction._MEMORY_SCRUB, redaction._VERSIONS_SCRUB, redaction._SHARED_SCRUB):
         assert f"'{redaction.REDACTED_VALUE}'" in sql
+    assert SCRUBBED["value"] == redaction.REDACTED_VALUE
 
 
 def test_the_authoritys_scrub_clears_the_columns_clickhouse_clears() -> None:
     """Under Postgres a redaction rewrites the heads and the journal (`pg_memory._SCRUBBED`):
-    it writes the cleared value the ClickHouse scrub writes to each of its columns, and
-    records when and why."""
+    it stores, sealed, the cleared value the ClickHouse scrub writes to each of its columns
+    (`sealed_memory.SCRUBBED`), and records when and why."""
+    from server.memory.domain.sealed_memory import SCRUBBED
     from server.memory.store import pg_memory
 
-    cleared = {
-        col: "'[]'::jsonb" if v == "[]" else v
-        for col, v in _assignments(redaction._MEMORY_SCRUB).items()
-    }
-    assert pg_memory._SCRUB_VALUES == cleared
-    assert cleared["rejection_reason"] == "''"
+    cleared = {col: _literal(v) for col, v in _assignments(redaction._MEMORY_SCRUB).items()}
+    assert SCRUBBED == cleared
+    assert cleared["rejection_reason"] == ""
     # Last, so no cleared value overwrites them.
     assert pg_memory._SCRUBBED.endswith("'redacted_at', $10::text, 'redaction_reason', $11::text)")
 
 
 def test_the_authority_chooses_the_redacted_rows_clickhouse_chooses() -> None:
     """A copy or a profile version redacted with its rejection reason left is scrubbed
-    again, in the authority's heads and journal as in ClickHouse; the lease lookup of a
-    retry reads every redacted row. Fails when one store skips a row the other rewrites."""
+    again in ClickHouse. No row of the authority holds such a reason, as the boot cleared
+    it when it sealed them (`sealed_memory.seal_stored`): its heads and journal rewrite the
+    copies and profile versions not redacted yet. The lease lookup of a retry reads every
+    redacted row."""
     from server.memory.store import pg_memory
 
     assert redaction._REDACTED_ROWS.count(redaction._UNSCRUBBED) == 2
     for where in (pg_memory._REDACTED_HEADS, pg_memory._REDACTED):
-        assert where.count(" IS NULL OR row->>'rejection_reason' <> '')") == 2, where
-    assert "rejection_reason" not in pg_memory._REDACTED_EVER
+        assert where.count(" IS NULL") == 2, where
+    for where in (pg_memory._REDACTED_HEADS, pg_memory._REDACTED, pg_memory._REDACTED_EVER):
+        assert "rejection_reason" not in where
+    assert "redacted_at" not in pg_memory._REDACTED_EVER
 
 
 def test_a_version_served_from_clickhouse_for_a_cleared_payload_is_scrubbed_alike() -> None:
     """A redacted revision whose payload is cleared serves ClickHouse's copy scrubbed
     (`pg_memory._scrubbed`): every column the authority's scrub clears is cleared there
     too, so a column added to one scrub and not the other fails here."""
+    from server.memory.domain.sealed_memory import SCRUBBED
     from server.memory.store import pg_memory
     from tests.unit.memory_rows import memory_head
 
     # Every column the scrub clears holds the secret, whatever its type.
     text = {
         col: ["hunter2"]
-        if v.endswith("::jsonb")
+        if isinstance(v, list)
         else '{"text": "hunter2"}'
         if col == "value"
         else "hunter2"
-        for col, v in pg_memory._SCRUB_VALUES.items()
+        for col, v in SCRUBBED.items()
     }
     copy = memory_head(org="o", namespace="n", **text)
     out = pg_memory._scrubbed(
         copy, {"redacted_at": "2026-02-01T00:00:00", "redaction_reason": "leak"}
     ).model_dump()
-    for col in pg_memory._SCRUB_VALUES:
+    for col in SCRUBBED:
         assert "hunter2" not in str(out[col]), col
     assert out["value_text"] == redaction.REDACTED_VALUE
     assert out["redaction_reason"] == "leak"

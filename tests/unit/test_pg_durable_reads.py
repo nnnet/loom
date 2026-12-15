@@ -20,6 +20,7 @@ from server.memory.app import pg_delivery
 from server.memory.store import pg_batch, pg_memory
 from server.settings import settings
 from tests.unit.clock_fake import ManualClock
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -461,7 +462,8 @@ def test_the_pending_heads_of_a_decision_are_the_authoritys(
             "content_sha256": "ab" * 32,
         }
         counters = {"folded_evidence": None, "folded_recall": None, "folded_recalled_at": None}
-        return {**row, "row": row, **counters}  # the typed columns beside the stored row
+        # the typed columns beside the stored row, sealed, and its key
+        return {**row, "row": sealed(row), "content_key": CONTENT_KEY, **counters}
 
     async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
         sent.append((sql, args))

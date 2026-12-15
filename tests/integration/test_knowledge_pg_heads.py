@@ -256,11 +256,11 @@ def _by_key(node: dict[str, Any], index: str, *conditions: str) -> bool:
 
 def _scans(plan: Any) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """The plan's one scan of the deliveries, its one scan of the heads, every node. A read
-    of the text selects a sealed row's content key beside it, from the key partitions,
-    which a plain row never reads."""
+    of the text selects each head's content key beside it: one probe of its key partition
+    by primary key for each head read."""
     walked = _plan_nodes((json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"])
     keys = [n for n in walked if n.get("Relation Name", "").startswith("content_keys")]
-    assert all(n["Actual Loops"] == 0 for n in keys), walked
+    assert all(n["Node Type"] == "Index Scan" for n in keys if n["Actual Loops"]), walked
     read = sorted(
         (
             n
@@ -270,6 +270,7 @@ def _scans(plan: Any) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, An
         key=lambda n: n["Relation Name"],
     )
     assert [n["Relation Name"] for n in read] == ["knowledge_deliveries", "knowledge_heads"]
+    assert sum(n["Actual Loops"] for n in keys) <= read[1]["Actual Loops"], walked
     return read[0], read[1], walked
 
 

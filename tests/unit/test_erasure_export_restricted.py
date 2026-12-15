@@ -21,6 +21,7 @@ from server.erasure.store import exports as store_exports
 from server.erasure.store.exports import Shown
 from server.operations.base import Role
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 
 ORG, PRIV, STD = "clickhouse", "tracker-ops-restricted", "support-bot"
 
@@ -692,17 +693,19 @@ def test_under_postgres_the_memory_section_reads_the_authoritys_heads(monkeypatc
                 "memory_id": "00000000-0000-0000-0000-000000000001",
                 "memory_key": "k",
                 "version": 7,
-                "content_key": None,
-                "row": {
-                    "memory_type": "semantic",
-                    "value": '"v"',
-                    "confidence": 0.5,
-                    "source_trace": "t",
-                    "sensitivity": "low",
-                    "created_at": "2026-01-02T03:04:05",
-                    "expires_at": None,
-                    "tombstoned_at": None,
-                },
+                "content_key": CONTENT_KEY,
+                "row": sealed(
+                    {
+                        "memory_type": "semantic",
+                        "value": '"v"',
+                        "confidence": 0.5,
+                        "source_trace": "t",
+                        "sensitivity": "low",
+                        "created_at": "2026-01-02T03:04:05",
+                        "expires_at": None,
+                        "tombstoned_at": None,
+                    }
+                ),
             }
         ]
 

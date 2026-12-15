@@ -819,13 +819,21 @@ async def test_an_answer_whose_claim_moved_on_stores_nothing_and_takes_back_its_
     assert "idempotency.store failed" not in caplog.text
 
 
-def test_a_plain_answer_replays_as_stored() -> None:
+def test_an_answer_replays_only_opened() -> None:
+    """The boot seals the answers stored plain before anything serves: a replay opens
+    the stored answer, and one stored plain fails."""
     from server.core import idempotency
+    from server.core.seal import seal
 
-    row = {"response_body": {"value": "v"}, "status_code": 201, "response_headers": None}
     owner = idempotency.Scope(key="k", org="o", subject="s")
-    hit = asyncio.run(idempotency._done_hit(_AnswerConn(), owner, row))
+    row = {"response_body": {SEALED: seal({"value": "v"}, KEY)}, "status_code": 201}
+    hit = asyncio.run(
+        idempotency._done_hit(_AnswerConn(), owner, {**row, "response_headers": None})
+    )
     assert (hit.status_code, hit.body) == (201, {"value": "v"})
+    plain = {"response_body": {"value": "v"}, "status_code": 201, "response_headers": None}
+    with pytest.raises(KeyError):
+        asyncio.run(idempotency._done_hit(_AnswerConn(), owner, plain))
 
 
 def _sealed_table_name(call: ast.Call, path: Path) -> str:
@@ -874,7 +882,10 @@ async def test_a_seal_page_reads_no_document_to_find_its_rows() -> None:
 
     table = sealed_documents.HEADS
     page = content_keys._page(table, None)
-    assert table.sealed_sql not in page
+    assert f"? '{SEALED}'" not in page
+    sealed = f"jsonb_typeof(t.row) = 'object' AND t.row ? '{SEALED}'"
+    plain = content_keys._plain_rows(table)
+    assert f"WHERE NOT ({sealed})" in plain and plain.endswith("FOR UPDATE OF t")
     sent: list[tuple[str, tuple[Any, ...]]] = []
 
     class _PageConn:

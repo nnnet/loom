@@ -24,6 +24,7 @@ from server.memory.app import edge_links
 from server.memory.domain.search_types import RowKey
 from server.memory.store import dedup, embeddings, pg_memory
 from tests.integration._pg_database import own_database
+from tests.integration._stored_memory import seal_stored
 
 pytestmark = pytest.mark.asyncio
 
@@ -74,7 +75,8 @@ async def _head(
     ns: str = "n",
     **over: Any,
 ) -> None:
-    """A head as a commit stores it: the whole row, sparse, at ClickHouse's precision."""
+    """A head as a commit stores it: the whole row, sparse, at ClickHouse's precision,
+    sealed."""
     row = {
         "org": "o",
         "namespace": ns,
@@ -107,6 +109,7 @@ async def _head(
         row["content_sha256"],
         pg_memory.sparse_row(pg_memory.encode_row(row)),
     )
+    await seal_stored(conn)
 
 
 async def test_a_high_row_keeps_its_answer_under_a_newer_plain_copy(

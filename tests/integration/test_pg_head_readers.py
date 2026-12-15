@@ -19,6 +19,7 @@ from server.memory.domain.head_row import TYPED_HEAD_FIELDS
 from server.memory.store import pg_memory
 from server.memory.store.reads import _GUIDANCE_COLUMNS
 from tests.integration._pg_database import own_database
+from tests.integration._stored_memory import seal_stored
 
 pytestmark = pytest.mark.asyncio
 
@@ -51,6 +52,7 @@ async def conn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
             monkeypatch.setattr(pg, "durable_transaction", transaction)
             await _head(c, KEY, MEMORY_ID, seq=1)
             await _head(c, OTHER, OTHER_ID, seq=2, tags=["t"])
+            await seal_stored(c)
             yield c
         finally:
             await c.close()
@@ -59,7 +61,8 @@ async def conn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
 async def _head(
     conn: Any, key: tuple[str, ...], memory_id: uuid.UUID, *, seq: int, **over: Any
 ) -> None:
-    """A head as a commit stores it: the whole row, sparse, at ClickHouse's precision."""
+    """A head as a commit stores it, before its seal: the whole row, sparse, at
+    ClickHouse's precision."""
     org, namespace, agent, user_id, session_id, memory_key = key
     row = {
         **dict(zip(("org", "namespace", "agent", "user_id", "session_id"), key, strict=False)),

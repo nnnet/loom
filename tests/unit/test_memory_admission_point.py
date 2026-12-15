@@ -15,6 +15,7 @@ from server.memory.domain.admission import admit
 from server.memory.domain.proposal_review import enforce_review, reviewed_changes
 from server.memory.domain.suite_gate import SuiteAnswer
 from server.memory.store.rows import identity_key
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 from tests.unit.test_memory_verify import _row
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -131,7 +132,8 @@ class _Conn:
                 rows.append({"units": -1, "erasure_type": "namespace", "erasure_value": "ns"})
             return rows
         if "loom.memory_current c" in sql:
-            return [{**self.head, "row": self.head, "seq": 5, "generations": [5]}]
+            stored = {"row": sealed(self.head), "content_key": CONTENT_KEY}
+            return [{**self.head, **stored, "seq": 5, "generations": [5]}]
         return [{"written": True, "idempotency_held": False, "org": None}]
 
     async def fetchval(self, sql: str, *args: Any) -> bool:

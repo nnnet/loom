@@ -16,6 +16,7 @@ from server.core import pg
 from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters
 from server.memory.store import pg_memory
 from tests.integration._pg_database import own_database
+from tests.integration._stored_memory import seal_stored
 
 pytestmark = pytest.mark.asyncio
 
@@ -88,6 +89,7 @@ async def test_each_version_is_the_one_a_read_by_id_serves(conn: Any) -> None:
     await _head(conn, "shadow-old", 1, memory_id=shadowed)
     await _head(conn, "shadow-new", 9, memory_id=shadowed, sensitivity="high", expires_at=PAST)
 
+    await seal_stored(conn)
     ids = [live, gone, lapsed, kept, expired, theirs, elsewhere, str(back), str(shadowed)]
     for scope in (WHOLE_NAMESPACE, OWN_USER, OWN_SESSION):
         expected = {}

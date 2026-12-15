@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from typing import Any
@@ -11,8 +10,8 @@ from server.core import pg
 from server.core.ch import get_client, set_query_tag
 from server.knowledge.domain.live_chunks import live_chunk_sql
 from server.knowledge.domain.sealed_documents import (
+    CONTENT_FIELDS,
     LISTED,
-    PREVIEW_BYTES,
     key_sql,
     open_document,
     open_listed,
@@ -309,17 +308,12 @@ async def list_projection(
                 "revision": revision,
             },
         )
-    fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in (*_LIST_COLUMNS, "metadata", LISTED))
-    # Return only the materialized preview's byte bound, including encoded text. A sealed
-    # row keeps its preview sealed apart from its text (`LISTED`), and its text is not read.
+    # The plain list fields, and the preview and description sealed apart from the text
+    # (`LISTED`), so the text is not read.
+    plain = [c for c in (*_LIST_COLUMNS, "metadata") if c not in CONTENT_FIELDS]
+    fields = ", ".join(f"'{col}', h.row -> '{col}'" for col in (*plain, LISTED))
     saved = await pg.fetchrow(
-        f"SELECT jsonb_build_object({fields}) AS row, "
-        f"CASE WHEN h.row ? '{LISTED}' THEN {key_sql('h')} END AS content_key, "
-        "encode(substring(CASE WHEN jsonb_typeof(h.row -> 'content') = 'string' "
-        "THEN convert_to(h.row ->> 'content', 'UTF8') "
-        "WHEN jsonb_typeof(h.row -> 'content') = 'object' "
-        "THEN decode(h.row -> 'content' ->> '$loom_base64', 'base64') "
-        f"ELSE ''::bytea END from 1 for {PREVIEW_BYTES}), 'base64') AS preview "
+        f"SELECT jsonb_build_object({fields}) AS row, {key_sql('h')} AS content_key "
         "FROM loom.knowledge_heads h "
         "WHERE h.org = $1 AND h.namespace = $2 AND h.source_uri = $3 "
         "AND NOT h.deleted AND h.row ->> 'version' = $4 AND h.revision = $5 "
@@ -334,8 +328,6 @@ async def list_projection(
     if saved is None:
         return None
     row = decode_row(open_listed(saved["row"], saved["content_key"]))
-    if "content_preview" not in row:  # a plain row's, cut by the statement
-        row["content_preview"] = base64.b64decode(saved["preview"] or "").decode("utf-8", "replace")
     row.update(_metadata_fields(row.pop("metadata", None)))
     return row
 

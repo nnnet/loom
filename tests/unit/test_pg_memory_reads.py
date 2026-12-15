@@ -19,6 +19,7 @@ from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters
 from server.memory.domain.head_row import TYPED_HEAD_FIELDS
 from server.memory.domain.search_types import RowKey
 from server.memory.store import pg_memory
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 
 NUL = "a\x00b"
 OWN_SESSION = ReadFilters(scope="own_session", user_id="u", session_id="s")
@@ -67,15 +68,22 @@ def _head(**over: Any) -> dict[str, Any]:
     return {**row, "memory_key": "k", "memory_id": str(uuid.uuid4()), "version": 1, **over}
 
 
+def _sealed(**fields: Any) -> dict[str, Any]:
+    """The fields of a stored row a statement selects (`sealed_memory.fields_sql`), its
+    content sealed."""
+    return sealed(fields)
+
+
 def _record(
     row: dict[str, Any], evidence: Any = None, recall: Any = None, recalled_at: Any = None
 ) -> dict[str, Any]:
     """A head read's record (`pg_memory._COUNTED_ROW`): the head's typed columns (the row's
-    own, else `_head`'s), the stored row and its counters."""
+    own, else `_head`'s), the stored row sealed with its key, and its counters."""
     typed = {**_head(), **row}
     return {
         **{col: typed.get(col, "") for col in TYPED_HEAD_FIELDS},
-        "row": pg_memory.encode_row(row),
+        "row": sealed(pg_memory.encode_row(row)),
+        "content_key": CONTENT_KEY,
         "folded_evidence": evidence,
         "folded_recall": recall,
         "folded_recalled_at": recalled_at,
@@ -140,8 +148,18 @@ async def test_a_first_page_of_live_heads_reads_the_whole_namespace(fake: _PG) -
 async def test_chunk_heads_group_each_writers_values(fake: _PG, servable: bool) -> None:
     ident = {"namespace": "n", "agent": "a", "user_id": "u", "memory_key": "k"}
     fake.rows = [
-        {**ident, "content": {"value": '{"x": 1}'}, "content_key": None, "memory_type": "semantic"},
-        {**ident, "content": {"value": "plain text"}, "content_key": None, "memory_type": None},
+        {
+            **ident,
+            "content": _sealed(value='{"x": 1}'),
+            "content_key": CONTENT_KEY,
+            "memory_type": "semantic",
+        },
+        {
+            **ident,
+            "content": _sealed(value="plain text"),
+            "content_key": CONTENT_KEY,
+            "memory_type": None,
+        },
     ]
     out = await pg_memory.chunk_heads("o", [("n", "a", "u", "k")], servable=servable)
     assert out == {("n", "a", "u", "k"): [({"x": 1}, "semantic"), ("plain text", "")]}
@@ -202,8 +220,8 @@ async def test_parked_heads_page_by_namespace_and_seq(fake: _PG) -> None:
             "namespace": "n",
             "seq": 7,
             "memory_id": mid,
-            "content": {"value": "v"},
-            "content_key": None,
+            "content": _sealed(value="v"),
+            "content_key": CONTENT_KEY,
         }
     ]
     heads = await pg_memory.parked_heads("o", "n", after=("n", 3), limit=10)
@@ -397,7 +415,7 @@ async def test_high_entities_by_ids_keep_a_deleted_high_head(
 
     monkeypatch.setattr(pg, "durable_transaction", durable_transaction)
     a = str(uuid.uuid4())
-    fake.rows = [{"memory_id": uuid.UUID(a), "content": {}, "content_key": None}]
+    fake.rows = [{"memory_id": uuid.UUID(a), "content": _sealed(), "content_key": CONTENT_KEY}]
     assert await pg_memory.high_entities_by_ids("o", "n", [a]) == {a: []}
     sql, args = fake.only()
     assert args == ([uuid.UUID(a)], "o", "n")
@@ -753,8 +771,8 @@ async def test_heads_at_values_reads_the_named_values(fake: _PG) -> None:
         {
             "memory_id": uuid.UUID(mid),
             "content_sha256": "h",
-            "head": {"status": "active"},
-            "content_key": None,
+            "head": _sealed(status="active"),
+            "content_key": CONTENT_KEY,
         }
     ]
     key = ("a", "u", "s", "k")

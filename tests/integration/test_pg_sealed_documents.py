@@ -1,6 +1,6 @@
 """Under the Postgres authority a knowledge document's text and a replay answer are sealed
 under content keys (storage-authority.md, "Content keys"): their writers store them
-sealed under keys Postgres made, every reader serves the same answer sealed or plain,
+sealed under keys Postgres made, every reader opens them and refuses a row stored plain,
 their erasures delete their keys in their transactions, and the boot seals the rows
 stored plain once and leaves no page holding their text."""
 
@@ -186,16 +186,33 @@ _READERS: dict[str, Callable[[Any], Awaitable[Any]]] = {
 }
 
 
+# The text each reader that opens a row serves from it.
+_OPENED = {
+    "heads": "the text of a",
+    "heads of the text's columns": "the text of b",
+    "claim_due": "said of kb://a",
+    "list_projection": "said of kb://b",
+    "contents": "the text of b",
+    "a replay answer": "the answer's value",
+}
+
+
 @pytest.mark.parametrize("reader", sorted(_READERS))
-async def test_a_reader_serves_the_same_answer_from_a_sealed_row(conn: Any, reader: str) -> None:
-    read = _READERS[reader]
-    plain = await read(conn)
-    assert plain
+async def test_a_reader_serves_the_text_sealed_in_its_rows(conn: Any, reader: str) -> None:
     assert await _seal(conn) == 7  # three heads, three deliveries and the answer
-    assert await read(conn) == plain
+    answer = await _READERS[reader](conn)
+    assert answer
+    assert _OPENED.get(reader, "") in repr(answer), answer
 
 
-async def test_a_sealed_heads_text_is_measured_and_previewed_as_a_plain_ones(conn: Any) -> None:
+@pytest.mark.parametrize("reader", sorted(_OPENED))
+async def test_a_reader_refuses_a_row_stored_plain(conn: Any, reader: str) -> None:
+    """The boot seals every row stored plain before anything serves; a read of one fails."""
+    with pytest.raises(RuntimeError, match="without its content key"):
+        await _READERS[reader](conn)
+
+
+async def test_a_sealed_heads_text_is_measured_and_previewed(conn: Any) -> None:
     await _seal(conn)
     revisions = await pg_documents.head_revisions("o", "n", {"kb://a": 0, "kb://b": 3})
     assert revisions["kb://a"].text_bytes == len(b"the text of a")

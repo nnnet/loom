@@ -8,15 +8,15 @@ meanwhile. No process supplies a key's bytes or keeps them past its transaction,
 stale copy can bring back a key an erasure deleted.
 
 A build before content keys stored every row plain, and so does the copy of a ClickHouse
-deployment into Postgres (`loom authority migrate`). A boot that finds no mark in
-`loom.content_seal` seals them, under a session advisory lock so that processes booting
-together seal once: it walks each table whose writer seals in key order, a page of rows
-a transaction, seals each plain row under its content id's key, then rewrites the tables
-(`VACUUM FULL`), so that no plain copy an update left in a freed page stays, and sets the
-mark. A boot cut short walks again from the first row and skips the sealed ones. A boot
-that finds no mark follows a full stop (upgrades.md) or the authority switch
-(authority-migration.md), and every booting process waits on the lock before it serves,
-so the rewrite's exclusive lock holds back no request.
+deployment into Postgres (`loom authority migrate`), while readers open sealed rows only.
+A boot that finds no mark in `loom.content_seal` seals them before it serves, under a
+session advisory lock so that processes booting together seal once: it walks each table
+whose writer seals in key order, a page of rows a transaction, seals each plain row under
+its content id's key, then rewrites the tables (`VACUUM FULL`), so that no plain copy an
+update left in a freed page stays, and sets the mark. A boot cut short walks again from
+the first row and skips the sealed ones. A boot that finds no mark follows a full stop
+(upgrades.md) or the authority switch (authority-migration.md), and every booting process
+waits on the lock before it serves, so the rewrite's exclusive lock holds back no request.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any
 
 from server.core import pg
 from server.core.ch import query_tag
-from server.core.seal import KeyRef, SealedTable
+from server.core.seal import SEALED, KeyRef, SealedTable
 
 log = logging.getLogger(__name__)
 
@@ -123,14 +123,17 @@ def _within(rows: list[Any], max_bytes: int) -> list[Any]:
 
 def _plain_rows(sealed: SealedTable) -> str:
     """The rows of `sealed` with the keys given that are stored plain, locked in key
-    order, as a writer locks them."""
+    order, as a writer locks them. The one reader of a plain row: a sealed one is a JSON
+    object holding `enc`, and any other value of the column is plain."""
     names = ", ".join(_names(sealed))
     arrays = ", ".join(f"${i + 1}::{t}[]" for i, (_, t) in enumerate(sealed.key))
     selected = ", ".join([names, *(f"t.{c}" for c in sealed.extra), f"t.{sealed.column}"])
+    column = f"t.{sealed.column}"
     return (
         f"SELECT {selected} FROM loom.{sealed.table} t "
         f"JOIN unnest({arrays}) AS p({names}) USING ({names}) "
-        f"WHERE NOT ({sealed.sealed_sql}) ORDER BY {names} FOR UPDATE OF t"
+        f"WHERE NOT (jsonb_typeof({column}) = 'object' AND {column} ? '{SEALED}') "
+        f"ORDER BY {names} FOR UPDATE OF t"
     )
 
 
@@ -166,26 +169,32 @@ async def seal_plain(
     return len(rows), tuple(page[-1][c] for c in names)
 
 
+async def seal_tables(conn: Any, tables: Sequence[SealedTable]) -> int:
+    """Seal the rows of `tables` stored plain, a page a transaction: the rows sealed."""
+    sealed = 0
+    for table in tables:
+        after = None
+        while True:
+            async with conn.transaction():
+                n, after = await seal_plain(conn, table, after, _PAGE_ROWS, _PAGE_BYTES)
+            sealed += n
+            if after is None:
+                break
+    return sealed
+
+
 async def seal_at_boot(tables: Sequence[SealedTable]) -> int:
     """Under the Postgres authority, seal the rows of `tables` stored plain unless an
     earlier boot did; the rows sealed."""
     if not pg.enabled():
         return 0
-    sealed = 0
     with query_tag("boot.content_seal"):
         async with pg.migration_session() as conn:
             # Held until the session closes.
             await conn.execute("SELECT pg_advisory_lock($1)", _LOCK_KEY)
             if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM loom.content_seal)"):
                 return 0
-            for table in tables:
-                after = None
-                while True:
-                    async with conn.transaction():
-                        n, after = await seal_plain(conn, table, after, _PAGE_ROWS, _PAGE_BYTES)
-                    sealed += n
-                    if after is None:
-                        break
+            sealed = await seal_tables(conn, tables)
             await conn.execute(f"VACUUM FULL {', '.join(f'loom.{t.table}' for t in tables)}")
             await conn.execute(
                 "INSERT INTO loom.content_seal (sealed_at) VALUES (now()) ON CONFLICT DO NOTHING"

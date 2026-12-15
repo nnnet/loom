@@ -22,6 +22,7 @@ from server.core import pg
 from server.memory.store import pg_memory
 from tests.integration._pg_database import own_database
 from tests.integration._resources import unique_org
+from tests.integration._stored_memory import seal_stored
 from tests.unit.test_chunk_leg_pg_heads import _CHUNKS, _PARENTS, _SERVED, _user
 from tests.unit.test_memory_search_service import _q
 
@@ -71,7 +72,7 @@ async def stores(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[Any, An
 
 
 async def _write(ch_client: Any, conn: Any, org: str, rows: list[dict[str, Any]]) -> None:
-    """Each row as its `loom.memory` row and as its key's Postgres head."""
+    """Each row as its `loom.memory` row and as its key's Postgres head, sealed."""
     full = [
         {
             "org": org,
@@ -104,6 +105,7 @@ async def _write(ch_client: Any, conn: Any, org: str, rows: list[dict[str, Any]]
             version,
             stored | {"version": 1},
         )
+    await seal_stored(conn)
 
 
 _DELETED = datetime(2026, 1, 1)

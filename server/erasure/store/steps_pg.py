@@ -432,11 +432,7 @@ async def _capture_history(
     from server.erasure.store.refusals import capture_native_chunks, record_with_twin
 
     async def capture(batch: list[dict[str, Any]]) -> None:
-        payloads = [
-            open_row(source["row"], source["content_key"])
-            for source in batch
-            if source["row"] is not None
-        ]
+        payloads = [source["row"] for source in batch if source["row"] is not None]
         await record_with_twin(
             conn,
             payloads,
@@ -472,7 +468,10 @@ async def _capture_history(
             batch.clear()
 
     async for source in conn.cursor(revisions, *args):
-        await add(dict(source))
+        # A revision's payload is its row, opened; a delivered one may keep none.
+        row = source["row"]
+        opened = None if row is None else open_row(row, source["content_key"])
+        await add({**dict(source), "row": opened})
     async for source in conn.cursor(heads, *args):
         # A head's payload is its row, opened, with its typed columns laid over it.
         await add({**dict(source), "row": head_row(source)})

@@ -3,7 +3,11 @@ readers that hydrate full rows (`memory_rows_by_identity_keys`, `get_by_key`).""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
+
+# The content key the stubs of Postgres reads seal their rows under.
+CONTENT_KEY = bytes(32)
 
 
 def projection_row(
@@ -41,3 +45,10 @@ def memory_head(*, org: str, namespace: str, **cols: Any) -> Any:
     from server.memory import store as mr
 
     return mr._hydrate(projection_row(org=org, namespace=namespace, **cols))
+
+
+def sealed(row: Mapping[str, Any]) -> dict[str, Any]:
+    """`row` as a Postgres writer stores it: its content sealed under `CONTENT_KEY`."""
+    from server.memory.domain.sealed_memory import seal_row
+
+    return seal_row(row, CONTENT_KEY)

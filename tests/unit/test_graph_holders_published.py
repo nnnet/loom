@@ -23,6 +23,7 @@ from server.memory.app import graph_holders
 from server.memory.domain import triples_follow_rows as tfr
 from server.memory.store import pg_batch, pg_memory
 from tests.unit import clickhouse_local
+from tests.unit.memory_rows import CONTENT_KEY, sealed
 
 _TRIPLE: tfr.Triple = ("alice", "meet", "bob")
 _MID = "00000000-0000-0000-0000-000000000001"
@@ -405,9 +406,8 @@ def test_each_holder_test_answers_in_python_as_its_sql_does(
     # Each row as `heads_at_values` hands it to the twin: only the fence fields, the nulls
     # stripped as its SQL strips them, so a twin that reads another field fails here.
     def held(row: dict[str, Any]) -> bool:
-        return holder.holds(
-            pg_memory.fence_head({k: v for k, v in row.items() if v is not None}, None)
-        )
+        stored = sealed({k: v for k, v in row.items() if v is not None})
+        return holder.holds(pg_memory.fence_head(stored, CONTENT_KEY))
 
     assert sorted(r["memory_key"] for r in found) == sorted(
         r["memory_key"] for r in rows if held(r)
