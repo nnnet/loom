@@ -102,8 +102,8 @@ FINGERPRINTED: Mapping[str, Fingerprinted] = {
 # The tables a scope's copy reads, and those of an org's.
 SCOPE_SOURCES = tuple(t for t, f in FINGERPRINTED.items() if not f.org_unit)
 ORG_SOURCES = tuple(t for t, f in FINGERPRINTED.items() if f.org_unit)
-# The tables whose mutations the copy waits for: an erasure rewrites these, and the
-# chunks say which deleted document heads it reached.
+# The tables whose mutations the copy waits for: an erasure rewrites these, and the chunks
+# say which deleted document heads it reached.
 WATCHED = (*FINGERPRINTED, "chunks")
 
 # Rows per ClickHouse page and Postgres batch, which bounds the mover's memory.
@@ -112,8 +112,8 @@ PAGE_ROWS = 1000
 # A page of documents also stops at this many bytes of text: one holds up to tens of MB.
 # not a setting: a bound on one command-line run, not on serving
 PAGE_BYTES = 64 * 2**20
-# A scope, or an org's refusals, failing verification this many times in a row stops
-# the run.
+# A scope, or an org's refusals, failing verification this many times in a row stops the
+# run.
 VERIFY_TRIES = 3
 # Between tries of a torn read or a short refusal read: a replica's fetch of a part (a
 # revision's, or a refusal's).
@@ -304,8 +304,8 @@ async def check_next_user(ch: Any, loom_user: str, next_user: str, password: str
         raise Refused(f"{next_user} lacks INSERT on loom.memory")
 
 
-# The ClickHouse migration whose marker an erasure, a redaction and an org's deletion
-# read to reach the copy.
+# The ClickHouse migration whose marker an erasure, a redaction and an org's deletion read
+# to reach the copy.
 COPY_MIGRATION = 162
 
 
@@ -372,8 +372,8 @@ async def check_capacity(ch: Any, capacity_gb: float) -> int:
 _HELD = "SELECT authority, deployment_id FROM loom.authority"
 
 
-# The tables a pass fills: a copy can hold revisions whose head it left out, and
-# documents or refusals with no memory at all.
+# The tables a pass fills: a copy can hold revisions whose head it left out, and documents
+# or refusals with no memory at all.
 _COPIED = tuple(
     t
     for t, c in authority_copy.TABLE_CLASSES.items()
@@ -528,8 +528,8 @@ _READ_SETTINGS = (
 )
 
 
-# Each row a pass read selects, 0 on the row naming the server when there is none
-# (`_read`); not a constant ClickHouse could carry through the outer join.
+# Each row a pass read selects, 0 on the row naming the server when there is none (`_read`);
+# not a constant ClickHouse could carry through the outer join.
 _MOVER_ROW = "materialize(1) AS mover_row"
 
 
@@ -616,10 +616,10 @@ async def _pages(
         if page:
             yield page
         if size:
-            # The rows up to the probed key are read (or were deleted since the probe):
-            # the next page starts after it. A full page means rows landed before the
-            # probed key since the probe, so the read goes on after the page; such a page
-            # is bounded by `PAGE_ROWS` alone.
+            # The rows up to the probed key are read (or were deleted since the probe): the
+            # next page starts after it. A full page means rows landed before the probed key
+            # since the probe, so the read goes on after the page; such a page is bounded by
+            # `PAGE_ROWS` alone.
             if not probed and last is sizes[-1] and len(page) < PAGE_ROWS:
                 return
             for i, k in enumerate(order):
@@ -1532,17 +1532,17 @@ async def copy_scope(
     org, namespace = scope
     out = Copied()
     set_query_tag("authority.migrate.copy")
-    # A connection without the pool's statement timeout: one statement covers the scope.
-    # The transaction stays open across the ClickHouse reads (`_Touching`); a mover that
-    # stops mid-copy releases the org's lock, which removals from the copy wait on, once
-    # its idle timeout has passed.
+    # A connection without the pool's statement timeout: one statement covers the scope. The
+    # transaction stays open across the ClickHouse reads (`_Touching`); a mover that stops
+    # mid-copy releases the org's lock, which removals from the copy wait on, once its idle
+    # timeout has passed.
     async with pg.dedicated() as conn, conn.transaction():
         await conn.execute(_IDLE_BOUND.format(ms=2 * pg.idle_across_ch_read_ms()))
         # Held to the commit: a removal from the copy waits for this copy, which may have
         # read ClickHouse before the erasure or the org's deletion did (`authority_copy`).
         await authority_copy.lock_org(conn, org)
-        # Under the lock: a removal that ran before it found the copy's rows gone or not
-        # yet copied, and one after it waits for this copy's commit.
+        # Under the lock: a removal that ran before it found the copy's rows gone or not yet
+        # copied, and one after it waits for this copy's commit.
         if why := _held_back(await pending_mutations(ch, pin)):
             raise Deferred(why)
         ch = _Touching(ch, conn)

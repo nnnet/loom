@@ -288,8 +288,8 @@ async def test_every_read_of_a_pass_refuses_a_second_server() -> None:
             await read(pin)
 
 
-# A profile that would cut each read's answer short: `ANY` keeps one row of a page's
-# join, the limit and the filters drop rows, and an aggregate over no rows answers none.
+# A profile that would cut each read's answer short: `ANY` keeps one row of a page's join,
+# the limit and the filters drop rows, and an aggregate over no rows answers none.
 _SHORT_PROFILE = (
     "SET join_default_strictness = 'ANY'",
     "SET limit = 1",

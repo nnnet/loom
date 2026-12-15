@@ -57,19 +57,18 @@ The mover runs under a ClickHouse user of its own and the deployment's `LOOM_PG_
 - **Loom's ClickHouse user can be fenced.** It is SQL-managed (not defined in XML),
   holds no access-management privilege, holds its `loom.*` privileges directly rather
   than through a role, and is not the mover's user.
-- **One Postgres primary holds everything the copy fills.** The mover estimates the
-  bytes from ClickHouse's uncompressed bytes of each copied table (`loom.memory`,
-  `loom.memory_versions`, `loom.documents`, `loom.datasets`, `loom.memory_refusals`),
-  each grown by the factor measured for it, with a margin: a jsonb row repeats each
-  column's name, a refusal's primary key indexes seven columns and two more indexes
-  cover them again, `memory_current` keeps a fifth of each page free, and text Postgres
-  cannot store is kept in base64 (`authority_mover.GROWTH`). It refuses when the
-  estimate plus 30% headroom exceeds the free space the operator gives
-  (`--pg-capacity-gb`). The count covers those five source tables and not `loom.chunks`:
-  no Postgres table holds a row per chunk, and the chunks and their vectors stay in
-  ClickHouse under either authority. An integration test pins each table's factor
-  against the measured Postgres size. A deployment too large for one primary has no
-  path.
+- **One Postgres primary holds everything the copy fills.** The mover estimates the bytes
+  from ClickHouse's uncompressed bytes of each copied table (`loom.memory`,
+  `loom.memory_versions`, `loom.documents`, `loom.datasets`, `loom.memory_refusals`), each
+  grown by the factor measured for it, with a margin: a jsonb row repeats each column's
+  name, a refusal's primary key indexes seven columns and two more indexes cover them again,
+  `memory_current` keeps a fifth of each page free, and text Postgres cannot store is kept
+  in base64 (`authority_mover.GROWTH`). It refuses when the estimate plus 30% headroom
+  exceeds the free space the operator gives (`--pg-capacity-gb`). The count covers those
+  five source tables and not `loom.chunks`: no Postgres table holds a row per chunk, and the
+  chunks and their vectors stay in ClickHouse under either authority. An integration test
+  pins each table's factor against the measured Postgres size. A deployment too large for
+  one primary has no path.
 - **No TTL that deletes rows and no retention setting on the memory content tables**
   (`loom.memory`, `loom.memory_versions`, the document heads). The mover reads
   `system.tables.create_table_query`: a table TTL element that only moves parts
@@ -123,7 +122,7 @@ Every table the Postgres migrations create has a class, and a unit test
 | `memory_refusals`                                                                        | copied, org unit               | `loom.memory_refusals`, one row per Postgres key, only added; the org's deletion removes the org's ([refusals](#refusals-an-org-unit-only-added))                                                                                                                                                     |
 | cell and tenancy tables                                                                  | empty by design                | a migrated deployment is a single deployment                                                                                                                                                                                                                                                          |
 | MCP worker tables                                                                        | empty by design                | the feature is off under the ClickHouse authority                                                                                                                                                                                                                                                     |
-| `authority_mover_scopes`                                                                 | mover state                    | each scope's fingerprint at its last copy; the switch truncates it                                                                                                                                                                                                                                    |
+| `authority_mover_scopes`                                                                 | mover state                    | each unit's fingerprint at its last copy, a scope's or an org's refusals'; the switch truncates it                                                                                                                                                                                                    |
 | `authority_mover_copy`                                                                   | mover state                    | the id of the pre-copy this Postgres holds, which the ClickHouse marker names                                                                                                                                                                                                                         |
 
 Vectors, chunks, history projections, audit and analytics stay in ClickHouse.
@@ -167,10 +166,10 @@ runs, a long read holds nothing an erasure waits on. On a partition of 20 millio
 at 4 threads it took 6 s and 2 GiB of memory, and both grow with the partition's rows:
 about 100 bytes a row, which the mover's ClickHouse user's `max_memory_usage` must allow
 for the largest month. The mover process holds each table's (scope, partition) pairs
-while it fingerprints: what a pass keeps, and on a later pass the mover rows it read,
-came to about 1 KB a pair at its peak on synthetic rows, so ten million pairs in a table
-need about 10 GB on the mover's host. Recording each partition's part set takes the
-org's lock, one org at a time, as a change to a scope's mover rows does.
+while it fingerprints: what a pass keeps, and on a later pass the mover rows it read, came
+to about 1 KB a pair at its peak on synthetic rows, so ten million pairs in a table need
+about 10 GB on the mover's host. Recording each partition's part set takes the org's
+lock, one org at a time, as a change to a scope's mover rows does.
 
 **The order.** The fingerprint recorded for a scope is the one computed before its copy
 read. A write landing between the two then shows as a change on the next pass.
@@ -233,37 +232,36 @@ so a limit exceeded stops the run instead of leaving rows uncopied behind a veri
 fingerprint.
 
 **The bookkeeping.** A copy writes the scope's mover rows, in its own transaction, as
-pending fingerprints; a scope that verifies promotes them. A pass that stops at any
-point leaves the scope's rows pending, which no fingerprint matches, so the next pass
-copies the scope again. Each partition's part set is recorded only when every changed
-scope of the pass verified. One pass runs at a time: a pass holds a Postgres advisory
-lock and a second one refuses, as does a first pass binding Postgres while another one
-binds it.
+pending fingerprints; a scope that verifies promotes them. A pass that stops at any point
+leaves the scope's rows pending, which no fingerprint matches, so the next pass copies the
+scope again. Each partition's part set is recorded only when every changed unit of the pass,
+a scope or an org's refusals, verified. One pass runs at a time: a pass holds a Postgres
+advisory lock and a second one refuses, as does a first pass binding Postgres while another
+one binds it.
 
-**An erasure or a redaction during the pre-copy.** The first pass draws a copy id, which
-the Postgres keeps in `loom.authority_mover_copy`, and sets a marker naming the
-deployment and that id, `loom.authority_copy` in ClickHouse, before the copy holds any
-memory. The marker is a quorum insert, so a sequentially consistent read on any replica
-sees it. A later pass refuses a Postgres that does not hold the marked id. This build
-has no command that removes the marker, and `--abort` will; an operator who abandons the
-pre-copy before then truncates `loom.authority_copy` and discards the copy's Postgres (a
-pass refuses a Postgres holding a copy with copied rows that no marker names), which
-erasures, redactions and org deletions stop reaching. While the marker is set, an
-erasure (a saga step after every step that removes memory content) and a redaction under
-the ClickHouse authority also delete the namespaces they touch from the copy's memory
-heads and revisions, document heads and catalog rows, and mark those namespaces to be
-copied again. Refusals stay, as an erasure under the Postgres authority keeps them. An
-org's deletion (the `org_delete` worker), once ClickHouse holds none of the org's rows,
-deletes all of them from the copy, its refusals first, then marks all its mover rows, in
-transactions of at most `LOOM_ORG_DELETE_BATCH_ROWS` rows walked in primary-key order,
-each org in its share of the pass's time, never less than one Postgres statement's bound
-(`LOOM_PG_STATEMENT_TIMEOUT_MS`) while the pass has that much left. Its count step
-counts the copy's rows of the org too, sending the org round again while any remain.
-Each wait of theirs, for a long Postgres session, the record or the org's lock, and the
-statement after it run only while the time left lasts; both go on at the next pass once
-it runs out or every long Postgres session of the process is in use, and a deletion that
-cannot reach the copy otherwise counts a round and is not closed. Each transaction of a
-removal:
+**An erasure, a redaction or an org's deletion during the pre-copy.** The first pass draws a
+copy id, which the Postgres keeps in `loom.authority_mover_copy`, and sets a marker naming
+the deployment and that id, `loom.authority_copy` in ClickHouse, before the copy holds any
+memory. The marker is a quorum insert, so a sequentially consistent read on any replica sees
+it. A later pass refuses a Postgres that does not hold the marked id. This build has no
+command that removes the marker, and `--abort` will; an operator who abandons the pre-copy
+before then truncates `loom.authority_copy` and discards the copy's Postgres (a pass refuses
+a Postgres holding a copy with copied rows that no marker names), which erasures, redactions
+and org deletions stop reaching. While the marker is set, an erasure (a saga step after
+every step that removes memory content) and a redaction under the ClickHouse authority also
+delete the namespaces they touch from the copy's memory heads and revisions, document heads
+and catalog rows, and mark those namespaces to be copied again. Refusals stay, as an erasure
+under the Postgres authority keeps them. An org's deletion (the `org_delete` worker), once
+ClickHouse holds none of the org's rows, deletes all of them from the copy, its refusals
+first, then marks all its mover rows, in transactions of at most
+`LOOM_ORG_DELETE_BATCH_ROWS` rows walked in primary-key order, each org in its share of the
+pass's time, never less than one Postgres statement's bound (`LOOM_PG_STATEMENT_TIMEOUT_MS`)
+while the pass has that much left. Its count step counts the copy's rows of the org too,
+sending the org round again while any remain. Each wait of theirs, for a long Postgres
+session, the record or the org's lock, and the statement after it run only while the time
+left lasts; both go on at the next pass once it runs out or every long Postgres session of
+the process is in use, and a deletion that cannot reach the copy otherwise counts a round
+and is not closed. Each transaction of a removal:
 
 - refuses unless `loom.authority` records `migrating` for the marker's deployment and
   the Postgres holds the marker's copy id, so a `LOOM_PG_DSN` naming another database,
@@ -377,33 +375,31 @@ commit keeps it.
 
 ### Refusals: an org unit, only added
 
-A refusal's Postgres key is
-`(org, scope_kind, scope_value, user_id, kind, units, digest)`, with no namespace, and
-ClickHouse's `loom.memory_refusals` is a `MergeTree` that can hold one key twice. Only
-an org's deletion deletes a refusal, under either authority, and under the ClickHouse
-authority it deletes the org's rows from the copy too; the Postgres authority inserts a
-refusal with `ON CONFLICT DO NOTHING`. So the unit is the org, its mover rows recorded
-with namespace `''`, and its copy only adds: one row per key, the earliest by
-`created_at`, ties broken by the other columns, so a copy taken again picks the same
-row. A key the copy holds keeps its row. Each page's insert adds, in the same
-transaction, the `unmarked` hint beside each long literal whose mark neither the page
-nor the table holds, as every Postgres writer of the table does ([memory
-consent](memory-consent.md)); a literal's mark sorts before it, so it is in the same
-page or an earlier one. Verification hashes the keys other than the hints that Postgres
-holds for the org and compares them with the keys the copy read; as the copy only adds,
-a key Postgres holds that the read lacks is one the server this pass read has not
-fetched yet (an earlier pass may have read another replica), or one of a deleted org
-whose deletion has not removed it from the copy yet (the `org_delete` worker needs
-`LOOM_PG_DSN` to), and the org is copied again after the torn-read wait. Three failures
-in a row stop the run, naming the org and both causes, and the fingerprint is recorded
-only once the whole org verified. A row whose `scope_value`, `user_id` or another key
-column Postgres cannot store is skipped and counted: no write the Postgres authority
-accepts can match it. Text Postgres cannot store in a column no match reads (namespace,
-agent, session_id, actor, source_class) is stored as `'-'`, and the row is counted. An
-org whose name Postgres cannot store cannot hold a refusal under the Postgres authority
-either, and only the org's deletion clears its refusals: the pass skips the org's
-refusals and goes on, counting the org apart from the changed ones, and `--status` lists
-it whenever a pass reads the refusals again.
+A refusal's Postgres key is `(org, scope_kind, scope_value, user_id, kind, units, digest)`,
+with no namespace, and ClickHouse's `loom.memory_refusals` is a `MergeTree` that can hold
+one key twice. Only an org's deletion deletes a refusal, under either authority, and under
+the ClickHouse authority it deletes the org's rows from the copy too; the Postgres authority
+inserts a refusal with `ON CONFLICT DO NOTHING`. So the unit is the org, its mover rows
+recorded with namespace `''`, and its copy only adds: one row per key, the earliest by
+`created_at`, ties broken by the other columns, so a copy taken again picks the same row. A
+key the copy holds keeps its row. Each page's insert adds, in the same transaction, the
+`unmarked` hint beside each long literal whose mark neither the page nor the table holds, as
+every Postgres writer of the table does ([memory consent](memory-consent.md)); a literal's
+mark sorts before it, so it is in the same page or an earlier one. Verification hashes the
+keys other than the hints that Postgres holds for the org and compares them with the keys
+the copy read; as the copy only adds, a key Postgres holds that the read lacks is one the
+server this pass read has not fetched yet (an earlier pass may have read another replica),
+or one of a deleted org whose deletion has not removed it from the copy yet (the
+`org_delete` worker needs `LOOM_PG_DSN` to), and the org is copied again after the torn-read
+wait. Three failures in a row stop the run, naming the org and both causes, and the
+fingerprint is recorded only once the whole org verified. A row whose `scope_value`,
+`user_id` or another key column Postgres cannot store is skipped and counted: no write the
+Postgres authority accepts can match it. Text Postgres cannot store in a column no match
+reads (namespace, agent, session_id, actor, source_class) is stored as `'-'`, and the row is
+counted. An org whose name Postgres cannot store cannot hold a refusal under the Postgres
+authority either, and only the org's deletion clears its refusals: the pass skips the org's
+refusals and goes on, counting the org apart from the changed ones, and `--status` lists it
+whenever a pass reads the refusals again.
 
 **The answer check before the switch.** `--apply` samples 10,000 random keys, plus 10%
 of the scopes copied in its window. It compares `memory.get` as Postgres serves it with
@@ -425,7 +421,7 @@ anything irreversible.
   rows copied per second of copying.
 - For each scope, and each org's refusals, it computes the fingerprint. If that differs
   from the recorded one, it copies the unit and verifies it.
-- It records each scope's fingerprint per partition, and the active part set it was read
+- It records each unit's fingerprint per partition, and the active part set it was read
   at, in `loom.authority_mover_scopes`.
 
 Each pass shrinks the set of changed scopes to those written since the last pass.

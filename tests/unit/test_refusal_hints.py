@@ -101,9 +101,9 @@ def test_an_empty_batch_sends_nothing() -> None:
 # A Postgres write of the table, in a file that names it: a literal insert, an insert
 # into a table named at run time, or a copy. The ClickHouse insert has no INSERT INTO.
 _WRITE = re.compile(r"INSERT\s+INTO\s+loom\.(memory_refusals\b|\{)|copy_records_to_table")
-# The reviewed writers, by file and name: insert_postgres and the authority mover's
-# refusal insert (copy_refusals), which call hint_unmarked, and the hint statement itself.
-# The mover's `_scope_insert` names its table at run time, from the scope tables only.
+# The reviewed writers, by file and name: insert_postgres and the authority mover's refusal
+# insert (copy_refusals), which call hint_unmarked, and the hint statement itself. The
+# mover's `_scope_insert` names its table at run time, from the scope tables only.
 _WRITERS = {
     ("server/memory/store/refusals.py", "insert_postgres"),
     ("server/memory/store/refusals.py", "_UNMARKED"),

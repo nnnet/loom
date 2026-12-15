@@ -300,8 +300,8 @@ async def test_an_orgs_removal_deletes_all_its_rows_and_refusals_a_batch_at_a_ti
         for s, args in statements
         if s.startswith("SELECT pg_advisory_xact_lock")
     )
-    # One write a transaction; each table until a batch finds fewer rows than it asks,
-    # each batch from the last key the one before it removed (here the rows removed).
+    # One write a transaction; each table until a batch finds fewer rows than it asks, each
+    # batch from the last key the one before it removed (here the rows removed).
     writes = [_writes(statements) for statements in transactions]
     assert all(len(w) == 1 for w in writes)
     tables = (*authority_copy.ORG_TABLES, *authority_copy.SCOPE_TABLES, "authority_mover_scopes")

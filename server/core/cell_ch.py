@@ -56,8 +56,8 @@ _CLUSTER = "skip_unavailable_shards = 0, prefer_localhost_replica = 1"
 # `offset`, the additional filters, `final` on a collapsing table, a parallel replica's
 # share of the parts, a cached result older than the rows), no setting brings back a row a
 # lightweight delete removed or an update's old value (the deleted mask, the patch parts),
-# and an aggregate over no rows answers its one row. `WHOLE_SETTINGS` is the list a
-# SETTINGS clause with others takes.
+# and an aggregate over no rows answers its one row. `WHOLE_SETTINGS` is the list a SETTINGS
+# clause with others takes.
 WHOLE = {
     "timeout_overflow_mode": "throw",
     "timeout_overflow_mode_leaf": "throw",

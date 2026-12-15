@@ -291,8 +291,8 @@ async def _delete(work: _Pass) -> int:
         now = await store.clock()  # the insert bound runs from the ClickHouse deletes
         later = 1 if work.due(COUNT) else 0
         for i, record in enumerate(batch):
-            # An even share of the time left for each org from it on, and one for the
-            # orgs at the count step: one large org holds no other for its passes.
+            # An even share of the time left for each org from it on, and one for the orgs
+            # at the count step: one large org holds no other for its passes.
             share = _share(work, len(batch) - i + later)
             if copy is None or await _forget_copy(share, copy, record):
                 record.step = COUNT

@@ -88,9 +88,9 @@ TABLE_CLASSES: Mapping[str, str] = {
 
 # The tables a scope's copy replaces and an erasure or a redaction removes from the copy,
 # each keyed by (org, namespace) with a user_id. Refusals are an org unit and survive an
-# erasure, as under the Postgres authority (`PG_NO_MEMORY_CONTENT`); only the org's
-# deletion removes them (`forget_org`). The window's copies run with every writer
-# fenced, so no erasure meets them.
+# erasure, as under the Postgres authority (`PG_NO_MEMORY_CONTENT`); only the org's deletion
+# removes them (`forget_org`). The window's copies run with every writer fenced, so no
+# erasure meets them.
 SCOPE_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, scope unit")
 ORG_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, org unit")
 
@@ -99,10 +99,10 @@ ORG_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, org unit
 # partitions are read again.
 FORGOTTEN = "forgotten"
 
-# The advisory lock class (`pg_advisory_xact_lock(int, int)`, with the org's hash) a
-# copy (a scope's or an org's refusals), the promotion of its mover rows and a removal
-# from the copy take: a copy that read ClickHouse before an erasure or an org's deletion
-# commits before that removal runs, never after it.
+# The advisory lock class (`pg_advisory_xact_lock(int, int)`, with the org's hash) a copy (a
+# scope's or an org's refusals), the promotion of its mover rows and a removal from the copy
+# take: a copy that read ClickHouse before an erasure or an org's deletion commits before
+# that removal runs, never after it.
 ORG_LOCK = 0x6C6D6F76  # "lmov"
 
 MARKER = "loom.authority_copy"
@@ -201,9 +201,9 @@ async def _session(wait_s: float | None = None) -> AsyncIterator[Any]:
             "a `loom authority migrate` pre-copy exists: set LOOM_PG_DSN to its Postgres "
             "so this erasure, redaction or org deletion reaches the copy too"
         )
-    # A long place: no statement timeout but the one an org's deletion sets from the
-    # time it has left. Its callers have committed their own writes, so a request waits
-    # for it as background work does.
+    # A long place: no statement timeout but the one an org's deletion sets from the time it
+    # has left. Its callers have committed their own writes, so a request waits for it as
+    # background work does.
     with pg.background_waits():
         async with pg.dedicated(session_class="long", wait_s=wait_s) as conn:
             yield conn
@@ -315,11 +315,11 @@ async def forget_user(copy: Marker, org: str, user_id: str) -> int:
         return sum(int(r["n"]) for r in rows)
 
 
-# The primary key after `org` of each table an org's removal walks, with its types. A
-# batch reads the org's rows in key order past the last key the batch before it removed,
-# as the org's deletion does in Postgres (`org_scope.PG_ORG_BATCHES`): while a pass's
-# long transaction is open, the index keeps every row removed, and a batch that read
-# from the org's first key would read all of them again.
+# The primary key after `org` of each table an org's removal walks, with its types. A batch
+# reads the org's rows in key order past the last key the batch before it removed, as the
+# org's deletion does in Postgres (`org_scope.PG_ORG_BATCHES`): while a pass's long
+# transaction is open, the index keeps every row removed, and a batch that read from the
+# org's first key would read all of them again.
 _KEYS: Mapping[str, tuple[tuple[str, str], ...]] = {
     "memory_current": tuple(
         (c, "text") for c in ("namespace", "agent", "user_id", "session_id", "memory_key")
@@ -398,8 +398,8 @@ async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> Non
         while n == limit:  # fewer rows than a batch: none of them left
             # No session once the time ran out, nor a wait for one past it.
             wait_s = _ms_left(org, left_s) / 1000
-            # A session a transaction: the long place is free between them for an
-            # erasure's or a redaction's removal from the copy.
+            # A session a transaction: the long place is free between them for an erasure's
+            # or a redaction's removal from the copy.
             async with _session(wait_s) as conn, _locked(conn, copy, org, left_s):
                 row = await conn.fetchrow(
                     _batch_sql(table, after is not None), org, limit, *marked, *(after or [])
