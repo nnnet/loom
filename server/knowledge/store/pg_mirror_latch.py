@@ -1,6 +1,6 @@
 """The knowledge mirror latch under the Postgres authority: the one row of
 `loom.knowledge_mirror_latch` in Postgres
-(schemas/pg_migrations/051_knowledge_mirror_latch.sql).
+(schemas/pg_migrations/052_knowledge_mirror_latch.sql).
 
 A missing row and a NULL `set_at` both read absent. A proof (`read`, `ensure`) waits for the
 process's proof connection (`pg.latch_proof_place`), which no request takes, and reports

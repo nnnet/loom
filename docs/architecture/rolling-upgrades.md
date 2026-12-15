@@ -6199,7 +6199,7 @@ full stop covers it.
      The mixed-version gate does not check this rule.
 
 320. **The mirror latch in Postgres** (`loom.knowledge_mirror_latch`, Postgres migration
-     `051_knowledge_mirror_latch.sql`): under the Postgres authority, N reads and sets the
+     `052_knowledge_mirror_latch.sql`): under the Postgres authority, N reads and sets the
      knowledge mirror latch in Postgres alone and sends no ClickHouse statement for it on a
      request or a heartbeat. Before a process of N serves under the Postgres authority, its
      boot copies the KeeperMap latch once into the Postgres row, by the ordered Keeper
