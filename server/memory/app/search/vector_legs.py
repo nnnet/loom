@@ -87,6 +87,7 @@ def _search_query_for(ctx: SearchContext, ns: str) -> Any:
         reinforcement_half_life_use_scale=_reinforcement_half_life_use_scale(input),
         recency_pool_weight=_recency_pool_weight(input),
         chunk_max_share=0.0 if reviewed_only else getattr(input, "chunk_max_share", None),
+        overlay=ctx.overlays.get(ns),
     )
 
 
@@ -301,8 +302,8 @@ def _wire_hit(
 def _stamp_row_fields[HitT](leg_hit: Any, wire_hit: HitT) -> HitT:
     """What a service-layer hit read of its stored row, kept on the wire hit privately:
     a fact-table leg's `tags` (chunk / summary / record hits read none and stay unstamped;
-    the belt does not judge them), a fact row's identity, a chunk's identity, and whether
-    the hit is a chunk made into its row's hit."""
+    the belt does not judge them), a fact row's identity, a chunk's identity, whether the
+    hit is a chunk made into its row's hit, and whether it was scored from the overlay."""
     if _tagged_row_hit(wire_hit):
         _stamp_row_tags(wire_hit, getattr(leg_hit, "tags", None))
     if (identity := getattr(leg_hit, "identity", None)) is not None:
@@ -313,4 +314,6 @@ def _stamp_row_fields[HitT](leg_hit: Any, wire_hit: HitT) -> HitT:
         wire_hit._row_chunk = chunk  # type: ignore[attr-defined]
     if "folded_from_chunk" in (getattr(leg_hit, "score_components", None) or {}):
         wire_hit._chunk_typed = True  # type: ignore[attr-defined]
+    if getattr(leg_hit, "overlaid", False):
+        wire_hit._row_overlaid = True  # type: ignore[attr-defined]
     return wire_hit

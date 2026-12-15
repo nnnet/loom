@@ -220,15 +220,11 @@ async def test_a_commit_on_the_primary_alone_reaches_clickhouse_once_the_standby
             await pg_memory.claim_due(10, scope=(org, ns), refused=[])
         assert in_clickhouse() == 0
     await due_now()  # the cut-off claim leased it
-    # The lanes publish it; a search in the namespace waits for them at its barrier.
-    async with httpx.AsyncClient(base_url=control_plane_url, timeout=120) as c:
-        found = await c.post(
-            "/v1/memory.search",
-            json={"org": org, "namespace": ns, "agent": "a", "query": "the standby"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-    assert found.status_code == 200, found.text
-    assert in_clickhouse() == 1
+
+    async def published() -> bool:
+        return in_clickhouse() == 1
+
+    await eventually(published, description="the lanes published the write")
 
 
 async def test_a_head_copy_on_the_primary_alone_is_read_again_durably(

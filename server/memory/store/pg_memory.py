@@ -2032,6 +2032,109 @@ def _staged(r: Mapping[str, Any], row: Mapping[str, Any]) -> Staged | None:
     )
 
 
+@dataclass(frozen=True)
+class GapRow:
+    """A revision ClickHouse may not hold yet: an unsettled delivery owing a searched
+    target, the row a lane would send for it and the vectors its writer staged."""
+
+    seq: int
+    targets: int
+    row: dict[str, Any]
+    staged: Staged | None
+
+
+@dataclass(frozen=True)
+class Gap:
+    """What a search's gap read saw (`gap`): each namespace's gap rows, oldest first; each
+    namespace whose gap is longer than the cap, with its generation; and whether one of
+    them has a write stamp within the read-your-writes window."""
+
+    rows: dict[str, list[GapRow]]
+    over: dict[str, int]
+    fresh: bool
+
+
+def _gap_leg(which: str) -> str:
+    """The deliveries of namespace `g` through its generation owing a target of $3, oldest
+    first, at most $4, of one kind (`which`: `_OWED_DELIVERY` or `_PARKED_DELIVERY`), so the
+    planner reads them through that kind's partial index."""
+    return (
+        "SELECT d.seq, d.targets FROM loom.memory_deliveries d "
+        f"WHERE d.org = $1 AND d.namespace = g.scope AND d.seq <= g.generation AND {which} "
+        "AND d.targets & $3 <> 0 ORDER BY d.seq LIMIT $4"
+    )
+
+
+# Each namespace's gap: its deliveries not settled, the owed ones (memory_deliveries_owed)
+# and the parked ones (memory_deliveries_parked) merged by seq, each with what a lane would
+# send for it (`_SENT_ROW`) and its staged vectors (`_STAGED`). A namespace with none still
+# gives one row, so the stamp test (`{fresh}`) always comes back.
+_GAP = f"""
+SELECT n.namespace, g.generation, x.seq, x.targets, {_SENT_ROW} AS row,
+    {key_sql("r")} AS content_key, r.row IS NULL AS from_head, st.agent AS staged_agent,
+    st.user_id AS staged_user_id, st.session_id AS staged_session_id, st.embedding_model,
+    st.embedding, st.key_embedding, st.conflict_checked_at, {{fresh}} AS fresh
+FROM unnest($2::text[]) AS n(namespace)
+LEFT JOIN loom.scope_generations g ON g.org = $1 AND g.scope = n.namespace
+LEFT JOIN LATERAL (
+    SELECT u.seq, u.targets
+    FROM (({_gap_leg(_OWED_DELIVERY)}) UNION ALL ({_gap_leg(_PARKED_DELIVERY)})) u
+    ORDER BY u.seq LIMIT $4
+) x ON true
+LEFT JOIN loom.memory_revisions r ON (r.org, r.namespace, r.seq) = ($1, n.namespace, x.seq)
+LEFT JOIN LATERAL ({_STAGED}) st ON true
+ORDER BY n.namespace, x.seq
+"""
+
+
+async def gap(org: str, namespaces: Sequence[str], cap: int, window_s: float) -> Gap:
+    """One statement, so one snapshot: the gap of each of `namespaces`, every revision
+    committed so far that still owes ClickHouse its memory row or search document, parked
+    ones included, with what a lane would send for it; one whose payload was cleared and
+    is no longer its key's head has nothing to send and is left out. A namespace with more
+    than `cap` such revisions is in `over` instead. Also whether one of them has a write
+    stamp within `window_s` on Postgres's clock, widened by `write_stamps.SLACK_S` as the
+    barrier widens it; `window_s` <= 0 reads no stamps."""
+    held = [n for n in namespaces if not pg.unstorable(n)]
+    if pg.unstorable(org) or not held:
+        return Gap({}, {}, False)  # Postgres holds no such scope, so nothing of it is owed
+    args: list[Any] = [org, held, SEARCHED, cap + 1]
+    fresh = "false"
+    if window_s > 0:
+        args.append(float(window_s + write_stamps.SLACK_S))
+        fresh = (
+            f"EXISTS (SELECT 1 FROM {write_stamps.TABLE} s WHERE s.org = $1 "
+            "AND s.namespace = ANY($2::text[]) "
+            "AND s.stamp >= statement_timestamp() - make_interval(secs => $5))"
+        )
+    records = await pg.fetch(_GAP.format(fresh=fresh), *args)
+    seen: dict[str, list[Mapping[str, Any]]] = {}
+    generations: dict[str, int] = {}
+    for r in records:
+        if r["seq"] is not None:
+            seen.setdefault(r["namespace"], []).append(r)
+            generations[r["namespace"]] = int(r["generation"])
+    rows: dict[str, list[GapRow]] = {}
+    over: dict[str, int] = {}
+    for namespace, owed in seen.items():
+        if len(owed) > cap:
+            over[namespace] = generations[namespace]
+        else:
+            rows[namespace] = [g for r in owed if (g := _gap_row(r)) is not None]
+    return Gap(rows, over, any(r["fresh"] for r in records))
+
+
+def _gap_row(r: Mapping[str, Any]) -> GapRow | None:
+    """One row of `gap`'s statement as a gap row; None for a revision with nothing to send."""
+    if r["row"] is None:
+        return None
+    if r["from_head"]:
+        row = decode_head({**r["row"], "content_key": r["content_key"]})
+    else:
+        row = decode_row(r["row"], r["content_key"])
+    return GapRow(int(r["seq"]), int(r["targets"]), row, _staged(r, row))
+
+
 async def defer_audits(claims: Sequence[Claimed], bound_s: float) -> None:
     """Move these claims' audit rows to the outbox, each due `bound_s` past the lease its
     claim replaced (until then the replaced holder's own insert of it may still land, which
@@ -2188,8 +2291,8 @@ async def renew(claims: Sequence[Claimed]) -> list[Claimed]:
 
 
 async def backlog(cap: int) -> pg_pipeline.Backlog:
-    """The memory deliveries owed, for the pipeline gauges: those a search waits for (a
-    memory row or a search document owed, not parked), counted up to `cap`; the parked
+    """The memory deliveries owed, for the pipeline gauges: those owing a searched target
+    (a memory row or a search document, not parked), counted up to `cap`; the parked
     ones; and the age of the oldest of the first."""
     row = await pg.fetchrow(
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM loom.memory_deliveries "

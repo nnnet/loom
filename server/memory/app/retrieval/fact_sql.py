@@ -40,55 +40,26 @@ async def _fact_distance_expr(q: SearchQuery, ch: _CHClient, settings_obj: Any) 
     )
 
 
-async def _fact_leg_sql(
-    q: SearchQuery, ch: _CHClient, where: list[str], params: dict[str, Any], t: _FactRankTerms
-) -> str:
-    """Phase 6 of `vector_search`: the fact leg's statement. Binds
-    `internal_limit` into `params`."""
-    # Over-fetch 4× top_k (floor 60) so weak semantic candidates can rerank up
-    # on lexical / entity signals; truncate to top_k after the SQL returns.
-    internal_limit = max(int(q.top_k) * 4, 60)
-    params["internal_limit"] = internal_limit
+# The modes whose fact leg orders by the bare value distance (`fact_order`).
+VECTOR_MODES = ("semantic", "hybrid", "bm25_hybrid", "rrf")
 
-    # The codes-first read applies only when ORDER BY is a BARE
-    # cosineDistance(col, ref). The `least(value_dist, key_dist)` composite
-    # that `distance` aliases does NOT qualify (full sort). So vector modes
-    # ORDER BY a bare value_distance alias and keep `distance` in the SELECT
-    # for scoring. The shortlist then sees only the value-embedding axis; the
-    # 4× over-fetch partially covers the key-embedding gap. Lexical keeps
-    # composite ordering (token WHERE filter).
-    if q.search_mode in ("semantic", "hybrid", "bm25_hybrid", "rrf"):
-        order_clause = "ORDER BY value_distance ASC"
-    else:  # lexical — token-match WHERE filter
-        order_clause = "ORDER BY rank_score DESC, distance ASC, e.memory_key ASC"
 
-    # PREWHERE only the identity tuple (stable across versions). PREWHERE runs
-    # BEFORE ReplacingMergeTree FINAL collapses parts, so a state-of-the-row
-    # predicate (tombstoned_at, status) in PREWHERE would drop the tombstone
-    # row and let FINAL return the original as if undeleted. Those filters
-    # MUST stay in WHERE (post-merge).
-    prewhere_keys = {
-        "e.org = {org:String}",
-        "e.namespace = {ns:String}",
-        "e.scope = {scope:String}",
-    }
-    prewhere_clauses = [w for w in where if w in prewhere_keys]
-    rest_clauses = [w for w in where if w not in prewhere_keys]
+def fact_order(q: SearchQuery) -> str:
+    """The fact leg's ORDER BY. The codes-first read applies only when ORDER BY is a BARE
+    cosineDistance(col, ref). The `least(value_dist, key_dist)` composite that `distance`
+    aliases does NOT qualify (full sort). So vector modes ORDER BY a bare value_distance
+    alias and keep `distance` in the SELECT for scoring. The shortlist then sees only the
+    value-embedding axis; the 4× over-fetch partially covers the key-embedding gap.
+    Lexical keeps composite ordering (token WHERE filter)."""
+    if q.search_mode in VECTOR_MODES:
+        return "ORDER BY value_distance ASC"
+    return "ORDER BY rank_score DESC, distance ASC, e.memory_key ASC"
 
-    from server.settings import settings as _vs_settings
 
-    # This leg's identity PREWHERE prunes granules
-    # before FINAL merges them, so FINAL is the cheaper plan here (42 vs
-    # 103 ms on a 148-row namespace, same bytes, identical rows).
-    from_sql = "FROM loom.memory_embeddings AS e FINAL"
-    prewhere_sql = " PREWHERE " + " AND ".join(prewhere_clauses) if prewhere_clauses else ""
-    where_sql = " WHERE " + " AND ".join(rest_clauses) if rest_clauses else ""
-
-    # use_query_cache is deliberately NOT set — it breaks write-then-read.
-    distance_expr = await _fact_distance_expr(q, ch, _vs_settings)
-    select_from = f"""
-        SELECT
-            e.memory_key       AS memory_key,
+def fact_columns(t: _FactRankTerms) -> str:
+    """The fact leg's select list over `e`, a `loom.memory_embeddings` row, with the rank
+    terms `t` (its `distance_expr` set)."""
+    return f"""            e.memory_key       AS memory_key,
             e.memory_type      AS memory_type,
             e.content_excerpt  AS content_excerpt,
             e.status           AS status,
@@ -101,7 +72,7 @@ async def _fact_leg_sql(
             -- so we can't gate cosineDistance on key-dim; the inner IF falls
             -- back to the value embedding on dim mismatch, making `least` a
             -- no-op for rows without a key embedding.
-            {distance_expr} AS distance,
+            {t.distance_expr} AS distance,
             ({t.entity_boost_expr}) AS entity_boost_sql,
             ({t.lexical_score_expr}) AS lexical_sql,
             -- Decomposition of the user-derived terms, so a
@@ -129,7 +100,48 @@ async def _fact_leg_sql(
             e.agent AS agent,
             e.user_id AS user_id,
             e.reinforcement_count AS reinforcement_base,
-            e.last_reinforced_at AS last_reinforced_base
+            e.last_reinforced_at AS last_reinforced_base"""
+
+
+async def _fact_leg_sql(
+    q: SearchQuery, ch: _CHClient, where: list[str], params: dict[str, Any], t: _FactRankTerms
+) -> str:
+    """Phase 6 of `vector_search`: the fact leg's statement. Binds
+    `internal_limit` into `params`."""
+    # Over-fetch 4× top_k (floor 60) so weak semantic candidates can rerank up
+    # on lexical / entity signals; truncate to top_k after the SQL returns.
+    internal_limit = max(int(q.top_k) * 4, 60)
+    params["internal_limit"] = internal_limit
+
+    order_clause = fact_order(q)
+
+    # PREWHERE only the identity tuple (stable across versions). PREWHERE runs
+    # BEFORE ReplacingMergeTree FINAL collapses parts, so a state-of-the-row
+    # predicate (tombstoned_at, status) in PREWHERE would drop the tombstone
+    # row and let FINAL return the original as if undeleted. Those filters
+    # MUST stay in WHERE (post-merge).
+    prewhere_keys = {
+        "e.org = {org:String}",
+        "e.namespace = {ns:String}",
+        "e.scope = {scope:String}",
+    }
+    prewhere_clauses = [w for w in where if w in prewhere_keys]
+    rest_clauses = [w for w in where if w not in prewhere_keys]
+
+    from server.settings import settings as _vs_settings
+
+    # This leg's identity PREWHERE prunes granules
+    # before FINAL merges them, so FINAL is the cheaper plan here (42 vs
+    # 103 ms on a 148-row namespace, same bytes, identical rows).
+    from_sql = "FROM loom.memory_embeddings AS e FINAL"
+    prewhere_sql = " PREWHERE " + " AND ".join(prewhere_clauses) if prewhere_clauses else ""
+    where_sql = " WHERE " + " AND ".join(rest_clauses) if rest_clauses else ""
+
+    # use_query_cache is deliberately NOT set — it breaks write-then-read.
+    t.distance_expr = await _fact_distance_expr(q, ch, _vs_settings)
+    select_from = f"""
+        SELECT
+{fact_columns(t)}
         {from_sql}
         {prewhere_sql}
         {where_sql}

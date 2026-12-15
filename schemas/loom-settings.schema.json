@@ -6895,7 +6895,7 @@
           "default": 200,
           "minimum": 1,
           "type": "integer",
-          "description": "Revisions committed in a write's namespace during its check that its commit reads to clear them; a longer gap sends the write back to its check."
+          "description": "Revisions committed in a write's namespace during its check that its commit reads to clear them; a longer gap sends the write back to its check. Also the revisions per namespace ClickHouse may not hold yet that a search scores from Postgres; a search past it waits for their publication."
         },
         "pg_admission_help_rows": {
           "default": 20,

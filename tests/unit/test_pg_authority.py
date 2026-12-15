@@ -4353,8 +4353,9 @@ async def test_an_empty_parked_page_with_more_behind_it_does_not_abstain(
 async def test_a_search_caps_its_barrier_wait_on_a_reentrant_pass_only(
     monkeypatch: pytest.MonkeyPatch, depth: int, cap: float | None
 ) -> None:
-    """A first pass waits the barrier's own bound; a fallback or re-read pass no longer
-    than its parent's time left."""
+    """A namespace whose gap is past the cap waits at the barrier: a first pass the
+    barrier's own bound, a fallback or re-read pass no longer than its parent's time
+    left."""
     from contextlib import ExitStack
 
     from server.memory.api.models_search import MemorySearchInput
@@ -4366,6 +4367,11 @@ async def test_a_search_caps_its_barrier_wait_on_a_reentrant_pass_only(
         seen.append((org, list(namespaces), cap_s))
         return False
 
+    async def _gap(*_: Any) -> pg_memory.Gap:
+        return pg_memory.Gap({}, {"n": 9}, False)
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_memory, "gap", _gap)
     monkeypatch.setattr(pg_validation, "admit", _admit)
     run = SimpleNamespace(namespaces=["n"], sequential_scope=ExitStack())
     budget = SimpleNamespace(wall_left_s=lambda: 0.4)

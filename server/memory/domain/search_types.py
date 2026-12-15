@@ -26,6 +26,26 @@ class _CHClient(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
+# A stored row's key within its namespace: (agent, user_id, session_id, memory_key).
+RowKeyInNamespace = tuple[str, str, str, str]
+
+
+def key_in_namespace(row: Mapping[str, Any]) -> RowKeyInNamespace:
+    return (str(row["agent"]), str(row["user_id"]), str(row["session_id"]), str(row["memory_key"]))
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """A namespace's revisions ClickHouse may not hold yet, as a search under the Postgres
+    authority scores them (`server.memory.app.search.overlay`): the search documents the
+    publication lanes will send, scored beside the fact leg, and for each key a revision
+    replaces the document of, the version through which the fact leg's rows of the key
+    are replaced."""
+
+    documents: tuple[dict[str, Any], ...] = ()
+    replaced: Mapping[RowKeyInNamespace, int] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class SearchQuery:
     """Inputs to one memory.search call. Everything wire-validated
@@ -192,6 +212,9 @@ class SearchQuery:
     # parameters. When set, the fact leg ranks only the stored vectors that statement
     # names, in place of its live-state tests and its filters. None = today's rows.
     as_of_set: tuple[str, dict[str, Any]] | None = None
+    # Under the Postgres authority, the namespace's revisions ClickHouse may not hold yet,
+    # scored beside the fact leg (`Overlay`). None = the fact leg reads ClickHouse alone.
+    overlay: Overlay | None = None
     # Recency-intent boost. When the query is asking about
     # CURRENT state ("what is my latest X", "where do I work now",
     # "what is my most recent Y"), bias the rank_score toward rows
@@ -314,6 +337,8 @@ class SearchHit:
     # row's hit or a row lifting its excerpt: what the Postgres authority checks it by.
     # Not on the wire.
     chunk: ChunkRef | None = None
+    # Scored from the overlay (`Overlay`), not read from ClickHouse. Not on the wire.
+    overlaid: bool = False
 
 
 def row_identity(row: Mapping[str, Any]) -> RowIdentity | None:

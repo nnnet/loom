@@ -556,9 +556,11 @@ thresholds and windows over `sli_minute`. They are the org's alone and leave out
 
 Under the Postgres authority a write answers at its commit and becomes searchable once its
 memory row and search document are in ClickHouse
-([storage authority](../architecture/storage-authority.md#publication)). A search that
-finds earlier writes not yet there waits for them, up to `LOOM_PG_PROJECTION_WAIT_MS`
-(default 2000 ms), and answers 503 `PROJECTION_BEHIND` past it.
+([storage authority](../architecture/storage-authority.md#publication)). A search scores
+writes not yet there from Postgres; a read at the barrier, or a search of a namespace with
+more of them than `LOOM_PG_ADMISSION_GAP_ROWS`, waits for them, up to
+`LOOM_PG_PROJECTION_WAIT_MS` (default 2000 ms), and answers 503 `PROJECTION_BEHIND` past
+it.
 
 | Objective                                   | Target                                                                                                            | Signal                                                                              |
 | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |

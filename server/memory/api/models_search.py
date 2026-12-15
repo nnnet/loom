@@ -653,6 +653,8 @@ class _MemorySearchHit(BaseModel):
     _row_version: int = 0
     # A chunk made into its row's hit shows the chunk's type, not the row's.
     _chunk_typed: bool = False
+    # Scored from the search overlay, before ClickHouse holds its row.
+    _row_overlaid: bool = False
     # Digest recorded by the leg that retrieved this body and digest confirmed by the head.
     _row_content_sha256: str = ""
     _guidance_content_sha256: str = ""

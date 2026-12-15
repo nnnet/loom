@@ -23,6 +23,7 @@ from server.memory.app import identity as identity_app
 from server.memory.app.identity import EntityIdentity
 from server.memory.app.search.query_plan import _enrichment_parser_gate_active
 from server.memory.domain.graph_quality import names_only
+from server.memory.domain.search_types import Overlay
 
 log = logging.getLogger(__package__)
 
@@ -81,8 +82,10 @@ class _SearchRun:
     # The term leg (`term_leg.launch`), launched once the search is admitted and joined
     # after the verdict.
     term_task: asyncio.Task[Any] | None = None
-    # Sequential reads, entered when the Postgres barrier's statement found a delivery owed
-    # or a write stamp within the window (`pg_validation.admit`), and left by `close`.
+    # Each namespace's search overlay under the Postgres authority (`overlay.admit`).
+    overlays: dict[str, Overlay] = field(default_factory=dict)
+    # Sequential reads, entered when the gap read found a write stamp within the window or
+    # a barrier waited (`overlay.admit`), and left by `close`.
     sequential_scope: ExitStack = field(default_factory=ExitStack)
 
     async def __aenter__(self) -> _SearchRun:

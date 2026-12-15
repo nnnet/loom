@@ -45,10 +45,13 @@ async def _written_within_window(
 
 def _newest_hit_age_s(hits: list[Any], *, now: datetime | None = None) -> float:
     """Seconds since the most recently ingested hit (`created_at`, ingest
-    time); +inf when no hit carries a parseable one."""
+    time); +inf when no hit carries a parseable one. A hit scored from the search overlay
+    was read from Postgres, not from a replica that may lag: it does not count."""
     best = float("inf")
     ref = now or naive_utc_now()
     for h in hits:
+        if getattr(h, "_row_overlaid", False):
+            continue
         raw = str(getattr(h, "created_at", "") or "")[:19].replace("T", " ")
         if not raw or raw.startswith("1970"):
             continue

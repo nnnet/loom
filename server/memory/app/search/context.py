@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from server.memory.app.search.budget import SearchBudget
     from server.memory.domain.query_intent import QueryIntent
     from server.memory.domain.query_planner import MemorySearchPlan
+    from server.memory.domain.search_types import Overlay
 
 
 # A hit's version by (namespace, agent, user_id, session_id, memory_key).
@@ -75,6 +76,8 @@ class SearchContext:
     # False for unscoped/wildcard tokens (order is not meaningful; the
     # visibility-based fallback applies instead).
     namespace_order_authoritative: bool = False
+    # Under the Postgres authority, each namespace's search overlay (`overlay.admit`).
+    overlays: dict[str, Overlay] = field(default_factory=dict)
 
     # The set-question instance phrases (plan phase 6); each runs as a supplemental leg.
     set_expansion_phrases: list[str] = field(default_factory=list)

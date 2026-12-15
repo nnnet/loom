@@ -440,10 +440,11 @@ retried or released, one that still owes its memory row (`targets` holds 1) and 
 payload to send starts every `graph_relink` sweep no later than its commit, so each sweep
 reads every row written since then
 ([delivery](../architecture/storage-authority.md#delivery)). While one owes its memory row
-or search document (`targets` holds 1 or 2) and its revision is its key's live head, a
-`memory.search` of its namespace answers with `memory.search: writes_parked` in `degraded`;
-a search with a time field does so for any revision that owes its memory row (`targets`
-holds 1) and whose payload is not cleared
+or search document (`targets` holds 1 or 2), a `memory.search` of its namespace scores it
+from Postgres; past the gap's cap (`LOOM_PG_ADMISSION_GAP_ROWS`) the search answers with
+`memory.search: writes_parked` in `degraded` while its revision is its key's live head,
+and a search with a time field does so for any revision that owes its memory row
+(`targets` holds 1) and whose payload is not cleared
 ([search](../architecture/storage-authority.md#search)). Once what refused them is fixed,
 `loom deliveries release --apply` makes the parked deliveries due again with their
 attempts at 0 (`--org`, and `--namespace` with it, narrow it; without `--apply` it counts

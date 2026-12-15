@@ -382,7 +382,7 @@ The hash is the `content_sha256` that `memory.get` serves for the fact, which is
 
 That read cites no hash for a high-sensitivity fact, for a value larger than `LOOM_NAMESPACE_REPORT_HASH_MAX_BYTES` (0 cites none), or for a fact revised while it ran. Such a fact is listed with `apply: null` under a `flagged`, `stale` or `pin` finding: an empty `if_match_sha256` is no precondition, so the write it would name could overwrite a change made since the report. An `unpin` finding compares no hash and always names its write.
 
-A fact that is no longer live when its revision is read is left out, so a list can hold fewer than `limit` findings while a fact is being deleted. Under the [Postgres memory authority](storage-authority.md) a fact is listed only while the ClickHouse row the report read is the live head of its key there. The report's reads start once ClickHouse holds every revision the namespace committed, at the barrier a search waits at: past that wait the call answers 503 `PROJECTION_BEHIND`, and 503 `POSTGRES_UNAVAILABLE` when Postgres does not answer.
+A fact that is no longer live when its revision is read is left out, so a list can hold fewer than `limit` findings while a fact is being deleted. Under the [Postgres memory authority](storage-authority.md) a fact is listed only while the ClickHouse row the report read is the live head of its key there. The report's reads start once ClickHouse holds every revision the namespace committed, at the barrier: past that wait the call answers 503 `PROJECTION_BEHIND`, and 503 `POSTGRES_UNAVAILABLE` when Postgres does not answer.
 
 ## The dashboard tab
 

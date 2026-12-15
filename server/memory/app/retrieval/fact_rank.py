@@ -58,6 +58,8 @@ class _FactRankTerms:
     # The per-mode rank expression, then the tail's prior group.
     rank_score_expr: str = ""
     prior_group_select: str = "0.0"
+    # The statement's `distance` over its `value_distance`, set with the fact leg's SQL.
+    distance_expr: str = "value_distance"
 
 
 def _fact_intent_boosts(q: SearchQuery, params: dict[str, Any]) -> tuple[str, str, str, str, str]:

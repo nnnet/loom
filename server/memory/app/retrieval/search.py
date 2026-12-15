@@ -22,6 +22,7 @@ from server.memory.app.retrieval.fact_rank import (
 )
 from server.memory.app.retrieval.fact_sql import _fact_leg_sql
 from server.memory.app.retrieval.fusion import _rerank_fact_pool
+from server.memory.app.retrieval.gap_leg import gap_leg_sql, overlaid
 from server.memory.app.retrieval.lexical import _bm25_precursor, compound_match
 from server.memory.app.retrieval.pool import _finish_pool
 from server.memory.app.retrieval.retry import (
@@ -141,14 +142,30 @@ def _apply_plane_mask(q: SearchQuery) -> SearchQuery:
 
 
 def _fact_rows_task(
-    ch: _CHClient, q: SearchQuery, params: dict[str, Any], fact_sql: str
+    ch: _CHClient,
+    q: SearchQuery,
+    params: dict[str, Any],
+    fact_sql: str,
+    gap: tuple[str, dict[str, Any]] | None = None,
 ) -> Awaitable[list[dict[str, Any]]]:
-    """Phase 7 of `vector_search`: the fact leg's read as one awaitable, with
-    the reinforcement fold riding inside."""
+    """Phase 7 of `vector_search`: the fact leg's read as one awaitable, with the gap leg
+    beside it (`gap`, its statement and parameters) and the overlay merged into its rows
+    (`gap_leg.overlaid`), and the reinforcement fold riding inside."""
     fact_rows_task = _spanned(
         "ch.query.memory_embeddings.ann",
         _query_all_retrying_empty_block(ch, fact_sql, params),
     )
+
+    async def _with_overlay() -> list[dict[str, Any]]:
+        gap_rows: list[dict[str, Any]] = []
+        if gap is None:
+            fact_rows: list[dict[str, Any]] = await fact_rows_task
+        else:
+            gap_task = _spanned("ch.query.memory_gap", ch.query_all(*gap))
+            fact_rows, gap_rows = await gather_or_cancel(fact_rows_task, gap_task)
+        if q.overlay is None:
+            return fact_rows
+        return overlaid(q, fact_rows, gap_rows, int(params["internal_limit"]))
 
     # The usage fold's reinforcement lives in a side table;
     # read it for the candidates by key (one primary-key statement, ~25 KB,
@@ -159,7 +176,7 @@ def _fact_rows_task(
     fold_reinforcement = (q.reinforcement_weight or 0.0) > 0
 
     async def _fact_rows_with_fold() -> list[dict[str, Any]]:
-        fact_rows: list[dict[str, Any]] = await fact_rows_task
+        fact_rows = await _with_overlay()
         if fact_rows and fold_reinforcement:
             await _spanned(
                 "ch.query.memory_reinforcement",
@@ -256,6 +273,7 @@ def _fact_rows_to_hits(
             speaker=speaker_from_tags(r.get("tags")),
             about_other="about:other" in [str(t) for t in (r.get("tags") or [])],
             tags=[str(t) for t in (r.get("tags") or []) if t],
+            overlaid=bool(r.get("overlaid")),
             score_components={
                 "semantic": max(0.0, 1.0 - float(r["distance"])),
                 "rank_score": float(r["rank_score"]),
@@ -428,7 +446,7 @@ async def _vector_search(q: SearchQuery, ch: _CHClient) -> list[SearchHit]:
     _fact_rank_tail(q, params, t)
 
     fact_sql = await _fact_leg_sql(q, ch, where, params, t)
-    rows_task = _fact_rows_task(ch, q, params, fact_sql)
+    rows_task = _fact_rows_task(ch, q, params, fact_sql, gap_leg_sql(q, where, params, t))
     rows, chunk_hits, lexical_pool, record_hits = await _gather_legs(ch, q, params, rows_task)
 
     hits = _fact_rows_to_hits(rows, q, t.lexical_score_expr)
