@@ -7,6 +7,7 @@ leg's stages, the lexical union fallback, the key-match arm, graph / triple
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from server.core.tag_sql import TagFilter
@@ -1043,6 +1044,29 @@ async def _revision_cursors(ch: RecordingCH, c: dict[str, Any]) -> None:
     await steps_memory._delete_namespace_cursors(ORG, {NS}, ch)  # type: ignore[arg-type]
 
 
+class _Runner:
+    """The migrate runner's clickhouse_connect client, recorded in `ch`. Each read counts
+    one, so the step reaches its drop."""
+
+    def __init__(self, ch: RecordingCH) -> None:
+        self.ch = ch
+
+    def query(self, sql: str, parameters: Any = None, settings: Any = None) -> Any:
+        self.ch.calls.append(("query_all", sql, dict(parameters or {})))
+        return SimpleNamespace(result_rows=[(1,)])
+
+    def command(self, sql: str, settings: Any = None) -> None:
+        self.ch.calls.append(("command", sql, {}))
+
+
+async def _queue_view_drop(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """Postgres mode's drop of the code-link queue's view, once the worker's marker is
+    written: the view and marker reads and the drop."""
+    from server.core.schema import link_queue_view
+
+    link_queue_view.drop(_Runner(ch))  # type: ignore[arg-type]
+
+
 # The scrub finds one rescan entry whose `after` names a memory of the erased namespace.
 _RESCAN_ROWS = rows_by_substring(
     {
@@ -1308,6 +1332,11 @@ def cases() -> list[Case]:
             _revision_cursors,
             {},
             rows=_RESCAN_ROWS,
+        ),
+        Case(
+            "code_links.queue_view_drop",
+            "server.core.schema.link_queue_view",
+            _queue_view_drop,
         ),
         Case(
             "code_links.unlinked_reads",

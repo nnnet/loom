@@ -24,6 +24,9 @@ Invariants:
   ledger that holds file N, and `stranded` (refused) for one that holds only
   some of the files it replaces.
 - The non-dry apply runs under the cross-container lock (`migrate_lease`).
+- Under the Postgres authority every non-dry run, with files pending or not, ends by
+  dropping the code-link queue's view once the link worker's first pass has run
+  (`link_queue_view`), outside the lock and with no ledger record.
 
 Connection: the `LOOM_CH_*` settings, read through `server.settings` so `.env`
 applies; port 8443 or `LOOM_CH_SECURE=true` opens TLS.
@@ -51,6 +54,7 @@ from server.core.leases import LOCK_TABLE
 from server.core.paths import MIGRATIONS_DIR
 from server.core.schema import (
     block_columns,
+    link_queue_view,
     partition_layout,
     preflight,
     table_rebuild,
@@ -1159,6 +1163,8 @@ def main(
             except (LedgerEngineError, preflight.PreflightError) as e:
                 print("  ✗", e.reason, file=sys.stderr)
                 return 1
+        # nothing pending after a ClickHouse restore, which can bring the view back
+        _drop_link_queue_view(ch, dry=args.dry_run)
         print(f"  ✓ no pending migrations ({len(applied)} already applied)")
         return 0 if (report.clean or not args.strict or not args.dry_run) else 1
 
@@ -1179,10 +1185,40 @@ def main(
     # The apply path is serialised across containers by the KeeperMap lock; the file lock in
     # server/main.py stays the intra-container fast path.
     try:
-        return fence(lambda: _apply_under_lease(ch, files, to_apply))
+        rc = fence(lambda: _apply_under_lease(ch, files, to_apply))
     except KeeperRequired as e:
         print(f"  ✗ {e}", file=sys.stderr)
         return 1
+    if rc == 0:
+        # after the files: one of them may create the view
+        _drop_link_queue_view(ch, dry=False)
+    return rc
+
+
+def _drop_link_queue_view(ch: Client, *, dry: bool) -> None:
+    """Under the Postgres authority, drop the code-link queue's view once the worker's first
+    pass has run (`link_queue_view`), outside the migration lease: one idempotent statement.
+    A dry run says it would. A failure is reported and leaves the view to the next run,
+    since the view costs a part per insert and changes no answer."""
+    from server.core import pg
+
+    if not pg.enabled():
+        return
+    view = f"loom.{link_queue_view.VIEW}"
+    try:
+        if dry:
+            if link_queue_view.due(ch):
+                print(
+                    f"  → {view}: dropped by a run that applies (the link worker's first pass ran)"
+                )
+            return
+        if link_queue_view.drop(ch):
+            print(f"  ✓ dropped {view}: the code-link worker reads revisions by seq")
+    except Exception as e:  # noqa: BLE001 — a view left in place only costs parts; the next run drops it
+        logging.getLogger(__name__).warning("%s not dropped: %s", view, e)
+        print(
+            f"  ! {view} not dropped ({type(e).__name__}); the next run drops it", file=sys.stderr
+        )
 
 
 if __name__ == "__main__":

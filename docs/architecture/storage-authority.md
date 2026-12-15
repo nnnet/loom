@@ -1578,6 +1578,19 @@ notes where it stopped in the entries that hold its last identity, so however ma
 are owed, a page costs a fixed number of statements and a pass past its deadline runs one
 page.
 
+Right after it writes the marker, the first pass drops `memory_code_link_queue_mv`, the view
+that queues every `loom.memory` insert, and every later `loom migrate` run under the
+Postgres authority drops it again when a ClickHouse restore brings it back
+(`server/core/schema/link_queue_view.py`). The drop waits for the marker, since a row
+published between a drop and the first pass would be neither queued nor above a first-pass
+cursor; that is also why a pass takes a missing view as the marker. The worker runs the drop
+in a thread, the replicas' wait bounded by `LOOM_MEMORY_CODE_LINKS_INTERVAL_SECONDS`, and a
+drop that fails leaves the view, which costs a part per insert, to the next migrate run. A
+migrate run sends it outside the migration lease: two processes that drop the view at once
+both succeed. `/v1/admin/schema.status` does not count the dropped view as drift. The queue
+table stays, under erasure, and is empty once its TTL has passed. ClickHouse-only keeps the
+view.
+
 A refused org's cursors and entries hold, and are read once the org is active again. The
 keys of an org the generation read returns no namespace of, a deleted org's, are deleted. A
 namespace erasure deletes the namespace's cursor and entry, and the next pass reads it from

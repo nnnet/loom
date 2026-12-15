@@ -136,6 +136,12 @@ out the partition key of the memory tables and of the tenant-partitioned tables 
 vector index ([partitioning](../architecture/clickhouse.md#partitioning-and-ttl)), and waits
 for every mutation a file issues before recording it (`LOOM_MIGRATE_MUTATION_WAIT_S`).
 
+Under the Postgres authority every run that applies, with files pending or not, ends by
+dropping `memory_code_link_queue_mv` once the code-link worker's first pass has run. The
+step runs after the files, outside the migration lock, and keeps no ledger record; a dry run
+says whether a run would drop the view. ClickHouse-only keeps the view ([storage
+authority](../architecture/storage-authority.md#the-code-link-workers-cursors)).
+
 **Block-number columns.** A lightweight `UPDATE` needs `enable_block_number_column` and
 `enable_block_offset_column` on its table, which `032_table_settings.sql` and
 `171_retention_stamps.sql` set with `ALTER TABLE … MODIFY SETTING`. ClickHouse 26.11.16

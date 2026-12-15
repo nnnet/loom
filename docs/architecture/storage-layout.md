@@ -387,7 +387,9 @@ them:
 
 `memory_code_link_queue` is not merged: in Postgres mode the journal already orders
 every write, so from wave 2 the code-link worker reads `memory_revisions` from its
-[cursor](#cursors); ClickHouse-only keeps the queue.
+[cursor](#cursors). There its view, `memory_code_link_queue_mv`, is dropped once the
+worker's first pass has run; the table stays, under erasure, and is empty once its TTL has
+passed. ClickHouse-only keeps the queue, its view and its reads.
 
 ### Deliveries
 

@@ -62,19 +62,20 @@ rerun with `--into-nonempty`, which would append it again.
 
 The manifest records each insert-fired materialized view's source and target table.
 Because an attach fires no view, restore refuses a selection that holds one end of a view
-without the other: `memory` without `memory_versions` (and `memory_code_link_queue`) would
-leave `memory.history`, `memory.redact` and `namespace.rollback` blind to the restored
-versions, and `code_term_freq` without `code_chunks` would be filled again when the code
-is re-ingested. No view joins `documents` and `document_blobs`, but restore refuses one
-without the other too: documents without their originals answer 410 on every download, and
-originals without their documents are what the originals sweep deletes. Both tools take
-`documents` before every other table, so with `--into-live` and workers running, the sweep
-never sees a restored original row before the document that names it (for the bucket's
-objects, see below). Select both ends, or pass `--allow-view-split` when the target
-already holds the rows. `dev/backup_loom.py --exclude t1,t2` leaves out tables a pass
-rebuilds, together with every table a view fills from them (`code_chunks` takes
-`code_term_freq` and `code_doc_stats` with it); `restore_loom.py --exclude` leaves tables
-of a backup out.
+without the other: `memory` without `memory_versions` (and, in ClickHouse-only,
+`memory_code_link_queue`, whose view the Postgres authority drops once the code-link
+worker's first pass has run) would leave `memory.history`, `memory.redact` and
+`namespace.rollback` blind to the restored versions, and `code_term_freq` without
+`code_chunks` would be filled again when the code is re-ingested. No view joins `documents`
+and `document_blobs`, but restore refuses one without the other too: documents without their
+originals answer 410 on every download, and originals without their documents are what the
+originals sweep deletes. Both tools take `documents` before every other table, so with
+`--into-live` and workers running, the sweep never sees a restored original row before the
+document that names it (for the bucket's objects, see below). Select both ends, or pass
+`--allow-view-split` when the target already holds the rows.
+`dev/backup_loom.py --exclude t1,t2` leaves out tables a pass rebuilds, together with every
+table a view fills from them (`code_chunks` takes `code_term_freq` and `code_doc_stats` with
+it); `restore_loom.py --exclude` leaves tables of a backup out.
 
 Document originals (`document_blobs`) are binary. The dump writes them as raw bytes and
 sets `output_format_json_validate_utf8 = 0` itself, so a profile that validates UTF-8
@@ -138,7 +139,7 @@ python dev/backup_loom.py --out-dir ./backups/$(date +%F) [--org acme] [--tables
 python dev/restore_loom.py --in-dir ./backups/<date> --database loom_restore --dry-run
 python dev/restore_loom.py --in-dir ./backups/<date> --database loom_restore --skip-idempotency
 python dev/restore_loom.py --in-dir ./backups/<date> --into-live \
-  --tables memory,memory_versions,memory_code_link_queue   # one end of a view needs the other
+  --tables memory,memory_versions,memory_code_link_queue   # one end of a view needs the other (the queue's in ClickHouse-only)
 ./scripts/ops/backup_drill.sh [--full-restore] [--postgres]   # round trip into scratch databases
 ```
 

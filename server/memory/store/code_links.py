@@ -18,6 +18,7 @@ from server.core.datetimes import naive_utc_now
 from server.core.final_reads import keyed_by_index
 from server.core.key_range import after_key_params, after_key_sql
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
+from server.core.schema import link_queue_view
 from server.core.tombstone_purge import purge_tombstones
 from server.memory.domain.code_link_keys import IDENTITY, LINK_KEY, REF_KEY, QueuePosition
 from server.memory.domain.temporal_sql import served_status_sql
@@ -805,15 +806,11 @@ async def queue_namespaces(since_us: int, *, ch: _CHClient | None = None) -> lis
     return sorted((str(r["org"]), str(r["namespace"])) for r in rows)
 
 
-QUEUE_VIEW = "memory_code_link_queue_mv"
-
-
 async def queue_view_listed(*, ch: _CHClient | None = None) -> bool:
-    """Whether `system.tables` lists the view that queues every loom.memory insert."""
+    """Whether `system.tables` lists the view that queues every loom.memory insert; under
+    Postgres it is dropped once the link worker's first pass has run (`link_queue_view`)."""
     row = await (ch or _default_client()).query_one(
-        "SELECT count() AS n FROM system.tables WHERE database = currentDatabase() "
-        "AND name = {view:String}",
-        params={"view": QUEUE_VIEW},
+        link_queue_view.LISTED_SQL, params={"view": link_queue_view.VIEW}
     )
     return bool(row and int(row["n"]))
 

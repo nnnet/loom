@@ -1721,6 +1721,7 @@ jobs:
           tests/integration/test_pg_head_readers.py
           tests/integration/test_memory_code_links_pg.py
           tests/integration/test_memory_code_link_cursors_pg.py
+          tests/integration/test_code_link_view_drop_pg.py
           tests/integration/test_pg_content_keys.py
           tests/integration/test_pg_commit_generation.py
           tests/integration/test_pg_file_rows.py

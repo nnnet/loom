@@ -147,6 +147,7 @@ async def admin_schema_status() -> SchemaStatusOutput:
     Missing and extra objects are the differences between the expected and live sets.
     """
 
+    from server.core.schema import link_queue_view
     from server.core.schema.journal import live_objects
     from server.core.schema.migrate_lease import RUNNER_TABLES
     from server.insights.domain.analysis import EVENT_VIEWS
@@ -159,6 +160,9 @@ async def admin_schema_status() -> SchemaStatusOutput:
 
     # Skip internal MV inner_id.* tables — repo helper filters them.
     present = set(await admin_repo.list_loom_tables())
+    if pg.enabled() and link_queue_view.VIEW not in present:
+        # The Postgres authority drops it once the code-link worker's first pass has run.
+        expected.discard(link_queue_view.VIEW)
     missing = sorted(expected - present)
     extra = sorted(present - expected)
     return SchemaStatusOutput.model_validate(

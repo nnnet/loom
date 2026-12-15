@@ -9,14 +9,17 @@ The worker's state namespace (`memory_links.MEMORY_CURSOR_NS`, org '') holds:
 - `seq/<org>/<namespace>`: the namespace's cursor (`SeqCursor`);
 - `rescan/<org>/<namespace>`, or `rescan/<org>/` for the whole org: a range of
   `loom.memory` still to rescan, with the identity its rescan has read to (`after`);
-- `revisions`: the first pass has run.
+- `revisions`: the first pass has run. The pass then drops the view that fills the queue,
+  as every later migrate run does (`server.core.schema.link_queue_view`).
 Only the worker writes them, under its `code_links/queue` lease, which the erasure steps
 of the link tables also take.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import random
 import time
 from collections import deque
@@ -29,6 +32,7 @@ from server.code.app import memory_links as code
 from server.core import org_registry
 from server.core.ch import sequential_reads
 from server.core.ch_params import fitting
+from server.core.schema import link_queue_view
 from server.memory.app import code_link_pass as link_pass
 from server.memory.app import code_links
 from server.memory.domain.code_link_keys import (
@@ -41,10 +45,13 @@ from server.memory.domain.code_link_keys import (
 from server.memory.store import code_links as store
 from server.memory.store import pg_memory
 from server.memory.store.pg_memory import LinkShare, LinkWatermark
+from server.settings import settings
 from server.workers import pass_context
 
+log = logging.getLogger(__name__)
+
 NS = code.MEMORY_CURSOR_NS
-MARKER = "revisions"
+MARKER = link_queue_view.MARKER
 # A namespace whose first unread revision was committed longer ago than the queue keeps
 # a write is rescanned from ClickHouse instead (the Behind rule).
 BEHIND_S = store.QUEUE_TTL_DAYS * 86400  # not a setting: the queue's TTL, set by its schema
@@ -224,7 +231,21 @@ async def _first_pass(batch: int, state: _State) -> tuple[dict[Scope, int], floa
             cursors[(m.org, m.namespace)] = c
     await state.write_cursors(cursors)
     await code.set_link_cursor(MARKER, "1", namespace=NS)
+    await _drop_queue_view()
     return {(m.org, m.namespace): m.generation for m in marks}, clock
+
+
+async def _drop_queue_view() -> None:
+    """Drop the queue's view now, in the boot that upgrades, rather than at the next migrate
+    run. The statement is synchronous and on a Replicated database waits for the replicas,
+    so it runs in a thread, never on the workers' loop, its wait bounded by the link
+    phase's budget. A failure leaves the view to the next migrate run: the marker is
+    written, and the view only costs a part per insert."""
+    seconds = max(1, int(settings.memory_code_links_interval_seconds))
+    try:
+        await asyncio.to_thread(link_queue_view.drop_within, seconds)
+    except Exception as e:  # noqa: BLE001 — the pass goes on; the next migrate run drops the view
+        log.warning("memory_code_links: the queue's view was not dropped: %s", e)
 
 
 async def rewind_after_restore() -> int:

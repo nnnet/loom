@@ -146,6 +146,34 @@ def test_schema_status_on_lite_expects_no_analyst_views(client, monkeypatch, tmp
     assert (body["missing"], body["extra"], body["drift"]) == ([], [], False)
 
 
+@pytest.mark.parametrize(
+    ("postgres", "missing"), [(True, []), (False, ["memory_code_link_queue_mv"])]
+)
+def test_schema_status_counts_a_missing_link_queue_view_as_drift_only_in_clickhouse_only(
+    client, monkeypatch, tmp_path, postgres, missing
+):
+    # The Postgres authority drops the view once the code-link worker's first pass has run.
+    from server.core import pg
+    from server.insights.app import admin_routes
+    from server.insights.domain.analysis import EVENT_VIEWS
+
+    (tmp_path / "001_base.sql").write_text(
+        "CREATE TABLE loom.memory (value UInt8);\n"
+        "CREATE TABLE loom.memory_code_link_queue (value UInt8);\n"
+        "CREATE MATERIALIZED VIEW loom.memory_code_link_queue_mv TO loom.memory_code_link_queue"
+        " AS SELECT value FROM loom.memory;"
+    )
+    monkeypatch.setattr(admin_routes, "MIGRATIONS_DIR", tmp_path)
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+
+    async def listed():
+        return ["memory", "memory_code_link_queue", "_migration_lock", *EVENT_VIEWS]
+
+    monkeypatch.setattr(admin_repo, "list_loom_tables", listed)
+    body = client.get("/v1/admin/schema.status").json()
+    assert (body["missing"], body["extra"], body["drift"]) == (missing, [], bool(missing))
+
+
 def test_audit_summary_default_window(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

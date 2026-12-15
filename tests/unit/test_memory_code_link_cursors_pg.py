@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ import pytest
 from server.code.app import memory_links as code
 from server.core import ch as ch_module
 from server.core import pg
+from server.core.schema import link_queue_view
 from server.memory.app import code_link_cursors as cursors
 from server.memory.app import code_link_pass, code_links, code_unlinked, event_refs
 from server.memory.store import code_links as store
@@ -52,6 +54,7 @@ class World:
     # the repositories the queue reader's last pass acknowledged
     keys: dict[str, str] = field(default_factory=lambda: {"repos": '[["o0", "code-a"]]'})
     view: bool = True
+    drop_fails: bool = False
     queued: list[tuple[str, str, int]] = field(default_factory=list)  # org, ns, µs
     # ClickHouse's loom.memory: identities a rescan reads
     stored: list[tuple[str, ...]] = field(default_factory=list)
@@ -173,6 +176,17 @@ class World:
         self.log.append("ch:view")
         return self.view
 
+    def drop_view(self, seconds: int) -> bool:
+        """The migrate runner's drop step, run in a thread: drops the view once the marker
+        is written."""
+        assert threading.current_thread() is not threading.main_thread(), "off the loop"
+        self.log.append("ch:drop view")
+        if self.drop_fails:
+            raise TimeoutError("the replicas did not answer in time")
+        dropped = self.view and bool(self.keys.get(cursors.MARKER))
+        self.view = self.view and not dropped
+        return dropped
+
     async def queue_namespaces(self, since_us: int) -> list[tuple[str, str]]:
         assert ch_module.sequential_reads_active(), "the queue's tail is read sequentially"
         self.log.append("ch:queue")
@@ -218,6 +232,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         monkeypatch.setattr(code, name, getattr(w, name))
     monkeypatch.setattr(code, "code_namespaces", lambda: ["code-a"])
     monkeypatch.setattr(store, "queue_view_listed", w.view_listed)
+    monkeypatch.setattr(link_queue_view, "drop_within", w.drop_view)
     monkeypatch.setattr(store, "queue_namespaces", w.queue_namespaces)
     monkeypatch.setattr(store, "queue_horizon", w.queue_horizon)
     monkeypatch.setattr(store, "rescan_page", w.rescan_page)
@@ -384,6 +399,32 @@ async def test_a_first_pass_cut_before_the_marker_is_run_again_and_skips_nothing
     assert "rescan/o0/n0" not in world.keys  # read to its end by this pass's rescan page
     assert world.cursor("o0", "n0").seq == 3
     assert {_mid("o0", "n0", 3), "k2"} <= _linked(world)  # by seq, and by the rescan
+
+
+@pytest.mark.asyncio
+async def test_the_first_pass_drops_the_view_once_its_marker_is_written(world: World) -> None:
+    # Fails before the drop step: the view stays after the first pass.
+    world.commit("o0", "n0")
+    world.keys["queue"] = "[]"
+    await _pass(world)
+    marker = world.log.index(f"ch:set {cursors.MARKER}")
+    assert world.log[marker + 1] == "ch:drop view"  # in a thread, after the marker
+    assert not world.view
+    await _pass(world)  # a later pass neither asks about the view nor drops it
+    assert "ch:view" not in world.log and "ch:drop view" not in world.log
+
+
+@pytest.mark.asyncio
+async def test_a_drop_that_fails_leaves_the_pass_and_its_marker(world: World) -> None:
+    world.commit("o0", "n0", n=2)
+    world.owed.add(("o0", "n0", 1))  # both read by seq after the first pass
+    world.keys["queue"] = "[]"
+    world.drop_fails = True
+    result = await _pass(world)
+    assert world.keys[cursors.MARKER] == "1" and world.view  # the next migrate run drops it
+    assert world.cursor("o0", "n0").seq == 2
+    assert {_mid("o0", "n0", 1), _mid("o0", "n0", 2)} <= _linked(world)
+    assert result.errors == []
 
 
 @pytest.mark.asyncio
