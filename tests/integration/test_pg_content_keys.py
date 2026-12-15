@@ -920,17 +920,27 @@ async def test_the_boot_seals_the_plain_rows_once_and_rewrites_their_tables(
     assert await content_keys.seal_at_boot(boot.sealed_tables()) == 0
 
 
+@pytest.mark.parametrize(
+    ("elsewhere", "isolation", "statement"),
+    [(False, "repeatable_read", "SELECT 1"), (True, "read_committed", "SELECT txid_current()")],
+    ids=["a snapshot in this database", "an xid in another database"],
+)
 async def test_the_boot_rewrites_once_no_older_snapshot_can_see_the_plain_rows(
     plain: Any,
     admin: Any,
     dsn: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    elsewhere: bool,
+    isolation: str,
+    statement: str,
 ) -> None:
     """VACUUM FULL copies a dead row version that an open snapshot can still see: a session
     whose snapshot is older than the seal, holding no lock on the tables, keeps the boot
-    from rewriting until it ends, and the rewrite then leaves no page of the plain rows.
-    Fails when the boot rewrites and sets its mark while that snapshot is open."""
+    from rewriting until it ends, and the rewrite then leaves no page of the plain rows. So
+    does a transaction in another database whose xid is older, which the rewrite's own
+    snapshot counts as running. Fails when the boot rewrites and sets its mark while either
+    is open."""
     import asyncpg
 
     from server import boot
@@ -941,20 +951,20 @@ async def test_the_boot_rewrites_once_no_older_snapshot_can_see_the_plain_rows(
         yield plain
 
     async def waits() -> bool:
-        return "waits for session" in caplog.text
+        return f"session {older.get_server_pid()} of" in caplog.text
 
     monkeypatch.setattr(pg, "migration_session", session)
-    older = await asyncpg.connect(dsn)
+    older = await asyncpg.connect(os.environ["LOOM_PG_DSN"] if elsewhere else dsn)
     try:
-        snapshot = older.transaction(isolation="repeatable_read")
-        await snapshot.start()
-        await older.fetchval("SELECT 1")  # the snapshot, taken before the seal
+        held = older.transaction(isolation=isolation)
+        await held.start()
+        await older.fetchval(statement)  # the snapshot or the xid, taken before the seal
         with caplog.at_level(logging.WARNING, logger="server.core.content_keys"):
             sealing = asyncio.create_task(content_keys.seal_at_boot(boot.sealed_tables()))
             await eventually(waits, description="the boot names the older session")
             assert not sealing.done()
             assert not await admin.fetchval("SELECT EXISTS (SELECT 1 FROM loom.content_seal)")
-            await snapshot.rollback()
+            await held.rollback()
             assert await asyncio.wait_for(sealing, 30) == 8
     finally:
         await older.close()

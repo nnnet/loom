@@ -138,12 +138,12 @@ _SHARED_SCRUB = """ALTER TABLE loom.shared UPDATE value = '"[REDACTED]"'"""
 # an insert, never a mutation.
 _SHARED_VERSIONS_SCRUB = """ALTER TABLE loom.shared_versions UPDATE value = '"[REDACTED]"'"""
 _MARK_REDACTED = ", redacted_at = {ts:DateTime}, redaction_reason = {rb:String}"
-# The named version, by the key.
-_NAMED = (
+# The named memory, by the key, and its named version.
+_MEMORY = (
     "namespace = {ns:String} AND agent = {agent:String} AND user_id = {u:String}"
     " AND session_id = {sid:String} AND memory_key = {key:String} AND memory_id = {mid:UUID}"
-    " AND version = {v:UInt64}"
 )
+_NAMED = _MEMORY + " AND version = {v:UInt64}"
 # Under Postgres a copy or a profile version already redacted keeps its first time and
 # reason here too, as the authority's rows do: the boot cleared the rejection reason an
 # earlier build's redaction left in them (`sealed_memory.seal_stored`), so the authority
@@ -170,10 +170,8 @@ _UNSCRUBBED = "(redacted_at IS NULL OR rejection_reason != '')"
 # memory. The named version takes the latest call's time and reason; a copy or a profile
 # version already scrubbed keeps its first.
 _REDACTED_ROWS = (
-    "org = {org:String}\n"
-    "  AND ((namespace = {ns:String} AND agent = {agent:String} AND user_id = {u:String}"
-    " AND session_id = {sid:String} AND memory_key = {key:String} AND memory_id = {mid:UUID}"
-    " AND (version = {v:UInt64} OR (version IN {copies:Array(UInt64)} AND " + _UNSCRUBBED + ")))"
+    "org = {org:String}\n  AND ((" + _MEMORY + " AND (version = {v:UInt64}"
+    " OR (version IN {copies:Array(UInt64)} AND " + _UNSCRUBBED + ")))"
     " OR (" + _UNSCRUBBED + " AND " + _BUILT_FROM + "))"
 )
 

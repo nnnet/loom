@@ -189,29 +189,33 @@ async def seal_tables(conn: Any, tables: Sequence[SealedTable]) -> int:
     return sealed
 
 
-# The sessions of this database, standbys (a walsender's feedback, which has no database),
-# replication slots and prepared transactions whose snapshot or transaction is older than
-# $1, an xid: each can still see a row version that an update before $1 left dead, which
-# VACUUM FULL then copies. A lazy VACUUM's snapshot holds back no row version.
+# What keeps VACUUM FULL copying a row version that an update before $1, an xid, left dead:
+# a session of this database or a standby (a walsender's feedback, which has no database)
+# whose snapshot is older, a replication slot whose xmin is older, and a session or prepared
+# transaction of any database whose xid is older, which VACUUM FULL's own snapshot counts as
+# running. A lazy VACUUM's snapshot holds back no row version.
 _OLDER_SNAPSHOTS = """
 SELECT format('session %s of %s', a.pid, coalesce(a.usename, 'a background process')) AS holder
 FROM pg_stat_activity a
-WHERE a.pid <> pg_backend_pid() AND (a.datname = current_database() OR a.datid IS NULL)
+WHERE a.pid <> pg_backend_pid()
   AND a.pid NOT IN (SELECT v.pid FROM pg_stat_progress_vacuum v)
-  AND (age(a.backend_xmin) > age($1::xid) OR age(a.backend_xid) > age($1::xid))
+  AND (age(a.backend_xid) > age($1::xid)
+       OR ((a.datname = current_database() OR a.datid IS NULL)
+           AND age(a.backend_xmin) > age($1::xid)))
 UNION ALL
 SELECT format('replication slot %s', slot_name) FROM pg_replication_slots
 WHERE age(xmin) > age($1::xid)
 UNION ALL
 SELECT format('prepared transaction %s', gid) FROM pg_prepared_xacts
-WHERE database = current_database() AND age(transaction) > age($1::xid)
+WHERE age(transaction) > age($1::xid)
 """
 
 
 async def _wait_for_older_snapshots(conn: Any) -> None:
-    """Wait until nothing that started before now can see a row version this session's
+    """Wait until nothing that started before now keeps a row version this session's
     updates left dead (`_OLDER_SNAPSHOTS`), so that a rewrite copies none of them. A backup
-    or monitoring session that holds a snapshot is waited for, and named every 30 s."""
+    or monitoring session that holds a snapshot, or a transaction in another database of the
+    server, is waited for, and named every 30 s."""
     after = await conn.fetchval("SELECT pg_snapshot_xmax(pg_current_snapshot())::xid")
     for waited in itertools.count():
         holders = [r["holder"] for r in await conn.fetch(_OLDER_SNAPSHOTS, after)]

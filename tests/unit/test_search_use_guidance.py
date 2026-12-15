@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from server.core.seal import SEALED
 from server.identity.domain.read_scope import ReadFilters
 from server.memory.api.models_crud import CodeLink
 from server.memory.api.models_search import MemorySearchInput, _MemorySearchHit
@@ -224,15 +225,21 @@ async def test_postgres_guidance_projection_decodes_sparse_defaults(
 ) -> None:
     async def fetch(query: str, *params: Any) -> list[dict[str, Any]]:
         assert params == tuple([part] for part in _KEY)
+        # the head's stored row, sparse and sealed, beside its typed columns; a head that is
+        # no procedure comes without its ciphertext and its key
+        row = sealed({"source_class": "asserted", "requires_review": 0, **stored})
+        procedural = stored["memory_type"] == "procedural"
+        if not procedural:
+            del row[SEALED]
         return [
             {
                 **dict(zip(IDENTITY_COLUMNS, _KEY, strict=True)),
                 "memory_id": "m",
                 "version": 42,
                 "content_sha256": "c" * 64,
-                # the head's stored row, sparse and sealed, beside its typed columns
-                "row": sealed({"source_class": "asserted", "requires_review": 0, **stored}),
-                "content_key": CONTENT_KEY,
+                "procedural": procedural,
+                "row": row,
+                "content_key": CONTENT_KEY if procedural else None,
             }
         ]
 

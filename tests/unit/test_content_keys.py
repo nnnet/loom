@@ -276,11 +276,14 @@ def test_value_len_is_the_longer_of_the_value_and_its_json() -> None:
 async def test_a_guidance_read_opens_only_a_procedures_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A guidance read needs a procedure's body alone: another head comes cut to the
-    guidance columns, which are stored plain, with no key, and is not opened."""
+    """A guidance read needs a procedure's body alone: another head comes without its
+    ciphertext and its key, as the guidance columns are stored plain, and is not opened. A
+    sealed column among them fails, as such a head could not answer it."""
     procedure = {**ROW, "memory_type": "procedural", "value_json": '{"template": "t"}'}
+    other = seal_row({**ROW, "status": "active"}, KEY)
+    del other[SEALED]
     rows = [
-        {**_head({"tags": ["t"], "status": "active"}), "procedural": None},
+        {**_head(other), "procedural": None},
         {**_head(seal_row(procedure, KEY), KEY), "memory_key": "p", "procedural": True},
     ]
     sent: list[tuple[Any, ...]] = []
@@ -292,11 +295,14 @@ async def test_a_guidance_read_opens_only_a_procedures_row(
     monkeypatch.setattr(pg_memory.pg, "fetch", fetch)
     keys = [("o", "n", "a", "u", "s", "k"), ("o", "n", "a", "u", "s", "p")]
     got = await pg_memory.guidance_heads(keys, ("tags", "status"))
-    assert sent[0][-1] == ["tags", "status"]
     assert got[keys[0]] == {"tags": ["t"], "status": "active"}
     assert got[keys[1]]["procedure_fields"] == '{"template": "t"}'
+    assert f"ELSE c.row - '{SEALED}' END AS row" in pg_memory._GUIDANCE_HEADS
     key = f"CASE WHEN {pg_memory._PROCEDURAL} THEN {sealed_memory.key_sql('c')} END"
     assert key in pg_memory._GUIDANCE_HEADS
+    with pytest.raises(ValueError, match="evidence"):
+        await pg_memory.guidance_heads(keys, ("tags", "evidence"))
+    assert len(sent) == 1
 
 
 async def test_a_locked_read_selects_a_missing_key_again() -> None:

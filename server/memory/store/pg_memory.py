@@ -54,6 +54,7 @@ from server.core.errors import (
 from server.core.hashing import served_row_value
 from server.core.numbers import FLOAT32_MAX, float32
 from server.core.pg_lease import lease_deadline
+from server.core.seal import SEALED
 from server.identity.domain.read_scope import ReadFilters
 from server.memory.domain import lock as _lock
 from server.memory.domain.admission import admit
@@ -2476,12 +2477,11 @@ async def pair_still_held(
 
 # Whether head `c` is a procedure, from its memory type, which a row stores plain.
 _PROCEDURAL = "c.row->>'memory_type' = 'procedural'"
-# `guidance_heads`' read: a procedure's row whole with its content key, for its body, and
-# another head's row cut to the plain fields bound as $7, with no key, so it is not opened.
+# `guidance_heads`' read: a procedure's row whole with its content key, for its body; of
+# another head, its row without the ciphertext and no key, so it is not opened.
 _GUIDANCE_HEADS = (
-    f"SELECT {_HEAD_TYPED}, {_PROCEDURAL} AS procedural, CASE WHEN {_PROCEDURAL} THEN c.row "
-    "ELSE coalesce((SELECT jsonb_object_agg(k, c.row->k) FROM unnest($7::text[]) AS f(k) "
-    "WHERE c.row ? k), '{}') END AS row, "
+    f"SELECT {_HEAD_TYPED}, {_PROCEDURAL} AS procedural, "
+    f"CASE WHEN {_PROCEDURAL} THEN c.row ELSE c.row - '{SEALED}' END AS row, "
     f"CASE WHEN {_PROCEDURAL} THEN {key_sql('c')} END AS content_key {_EXACT_KEYS}"
 )
 
@@ -2490,12 +2490,14 @@ async def guidance_heads(
     keys: Sequence[IdentityKey], columns: tuple[str, ...]
 ) -> dict[IdentityKey, dict[str, Any]]:
     """Current-head evidence and procedure lifecycle fields for authorized exact identities:
-    only a procedure's row is opened, as `columns` hold no sealed field."""
+    only a procedure's row is opened, so `columns` may hold no sealed field."""
+    sealed = [c for c in columns if c in CONTENT_FIELDS]
+    if sealed:
+        raise ValueError(f"guidance_heads opens a procedure's row only, so it cannot read {sealed}")
     keys = [k for k in keys if not pg.unstorable(k)]
     if not keys:
         return {}
-    plain = [c for c in columns if c not in CONTENT_FIELDS]
-    rows = await pg.fetch(_GUIDANCE_HEADS, *_key_arrays(keys), plain)
+    rows = await pg.fetch(_GUIDANCE_HEADS, *_key_arrays(keys))
     evidence = {}
     for row in rows:
         if row["procedural"]:
