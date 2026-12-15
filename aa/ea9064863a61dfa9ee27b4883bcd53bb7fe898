@@ -1,0 +1,16 @@
+server/memory/app/ask/rendering.py
+  h_e36c3d654edcfe 118-133,139-144
+tests/unit/test_ask_default_prompt_golden.py
+  h_e36c3d654edcfe 149,154-162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "aaea9064863a61dfa9ee27b4883bcd53bb7fe898",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
