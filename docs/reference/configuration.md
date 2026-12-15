@@ -2197,9 +2197,11 @@ The task inbox workers and what run.complete does to a run's rows.
 
 | Variable | Type | Default | Live | Meaning |
 | --- | --- | --- | --- | --- |
-| `LOOM_TASK_LEASE_SWEEP_ENABLED` | `bool` | `True` |  | Lease sweeper: return expired leases to todo, resume deferred tasks at resume_at, escalate stale triage, and put right lease rows a race left out of step with their task. |
-| `LOOM_TASK_LEASE_SWEEP_INTERVAL_SECONDS` | `int` | `60` |  | Seconds between task-lease sweep passes while there is work. |
-| `LOOM_TASK_LEASE_SWEEP_IDLE_INTERVAL_SECONDS` | `int` | `300` |  | Seconds between task-lease sweep passes that found nothing. |
+| `LOOM_TASK_LEASE_SWEEP_ENABLED` | `bool` | `True` |  | Lease sweeper: return expired leases to todo, resume deferred tasks at resume_at, escalate stale triage, and, under ClickHouse-only, put right lease rows a race left out of step with their task. |
+| `LOOM_TASK_LEASE_SWEEP_INTERVAL_SECONDS` | `int` | `60` |  | Seconds between task-lease sweep passes while there is work; under the Postgres authority, between every two passes. |
+| `LOOM_TASK_LEASE_SWEEP_IDLE_INTERVAL_SECONDS` | `int` | `300` |  | Seconds between task-lease sweep passes that found nothing, under ClickHouse-only. |
+| `LOOM_TASK_INBOX_CACHE_SECONDS` | `int` | `5` | live | Under the Postgres authority, seconds a process keeps the inbox row task.claim, task.heartbeat, task.pull and task.defer read, so an edit of its lease length, default claimant or defer cap made in another process reaches them within this time; 0 reads it every call. ClickHouse-only reads it every call. |
+| `LOOM_RETENTION_ENDED_TASKS_DAYS` | `int` | `0` | live | Under the Postgres authority, days a task in done, failed, wont_do or cancelled is kept after it ended, then deleted by the tasks_pg_retention_sweep worker; 0 keeps every task. Its events stay in loom.task_events. ClickHouse-only keeps every task and ignores it. |
 | `LOOM_TASK_EVENT_SEND_INTERVAL_SECONDS` | `int` | `1` |  | Under the Postgres authority, seconds between passes of the always-on worker that sends the task events committed in loom.task_outbox to ClickHouse. |
 | `LOOM_TASK_EVENT_SEND_LEASE_SECONDS` | `int` | `30` |  | Seconds that worker holds the task events it claimed; a failed send's events are taken again this long, plus the insert bound, after its claim. |
 | `LOOM_TASK_WEBHOOK_DELIVER_ENABLED` | `bool` | `True` |  | Post one Standard Webhooks-signed notice per new event batch to each inbox's webhook_url; the secret comes from the env var task_inboxes.webhook_secret_ref names (`LOOM_WEBHOOK_SECRET_<ORG>__<NAME>`, one of the inbox org's own). |

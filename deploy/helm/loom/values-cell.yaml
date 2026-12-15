@@ -83,6 +83,9 @@ settingsFileWithPostgres:
   memory_search_slot_linger_ms: 25
   memory_search_slot_statements: 2
   memory_search_scan_max_threads: 2
+  # Ended tasks (done, failed, wont_do, cancelled) kept 90 days after they ended, as
+  # agent_events keeps 90 days; their events stay in task_events.
+  retention_ended_tasks_days: 90
 
 workers:
   enabled: true

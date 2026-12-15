@@ -624,10 +624,16 @@ async def transition(
 
 
 async def reassign(
-    task: Mapping[str, Any], *, cancel: Mapping[str, Any], child: Mapping[str, Any], actor: str
+    task: Mapping[str, Any],
+    *,
+    cancel: Mapping[str, Any],
+    child: Mapping[str, Any],
+    actor: str,
+    on_written: Callable[[Write, TaskRow, TaskRow], Awaitable[None]] | None = None,
 ) -> tuple[TaskRow, TaskRow] | None:
     """Cancel the task at the version its handler read and insert its replacement in
-    another inbox, both or neither; None when a write landed since. Its two statements
+    another inbox, both or neither; None when a write landed since. `on_written` runs
+    in the transaction with the two rows (their events' outbox rows). Its two statements
     take the counter rows of two inboxes, so a reassign the other way can deadlock with
     it: the transaction runs again then."""
 
@@ -639,6 +645,8 @@ async def reassign(
             new = await create(w, child)
             if new is None:
                 raise ValueError("a replacement task carries no idempotency key")
+            if on_written is not None:
+                await on_written(w, old, new)
             return old, new
 
     return await retry_deadlocks(attempt)
@@ -859,3 +867,62 @@ async def ended_age(after: datetime | None = None, *, days: int) -> float:
     0 for none."""
     age = await pg.fetchval(_ENDED_AGE, after, int(days))
     return float(age or 0)
+
+
+# ------------------------------------------------------------------ the first boot's copy
+
+# The columns the copy writes: a task row's, with when it was escalated and when it ended.
+_ENDS = ("escalated_at", "ended_at")
+_COPIED = (*COLUMNS, *_ENDS)
+# The copy's staging table, on the boot's migration session: its rows go at each commit.
+_STAGE = "CREATE TEMPORARY TABLE IF NOT EXISTS tasks_copy (LIKE loom.tasks) ON COMMIT DELETE ROWS"
+_INSERT_COPIED = (
+    f"INSERT INTO loom.tasks ({', '.join(_COPIED)}) SELECT {', '.join(_COPIED)} "
+    "FROM tasks_copy ON CONFLICT (org, task_id) DO NOTHING"
+)
+# Never back: above the floor, above the database clock in microseconds, and above
+# whatever the sequence already gave.
+_RAISE_SEQ = (
+    "SELECT setval('loom.task_seq', greatest((SELECT last_value FROM loom.task_seq), "
+    "$1::bigint, (extract(epoch FROM clock_timestamp()) * 1000000)::bigint))"
+)
+
+
+async def copy(conn: Any, rows: Sequence[Mapping[str, Any]]) -> int:
+    """Insert a page of the first boot's copy (`server/tasks/app/tasks_boot.py`), on the
+    migration session `conn` in the transaction that advances the copy's cursor: a COPY
+    into the staging table, then one insert that skips a task already copied, so a page
+    copied again adds nothing. The tasks inserted."""
+    if not rows:
+        return 0
+    await conn.execute(_STAGE)
+    records = [
+        tuple(_second(r.get(c)) if c in _ENDS else _bind(c, r.get(c)) for c in _COPIED)
+        for r in rows
+    ]
+    await conn.copy_records_to_table("tasks_copy", records=records, columns=_COPIED)
+    status = await conn.execute(_INSERT_COPIED)
+    return int(status.split()[-1])
+
+
+async def raise_seq(floor: int) -> None:
+    """Move task_seq above `floor` (the highest version and event seq ClickHouse holds)
+    and the database clock, never back: the copy's finish, so every stamp after it is
+    above every row it copied and every event ClickHouse holds."""
+    await pg.fetchval(_RAISE_SEQ, int(floor))
+
+
+async def namespace_counts(orgs: Sequence[str], keys: Sequence[str] | None) -> list[dict[str, Any]]:
+    """The tasks of `orgs` per (org, namespace), and with `keys` ('org/namespace') of those
+    namespaces alone: what an instance export leaves behind."""
+    orgs = [o for o in orgs if not pg.unstorable(o)]
+    if not orgs:
+        return []
+    rows = await pg.fetch(
+        "SELECT org, namespace, count(*) AS n FROM loom.tasks WHERE org = ANY($1::text[]) "
+        "AND ($2::text[] IS NULL OR org || '/' || namespace = ANY($2::text[])) "
+        "GROUP BY org, namespace",
+        orgs,
+        None if keys is None else [k for k in keys if not pg.unstorable(k)],
+    )
+    return [dict(r) for r in rows]

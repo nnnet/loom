@@ -443,11 +443,15 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
 
 # The one-time steps of the first boot under the Postgres authority, in the order they
 # run: each step's name and the module whose `mode_step(ch, unfinished)` returns its
-# `mode_steps.Step`. The CLI refuses to run a saga until each has passed
+# `mode_steps.Step`, or its `mode_steps.Split` for a step every booting process runs in
+# chunks. The CLI refuses to run a saga until each has passed
 # (`server.cli._ch.check_mode_steps`).
 MODE_STEPS: dict[str, str] = {
     # The run-id claims Keeper holds, then the KeeperMap emptied.
     "run_claims_copied": "server.tasks.app.run_claims_boot",
+    # The live tasks, then the lease KeeperMap emptied and the task stamps moved past
+    # ClickHouse's.
+    "tasks_copied": "server.tasks.app.tasks_boot",
 }
 
 
@@ -475,7 +479,10 @@ async def carry_moved_queues(ch: Any) -> None:
     for name in pending:
         step = importlib.import_module(MODE_STEPS[name]).mode_step(ch, left_out)
         with query_tag(f"boot.{name}"):
-            await mode_steps.run_once(name, step.page, step.clear)
+            if isinstance(step, mode_steps.Split):
+                await mode_steps.run_split(name, step)
+            else:
+                await mode_steps.run_once(name, step.page, step.clear)
 
 
 async def open_storage_authority() -> None:

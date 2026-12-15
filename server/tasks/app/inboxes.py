@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.core import pg
 from server.core.datetimes import utc_now as _now
 from server.tasks.api.models_task import (
     InboxListInput,
@@ -103,6 +104,8 @@ async def handle_inbox_register(input: InboxRegisterInput) -> InboxRegisterOutpu
         "is_deleted": 0,
     }
     await repo.insert_inbox_version(row)
+    if pg.enabled():
+        repo.forget_inbox_row(input.org, input.inbox)
     return InboxRegisterOutput(inbox=_inbox_payload(row), created=existing is None)
 
 

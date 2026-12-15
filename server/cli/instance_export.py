@@ -30,6 +30,7 @@ from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
 from server.memory.domain.entity_identity import PERSON_KINDS
 from server.memory.domain.temporal_sql import TYPE_HOLDER_SQL
 from server.memory.domain.trust import subject_of
+from server.tasks.store import pg_tasks
 
 # SCIM's revocation key prefix as a SQL literal: its NUL escaped, as ClickHouse reads it.
 _SCIM = SCIM_PREFIX.replace("\x00", "\\0")
@@ -630,6 +631,8 @@ async def _left_behind(
 ) -> dict[str, Any]:
     """What the target rebuilds or its owners redo, named in the manifest for the plan: of
     the whole orgs, or with `--namespace` of the exported namespaces (org → names) only."""
+    from server.core import pg
+
     # An org's own settings (namespace '') reach each of its namespaces.
     keys = [f"{o}/{n}" for o, names in (only or {}).items() for n in [*names, ""]]
     p = {"orgs": orgs, "keys": keys, "sync": SYNC_WORKER_ACTOR}
@@ -646,12 +649,19 @@ async def _left_behind(
         f"WHERE {scope} AND active AND NOT pending_delete",
         params=p,
     )
+    # Under the Postgres authority the tasks are Postgres rows, counted there.
+    tasks_in_pg = pg.enabled()
     legs = " UNION ALL ".join(
         f"SELECT '{kind}' AS kind, org, namespace, count() AS n FROM {table} "
         f"WHERE {scope} AND {live.replace(_SCOPE, scope)} GROUP BY org, namespace"
         for kind, table, live in _LEFT_BEHIND
+        if not (tasks_in_pg and kind == "tasks")
     )
     rows = await ch.query_all(f"SELECT * FROM ({legs}) ORDER BY kind, org, namespace", params=p)
+    if tasks_in_pg:
+        counted = await pg_tasks.namespace_counts(orgs, None if only is None else keys)
+        rows += [{"kind": "tasks", **r} for r in counted]
+        rows.sort(key=lambda r: (r["kind"], r["org"], r["namespace"]))
     return {"code_repos": repos, "knowledge_sources": to_register, "rows": rows}
 
 

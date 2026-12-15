@@ -55,6 +55,21 @@ def test_the_task_tables_are_checked(monkeypatch: pytest.MonkeyPatch) -> None:
     assert {"document_blobs", "blob_uploads"} <= set(asked[0]["tables"])
 
 
+def test_the_tasks_table_is_left_out_under_the_postgres_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A task is a Postgres row there; its events still go to ClickHouse.
+    from server.core import pg
+
+    asked: list[dict[str, list[str]]] = []
+    monkeypatch.setattr(
+        doctor, "_doctor_ch_query", lambda _s, _sql, params: asked.append(params) or []
+    )
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    doctor._doctor_replica_consistency_check(SimpleNamespace(storage_authority="postgres"))
+    assert "tasks" not in asked[0]["tables"] and "task_events" in asked[0]["tables"]
+
+
 def test_loom_documents_is_checked_under_either_authority(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

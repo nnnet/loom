@@ -5665,6 +5665,26 @@ CONFLICT` into `loom.run_claims`, which returns the holder, and deletes the row 
      `tests/integration/test_run_begin_claims.py` check them on a live Postgres; the
      mixed-version gate does not check this rule.
 
+291. **Tasks live in Postgres** (`loom.tasks`, `loom.task_counts` and `loom.task_outbox`,
+     Postgres migrations `052_tasks.sql` and `053_task_outbox.sql`; the one-time step
+     `tasks_copied`): under the Postgres authority, a task is one Postgres row that carries
+     its own lease. A claim, a pull, a heartbeat and every transition is one guarded
+     `UPDATE`, a create one `INSERT … ON CONFLICT`, and each commits its events' rows in
+     `loom.task_outbox`, which the `task_event_send` worker sends to `loom.task_events`; no
+     task op sends a KeeperMap statement or reads `loom.tasks`. Before a process of N serves
+     under the Postgres authority, its boot copies the live tasks of `loom.tasks` in chunks
+     every booting process takes, then empties the KeeperMap `loom.task_leases` with
+     `TRUNCATE TABLE IF EXISTS` and moves `loom.task_seq` above every version and event seq
+     ClickHouse holds before it records the step (`server/tasks/app/tasks_boot.py`). N-1
+     claims in the KeeperMap and writes `loom.tasks`, so the two builds would each hand out
+     one task: N is the first release after 1.4, whose upgrade is a full stop, so no N-1
+     process serves beside it. Under the ClickHouse authority N writes tasks and leases as
+     N-1 does and runs no step. A rollback is the full stop's restore; N-1 ignores the
+     Postgres tables. `tests/unit/test_tasks_pg_mode.py` and `tests/unit/test_tasks_boot.py`
+     check the handlers and the copy, and `tests/integration/test_tasks_pg.py` and
+     `tests/integration/test_task_handlers_pg.py` the statements, the handlers and the copy
+     on a live Postgres; the mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

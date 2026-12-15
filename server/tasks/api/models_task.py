@@ -390,7 +390,8 @@ class TaskPullOutput(BaseModel):
     tasks: list[TaskPayload]
     # Milliseconds the call spent, long-poll wait included.
     waited_ms: int
-    # The lease arbiter that took the claims: `keeper` or `log`.
+    # The lease arbiter that took the claims: `keeper`, or `postgres` under the Postgres
+    # authority.
     backend: str
     # An empty todo pull says how many wait in triage.
     note: str = ""

@@ -44,7 +44,7 @@ from server.auth.passwords import (
     PASSWORD_MIN_LENGTH,
     hash_password_off_loop,
 )
-from server.core import grant_cache, leases, write_deadline
+from server.core import grant_cache, leases, pg, write_deadline
 from server.core.ch import get_client, sequential_reads, set_query_tag
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import GrantBusyError
@@ -454,17 +454,30 @@ async def refuse_empowered(ch: Any, org: str, name: str) -> None:
         FROM loom.task_poster_policies FINAL
         WHERE org = {org:String} AND is_deleted = 0 AND lower(poster) = {name:String}
         LIMIT 1
-        UNION ALL
+"""
+        + ("" if pg.enabled() else _CH_TASK_POSTED)
+        + admins,
+        params={"org": org, "name": name},
+    )
+    if reserved is not None or (pg.enabled() and await _pg_task_posted(org, name)):
+        raise _name_claimed(name)
+
+
+# A task the name posted: under the Postgres authority a Postgres row, found through
+# tasks_poster's prefix.
+_CH_TASK_POSTED = """        UNION ALL
         SELECT 1 AS held
         FROM loom.tasks
         WHERE org = {org:String} AND lower(from_subject) = {name:String}
         LIMIT 1
         """
-        + admins,
-        params={"org": org, "name": name},
-    )
-    if reserved is not None:
-        raise _name_claimed(name)
+_PG_TASK_POSTED = "SELECT 1 FROM loom.tasks WHERE org = $1 AND lower(from_subject) = $2 LIMIT 1"
+
+
+async def _pg_task_posted(org: str, name: str) -> bool:
+    if pg.unstorable([org, name]):
+        return False  # no task can hold the name
+    return await pg.fetchval(_PG_TASK_POSTED, org, name) is not None
 
 
 # ============================================================

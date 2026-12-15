@@ -243,6 +243,36 @@ def test_a_task_inbox_row_naming_a_subject_reserves_its_name() -> None:
         asyncio.run(ss.refuse_empowered(_Local(setup), "dev", name))
 
 
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_under_the_postgres_authority_a_tasks_poster_is_read_from_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task is a Postgres row there: the ClickHouse read names no loom.tasks (the setup
+    has none), and the poster is found through tasks_poster's prefix."""
+    from server.core import pg
+
+    setup = [
+        ddl("namespace_grants"),
+        ddl("namespaces"),
+        ddl("service_accounts"),
+        ddl("task_inboxes"),
+        ddl("task_poster_policies"),
+    ]
+    asked: list[tuple[str, str, str]] = []
+
+    async def fetchval(sql: str, org: str, name: str) -> Any:
+        asked.append((sql, org, name))
+        return 1 if name == "max" else None
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "fetchval", fetchval)
+    with pytest.raises(HTTPException):
+        asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "max"))
+    asyncio.run(ss.refuse_empowered(_Local(setup), "dev", "kim"))
+    assert [(org, name) for _, org, name in asked] == [("dev", "max"), ("dev", "kim")]
+    assert "FROM loom.tasks WHERE org = $1 AND lower(from_subject) = $2" in asked[0][0]
+
+
 @pytest.mark.parametrize("org", ["eve-org", "clickhouse"])
 def test_signup_cannot_pick_another_org(ch: _CH, org: str) -> None:
     assert _refusal(org=org)["code"] == "SIGNUP_ORG_FIXED"

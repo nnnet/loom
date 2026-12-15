@@ -6751,13 +6751,24 @@ class TaskSettings(BaseModel):
 
     # ---- task inbox ----
     # Lease sweeper: return expired leases to todo, resume deferred tasks at
-    # resume_at, escalate stale triage, and put right lease rows a race left out of
-    # step with their task.
+    # resume_at, escalate stale triage, and, under ClickHouse-only, put right lease rows a
+    # race left out of step with their task.
     task_lease_sweep_enabled: bool = True
-    # Seconds between task-lease sweep passes while there is work.
+    # Seconds between task-lease sweep passes while there is work; under the Postgres
+    # authority, between every two passes.
     task_lease_sweep_interval_seconds: int = 60
-    # Seconds between task-lease sweep passes that found nothing.
+    # Seconds between task-lease sweep passes that found nothing, under ClickHouse-only.
     task_lease_sweep_idle_interval_seconds: int = 300
+    # Under the Postgres authority, seconds a process keeps the inbox row task.claim,
+    # task.heartbeat, task.pull and task.defer read, so an edit of its lease length,
+    # default claimant or defer cap made in another process reaches them within this
+    # time; 0 reads it every call. ClickHouse-only reads it every call.
+    task_inbox_cache_seconds: Annotated[int, LIVE] = Field(default=5, ge=0)
+    # Under the Postgres authority, days a task in done, failed, wont_do or cancelled is
+    # kept after it ended, then deleted by the tasks_pg_retention_sweep worker; 0 keeps
+    # every task. Its events stay in loom.task_events. ClickHouse-only keeps every task
+    # and ignores it.
+    retention_ended_tasks_days: Annotated[int, LIVE] = Field(default=0, ge=0)
     # Under the Postgres authority, seconds between passes of the always-on worker that
     # sends the task events committed in loom.task_outbox to ClickHouse.
     task_event_send_interval_seconds: int = Field(default=1, ge=1)

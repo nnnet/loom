@@ -361,7 +361,8 @@ def _doctor_keeper_check(settings: Any) -> tuple[str, str, str]:
 
 # Tables whose guarantees rest on a sequentially consistent read seeing every
 # acknowledged insert: the sign-in/sign-up limits, the single signing-key retire,
-# task.create's idempotency key, the single coverage ready event, the bucket
+# task.create's idempotency key (ClickHouse-only: under the Postgres authority a task
+# is a Postgres row), the single coverage ready event, the bucket
 # walk and user erasure of document originals, and a knowledge delete's read after a
 # restore (under the Postgres authority also the read that drops a head ClickHouse no
 # longer holds, an erasure's read of the document ids it refuses afterwards and the
@@ -395,6 +396,8 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     per-namespace bounds, a skill fetch's archive gate, a vector index reset, the
     state read of a write an erasure overtook or an audit verifier pass on one replica
     can miss another's write. SharedMergeTree and one server are exact."""
+    from server.core import pg
+
     sql = (
         "SELECT table, total_replicas FROM system.replicas WHERE database = {db:String} "
         "AND table IN {tables:Array(String)} AND total_replicas > 1 AND table IN ("
@@ -402,9 +405,8 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
         "AND engine LIKE 'Replicated%') FORMAT JSONEachRow"
     )
     try:
-        rows = _doctor_ch_query(
-            settings, sql, {"db": database(), "tables": list(_SEQUENTIAL_TABLES)}
-        )
+        checked = [t for t in _SEQUENTIAL_TABLES if not (t == "tasks" and pg.enabled())]
+        rows = _doctor_ch_query(settings, sql, {"db": database(), "tables": checked})
     except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
         return ("replica_consistency", WARN, f"could not read system.replicas: {e}")
     if not rows:

@@ -206,6 +206,7 @@ CACHE_NAMES = frozenset(
         "storage.frontend_misses",
         "storage.retention_backfills",
         "storage.warm_volume_tables",
+        "tasks.inbox_rows",
         "tracker.contract_reports",
         "tracker.dupcheck_fits",
         "tracker.dupcheck_recent",

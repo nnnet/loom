@@ -13,6 +13,11 @@ Five tables, one shape each:
 * ``loom.task_leases`` (KeeperMap) — where a claim is arbitrated:
   :class:`KeeperLeases` is a compare-and-swap under ``keeper_map_strict_mode``.
 
+Under the Postgres authority the tasks and their leases are Postgres rows
+(``server.tasks.store.pg_tasks``): the task reads here answer from there, and
+``loom.tasks`` and ``loom.task_leases`` are read only by the first boot's copy
+(``server.tasks.app.tasks_boot``). Inboxes, policies and events stay here.
+
 Handlers own the state machine; this module owns the statements.
 """
 
@@ -33,9 +38,11 @@ from server.core import ch_writes, org_registry, pg
 from server.core.error_summary import error_summary
 from server.core.grant_sql import LIVE_GRANT
 from server.core.repo_base import _CHClient, _default_client
+from server.core.ttl_cache import MISS, TtlCache
 from server.identity.domain.read_scope import ReadFilters, scope_where
+from server.settings import settings
 from server.tasks.domain.cursors import BACKFILLED
-from server.tasks.store import pg_task_outbox
+from server.tasks.store import pg_task_outbox, pg_tasks
 from server.tasks.store.rows import (
     GrantSubjectRow,
     InboxCountRow,
@@ -162,6 +169,42 @@ async def fetch_inbox_row(org: str, inbox: str, *, ch: _CHClient | None = None) 
             "SETTINGS select_sequential_consistency = 1",
             params={"org": org, "inbox": inbox},
         ),
+    )
+
+
+# Under the Postgres authority, this process's copy of each inbox row the claim,
+# heartbeat, pull and defer read: they use its owner namespace, which never changes, and
+# its lease length, default claimant and defer cap, whose edit another process applies
+# within the TTL. A registration in this process drops its entry at once.
+_inbox_rows: TtlCache[tuple[str, str], InboxRow] = TtlCache(
+    lambda: settings.task_inbox_cache_seconds, name="tasks.inbox_rows", maxsize=10_000
+)
+
+
+async def fetch_inbox_row_cached(org: str, inbox: str) -> InboxRow | None:
+    """`fetch_inbox_row` through this process's copy, for the Postgres authority's claim,
+    heartbeat, pull and defer. An unregistered inbox is not kept, so its registration
+    elsewhere is seen at once."""
+    row = _inbox_rows.get((org, inbox), MISS)
+    if row is MISS:
+        row = await fetch_inbox_row(org, inbox)
+        if row is not None:
+            _inbox_rows.put((org, inbox), row)
+    return cast("InboxRow | None", row)
+
+
+def forget_inbox_row(org: str, inbox: str) -> None:
+    """Drop this process's copy of the inbox: it was registered again here."""
+    _inbox_rows.pop((org, inbox), None)
+
+
+async def inbox_limits(*, ch: _CHClient | None = None) -> list[dict[str, Any]]:
+    """Every live inbox's max_attempts and triage escalation threshold, for the Postgres
+    authority's sweep pass, which reads them once."""
+    ch = ch or _default_client()
+    return await ch.query_all(
+        "SELECT org, inbox, max_attempts, triage_escalate_after_seconds "
+        "FROM loom.task_inboxes FINAL WHERE is_deleted = 0"
     )
 
 
@@ -323,6 +366,8 @@ async def fetch_task(org: str, task_id: str, *, ch: _CHClient | None = None) -> 
     this returns and answers ``found = false`` on refusal."""
     if not is_uuid(task_id):
         return None
+    if pg.enabled():
+        return await pg_tasks.fetch_task(org, task_id)
     ch = ch or _default_client()
     return cast(
         "TaskRow | None",
@@ -340,6 +385,8 @@ async def fetch_task_by_idempotency_key(
 ) -> TaskRow | None:
     """The task `subject` posted into `inbox` under `key`: a key is the poster's own, so
     another poster's same key never answers with this one's task."""
+    if pg.enabled():
+        return await pg_tasks.fetch_task_by_key(org, inbox, subject, key)
     ch = ch or _default_client()
     return cast(
         "TaskRow | None",
@@ -412,6 +459,21 @@ async def list_tasks(
     """`posted_by` matches a task's poster subject or its agent label, for a caller that may
     read `inbox`; `from_subject` matches the poster subject alone, as a token answers for it.
     `exclude_kinds` leaves out the tasks of those kinds."""
+    if pg.enabled():
+        return await pg_tasks.list_tasks(
+            org,
+            inbox=inbox,
+            namespace=namespace,
+            statuses=statuses,
+            kinds=kinds,
+            exclude_kinds=exclude_kinds,
+            posted_by=posted_by,
+            from_subject=from_subject,
+            owner=owner,
+            limit=limit,
+            fields=fields,
+            newest_first=newest_first,
+        )
     ch = ch or _default_client()
     where = ["org = {org:String}", "is_deleted = 0"]
     params: dict[str, Any] = {"org": org, "limit": int(limit)}
@@ -620,6 +682,8 @@ async def inbox_counts(
     ch: _CHClient | None = None,
 ) -> list[InboxCountRow]:
     """Depth per inbox and status — the bell and the board header."""
+    if pg.enabled():
+        return await pg_tasks.inbox_counts(org, namespace=namespace, inbox=inbox)
     ch = ch or _default_client()
     where = ["org = {org:String}", "is_deleted = 0"]
     params: dict[str, Any] = {"org": org}

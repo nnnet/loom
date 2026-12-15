@@ -325,7 +325,7 @@ Record a progress note on a claimed task without extending its lease.
 | --- | --- | --- |
 | `tasks` | `list[TaskPayload]` | The tasks claimed (or listed, for `triage`), by priority then age; empty when nothing arrived in time. |
 | `waited_ms` | `int` | Milliseconds the call spent, long-poll wait included. |
-| `backend` | `str` | The lease arbiter that took the claims: `keeper` or `log`. |
+| `backend` | `str` | The lease arbiter that took the claims: `keeper`, or `postgres` under the Postgres authority. |
 | `note` | `str` | An empty todo pull says how many wait in triage. |
 
 ## `task.reassign`

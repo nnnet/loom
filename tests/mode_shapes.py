@@ -349,6 +349,29 @@ P_KEPT: tuple[Kept, ...] = (
         ],
         _CH_ROWS,
     ),
+    # The inbox and its poster policies stay in ClickHouse in both modes, and only the
+    # tasks are Postgres rows: a create reads both, and a registration the row it replaces.
+    *_kept(
+        ("task.create",),
+        [
+            *_seq("tasks.app.common._inbox_row", "task_inboxes"),
+            *_seq("tasks.app.trust._decide_mode", "task_poster_policies"),
+        ],
+        _CH_ROWS,
+    ),
+    *_kept(
+        ("inbox.register",),
+        _seq("tasks.app.inboxes.handle_inbox_register", "task_inboxes"),
+        _CH_ROWS,
+    ),
+    # A claim, a pull and a heartbeat read the inbox through the process's copy
+    # (`repo.fetch_inbox_row_cached`), so the request that finds it cold sends the read.
+    *_kept(
+        ("task.claim", "task.pull", "task.heartbeat"),
+        _seq("tasks.app.common._inbox_row", "task_inboxes"),
+        _CH_ROWS,
+        sent_by="some_request",
+    ),
     # A document's parse record and open marks, read under its source's claim.
     *_kept(
         ("knowledge.add", "knowledge.delete", "knowledge.restore"),

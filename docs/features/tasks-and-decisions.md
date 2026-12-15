@@ -159,6 +159,10 @@ readers (`task.history`, `task.updates`, `/v1/task/watch`, webhooks) keep only t
 once in its history and in each cursor's delivery. A create that waits more than 10 s for another with its key
 answers 409 `PRECONDITION_FAILED`, and 503 when the lease store (Keeper) does not answer; retry either.
 
+Under the Postgres authority a task is one Postgres row that carries its lease: a create is one insert, and a key
+another create stored first answers with that task, so no create waits on a lease or leaves its `created` event out.
+Text Postgres cannot store (a NUL character or a lone surrogate) in a field a task stores answers 422 naming the field.
+
 `namespace` is the poster's own; the first argument names the inbox. `create` also takes `priority` (default 3),
 `deadline`, `not_before`, `origin` and `parent_task_id`. A task with `not_before` is `todo` but hidden from `pull`
 until then, which is how a bot keeps its own "retry later" backlog. A team posts a finished task's result to the
@@ -203,6 +207,15 @@ async with Agent(org="acme", namespace="private", agent="private-bot", api_key=P
   cancel was ending goes in the first pass after its 60 s grace. A cancel that lands between a claim's lease
   and its status write is overwritten by the claim, which leaves the task `in_progress`; this race predates
   the reconcile and is not closed by it.
+- **Under the Postgres authority** a claim, a pull, a heartbeat and every other move is one `UPDATE` of the task's row,
+  guarded on what its call read: the fence and owner for an owner's write, the version for the rest. A move whose guard
+  finds the task changed writes nothing and runs again from a new read, so it answers as a call made after the other
+  one; one that finds it changed three times answers 409 `PRECONDITION_FAILED`. `task.pull` names `postgres` as its
+  `backend`. The claim, heartbeat, pull and defer keep the inbox row for `LOOM_TASK_INBOX_CACHE_SECONDS` (5 s): an edit
+  of its lease length, default claimant or defer cap made on another process reaches them within that time. The sweep
+  moves every due task in batches, and there is no lease row to put right. With `LOOM_RETENTION_ENDED_TASKS_DAYS` set,
+  the `tasks_pg_retention_sweep` worker deletes the tasks that ended more than that many days ago; their events stay in
+  the history.
 - **Other moves.** `task.defer` (with `resume_at`), `task.block` (`blocked_on`: `sender`, `human`, `external`),
   `task.wont_do`, and `task.progress` (a note, no state change).
 - **Triage.** `task.pull(status="triage")` returns review items unclaimed; decide with `task.accept` or

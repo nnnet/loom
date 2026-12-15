@@ -7,6 +7,10 @@ inbox's escalation threshold is escalated once. Every action is a
 ``task_events`` row under the actor ``process:task_lease_sweep``. Last, lease
 rows that disagree with their task are put right (no event: the task does not
 change). The supervisor runs the pass in the lease-holding process only.
+
+Under the Postgres authority the task row carries its lease, so there is no lease row to
+put right, and an idle pass is a few index probes: the next pass comes after the busy
+interval, so an expired lease waits at most that long.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from server.core import pg
 from server.workers import pass_context
 from server.workers.status import record_pass
 
@@ -41,7 +46,8 @@ async def run_pass() -> SweepResult:
         rec.outcome = dict(counts)
     result = SweepResult(**counts)
     if result.total == 0:
-        pass_context.mark_idle()
+        if not pg.enabled():
+            pass_context.mark_idle()
     else:
         log.info(
             "task_lease_sweep: expired=%d blocked=%d resumed=%d escalated=%d leases=%d",
