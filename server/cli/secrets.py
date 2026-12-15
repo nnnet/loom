@@ -16,11 +16,12 @@ from typing import Any
 
 from server.cli._ch import OrgFree, reads, run_connected, writes
 
-# Every place a value `server.core.secrets_at_rest.seal` made is kept:
-# (table, column, JSON path inside the column (() = the column itself), purpose,
-# extra filter). A ReplacingMergeTree(version) each, so a row written at a
-# higher version replaces the one read. Kid `default` holds the root's own
-# record, which `loom signing-key record-root` writes.
+# Every place in ClickHouse a value `server.core.secrets_at_rest.seal` made is kept: (table,
+# column, JSON path inside the column (() = the column itself), purpose, extra filter). A
+# ReplacingMergeTree(version) each, so a row written at a higher version replaces the one
+# read. Kid `default` holds the root's own record, which `loom signing-key record-root`
+# writes. Under the Postgres authority a table of `_IN_POSTGRES` is read from PG_SEALED
+# instead.
 SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
     ("loom.signing_keys", "sealed_key", (), "signing_key", "kid != 'default'"),
     ("loom.code_repos", "github_token_enc", (), "code_repos.token", ""),
@@ -54,15 +55,19 @@ SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
     ),
 )
 # Postgres columns holding a sealed value, under the Postgres authority only: (table, its
-# key columns, column, purpose).
-PG_SEALED: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
+# key columns, column, purpose, extra filter).
+PG_SEALED: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
+    ("loom.signing_keys", ("kid",), "sealed_key", "signing_key", "kid <> 'default'"),
     (
         "loom.org_oidc_connections",
         ("org", "connection_id"),
         "client_secret_sealed",
         "org_oidc_connections.client_secret",
+        "",
     ),
 )
+# SEALED's tables that the Postgres authority holds in Postgres alone.
+_IN_POSTGRES = frozenset({"loom.signing_keys"})
 # not a setting: rows per transaction of a one-off operator command
 _PG_BATCH = 500
 # Each table's key, to name a row whose value opens with neither root.
@@ -155,11 +160,18 @@ async def _check_previous(ch: Any) -> bool:
     the publish) or LOOM_JWT_SECRET (after it): a mistyped one would reseal
     nothing and let the old root be dropped with the values only it opens.
     False when no root is recorded, so nothing could be checked."""
-    from server.auth.keyring import records_root
+    from server.auth import pg_keyring
+    from server.auth.keyring import ROOT_KID, records_root
+    from server.core import pg
     from server.settings import settings
 
-    row = await ch.query_one("SELECT sealed_key FROM loom.signing_keys FINAL WHERE kid = 'default'")
-    recorded = str(row["sealed_key"]) if row else ""
+    if pg.enabled():
+        recorded = await pg_keyring.root_record(ROOT_KID)
+    else:
+        row = await ch.query_one(
+            "SELECT sealed_key FROM loom.signing_keys FINAL WHERE kid = 'default'"
+        )
+        recorded = str(row["sealed_key"]) if row else ""
     if recorded and not any(
         records_root(recorded, str(s)) for s in (settings.jwt_secret, settings.jwt_secret_previous)
     ):
@@ -177,11 +189,15 @@ async def reseal_all(
     value opens with neither (lost before this rotation: re-enter them). The
     last item says whether the previous root was checked against the recorded
     one; without that, a value neither root opens may mean a wrong previous root."""
+    from server.core import pg
+
     checked = await _check_previous(ch)
     await _refuse_pending_model_change(ch)
     counts: dict[str, int] = {}
     lost: dict[str, list[str]] = {}
     for table, column, path, purpose, where in SEALED:
+        if pg.enabled() and table in _IN_POSTGRES:
+            continue  # `reseal_postgres` reseals it
         registry = await _reseal_registry(table, column, purpose, dry_run=dry_run, ch=ch)
         if registry is not None:
             n, missing = registry
@@ -230,10 +246,12 @@ async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, l
     lost: dict[str, list[str]] = {}
     if not pg.enabled():
         return counts, lost
-    for table, keys, column, purpose in PG_SEALED:
+    for table, keys, column, purpose, where in PG_SEALED:
         named = ", ".join(f"{k}::text AS {k}" for k in keys)
         rows = await pg.fetch(
-            f"SELECT {named}, {column} FROM {table} WHERE {column} != '' ORDER BY {', '.join(keys)}"
+            f"SELECT {named}, {column} FROM {table} WHERE {column} != ''"
+            + (f" AND {where}" if where else "")
+            + f" ORDER BY {', '.join(keys)}"
         )
         changes: list[tuple[str, ...]] = []
         unopened: list[str] = []
@@ -400,6 +418,17 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
         return 2
 
     async def _go(ch: Any) -> int:
+        from server.auth import keyring
+
+        try:
+            refusal = await keyring.copy_pending()
+        except Exception as e:  # noqa: BLE001 — reported with a failing exit
+            print(f"✗ reseal failed: {e}", file=sys.stderr)
+            return 1
+        if refusal:
+            # A publish hook runs `--dry-run` before any process of the new build copied.
+            print(f"✗ {refusal}; {keyring.PUBLISH_LATER}", file=sys.stderr)
+            return 1
         if not (args.dry_run or args.check):
             # A process on the old root seals under it until its next heartbeat
             # finds it drifted (then it refuses every write): let them all see it.
@@ -443,7 +472,9 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
 
 
 def register_secrets_cli(sub: Any) -> None:
-    p = sub.add_parser("secrets", help="Credentials and signing keys stored sealed in ClickHouse.")
+    p = sub.add_parser(
+        "secrets", help="Credentials and signing keys stored sealed in the deployment's stores."
+    )
     ssub = p.add_subparsers(dest="secrets_cmd", required=True)
     rs = ssub.add_parser(
         "reseal",

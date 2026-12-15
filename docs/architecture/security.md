@@ -144,18 +144,19 @@ server until then. A refusal (`GATEWAY_REQUIRED`) is a setting to fix, and neith
 retries it.
 
 **Rotation.** `loom signing-key rotate [--algorithm HS256|RS256] [--activate-in 300]`
-writes a key whose `activate_at` lies `--activate-in` seconds ahead on the ClickHouse
-server's clock; it must exceed two of the slowest process's refresh intervals (each
-process records its own in `loom.keyring_readers` hourly), so every process verifies the
-key before any token carries it. Until a process has read the keyring once,
-it refuses tokens with a retryable 503 and signs none. Tokens signed under an older `kid` verify until
+writes a key whose `activate_at` lies `--activate-in` seconds ahead on the clock of the
+store that holds the keyring (Postgres under the Postgres authority, else the ClickHouse
+server); it must exceed two of the slowest process's refresh intervals (each process records
+its own in `loom.keyring_readers` hourly), so every process verifies the key before any
+token carries it. Until a process has read the keyring once, it refuses tokens with a
+retryable 503 and signs none. Tokens signed under an older `kid` verify until
 `loom signing-key retire <kid>`, which invalidates them all within a refresh interval.
 `default` can be retired too, for an RS256-only deployment; a retire that would leave no
 key to sign with is refused. One retire runs at a time across the deployment (a cluster
-claim, `server.core.leases.holding`), and it reads the keyring with sequential
-consistency, so two retires at once cannot each leave the other's key as the last signer. Changing `LOOM_JWT_SECRET`
-re-keys everything: keyring keys and stored credentials sealed with the old value no
-longer open.
+claim, `server.core.leases.holding`), and it reads the keyring with sequential consistency
+(from Postgres under the Postgres authority), so two retires at once cannot each leave the
+other's key as the last signer. Changing `LOOM_JWT_SECRET` re-keys everything: keyring keys
+and stored credentials sealed with the old value no longer open.
 
 **Expiry.** Tokens have no `exp` unless minted with a TTL (`--ttl-days`). Every token
 Loom mints carries a `jti`; an outside token without one is identified by its digest.

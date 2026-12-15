@@ -402,6 +402,24 @@ def _revocation_problems(settings: Any, state: HealthState) -> list[Problem]:
     return []
 
 
+# The Postgres migration that creates the keyring's table under the Postgres authority.
+_KEYRING_PG_MIGRATION = "052_signing_keys.sql"
+
+
+def _keyring_read_fix() -> str:
+    """What to check when the keyring was never read: the store that holds it."""
+    if pg.enabled():
+        return (
+            "Check that this process reaches Postgres (LOOM_PG_DSN) and that its Postgres "
+            f"migration {_KEYRING_PG_MIGRATION}, which creates loom.signing_keys, is applied; "
+            "the server log names the read error."
+        )
+    return (
+        "Check that this process's ClickHouse user can SELECT loom.signing_keys "
+        "and that migration 033 is applied; the server log names the read error."
+    )
+
+
 def _keyring_problems(state: HealthState) -> list[Problem]:
     """A keyring this process never read, keys it cannot open (another root
     secret sealed them) and a keyring that leaves it nothing to sign with."""
@@ -415,8 +433,7 @@ def _keyring_problems(state: HealthState) -> list[Problem]:
                 "error",
                 "This process has not read loom.signing_keys since it started: every token "
                 "it is shown answers 503 and nothing can be signed.",
-                "Check that this process's ClickHouse user can SELECT loom.signing_keys "
-                "and that migration 033 is applied; the server log names the read error.",
+                _keyring_read_fix(),
                 source="runtime",
             )
         ]
@@ -1012,8 +1029,8 @@ def _assistant_problems(settings: Any, state: HealthState) -> list[Problem]:
             "(LOOM_ASSISTANT_PRICE_MODEL), to answer through the gateway. "
             "With auth off, revocation_list_unready clears once this process next reads "
             "loom.revoked_tokens from ClickHouse, and signing_keyring_unready once it reads "
-            "loom.signing_keys. No database deletion or service restart is needed to inspect "
-            "configuration.",
+            f"loom.signing_keys{' from Postgres' if pg.enabled() else ''}. No database "
+            "deletion or service restart is needed to inspect configuration.",
             source="runtime",
         )
     ]

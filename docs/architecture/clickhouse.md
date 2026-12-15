@@ -67,19 +67,18 @@ originals are rows of `document_blobs`, addressed per namespace by SHA-256
 (`server/knowledge/store/blobs.py`); with `LOOM_DOCUMENT_OBJECT_STORE=s3` each row is
 the catalog entry of an object in an S3-compatible bucket, which holds the bytes
 ([knowledge](../features/knowledge.md#where-originals-are-stored)). The token signing
-keys (`signing_keys`), admin runtime overrides of rate limits, latency budgets and live
-settings (`runtime_overrides`), sign-in attempt counts (`auth_attempts`, kept in
-Postgres instead under the Postgres authority), graph-walk marks (`graph_projections`:
-the projections in flight and each namespace's last graph write, kept in Postgres
-instead under the Postgres authority), each namespace's last write
-(`namespace_write_keys`) and the supervisor lease are in ClickHouse too, so a new Loom
-pointed at this ClickHouse (and its Postgres, under the Postgres memory authority), and
-the document bucket while rows name objects in it, gets every feature back. On the
-filesystem: the code plane's git mirrors under `var/code_repos`, a cache of the remotes
-ClickHouse records that a host without them re-clones. The root secret
-`LOOM_JWT_SECRET`, which seals the signing keys and stored credentials, is in the env.
-Process caches and file locks are listed in
-[system overview](system-overview.md#deployment-topology).
+keys (`signing_keys`) and sign-in attempt counts (`auth_attempts`), both kept in Postgres
+instead under the Postgres authority, admin runtime overrides of rate limits, latency
+budgets and live settings (`runtime_overrides`), graph-walk marks (`graph_projections`: the
+projections in flight and each namespace's last graph write, kept in Postgres instead under
+the Postgres authority), each namespace's last write (`namespace_write_keys`) and the
+supervisor lease are in ClickHouse too, so a new Loom pointed at this ClickHouse (and its
+Postgres, under the Postgres memory authority), and the document bucket while rows name
+objects in it, gets every feature back. On the filesystem: the code plane's git mirrors
+under `var/code_repos`, a cache of the remotes ClickHouse records that a host without them
+re-clones. The root secret `LOOM_JWT_SECRET`, which seals the signing keys and stored
+credentials, is in the env. Process caches and file locks are listed in [system
+overview](system-overview.md#deployment-topology).
 
 ## Conventions every table follows
 
@@ -2704,12 +2703,12 @@ self-hosted ReplicatedMergeTree it waits only for inserts written with `insert_q
 and `insert_quorum_parallel = 0`, which ClickHouse refuses for async inserts (and which
 serializes every insert into a table), so a read on one replica can still miss a row
 another replica acknowledged a moment ago. Guarantees built on it include the sign-in
-attempt recounts, the single signing-key retire, `task.create`'s idempotency key (a
-retry finds the task the first call stored), the single `code.coverage.ready` event, the
-document bucket's walk and user erasure, a skill save's compare-and-set and
-per-namespace bounds ([skill packages](skills.md#a-save)), the archive gate of a skill
-fetch (an archive or a newer publish another replica acknowledged decides what
-`skill.get` serves; [skill packages](skills.md#reading-team-skills)), the order of a
+attempt recounts and the single signing-key retire (both ClickHouse-only), `task.create`'s
+idempotency key (a retry finds the task the first call stored), the single
+`code.coverage.ready` event, the document bucket's walk and user erasure, a skill save's
+compare-and-set and per-namespace bounds ([skill packages](skills.md#a-save)), the archive
+gate of a skill fetch (an archive or a newer publish another replica acknowledged decides
+what `skill.get` serves; [skill packages](skills.md#reading-team-skills)), the order of a
 namespace's vector index resets and the state read of a write an erasure overtook
 ([the state table](#the-index-row-is-written-first)), the audit verifier's walk (a
 window it closes holds every row Postgres published before the pass;
@@ -2721,7 +2720,7 @@ the originals sweep's ClickHouse read after its read of the unpublished commits
 ([knowledge](../features/knowledge.md#replacing-editing-and-deleting)). They hold
 exactly on Cloud and a single server. A self-hosted replicated cluster must send every
 Loom process to one replica; `loom doctor`'s `replica_consistency` line warns while
-`loom.auth_attempts` (ClickHouse-only), `loom.signing_keys`, `loom.tasks`,
+`loom.auth_attempts` or `loom.signing_keys` (both ClickHouse-only), `loom.tasks`,
 `loom.task_events`, `loom.document_blobs`, `loom.blob_uploads`, `loom.documents`,
 `loom.skills`, `loom.chunk_vector_state` or `loom.audit_log` has more than one.
 

@@ -173,9 +173,10 @@ configuration; the server does not provision another runtime or retry setup in t
 background. The exceptions, with auth off, are `revocation_list_unready` and
 `signing_keyring_unready`: the token state an answer's tool calls are checked against
 is not fresh, and each clears once the process next reads its own table
-(`loom.revoked_tokens` or `loom.signing_keys`) from ClickHouse, so they are classed
-`dependency` with a `Retry-After` of 5 seconds (`retryable` is `false` from the
-`assistant.ask` op, which is not idempotent). See [assistant setup](../operations/assistant.md).
+(`loom.revoked_tokens` from ClickHouse, `loom.signing_keys` from ClickHouse or, under the
+Postgres authority, from Postgres), so they are classed `dependency` with a `Retry-After` of
+5 seconds (`retryable` is `false` from the `assistant.ask` op, which is not idempotent). See
+[assistant setup](../operations/assistant.md).
 
 The SDKs' default policy is under [Python SDK](./python-sdk.md#retries-and-logging) and
 [TypeScript SDK](./typescript-sdk.md#retries-pacing-and-logging); the codes they never

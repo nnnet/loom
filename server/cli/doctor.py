@@ -7,6 +7,7 @@ import argparse
 import functools
 import json
 import sys
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from server import __version__
@@ -222,19 +223,27 @@ def _doctor_preflight_check() -> tuple[str, str, str]:
 def _doctor_keyring_check(settings: Any) -> tuple[str, str, str]:
     """The `signing_keyring` doctor line, read with this host's root secret:
     the kid that signs, kids that do not unseal here, and whether the
-    keyring was recorded under another root (`server.auth.keyring`)."""
+    keyring was recorded under another root (`server.auth.keyring`). Under the
+    Postgres authority the keyring is read from Postgres."""
     from datetime import datetime
 
-    from server.auth import keyring
+    from server.auth import keyring, pg_keyring
+    from server.core import pg
 
-    try:
-        rows = _doctor_ch_query(settings, keyring.READ_SQL + " FORMAT JSONEachRow", {})
-    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
-        return ("signing_keyring", WARN, f"could not read loom.signing_keys: {e}")
-    for r in rows:
-        r["activate_at"] = datetime.fromisoformat(r["activate_at"])
-        r["server_now"] = datetime.fromisoformat(r["server_now"])
-        r["retired"] = bool(int(r["retired"]))
+    if pg.enabled():
+        try:
+            rows = _doctor_pg_read(pg_keyring.rows)
+        except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+            return ("signing_keyring", WARN, f"could not read loom.signing_keys in Postgres: {e}")
+    else:
+        try:
+            rows = _doctor_ch_query(settings, keyring.READ_SQL + " FORMAT JSONEachRow", {})
+        except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+            return ("signing_keyring", WARN, f"could not read loom.signing_keys: {e}")
+        for r in rows:
+            r["activate_at"] = datetime.fromisoformat(r["activate_at"])
+            r["server_now"] = datetime.fromisoformat(r["server_now"])
+            r["retired"] = bool(int(r["retired"]))
     st = keyring.status(rows)
     problems = []
     if st["root_row"] == "other":
@@ -328,29 +337,37 @@ def _doctor_ch_trusted_proxies_check(settings: Any) -> tuple[str, str, str]:
     )
 
 
-def _doctor_pg_trusted_proxies_check() -> tuple[str, str, str]:
-    """The line under Postgres: bounded probes of the last hour's address-keyed attempts
-    (`pg_attempts.address_spread`), on a session of this deployment's Postgres."""
+def _doctor_pg_read[T](read: Callable[[Any], Awaitable[T]]) -> T:
+    """`read(conn)` on a session of this deployment's Postgres, each statement bounded."""
     import asyncio
 
-    from server.auth import pg_attempts
-    from server.auth.attempts import _digest
     from server.cli._ch import disconnect
     from server.core import pg, pg_profile
     from server.core.ch import get_client
 
-    async def read() -> tuple[int, str, bool]:
+    async def go() -> T:
         ch = get_client()
         try:
             await ch.connect()
             await pg_profile.check_configured(ch)
             async with pg.dedicated(statement_timeout_ms=5000) as conn:
-                return await pg_attempts.address_spread(conn, _ADDRESS_KINDS, _PROXY_COUNT_ROWS)
+                return await read(conn)
         finally:
             await disconnect(ch)
 
+    return asyncio.run(asyncio.wait_for(go(), timeout=10))
+
+
+def _doctor_pg_trusted_proxies_check() -> tuple[str, str, str]:
+    """The line under Postgres: bounded probes of the last hour's address-keyed attempts
+    (`pg_attempts.address_spread`), on a session of this deployment's Postgres."""
+    from server.auth import pg_attempts
+    from server.auth.attempts import _digest
+
     try:
-        n, top, other = asyncio.run(asyncio.wait_for(read(), timeout=10))
+        n, top, other = _doctor_pg_read(
+            lambda conn: pg_attempts.address_spread(conn, _ADDRESS_KINDS, _PROXY_COUNT_ROWS)
+        )
     except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
         return ("trusted_proxies", WARN, f"could not read loom.auth_attempts in Postgres: {e}")
     if n < _PROXY_MIN_ATTEMPTS or other or top in {_digest(a) for a in _LOOPBACK}:
@@ -408,18 +425,17 @@ def _doctor_keeper_check(settings: Any) -> tuple[str, str, str]:
     return ("keeper", PASS, "Keeper present; leases and claims are KeeperMap keys")
 
 
-# Tables whose guarantees rest on a sequentially consistent read seeing every
-# acknowledged insert: the sign-in/sign-up limits (under ClickHouse-only; Postgres counts
-# them under the Postgres authority), the single signing-key retire,
-# task.create's idempotency key, the single coverage ready event, the bucket
-# walk and user erasure of document originals, and a knowledge delete's read after a
-# restore (under the Postgres authority also the read that drops a head ClickHouse no
-# longer holds, an erasure's read of the document ids it refuses afterwards and the
-# originals sweep's ClickHouse read after its read of the unpublished commits), a
-# skill save's compare-and-set and per-namespace bounds, the archive gate of a
-# skill fetch (an archive another replica acknowledged stops the fetch serving), and
-# the order of a namespace's vector index resets and the state read of a write an
-# erasure overtook.
+# Tables whose guarantees rest on a sequentially consistent read seeing every acknowledged
+# insert: the sign-in/sign-up limits and the single signing-key retire (under
+# ClickHouse-only; the Postgres authority holds both tables in Postgres), task.create's
+# idempotency key, the single coverage ready event, the bucket walk and user erasure of
+# document originals, and a knowledge delete's read after a restore (under the Postgres
+# authority also the read that drops a head ClickHouse no longer holds, an erasure's read of
+# the document ids it refuses afterwards and the originals sweep's ClickHouse read after its
+# read of the unpublished commits), a skill save's compare-and-set and per-namespace bounds,
+# the archive gate of a skill fetch (an archive another replica acknowledged stops the fetch
+# serving), and the order of a namespace's vector index resets and the state read of a write
+# an erasure overtook.
 _SEQUENTIAL_TABLES = (
     "auth_attempts",
     "signing_keys",
@@ -432,6 +448,8 @@ _SEQUENTIAL_TABLES = (
     "chunk_vector_state",
     "audit_log",
 )
+# Of those, the tables the Postgres authority holds in Postgres.
+_AUTH_TABLES = ("auth_attempts", "signing_keys")
 
 
 def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
@@ -447,15 +465,15 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     can miss another's write. SharedMergeTree and one server are exact."""
     from server.core import pg
 
-    # Under Postgres the sign-in limits count in Postgres.
-    limits = not pg.enabled()
+    # Under Postgres the sign-in limits count in Postgres, and the keyring is read there.
+    in_clickhouse = not pg.enabled()
     sql = (
         "SELECT table, total_replicas FROM system.replicas WHERE database = {db:String} "
         "AND table IN {tables:Array(String)} AND total_replicas > 1 AND table IN ("
         "SELECT name FROM system.tables WHERE database = {db:String} "
         "AND engine LIKE 'Replicated%') FORMAT JSONEachRow"
     )
-    checked = [t for t in _SEQUENTIAL_TABLES if limits or t != "auth_attempts"]
+    checked = [t for t in _SEQUENTIAL_TABLES if in_clickhouse or t not in _AUTH_TABLES]
     try:
         rows = _doctor_ch_query(settings, sql, {"db": database(), "tables": checked})
     except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
@@ -466,7 +484,7 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     return (
         "replica_consistency",
         WARN,
-        f"{tables}: {'a sign-in limit, ' if limits else ''}a signing-key retire, a "
+        f"{tables}: {'a sign-in limit, a signing-key retire, ' if in_clickhouse else ''}a "
         "task.create retry, a coverage ready event, the document bucket's walk or user "
         "erasure, a knowledge delete's read after a restore, a knowledge head's check, an "
         "erasure's evidence read, the originals sweep's read, a skill save's "

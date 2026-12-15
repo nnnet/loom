@@ -230,7 +230,7 @@ async def test_a_retire_the_keyring_would_refuse_is_a_known_no_action(
     retired = frozenset({keyring.ROOT_KID}) if root_row == "match" else frozenset()
     view = keyring._View(keys={"k-held": held}, retired=retired, root_row=root_row)
     monkeypatch.setattr(keyring, "_read", AsyncMock(return_value=view))
-    monkeypatch.setattr(keyring, "_ch_now", AsyncMock(return_value=now))
+    monkeypatch.setattr(keyring, "_store_now", AsyncMock(return_value=now))
     listing = AsyncMock(return_value=[{"kid": "k-held"}])
     monkeypatch.setattr(keyring, "listing", listing)
     retire = AsyncMock(side_effect=AssertionError("business reached"))

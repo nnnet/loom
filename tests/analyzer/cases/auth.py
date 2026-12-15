@@ -1,9 +1,9 @@
 """The auth plane's own reads and writes (server/auth/): the grants a token's
 claim is capped at, the subject revocations a mint reads, the sign-in state's
-compare-and-set in Keeper and the copy's drop of its keys, the JIT registry
-reads, and SCIM's user, subject and revocation reads. The OAuth exchange and
-grant change claims are leases (`server.core.leases`), whose statements are
-recorded with the leases."""
+compare-and-set in Keeper and the copy's drop of its keys, the signing keyring's
+copy and its delete, the JIT registry reads, and SCIM's user, subject and
+revocation reads. The OAuth exchange and grant change claims are leases
+(`server.core.leases`), whose statements are recorded with the leases."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from tests.analyzer.corpus import Case, RecordingCH
 async def _auth(ch: RecordingCH, c: dict[str, Any]) -> None:
     import contextlib
 
-    from server.auth import claims, jit, revocation, service_accounts
+    from server.auth import claims, jit, keyring, revocation, service_accounts
     from server.core import grant_cache
 
     await grant_cache._read(ORG, "alice@x.io")
@@ -37,6 +37,9 @@ async def _auth(ch: RecordingCH, c: dict[str, Any]) -> None:
     # the read of the keys a stopped boot left.
     await claims._forget(ch, [{"claim_key": "code:abc"}])
     await claims._forget_left(ch)
+    # The signing keyring's copy: a page by kid, and the delete of the copied rows.
+    await keyring._copy_page(ch, "k1", 5000)
+    await keyring._delete_rows(ch, ["default", "k1"])
 
 
 async def _scim(ch: RecordingCH, c: dict[str, Any]) -> None:

@@ -128,13 +128,14 @@ def test_every_sealing_purpose_is_resealed() -> None:
                     found.add(a.value)
                 elif isinstance(a, ast.Name) and a.id in consts:
                     found.add(consts[a.id])
-    listed = {purpose for *_, purpose, _ in SEALED} | {purpose for *_, purpose in PG_SEALED}
+    listed = {purpose for *_, purpose, _ in SEALED} | {purpose for *_, purpose, _ in PG_SEALED}
     assert found and found <= listed | set(SHORT_LIVED), found
 
 
 def test_every_sealed_postgres_column_is_resealed() -> None:
-    """A Postgres column named `*_sealed` holds a sealed value: `loom secrets reseal`
-    lists it, or a rotation leaves it opening only with the previous root."""
+    """A Postgres column named `*_sealed` or `sealed_*` holds a sealed value:
+    `loom secrets reseal` lists it, or a rotation leaves it opening only with the
+    previous root."""
     import re
     from pathlib import Path
 
@@ -146,12 +147,12 @@ def test_every_sealed_postgres_column_is_resealed() -> None:
         for table, body in re.findall(
             r"CREATE (?:UNLOGGED )?TABLE IF NOT EXISTS (\S+)\s*\((.*?)\n\);", sql, re.S
         ):
-            found |= {(table, c) for c in re.findall(r"^\s+(\w+_sealed)\s", body, re.M)}
+            found |= {(table, c) for c in re.findall(r"^\s+(\w+_sealed|sealed_\w+)\s", body, re.M)}
         for table, column in re.findall(
             r"ALTER TABLE (\S+)\s+ADD COLUMN (?:IF NOT EXISTS )?(\w+_sealed)\b", sql
         ):
             found.add((table, column))
-    assert found == {(table, column) for table, _, column, _ in PG_SEALED}
+    assert found == {(table, column) for table, _, column, *_ in PG_SEALED}
 
 
 async def test_a_postgres_secret_is_resealed_only_where_it_still_holds_the_value_read(
@@ -186,6 +187,10 @@ async def test_a_postgres_secret_is_resealed_only_where_it_still_holds_the_value
         yield _Conn()
 
     async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        if "FROM loom.signing_keys" in sql:
+            # No signing key here; the root's record is never read as one.
+            assert "AND kid <> 'default'" in sql
+            return []
         assert "FROM loom.org_oidc_connections" in sql
         return rows
 
@@ -193,10 +198,12 @@ async def test_a_postgres_secret_is_resealed_only_where_it_still_holds_the_value
     monkeypatch.setattr(pg, "fetch", fetch)
     monkeypatch.setattr(pg, "transaction", transaction)
     key = "loom.org_oidc_connections.client_secret_sealed"
-    assert await secrets.reseal_postgres(dry_run=True) == ({key: 1}, {key: ["beta/c-2"]})
+    keys = "loom.signing_keys.sealed_key"
+    resealed = {keys: 0, key: 1}
+    assert await secrets.reseal_postgres(dry_run=True) == (resealed, {key: ["beta/c-2"]})
     assert written == []
     counts, unopened = await secrets.reseal_postgres(dry_run=False)
-    assert counts == {key: 1} and unopened == {key: ["beta/c-2"]}
+    assert counts == resealed and unopened == {key: ["beta/c-2"]}
     ((change,),) = written
     org, connection_id, new, read = change
     assert (org, connection_id, read) == ("acme", "c-1", old_root)
