@@ -81,10 +81,10 @@ async def cluster(ch: Any) -> str:
     it, such as ClickHouse Cloud's `default`. chDB: no statement."""
     if settings.storage == "chdb":
         return ""
-    row = await ch.query_one(_CLUSTER_SQL, {"db": database(), "c": settings.ch_cluster})
-    if (row or {}).get("replicated"):
+    row = await ch.query_one(_CLUSTER_SQL, {"db": database(), "c": settings.ch_cluster}) or {}
+    if row.get("replicated"):
         return database()
-    return settings.ch_cluster if int((row or {}).get("n") or 0) > 1 else ""
+    return settings.ch_cluster if int(row.get("n") or 0) > 1 else ""
 
 
 def _on(cluster: str, sql: str, params: dict[str, Any]) -> tuple[str, dict[str, Any]]:

@@ -448,7 +448,10 @@ pass](../features/memory/retention-and-erasure.md#the-compaction-pass)). Read it
   `system.mutations` (`is_done = 0` and its `latest_fail_reason`) and fix its cause, or
   kill it.
 - Passes that fail or time out before the end of their tables: the error is on the pass's
-  row and in the worker's log.
+  row and in the worker's log. On a Replicated database, code 497 ("Not enough
+  privileges") from a remote replica means the user of the database's cluster lacks the
+  grants of step 4 in [replicated MergeTree
+  tables](deployment.md#replicated-mergetree-tables).
 
 A mask still running when the pass stops waiting, 90 minutes in, is not a failed leg, and
 neither is a younger mask still running when a table's turn comes: the mask goes on after

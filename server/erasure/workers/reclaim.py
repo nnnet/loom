@@ -54,7 +54,6 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import partial
 from typing import Any
 
 from server.core.ch_errors import UNKNOWN_TABLE_CODE, error_code, no_answer
@@ -215,9 +214,9 @@ async def _compact(ch: Any, cluster: str, table: str, deadline: float, since: in
     sent."""
     in_time = await _wait_out(ch, cluster, table, deadline)
     # A mutation or a merge may have rewritten the masked parts since the listing.
-    if not await _answered(partial(reclaim_store.is_masked, ch, table, cluster), deadline):
+    if not await _until_answered(deadline, reclaim_store.is_masked, ch, table, cluster):
         return False
-    earlier = await _answered(partial(reclaim_store.masks, ch, table, cluster), deadline)
+    earlier = await _until_answered(deadline, reclaim_store.masks, ch, table, cluster)
     running = [mask.created for mask in earlier.values() if mask.running]
     # A mask from the last pass, a pass cut since or an operator may still be running; one
     # sent before the last pass has not finished in an interval. ClickHouse's clock.
@@ -238,12 +237,12 @@ async def _compact(ch: Any, cluster: str, table: str, deadline: float, since: in
     return True
 
 
-async def _answered[T](read: Callable[[], Awaitable[T]], deadline: float) -> T:
-    """`read()`, sent again every _POLL_S while a server it asks does not answer, such as
-    one restarting, until `deadline` (monotonic) has passed: then its error is raised."""
+async def _until_answered[T](deadline: float, read: Callable[..., Awaitable[T]], *args: Any) -> T:
+    """`read(*args)`, sent again every _POLL_S while a server it asks does not answer, such
+    as one restarting, until `deadline` (monotonic) has passed: then its error is raised."""
     while True:
         try:
-            return await read()
+            return await read(*args)
         except Exception as e:
             if not no_answer(e) or time.monotonic() > deadline:
                 raise
@@ -255,8 +254,7 @@ async def _answered[T](read: Callable[[], Awaitable[T]], deadline: float) -> T:
 async def _wait_out(ch: Any, cluster: str, table: str, deadline: float) -> bool:
     """Wait until no mutation runs on `table`; False once `deadline` has passed."""
     while time.monotonic() <= deadline:
-        running = partial(reclaim_store.mutations_running, ch, table, cluster)
-        if not await _answered(running, deadline):
+        if not await _until_answered(deadline, reclaim_store.mutations_running, ch, table, cluster):
             return True
         pass_context.check_stop()
         await asyncio.sleep(_POLL_S)
@@ -271,7 +269,7 @@ async def _wait_for_mask(
     RuntimeError, and a mask still running past `deadline` _MaskRuns."""
     seen = False
     while True:
-        masks = await _answered(partial(reclaim_store.masks, ch, table, cluster), deadline)
+        masks = await _until_answered(deadline, reclaim_store.masks, ch, table, cluster)
         mine = [mask.done for mutation, mask in masks.items() if mutation not in earlier]
         if any(mine):
             return

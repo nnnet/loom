@@ -575,8 +575,8 @@ def test_a_mask_one_server_lists_finished_and_another_does_not_list_neither_runs
 
 
 class _Restarting(_CH):
-    """A server of the cluster restarts: after the first `answered` reads of
-    system.mutations it does not answer the next `silent` ones (`error`)."""
+    """A server of the cluster restarts: after the first `answered` reads of system.parts
+    and system.mutations it does not answer the next `silent` ones (`error`)."""
 
     def __init__(
         self,
@@ -590,7 +590,7 @@ class _Restarting(_CH):
         self.answered, self.silent, self.error = answered, silent, error
 
     def _read(self, sql: str) -> None:
-        if "FROM system.mutations" not in sql:
+        if "FROM system.parts" not in sql and "FROM system.mutations" not in sql:
             return
         if self.answered > 0:
             self.answered -= 1
@@ -607,10 +607,15 @@ class _Restarting(_CH):
         return await super().query_one(sql, params)
 
 
-# The system.mutations reads of one table's turn answered before the server restarts: the
-# busy listing's, then the turn's wait for running mutations, its read of the earlier
-# masks, and its wait for its own mask.
-_RESTARTS = {"waiting out": 1, "the earlier masks": 2, "waiting for the mask": 3}
+# The reads answered before the server restarts: the listing's and the busy listing's,
+# then the turn's wait for running mutations, its count of masked parts, its read of the
+# earlier masks, and its wait for its own mask.
+_RESTARTS = {
+    "waiting out": 2,
+    "the masked parts": 3,
+    "the earlier masks": 4,
+    "waiting for the mask": 5,
+}
 
 
 @pytest.mark.parametrize("answered", _RESTARTS.values(), ids=_RESTARTS.keys())
@@ -646,7 +651,7 @@ def test_a_server_that_still_does_not_answer_at_the_deadline_fails_the_leg(
     monkeypatch.setattr(reclaim.time, "monotonic", clock.monotonic)
     ch = _Restarting({"loom.memory"}, answered=answered, silent=10**6)
     outcome, ctx = _run(ch, monkeypatch, cursor=_cursor(_NOW - _DAY))
-    assert (("apply", "loom.memory") in ch.ops) is (answered == 3)
+    assert (("apply", "loom.memory") in ch.ops) is (answered == _RESTARTS["waiting for the mask"])
     assert clock.monotonic() > reclaim._TABLES_DEADLINE_S
     assert outcome == {"tables": 0, "left": 1, "stamped": 0}
     assert ctx.cursor == _cursor(_NOW, _NOW - _DAY)
@@ -664,7 +669,7 @@ def test_a_read_error_that_is_an_answer_fails_the_leg_at_once(
 
     monkeypatch.setattr(reclaim.asyncio, "sleep", poll)
     denied = "Code: 497. DB::Exception: Not enough privileges."
-    ch = _Restarting({"loom.memory"}, answered=1, silent=1, error=denied)
+    ch = _Restarting({"loom.memory"}, answered=_RESTARTS["waiting out"], silent=1, error=denied)
     outcome, ctx = _run(ch, monkeypatch, cursor=_cursor(_NOW - _DAY))
     assert outcome["left"] == 1 and ctx.count == 1 and sleeps == []
 

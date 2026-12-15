@@ -455,12 +455,17 @@ create MergeTree-family tables with replicated engines.
 3. Before setup, also create the database named by
    `LOOM_CH_TELEMETRY_DATABASE` (default `loom_telemetry`) with `ENGINE = Replicated`
    on every replica. The telemetry table `sli_minute` uses the same replication settings.
-4. Configure remote authentication for the cluster ClickHouse creates automatically
-   with the name of `LOOM_CH_DATABASE`. During a [view cutover](../development/migrations.md#runner-directives),
-   Loom uses this cluster to check for running refreshes on every replica, even when
-   `LOOM_CH_CLUSTER` names a different cluster. The user on each remote replica needs
-   `SELECT` on `system.view_refreshes` and permission to see the views in the Loom
-   database, such as `SHOW TABLES` on `loom.*`.
+4. Configure remote authentication for the cluster ClickHouse creates automatically with
+   the name of `LOOM_CH_DATABASE`. Loom reads every replica through this cluster, even
+   when `LOOM_CH_CLUSTER` names a different cluster: a [view
+   cutover](../development/migrations.md#runner-directives) checks for running refreshes,
+   and the [compaction
+   pass](../features/memory/retention-and-erasure.md#the-compaction-pass) reads each
+   replica's parts and mutations. The user on each remote replica needs `SELECT` on
+   `system.view_refreshes`, `system.parts` and `system.mutations`, and permission to see
+   the tables of both Loom databases, such as `SHOW TABLES` on `loom.*` and
+   `loom_telemetry.*`. Every compaction pass fails (code 497) while a remote user lacks
+   `SELECT` on `system.parts` or `system.mutations`.
 
 Once the refreshable views exist, run this query as the migration user. Replace both
 occurrences of `loom` with your `LOOM_CH_DATABASE` value. Expect a row for each view
