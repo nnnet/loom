@@ -1,12 +1,11 @@
-"""Under Postgres a delivery's ClickHouse sends (a flush's memory rows, search documents
-and old vectors' retirement, and the publication lanes') take no fence: each runs under
-its delivery lease, takes the refusal locks and checks the refusals in its Postgres
-transaction, and sends its insert inside it. Every other sender, and every sender under
+"""Under Postgres a delivery's ClickHouse sends (the publication lanes' memory rows,
+search documents and old vectors' retirement) take no fence: each runs under its delivery
+lease, takes the refusal locks and checks the refusals in its Postgres transaction, and
+sends its insert inside it. Every other sender, and every sender under
 ClickHouse alone, keeps its fence. docs/architecture/rolling-upgrades.md, rule 317."""
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import json
 import time
@@ -23,7 +22,6 @@ from server.core.hashing import served_row_value, sha256_value
 from server.memory.store import (
     embeddings,
     inserts,
-    pg_batch,
     pg_memory,
     pg_publish,
     refusals,
@@ -189,39 +187,6 @@ def _keeps_its_fence(stores: _Stores) -> None:
         assert any(name.startswith("memory_refusal/") for name in taken)
     else:
         assert any("_migration_lock" in sql for sql in stores.keeper.sql)
-
-
-async def test_a_flush_sends_its_memory_row_and_document_without_a_fence(
-    stores: _Stores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A one-revision flush sends no `loom.leases` statement: its memory row and its
-    search document each take the refusal locks and checks first."""
-    landed: list[Any] = []
-
-    async def owing(keys: Any, **_: Any) -> dict[IdentityKey, tuple[dict[str, Any], int]]:
-        return {k: (stores.heads[k], 0) for k in keys if k in stores.heads}
-
-    async def complete_each(done: Any) -> None:
-        landed.extend(done)
-
-    async def nothing(*_: Any, **__: Any) -> None:
-        return None
-
-    monkeypatch.setattr(pg_memory, "heads_owing", owing)
-    monkeypatch.setattr(pg_memory, "complete_each", complete_each)
-    monkeypatch.setattr(pg_memory, "hand_over", nothing)
-    monkeypatch.setattr(pg_publish, "insert_audit_rows", nothing)
-    monkeypatch.setitem(pg_batch._batches, asyncio.get_running_loop(), pg_batch._Batch())
-    row = _head(stores)
-    full = MEMORY_ROW | AUDIT_ROW | SEARCH_DOC
-    committed = pg_memory.Committed(
-        rows=[row], audits=[], seqs=[_SEQ], targets=[full], deadline=time.monotonic() + 30
-    )
-    await pg_batch.submit(committed, documents=[_document(row)], ch=stores)
-    assert [(c.seq, c.done) for c in landed] == [(_SEQ, full)]
-    stores.checked_before("loom.memory")
-    stores.checked_before("loom.memory_embeddings")
-    assert stores.unfenced()
 
 
 async def test_the_publication_lanes_memory_rows_go_without_a_fence(

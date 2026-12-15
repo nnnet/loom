@@ -404,7 +404,7 @@ def _live_rows(
 def live_identities(read: KeysRead, key: str, now: datetime) -> set[KeyId]:
     """The identities holding a live row at `key` in `read`. Under the Postgres authority
     one whose head the history does not hold yet counts as live: a first write answers at
-    its commit, before its flush."""
+    its commit, before its publication."""
     live = {vs[-1].identity for vs in key_rows(read, key).values() if alive(vs[-1], now)}
     return live | {i for i in lagging_ids(read.versions, read.heads) if i[3] == key}
 

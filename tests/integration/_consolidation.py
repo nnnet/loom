@@ -117,8 +117,8 @@ async def consolidated(
 
     async def _candidates() -> bool:
         if pg.enabled():
-            # A write whose flush outlived its lease is left to the delivery worker, and
-            # the server under test may run none: publish what is due, as the worker would.
+            # A write may answer at its commit, before the server's lanes publish it:
+            # publish what is due here too, as a lane would.
             await deliver_namespace(org, namespace)
         found = await ch.query_all(
             consolidate._CONSOLIDATION_CANDIDATES_SQL,

@@ -47,8 +47,8 @@ TTL_S = 10.0
 CHECK_S = 1.0
 # not a setting: outage mode's pass interval; re-claims stay near lanes × a tenth of a batch
 OUTAGE_PAUSE_S = 1.0
-# A lane's shortest pause, so LOOM_PG_PUBLISH_INTERVAL_MS 0 (a request's flush at once)
-# does not send Postgres claim after claim.
+# A lane's shortest pause, so LOOM_PG_PUBLISH_INTERVAL_MS 0 does not send Postgres claim
+# after claim.
 # not a setting: a floor under that setting, not a knob of its own
 MIN_PAUSE_S = 0.05
 # not a setting: how long a stop waits for the lanes' passes and sends alone to end
@@ -211,12 +211,11 @@ _lanes: Lanes | None = None
 
 def start() -> asyncio.Task[None] | None:
     """This process's lanes, in Postgres mode with delivery on (`LOOM_PG_DELIVERY_ENABLED`);
-    None otherwise. ClickHouse-only runs none, and so does a process that runs no
-    background work (`LOOM_BACKGROUND_WORKERS` off, or auto outside the deployment)."""
+    None otherwise. ClickHouse-only runs none. Every serving process runs them, whether
+    or not it runs background work: the lanes are the only sender of what its requests
+    commit."""
     global _lanes
     if not pg.enabled() or not settings.pg_delivery_enabled:
-        return None
-    if settings.workers_mode() == "off":
         return None
     _lanes = Lanes()
     _lanes.runner = asyncio.get_running_loop().create_task(

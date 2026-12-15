@@ -2109,10 +2109,14 @@ def _claim(seq: int, targets: int, *, ns: str = "n", attempts: int = 1) -> pg_me
         row={"memory_key": f"k{seq}"},
         audit={},
         deadline=0.0,
+        # Old enough that a claim with no vectors staged is sent as a stub, not held back.
+        age_s=pg_memory.STAGE_MISS_AFTER_S,
     )
 
 
 async def test_delivery_retains_only_the_document_admission_withheld(monkeypatch) -> None:
+    """A document admission withheld was not sent: its claim is held back, due again in
+    0.2 s, not left leased to its end while its writer waits for it."""
     from dataclasses import replace
 
     from server.memory.app import after_write, pg_delivery
@@ -2135,7 +2139,7 @@ async def test_delivery_retains_only_the_document_admission_withheld(monkeypatch
         )
         for i in range(1, 5)
     ]
-    completed, released, indexed = [], [], []
+    completed, held_back, indexed = [], [], []
 
     async def none(*a, **kw):
         return None
@@ -2148,7 +2152,7 @@ async def test_delivery_retains_only_the_document_admission_withheld(monkeypatch
         assert [c.seq for c in owed] == [2, 3, 4]
         return [replace(claims[2], row={**claims[2].row, "version": 30}), claims[3]]
 
-    async def documents(built, **kw):
+    def documents(built, **kw):
         return [dict(c.row) for c in built]
 
     async def insert(rows, **kw):
@@ -2158,8 +2162,8 @@ async def test_delivery_retains_only_the_document_admission_withheld(monkeypatch
     async def complete_each(clears):
         completed.extend(clears)
 
-    async def release(owed):
-        released.extend(c.seq for c in owed)
+    async def hold_back(owed):
+        held_back.extend(c.seq for c in owed)
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: object())
     monkeypatch.setattr(pg_publish, "publish_rows", none)
@@ -2171,7 +2175,7 @@ async def test_delivery_retains_only_the_document_admission_withheld(monkeypatch
     monkeypatch.setattr("server.memory.store.insert_embedding_rows", insert)
     monkeypatch.setattr(after_write, "index_late_rows", lambda rows, **kw: indexed.extend(rows))
     monkeypatch.setattr(pg_memory, "complete_each", complete_each)
-    monkeypatch.setattr(pg_memory, "release", release)
+    monkeypatch.setattr(pg_memory, "hold_back", hold_back)
     assert await pg_delivery._publish(claims) == 3
     # The document held (marked under the model held), the one whose key's head moved on
     # (sent nothing, no marker) and the one sent onto a newer copy of its row.
@@ -2181,7 +2185,7 @@ async def test_delivery_retains_only_the_document_admission_withheld(monkeypatch
         pg_memory.Clear(("o", "n", 2), doc, 12, doc, ""),
         pg_memory.Clear(("o", "n", 3), doc, 13, 0, ""),
     ]
-    assert released == [4] and [r["version"] for r in indexed] == [30]
+    assert held_back == [4] and [r["version"] for r in indexed] == [30]
 
 
 @pytest.mark.parametrize("queue_fails", [False, True])
@@ -2200,7 +2204,8 @@ async def test_delivery_queues_the_rows_it_publishes_without_a_vector(
     same publish is not queued either: its stub would land at the version of that
     document, just before it. That is a pin of a `memory.set` beside it, and a restored
     row under a `memory.set`. A restore over a `memory.set` of other content is queued:
-    the older claim's document is not built."""
+    the older claim's document is not built. Nor is a copy queued whose document an
+    earlier delivery, claimed by another sender, still owes: that delivery builds it."""
     from dataclasses import replace
 
     from server.memory.app import pg_delivery
@@ -2230,6 +2235,7 @@ async def test_delivery_queues_the_rows_it_publishes_without_a_vector(
         claim(10, plain | pg_memory.SEARCH_DOC, memory_key="set-over", content_sha256="b" * 64),
         claim(11, plain | pg_memory.SEARCH_DOC, memory_key="restored", content_sha256="a" * 64),
         claim(12, plain, memory_key="restored", content_sha256="b" * 64),  # a restore over 11
+        claim(13, plain, memory_key="copied"),  # a status copy: its document is owed elsewhere
     ]
     events: list[Any] = []
 
@@ -2245,11 +2251,17 @@ async def test_delivery_queues_the_rows_it_publishes_without_a_vector(
     async def none(*a: Any, **kw: Any) -> None:
         return None
 
-    async def no_documents(*a: Any, **kw: Any) -> list[Any]:
+    async def no_heads(*a: Any, **kw: Any) -> list[Any]:
+        return []
+
+    def no_documents(*a: Any, **kw: Any) -> list[Any]:
         return []
 
     async def nothing_held(*a: Any, **kw: Any) -> dict[Any, str]:
         return {}
+
+    async def owed(keys: Any) -> set[Any]:
+        return {k for k in keys if k[-1] == "copied"}
 
     class _Embedder:
         model_name = "served-model"
@@ -2260,19 +2272,105 @@ async def test_delivery_queues_the_rows_it_publishes_without_a_vector(
     monkeypatch.setattr(pg_publish, "publish_rows", publish_rows)
     monkeypatch.setattr(pg_publish, "held_document_keys", nothing_held)
     monkeypatch.setattr(pg_publish, "retire_decision_records", none)
-    monkeypatch.setattr(pg_delivery, "_still_heads", no_documents)
+    monkeypatch.setattr(pg_delivery, "_still_heads", no_heads)
     monkeypatch.setattr(pg_delivery, "_search_documents", no_documents)
     monkeypatch.setattr(pg_delivery, "_retire_old_vectors", none)
     monkeypatch.setattr(pg_memory, "complete", none)
     monkeypatch.setattr(pg_memory, "complete_each", none)
+    monkeypatch.setattr(pg_memory, "keys_owed_document", owed)
 
     assert await pg_delivery._publish(claims) == len(claims)
     key = ("o", "n", "a", "-", "-")
     pairs = ["pinned", "pinned", "set-over", "set-over", "restored", "restored"]
     assert events == [
-        ("published", ["k1", "k2", "k3", "k4", "k6", *pairs]),
+        ("published", ["k1", "k2", "k3", "k4", "k6", *pairs, "copied"]),
         ("queued", [(*key, "k1"), (*key, "k6"), (*key, "restored")], "served-model"),
     ]
+
+
+async def test_a_publish_reads_what_it_queues_before_it_sends_anything(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Postgres read that fails while a publish picks the rows to queue for the
+    embedding worker fails it before anything is sent: every target stays owed for a
+    retry, and no row lands unqueued."""
+    from server.memory.app import pg_delivery
+    from server.memory.store import pg_publish
+
+    identity = {"org": "o", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "-"}
+    head = {"memory_type": "semantic", "sensitivity": "low", "tombstoned_at": None}
+    restored = replace(
+        _claim(1, pg_memory.MEMORY_ROW | pg_memory.AUDIT_ROW),
+        deadline=time.monotonic() + 60,
+        replaced_lease_s=0.0,  # its audit row would go through the outbox
+        row={**identity, **head, "memory_key": "k1", "version": 1},
+    )
+
+    async def down(keys: Any) -> set[Any]:
+        raise ConnectionError("postgres is down")
+
+    async def unsent(*a: Any, **kw: Any) -> None:
+        raise AssertionError("nothing is sent before the read")
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: object())
+    monkeypatch.setattr(pg_memory, "keys_owed_document", down)
+    monkeypatch.setattr(pg_memory, "defer_audits", unsent)
+    monkeypatch.setattr(pg_publish, "publish_rows", unsent)
+    assert pg_delivery._stored_without_vector(restored)
+    with pytest.raises(ConnectionError):
+        await pg_delivery._publish([restored])
+
+
+async def test_with_delivery_off_a_write_answers_pending_at_its_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No lane sends a commit with LOOM_PG_DELIVERY_ENABLED off: its writer answers
+    PUBLICATION_PENDING at once instead of reading Postgres until its lease ends."""
+    from server.memory.store import pg_publish
+    from server.settings import settings
+
+    async def owing(seqs: Any, owed: int) -> bool:
+        raise AssertionError("no lane publishes it: nothing to wait for")
+
+    monkeypatch.setattr(settings, "pg_delivery_enabled", False)
+    monkeypatch.setattr(pg_memory, "owing", owing)
+    committed = pg_memory.Committed(
+        rows=[], audits=[], seqs=[("o", "n", 1)], targets=[3], deadline=time.monotonic() + 60
+    )
+    with pytest.raises(pg_lease.PublicationPending):
+        await pg_publish.publish(committed)
+
+
+async def test_a_writer_reads_its_publication_less_often_the_longer_it_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A writer reads whether its commit is published every `POLL_S` for two lane passes,
+    within which a lane usually publishes it; after that each pause doubles, up to a pass:
+    a writer the lanes are slow for reads Postgres a few times a pass."""
+    from server.memory.store import pg_publish
+    from server.settings import settings
+
+    reads = iter([True] * 11 + [False])
+    pauses: list[float] = []
+    clock = [0.0]
+
+    async def owing(seqs: Any, owed: int) -> bool:
+        clock[0] += 0.001  # a read takes a millisecond
+        return next(reads)
+
+    async def sleep(s: float) -> None:
+        pauses.append(s)
+        clock[0] += s
+
+    monkeypatch.setattr(settings, "pg_delivery_enabled", True)
+    monkeypatch.setattr(settings, "pg_publish_interval_ms", 100)
+    monkeypatch.setattr(pg_memory, "owing", owing)
+    monkeypatch.setattr(pg_publish, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(pg_publish, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    assert await pg_publish._published([("o", "n", 1)], 60.0)
+    poll = pg_publish.POLL_S
+    # 0.2 s of reads 25 ms apart, then 50 ms and a pass of 100 ms
+    assert pauses == pytest.approx([0.0, *[poll] * 8, 2 * poll, 0.1, 0.1])
 
 
 async def test_a_delivery_withheld_by_admission_counts_no_success_or_failure(monkeypatch) -> None:
@@ -2320,8 +2418,10 @@ async def test_a_copy_settles_only_an_exact_document_held_in_clickhouse(monkeypa
     monkeypatch.setattr(pg_publish, "held_document_keys", held)
     monkeypatch.setattr(pg_memory, "complete_each", complete_each)
     await lifecycle._settle_documents(SimpleNamespace(rows=[row], seqs=[seq]), [True], ch=object())
-    # The clear names the model of the copy held, which its marker witnesses.
-    assert completed == ([pg_memory.Clear(seq, pg_memory.SEARCH_DOC, model="m")] if present else [])
+    # Under the writer's own lease, naming the model of the copy held, which its marker
+    # witnesses.
+    clear = pg_memory.Clear(seq, pg_memory.SEARCH_DOC, pg_memory.FIRST_TOKEN, model="m")
+    assert completed == ([clear] if present else [])
 
 
 @pytest.mark.asyncio
@@ -3214,7 +3314,7 @@ async def test_a_refused_audit_row_fails_the_attempt_after_the_search_document_i
     async def _held(*_: object, **__: object) -> dict[object, str]:
         return {}
 
-    async def _docs(claims: list[object], *, stub: bool = False) -> list[dict[str, object]]:
+    def _docs(claims: list[object], *, stub: bool = False) -> list[dict[str, object]]:
         return [{"org": "o", "namespace": "n", "memory_key": "k", "embedding_model": "m"}]
 
     async def _insert(docs: list[object], ch: object = None, *, delivered: bool) -> list[object]:
@@ -3792,32 +3892,38 @@ async def test_an_update_over_a_moved_head_or_policy_answers_contended(
         await update._commit_revision(SimpleNamespace(), _row("k"), [], None)
 
 
-async def test_a_revision_is_published_with_its_document_and_a_pending_one_returned(
+async def test_a_revision_commits_its_document_and_returns_a_pending_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The revision's search document goes to the publication batch with its rows; a
-    publication left to the delivery worker is returned, not raised."""
+    """The revision's search document goes into its commit, which stages its vectors for
+    the publication lanes; a publication they have not landed by the lease's end is
+    returned, not raised."""
     from server.memory.app import update
     from server.memory.store import pg_publish
 
     sent: list[Any] = []
+    committed = SimpleNamespace(seqs=[1], deadline=None)
 
-    async def _publish(committed: Any, *, documents: Any, ch: Any) -> None:
-        sent.append(documents)
+    async def _commit(_rows: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs["documents"])
+        return committed
+
+    async def _published(_committed: Any) -> None:
+        return None
 
     emb = [{"version": 1, "embedding": [0.1]}]
-    committed = SimpleNamespace(seqs=[1], deadline=None)
-    monkeypatch.setattr(pg_publish, "publish", _publish)
-    assert await update._publish_revision(committed, emb, None) is None
+    monkeypatch.setattr(pg_publish, "commit", _commit)
+    assert await update._commit_revision(SimpleNamespace(), _row("k"), emb, None) is committed
     assert sent == [emb]
+    monkeypatch.setattr(pg_publish, "publish", _published)
+    assert await update._publish_revision(committed) is None  # type: ignore[arg-type]
 
     async def _pending(*_: Any, **__: Any) -> None:
         raise pg_lease.PublicationPending()
 
     monkeypatch.setattr(pg_publish, "publish", _pending)
-    assert isinstance(
-        await update._publish_revision(committed, emb, None), pg_lease.PublicationPending
-    )
+    pending = await update._publish_revision(committed)  # type: ignore[arg-type]
+    assert isinstance(pending, pg_lease.PublicationPending)
 
 
 def test_a_constraint_error_is_raised_without_the_row_it_quotes() -> None:
@@ -4619,41 +4725,75 @@ async def test_a_cancelled_pass_releases_what_it_had_not_started(
     assert seen["released"] == [3] and seen["counted"] == []
 
 
-@pytest.mark.asyncio
-async def test_a_claim_builds_its_document_from_the_vectors_its_writer_staged(
+def test_a_claim_builds_its_document_from_the_vectors_its_writer_staged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only a claim with no vectors staged under the embedder's model is embedded here."""
+    """A lane embeds nothing: a claim with vectors staged under the embedder's model is
+    sent with them and its writer's resolver mark; any other is sent as a stub for the
+    embedding worker, owing the resolver its judgement. Each document carries the row's
+    concepts, temporal anchor and mention time, as its writer's did; the embedder's model
+    is read once a build, and not at all for none."""
     import server.embedding
     from server.memory.app import pg_delivery
-
-    embedded: list[str] = []
+    from server.memory.store.conflict_resolver import OWED_MARK
+    from server.settings import settings
 
     async def embed_many(texts: list[str]) -> list[list[float]]:
-        embedded.extend(texts)
-        return [[0.5] * 4 for _ in texts]
+        raise AssertionError("a lane embeds nothing")
 
     embedder = SimpleNamespace(model_name="m", dim=4, embed_many=embed_many)
-    monkeypatch.setattr(server.embedding, "get_embedder", lambda: embedder)
+    reads: list[str] = []
+
+    def get_embedder() -> Any:
+        reads.append("embedder")
+        return embedder
+
+    monkeypatch.setattr(server.embedding, "get_embedder", get_embedder)
+    monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
+    mark = datetime(2026, 1, 1, tzinfo=UTC)
+    said = {
+        "concepts": ["billing"],
+        "temporal_anchor": datetime(2025, 3, 4),
+        "temporal_confidence": 0.75,
+        "mentioned_at": datetime(2025, 3, 5),
+    }
     staged = {
-        1: pg_memory.Staged("m", [0.25] * 4, [0.75] * 4),
+        1: pg_memory.Staged("m", [0.25] * 4, [0.75] * 4, mark),
         2: pg_memory.Staged("another model", [1.0] * 4, [1.0] * 4),
         3: None,
     }
     claims = [
         replace(
             _claim(i, pg_memory.SEARCH_DOC),
-            row=_version_row(memory_key=f"key{i}", value=f"value {i}"),
+            row=_version_row(memory_key=f"key{i}", value=f"value {i}", **said),
             staged=s,
         )
         for i, s in staged.items()
     ]
-    docs = await pg_delivery._search_documents(claims)
+    assert pg_delivery._search_documents([]) == [] and reads == []
+    docs = pg_delivery._search_documents(claims)
+    assert reads == ["embedder"]
     assert docs[0]["embedding"] == [0.25] * 4 and docs[0]["memory_key_embedding"] == [0.75] * 4
-    assert docs[1]["embedding"] == docs[2]["embedding"] == [0.5] * 4
-    assert embedded and not any("1" in text for text in embedded)
-    stub = await pg_delivery._search_documents(claims, stub=True)
+    assert docs[0]["conflict_checked_at"] == mark
+    assert [d["embedding_dim"] for d in docs[1:]] == [0, 0]
+    assert [d["conflict_checked_at"] for d in docs[1:]] == [OWED_MARK, OWED_MARK]
+    assert all({f: d[f] for f in said} == said for d in docs)
+    stub = pg_delivery._search_documents(claims, stub=True)
     assert all(d["embedding_dim"] == 0 for d in stub)
+
+
+@pytest.mark.parametrize(("age_s", "late"), [(0.1, True), (pg_memory.STAGE_MISS_AFTER_S, False)])
+def test_a_young_claim_with_nothing_staged_waits_and_an_old_one_is_a_stub(
+    age_s: float, late: bool
+) -> None:
+    """A commit's stage may be lost only once it is old enough; until then a claim with none
+    is held back, not sent as a stub. One with vectors staged never waits."""
+    from server.memory.app import pg_delivery
+
+    claim = replace(_claim(1, pg_memory.SEARCH_DOC), staged=None, age_s=age_s)
+    assert pg_delivery._stage_late(claim) is late
+    staged = replace(claim, staged=pg_memory.Staged("m", [0.5], [0.5]))
+    assert pg_delivery._stage_late(staged) is False
 
 
 def test_staged_vectors_are_read_as_bfloat16_and_only_under_the_rows_identity() -> None:
@@ -4669,6 +4809,7 @@ def test_staged_vectors_are_read_as_bfloat16_and_only_under_the_rows_identity() 
         "staged_agent": "a",
         "staged_user_id": "u",
         "staged_session_id": "s",
+        "conflict_checked_at": None,
     }
     assert pg_memory._staged(staged, row) == pg_memory.Staged(
         "m", [0.5, -2.0, 1.0], [0.5, -2.0, 1.0]
@@ -6031,6 +6172,12 @@ async def test_a_boot_without_migrations_lists_the_postgres_files_it_skips(
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_profile, "start", _start)
+    from server.memory.store import pg_journal
+
+    async def _no_partitions() -> None:
+        return None
+
+    monkeypatch.setattr(pg_journal, "prepare", _no_partitions)
     monkeypatch.setattr(boot, "SKIPPED_PENDING_MIGRATIONS", ("900_ch.sql",))
     monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
 
@@ -6551,10 +6698,14 @@ async def test_a_copys_follow_up_left_by_an_ended_lease_answers_none_copied(
         order.append("then")
         return 1
 
+    async def _hand_over(committed: Any, *, returned: bool) -> None:
+        order.append(f"hand_over returned={returned}")
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr("server.memory.store.lifecycle.check_memory_rows", lambda rows: None)
     monkeypatch.setattr(pg_publish, "commit", _commit)
     monkeypatch.setattr(pg_publish, "publish", _publish)
+    monkeypatch.setattr(pg_publish, "hand_over", _hand_over)
     copy = {"org": "o", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "-"}
     answer = await lifecycle.insert_versions_over_heads(
         [{**copy, "memory_key": "k", "version": 2}],
@@ -6562,14 +6713,17 @@ async def test_a_copys_follow_up_left_by_an_ended_lease_answers_none_copied(
         ch=None,
         then=_then,
     )
-    assert answer == 0 and order == ["commit", "publish"]
+    assert answer == 0 and order == ["commit", "hand_over returned=False", "publish"]
 
 
+@pytest.mark.parametrize("fails", [True, False])
 async def test_a_copys_follow_up_runs_under_its_lease_and_cannot_undo_the_commit(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fails: bool
 ) -> None:
     """The follow-up runs under the commit's lease before the publish clears the delivery
-    (a redaction waits it out); one that fails is answered once the commit is published."""
+    (a redaction waits it out); one that fails is answered once the commit is published.
+    The hand-over says whether it returned: only then may a redaction skip the wait for
+    its inserts."""
     from server.core import rmt_carry
     from server.memory.store import lifecycle, pg_publish
 
@@ -6584,21 +6738,31 @@ async def test_a_copys_follow_up_runs_under_its_lease_and_cannot_undo_the_commit
 
     async def _then() -> int:
         order.append("leased" if rmt_carry._lease_end.get() is not None else "unleased")
-        raise RuntimeError("ClickHouse refused the copy")
+        if fails:
+            raise RuntimeError("ClickHouse refused the copy")
+        return 1
+
+    async def _hand_over(committed: Any, *, returned: bool) -> None:
+        order.append(f"hand_over returned={returned}")
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr("server.memory.store.lifecycle.check_memory_rows", lambda rows: None)
     monkeypatch.setattr(pg_publish, "commit", _commit)
     monkeypatch.setattr(pg_publish, "publish", _publish)
+    monkeypatch.setattr(pg_publish, "hand_over", _hand_over)
     copy = {"org": "o", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "-"}
-    with pytest.raises(RuntimeError, match="refused the copy"):
-        await lifecycle.insert_versions_over_heads(
-            [{**copy, "memory_key": "k", "version": 2}],
-            [SimpleNamespace(version=1)],
-            ch=None,
-            then=_then,
-        )
-    assert order == ["commit", "leased", "publish"]
+    insert = lifecycle.insert_versions_over_heads(
+        [{**copy, "memory_key": "k", "version": 2}],
+        [SimpleNamespace(version=1)],
+        ch=None,
+        then=_then,
+    )
+    if fails:
+        with pytest.raises(RuntimeError, match="refused the copy"):
+            await insert
+    else:
+        assert await insert == 1
+    assert order == ["commit", "leased", f"hand_over returned={not fails}", "publish"]
 
 
 async def test_a_copy_whose_publication_is_pending_is_done(
@@ -6992,8 +7156,9 @@ async def test_an_update_whose_retirement_fails(
     monkeypatch: pytest.MonkeyPatch, authority: str
 ) -> None:
     """Under Postgres the commit owes the retirement of the old vectors (`OLD_VECTORS`),
-    which its publish runs: a failed one is publication left to the delivery worker.
-    Without it the retirement is the write's own error, as on any insert."""
+    which the publication lanes run: the write retires nothing itself and answers
+    PublicationPending when they have not by its lease's end. Without it the retirement
+    is the write's own error, as on any insert."""
     import server.memory.store as memory_repo
     from server.memory.app import update
     from server.memory.store import pg_publish
@@ -7010,9 +7175,14 @@ async def test_an_update_whose_retirement_fails(
     async def _commit(rows: Any, *, targets: int, **kw: object) -> Any:
         owed = targets | pg_memory.OLD_VECTORS  # the head it replaced had vectors
         return pg_memory.Committed(
-            rows=rows, audits=[], seqs=[("o", "n", 1)], targets=[owed], deadline=1e12
+            rows=rows, audits=[], seqs=[("o", "n", 1)], targets=[owed], deadline=0.0
         )
 
+    async def _owing(seqs: Any, owed: int) -> bool:
+        assert owed & pg_memory.OLD_VECTORS
+        return True  # the lanes have not retired them yet
+
+    monkeypatch.setattr(pg_memory, "owing", _owing)
     monkeypatch.setattr(settings, "storage_authority", authority)
     monkeypatch.setattr(memory_repo, "tombstone_vectors_of", _retire)
     monkeypatch.setattr("server.memory.store.embeddings.retire_vectors_for_keys", _retire)
@@ -8096,9 +8266,10 @@ async def test_a_commit_takes_its_namespaces_generation_only_in_its_last_stateme
 ) -> None:
     """Every statement of a commit but its last reads the namespace's generation with no
     row lock; the last, its one write statement, locks the generation row and advances it
-    beside the heads, the revisions, their deliveries, the idempotency key's state and
-    the usage counters, so the COMMIT is the only round trip made holding the row. Fails
-    when the generation is locked or advanced by a statement of its own."""
+    beside the heads, the revisions, the journal, the staged vectors, their deliveries,
+    the idempotency key's state and the usage counters, so the COMMIT is the only round
+    trip made holding the row. Fails when the generation is locked or advanced by a
+    statement of its own."""
     conn = _JudgedConn([5], [True])
     await _commit_on(monkeypatch, conn, idempotency=("o", "h", 1))
     sent = [sql for sql, _ in conn.sent]
@@ -8107,12 +8278,58 @@ async def test_a_commit_takes_its_namespaces_generation_only_in_its_last_stateme
         assert not re.search(r"(INTO|UPDATE) loom\.scope_generations", sql), sql
         # A judgement locks heads alone (`c`), not the generation it reads.
         assert re.findall(r"FOR \w+( OF \w+)?", sql) in ([], [" OF c"]), sql
-    tables = "memory_current|memory_revisions|memory_deliveries|idempotency|org_usage_counts"
+    tables = (
+        "memory_current|memory_revisions|memory_journal|memory_vector_stage|memory_deliveries"
+        "|idempotency|org_usage_counts"
+    )
     writes = re.compile(rf"(INTO|UPDATE) loom\.({tables})\b")
     assert [sql for sql in sent if writes.search(sql)] == [pg_memory._WRITE]
     assert {m[1] for m in writes.findall(pg_memory._WRITE)} == set(tables.split("|"))
     [args] = conn.writes()
     assert (args.judged, args.seqs) == ([5], [6])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_ups", [False, True])
+async def test_a_commit_writes_its_deliveries_unsent_and_due_soon_and_stages_its_vectors(
+    monkeypatch: pytest.MonkeyPatch, follow_ups: bool
+) -> None:
+    """The write statement inserts each delivery unsent (`UNSENT_TOKEN`) and due
+    `DUE_AFTER_S` after the commit; a writer with follow-ups holds it as its first holder
+    (`FIRST_TOKEN`) for its request lease. A row's staged vectors are its writer's
+    document at its identity and version, as BFloat16 with the document's resolver mark;
+    a row with no document stages none."""
+    from server.settings import settings
+
+    assert "$42::bigint, now() + make_interval(secs => $29)" in pg_memory._WRITE
+    mark = datetime(2026, 1, 2, 3, 4, 5)
+    document = {
+        "org": "o",
+        "namespace": "n",
+        "agent": "a",
+        "user_id": "-",
+        "session_id": "-",
+        "memory_key": "k",
+        "version": 1,
+        "embedding_model": "model-a",
+        "embedding": [1.0, -2.5],
+        "memory_key_embedding": [0.5, 0.25],
+        "conflict_checked_at": mark,
+    }
+    conn = _JudgedConn([5], [True])
+    await _commit_on(monkeypatch, conn, ("n", "m"), documents=[document], follow_ups=follow_ups)
+    [args] = conn.writes()
+    if follow_ups:
+        assert args.delivery_token == pg_memory.FIRST_TOKEN
+        assert args.due_s == settings.pg_request_lease_seconds
+    else:
+        assert args.delivery_token == pg_memory.UNSENT_TOKEN
+        assert args.due_s == pg_memory.DUE_AFTER_S
+    assert args.stage_models == ["model-a", None]
+    assert args.stage_embeddings == [pg_memory.bfloat16_bytes([1.0, -2.5]), None]
+    assert args.stage_key_embeddings == [pg_memory.bfloat16_bytes([0.5, 0.25]), None]
+    assert args.stage_marks == [mark.replace(tzinfo=UTC), None]
+    assert pg_memory.bfloat16_floats(args.stage_embeddings[0]) == [1.0, -2.5]
 
 
 def _tries(conn: _JudgedConn) -> list[str]:
@@ -8242,66 +8459,6 @@ async def test_a_commit_whose_write_keeps_missing_answers_contended_past_the_dea
     assert time.monotonic() - started >= 0.1
     judged = [args.judged for args in conn.writes()]
     assert len(judged) >= 2 and judged == [[5 + i] for i in range(len(judged))]
-
-
-@pytest.mark.asyncio
-async def test_a_publish_retires_the_old_vectors_and_records_it_owes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Once the rows are in, the old vectors are retired bare and their target cleared
-    under the commit's token, and the deleted decisions' records are retired; a failed
-    vector retirement answers PublicationPending and stays owed, the records retired all
-    the same."""
-    from server.memory.store import pg_publish
-
-    calls: list[str] = []
-    completed: list[Any] = []
-    fail = False
-
-    async def _rows(*_: object, **__: object) -> None:
-        return None
-
-    async def _records(owing: Any, **_: object) -> None:
-        calls.extend(f"record {o.row['memory_key']}" for o in owing)
-
-    async def _retire(items: Any, *, ch: Any, bare: bool, delivered: bool) -> int:
-        calls.append(f"vectors bare={bare} delivered={delivered}")
-        if fail:
-            raise RuntimeError("ClickHouse refused")
-        return len(items)
-
-    async def _complete(seqs: Any, done: int, *, tokens: Any = 1) -> None:
-        completed.append((seqs, done, tokens))
-
-    async def _landed(*_: object) -> None:
-        return None
-
-    monkeypatch.setattr("server.memory.store.inserts.insert_memory_versions", _rows)
-    monkeypatch.setattr(pg_publish, "insert_audit_rows", _rows)
-    monkeypatch.setattr(pg_memory, "complete_each", _landed)
-    monkeypatch.setattr(pg_publish, "retire_decision_records", _records)
-    monkeypatch.setattr("server.memory.store.embeddings.retire_vectors_for_keys", _retire)
-    monkeypatch.setattr(pg_memory, "complete", _complete)
-    ident = {"org": "o", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "-"}
-    decision = {**ident, "memory_key": "d", "version": 3, "memory_type": "decision"}
-    decision["tombstoned_at"] = "2026-01-01 00:00:00"
-    high = {**ident, "memory_key": "k", "version": 4}
-    committed = pg_memory.Committed(
-        rows=[decision, high],
-        audits=[{}, {}],
-        seqs=[("o", "n", 1), ("o", "n", 2)],
-        targets=[pg_memory.MEMORY_ROW, pg_memory.MEMORY_ROW | pg_memory.OLD_VECTORS],
-        deadline=time.monotonic() + 30,
-    )
-    await pg_publish.publish(committed, ch=object())
-    assert calls == ["vectors bare=True delivered=True", "record d"]
-    assert completed == [([("o", "n", 2)], pg_memory.OLD_VECTORS, pg_memory.COMMIT_TOKEN)]
-    calls.clear()
-    completed.clear()
-    fail = True
-    with pytest.raises(pg_lease.PublicationPending):
-        await pg_publish.publish(committed, ch=object())
-    assert calls == ["vectors bare=True delivered=True", "record d"] and completed == []
 
 
 async def test_an_admission_in_a_namespace_postgres_cannot_store_is_refused() -> None:

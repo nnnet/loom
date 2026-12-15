@@ -347,7 +347,8 @@ async def test_active_heads_by_ids_pick_among_the_active_copies(fake: _PG) -> No
     assert [(h["memory_id"], h["created_at"]) for h in heads] == [(a, datetime(2026, 1, 1))]
     sql, args = fake.only()
     assert args == ([uuid.UUID(a)], "o", ["n"])
-    assert sql.startswith(f"SELECT DISTINCT ON (namespace, memory_id) {pg_memory._HEAD} FROM")
+    head = pg_memory.HEAD_COLUMNS
+    assert sql.startswith(f"SELECT DISTINCT ON (namespace, memory_id) {head} FROM")
     assert "IS NULL AND coalesce(row->>'status', 'active') = 'active' ORDER BY" in sql
     assert "JOIN" not in sql  # no usage counters: a canonical serves none
 

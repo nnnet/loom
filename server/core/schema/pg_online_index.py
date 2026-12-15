@@ -1,4 +1,5 @@
-"""The one nontransactional Postgres migration form: a declared concurrent index."""
+"""The nontransactional Postgres migration forms: a declared concurrent index, and the
+concurrent drop of one an earlier file declared."""
 
 from __future__ import annotations
 
@@ -79,6 +80,41 @@ def parse(sql: str) -> OnlineIndex | None:
         declaration["predicate"],
         sql[declaration.end() :],
     )
+
+
+_DROP = re.compile(
+    rf"-- loom:drop-online-index (?P<schema>{_ID})\.(?P<name>{_ID})\n"
+    rf"DROP INDEX CONCURRENTLY IF EXISTS (?P=schema)\.(?P=name);\s*"
+)
+
+
+@dataclass(frozen=True)
+class DroppedIndex:
+    """An online index an earlier file declared, which this file drops concurrently: the
+    runner builds it no more and checks it on no boot."""
+
+    schema: str
+    name: str
+
+    @property
+    def qualified(self) -> str:
+        return f'"{self.schema}"."{self.name}"'
+
+
+def parse_drop(sql: str) -> DroppedIndex | None:
+    """Refuse a malformed drop directive before a connection or ledger write is made."""
+    if "loom:drop-online-index" not in sql:
+        return None
+    drop = _DROP.fullmatch(sql)
+    if drop is None:
+        raise ValueError("invalid drop-online-index migration declaration or SQL")
+    return DroppedIndex(drop["schema"], drop["name"])
+
+
+def declared(sql: str) -> OnlineIndex | DroppedIndex | None:
+    """A file's online form: an index it builds, one it drops, or None for an ordinary
+    file."""
+    return parse_drop(sql) or parse(sql)
 
 
 _CATALOG = """
@@ -208,3 +244,13 @@ async def build(conn: Any, index: OnlineIndex, *, recorded: bool) -> None:
     await conn.execute("SELECT set_config('lock_timeout', $1, false)", timeout)
     if await ready(conn, index) is not True:
         raise ValueError(f"online-index {index.qualified} did not become valid and ready")
+
+
+async def drop(conn: Any, index: DroppedIndex) -> None:
+    """Drop the index concurrently, if it is there. As a build does, it waits for the
+    table's transactions without the session's `lock_timeout`, which only success
+    restores."""
+    timeout = await conn.fetchval("SHOW lock_timeout")
+    await conn.execute("SET lock_timeout = 0")
+    await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index.qualified}")
+    await conn.execute("SELECT set_config('lock_timeout', $1, false)", timeout)

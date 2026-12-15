@@ -120,10 +120,8 @@ def stage_case(monkeypatch, tmp_path, run_driver):
                 return json.dumps([{"Plan": node, "Private": SECRET}])
             if "fresh" in sql:
                 raise AssertionError("freshness is an invariant label, never SQL")
-            if "memory_id=ANY" in sql:
-                return 0
-            assert "targets=7" in sql
-            return len(rows)
+            assert "memory_id=ANY" in sql
+            return 0
 
         async def commit(actual_rows, actual_audits, **kwargs):
             state.commits.append((actual_rows, actual_audits, kwargs))
@@ -132,7 +130,7 @@ def stage_case(monkeypatch, tmp_path, run_driver):
                 "writer": gate.SUBJECT,
                 "rules": {("owned", "scratch"): ""},
                 "targets": 7,
-                "publisher_lease": False,
+                "documents": block.documents,
             }
             if first is not None:
                 raise first

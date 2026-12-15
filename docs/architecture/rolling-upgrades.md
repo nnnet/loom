@@ -6126,9 +6126,9 @@ full stop covers it.
      forgets the record. The mixed-version gate does not check this rule.
 
 317. **A delivery's send takes no refusal fence** (Postgres authority; no migration, no
-     setting and no gate): a flush's memory rows, search documents and old vectors'
-     retirement, and the publication lanes' sends, take no `memory_refusal/` stripe and hold
-     only the refusal locks and checks in Postgres, under their delivery lease. The
+     setting and no gate): the publication lanes' memory rows, search documents and old
+     vectors' retirement take no `memory_refusal/` stripe and hold only the refusal locks
+     and checks in Postgres, under their delivery lease. The
      `memory.refusals` step's drain therefore no longer waits for them, and the step reads
      neither `loom.memory_versions` nor `loom.memory_embeddings`:
      `memory.refusals.delivered` (rule 153) is the one capture of both, after
@@ -6146,7 +6146,7 @@ full stop covers it.
      call. Under the ClickHouse authority every sender keeps its fence and the first capture
      reads both tables, since that saga runs no second capture. A rollback is the full
      stop's restore: N stores nothing for this rule, and N-1's sends take the fence again.
-     `tests/unit/test_delivery_sends_unfenced.py` checks the four sends, that one outside a
+     `tests/unit/test_delivery_sends_unfenced.py` checks the three sends, that one outside a
      delivery lease raises and the senders that keep their fence,
      `tests/unit/test_decision_purge.py` that such a key stays unconfirmed,
      `tests/unit/test_memory_refusals.py` that under Postgres the two captures read each

@@ -6604,16 +6604,17 @@ settings:
   # /v1/health?include=postgres`. [restart]
   # pg_backlog_health_cache_seconds: 10.0
 
-  # Seconds the writing request holds its revisions' delivery; past it, a publication
-  # lane or a waiting admission in the namespace publishes them instead. [restart]
+  # Seconds a memory write waits for the publication lanes to publish its commit before
+  # it answers PUBLICATION_PENDING, and holds the deliveries of a commit it writes
+  # ClickHouse rows of its own for; also how long a knowledge write holds its document's
+  # delivery. [restart]
   # pg_request_lease_seconds: 5
 
-  # Average ms between a process's publication flushes (one insert per table each),
-  # capped at half `LOOM_PG_PROJECTION_WAIT_MS`; bursts up to a second's worth; 0: none.
-  # Also the ms between the starts of a publication lane's passes, at least 50. [live]
-  # pg_publish_interval_ms: 250
+  # Ms between the starts of a publication lane's passes, at least 50: how long a commit
+  # can wait for its first send. [live]
+  # pg_publish_interval_ms: 100
 
-  # Publication lanes a cell runs, which publish the revisions a request did not; a
+  # Publication lanes a cell runs, which publish every committed memory revision; a
   # process holds at most this many divided by the live processes, rounded up. [restart]
   # pg_publish_lanes: 2
 
@@ -6623,14 +6624,22 @@ settings:
   # (shared). [live]
   # pg_publish_confirm_budget_ms: 1000
 
-  # Seconds the delivery workers hold a memory revision's or a knowledge document's
-  # delivery before another may take it; also how long the conflict resolver sets aside
-  # a row whose flagged peer is not yet in ClickHouse. [restart]
+  # Seconds a publication lane holds the memory revisions' deliveries it claimed, for
+  # each send, before another may take them. [restart]
+  # pg_publish_lease_seconds: 5
+
+  # Seconds the knowledge delivery worker holds a knowledge document's delivery before
+  # another may take it; also how long the conflict resolver sets aside a row whose
+  # flagged peer is not yet in ClickHouse. [restart]
   # pg_delivery_lease_seconds: 30
 
-  # Background delivery of committed memory revisions and knowledge documents a request
-  # did not publish (the publication lanes, the pg_delivery and knowledge_pg_delivery
-  # workers). The retention sweep workers run whatever it says. [restart]
+  # Publication of committed memory revisions (the publication lanes, which every
+  # serving process runs) and knowledge documents a request did not publish (the
+  # pg_delivery and knowledge_pg_delivery workers). Off, a memory write's publication
+  # stays pending: memory.set and the other writes answer PUBLICATION_PENDING at their
+  # commit, a copy of a head (a pin, a restore) answers done, and the rows reach
+  # ClickHouse only when an admission or a search waiting on their namespace sends them.
+  # The retention sweep workers run whatever it says. [restart]
   # pg_delivery_enabled: true
 
   # Seconds between delivery and retention sweep passes while there is work. [restart]

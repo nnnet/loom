@@ -9,7 +9,7 @@
 - `loom.pg.projection_lag_ms`: from a revision's commit transaction's start to its
   delivery clearing its last search target (the document landed, or a redelivery settled
   a revision no longer served unsent), on Postgres's clock, recorded once that commits
-  (`pg_memory.complete`), by path: the writer's own flush or a redelivery.
+  (`pg_memory.complete`), by path: its first send (`flush`) or a redelivery.
 - `loom.pg.backlog` {source, state} and `loom.pg.oldest_pending_age_s` {source}: one
   reading per delivery pass, taken first in the pass by the worker that owns the source
   and exported by the process that runs it (the workers child by default, else the lease

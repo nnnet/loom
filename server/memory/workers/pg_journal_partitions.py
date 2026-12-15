@@ -51,13 +51,8 @@ async def run_pass() -> dict[str, int]:
         return outcome
     try:
         with record_pass(WORKER) as rec:
-            refused = ""
-            for hour in due:
-                if not await pg_journal.add_partition(hour):
-                    refused = pg_journal.partition_name(hour)
-                    break
-                added.add(pg_journal.partition_name(hour))
-                outcome["added"] += 1
+            refused = await pg_journal.add_due(found, added)
+            outcome["added"] = len(added)
             if past and not refused:
                 outcome["dropped"], refused = await pg_journal.drop_empty(past)
             if refused:

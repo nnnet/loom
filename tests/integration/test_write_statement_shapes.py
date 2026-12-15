@@ -284,6 +284,18 @@ async def _erase_user(call: Call, ident: dict[str, str]) -> list[dict[str, Any]]
     ]
 
 
+async def _setup_published(org: str) -> None:
+    """Wait until the publication lanes have sent every search target the setup's writes
+    owe. A read that finds one due sends it itself (`pg_admission.wait_searchable`), and
+    those are the lanes' statements, not the read's."""
+    from server.memory.store import pg_memory
+
+    deadline = time.monotonic() + _SETTLE_S
+    while (await pg_memory.barrier(org, None, pg_memory.SEARCHED, 0.0)).behind:
+        assert time.monotonic() < deadline, f"{org}: the setup's writes are not published"
+        await asyncio.sleep(0.2)
+
+
 async def _erased_rows_published(ch_client: Any, org: str) -> None:
     """Wait until ClickHouse holds each row `_erase_user` wrote in `org`."""
     params = {"org": org, "rows": len(_ERASED_USERS) * len(_KEYS)}
@@ -621,6 +633,8 @@ async def _sent_once(
         return dict((await post(name, body, request_id)).json())
 
     fills_caches, read = await _BODIES[op](call, ident)
+    if authority == "postgres" and op in READS:
+        await _setup_published(ident["org"])
     if authority == "postgres" and op in _SETTLED_READS:
         await _deliveries_settled(ident["org"])
     if authority == "postgres" and op == "erasure.request.user_id":

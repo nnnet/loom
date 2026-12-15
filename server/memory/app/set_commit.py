@@ -50,7 +50,7 @@ from server.memory.domain.conflicts import conflict_date
 from server.memory.domain.embed_text import embedding_texts
 from server.memory.domain.memory_types import is_definition
 from server.memory.domain.webhook_events import EventType
-from server.memory.store import pg_batch, pg_publish
+from server.memory.store import pg_publish
 from server.memory.store.inserts import insert_memory_versions
 from server.memory.store.lifecycle import finish_followups
 from server.memory.store.pg_memory import (
@@ -212,15 +212,15 @@ async def _project_set_entities_fail_open(
     beside the response) returns only once its edges are readable. `ents`: the
     entities the caller already extracted. `content_sha256`: the value projected, so
     a projection landing after a revision of the row leaves no edge.
-    `answered_at_commit`: the write answered before its flush, so its edges go in once
-    that flush lands or its lease ends (`pg_batch.own_write_published`), since every
-    edge close judges a pair by the rows in `loom.memory`.
+    `answered_at_commit`: the write answered before its publication, so its edges go in
+    once the lanes publish it or its lease ends (`pg_publish.own_write_published`), since
+    every edge close judges a pair by the rows in `loom.memory`.
     """
     try:
         from server.memory.app.edge_links import project_memory_set_entities
 
         if answered_at_commit:
-            await pg_batch.own_write_published()
+            await pg_publish.own_write_published()
         await project_memory_set_entities(
             input,
             memory_key=input.memory_key,
@@ -332,10 +332,16 @@ class VerdictStale(Exception):
 
 
 async def commit_set_rows(
-    w: _SetWrite, rows: list[dict[str, Any]], targets: int, *, semantic: bool = False
+    w: _SetWrite,
+    rows: list[dict[str, Any]],
+    targets: int,
+    *,
+    semantic: bool = False,
+    documents: list[dict[str, Any]] | None = None,
 ) -> Any:
-    """Commit a memory.set's rows to the Postgres authority, rechecking its head and,
-    for a `semantic` write, the generations its verdict was reached at. When they
+    """Commit a memory.set's rows, with their search `documents`, to the Postgres
+    authority, rechecking its head and, for a `semantic` write, the generations its
+    verdict was reached at. When they
     moved, the commits in between are added to the verdict's peer rows and
     VerdictStale sends the write back to its verdict. What the head recheck holds the
     write to: `pg_memory.write_recheck`."""
@@ -358,7 +364,13 @@ async def commit_set_rows(
             write_scope=_write_scope(w.input),
         )
     try:
-        return await pg_publish.commit(rows, targets=targets, admission=admission, idempotent=True)
+        return await pg_publish.commit(
+            rows,
+            targets=targets,
+            admission=admission,
+            idempotent=True,
+            documents=documents or (),
+        )
     except AdmissionMoved as moved:
         pg_admission.restart_on_policy(moved.generations)
         absorbed = None
@@ -466,12 +478,12 @@ async def _announce_set(w: _SetWrite) -> None:
 
 
 def _answers_at_commit(w: _SetWrite) -> bool:
-    """Under Postgres, whether the write answers once it commits, before its flush: a write
-    of a key with no live head (new, or deleted since) that states no relations and is not
-    'high', whose only graph work is the background entity projection, which waits for that
-    flush (`pg_batch.own_write_published`). A revision, a write with relations and a 'high'
-    row wait for their flush, so what follows them reads their row in ClickHouse; past their
-    lease they answer PUBLICATION_PENDING."""
+    """Under Postgres, whether the write answers once it commits, before its publication: a
+    write of a key with no live head (new, or deleted since) that states no relations and is
+    not 'high', whose only graph work is the background entity projection, which waits for
+    that publication (`pg_publish.own_write_published`). A revision, a write with relations
+    and a 'high' row wait for theirs, so what follows them reads their row in ClickHouse;
+    past their lease they answer PUBLICATION_PENDING."""
     return (
         pg.enabled()
         and not w.had_existing_row
@@ -525,8 +537,8 @@ async def _audit_set_receipt(
 
 async def _land_plain_row(w: _SetWrite, ch: Any, *, high: bool) -> int:
     """Write the plain row and announce it, and fence a 'high' one whenever it may be in:
-    under Postgres committed and handed to the publication batch, on ClickHouse inserted
-    and lifted above a delete that landed meanwhile. Returns the version it landed at."""
+    under Postgres committed for the publication lanes, on ClickHouse inserted and lifted
+    above a delete that landed meanwhile. Returns the version it landed at."""
     from server.observability.otel import traced
 
     memory_row = w.memory_row
@@ -546,7 +558,7 @@ async def _land_plain_row(w: _SetWrite, ch: Any, *, high: bool) -> int:
             try:
                 wait = not _answers_at_commit(w)
                 with traced("pg.publish", wait=wait):
-                    await pg_publish.publish(committed, ch=ch, wait=wait)
+                    await pg_publish.publish(committed, wait=wait)
             except pg_lease.PublicationPending as e:
                 w.pending = e  # committed: what follows still runs
             finally:
@@ -1032,22 +1044,26 @@ def _set_dry_run_answer(
 
 
 async def _insert_row_and_vector(w: _SetWrite, ch: Any, embedding_row: dict[str, Any]) -> None:
-    """The version row, then its embedding row; under the Postgres
-    authority, committed there and handed to the publication batch with the embedding
-    row, the write answering at its commit or after its flush (`_answers_at_commit`)."""
+    """The version row, then its embedding row; under the Postgres authority, committed
+    there with the embedding row's vectors staged for the publication lanes, the write
+    answering at its commit or once they publish it (`_answers_at_commit`)."""
     from server.observability.otel import traced
 
     memory_row = w.memory_row
     if pg.enabled():
         with traced("pg.commit.memory"):
             committed = await commit_set_rows(
-                w, [memory_row], MEMORY_ROW | SEARCH_DOC | AUDIT_ROW, semantic=True
+                w,
+                [memory_row],
+                MEMORY_ROW | SEARCH_DOC | AUDIT_ROW,
+                semantic=True,
+                documents=[embedding_row],
             )
         pg_admission.remember(identity_key(memory_row), int(memory_row["version"]), w.embedding)
         try:
             wait = not _answers_at_commit(w)
             with traced("pg.publish", wait=wait):
-                await pg_publish.publish(committed, documents=[embedding_row], ch=ch, wait=wait)
+                await pg_publish.publish(committed, wait=wait)
         finally:
             await _announce_set(w)  # committed, whatever failed after it
         return
@@ -1132,8 +1148,10 @@ async def _set_dual_write(w: _SetWrite, ch: Any, _cfg: Any, conflict_result: Any
             verdict = "duplicate" if w.memory_row.get("duplicate_of") else conflict_result.verdict
             await finish_followups(_receipt_for_set(w, ch, verdict), name="memory.set.receipt")
         raise
-    # Its version was drawn when the write began: a slow write indexes its own BM25 stats.
-    after_write.index_late_rows([embedding_row], ch=ch)
+    # Its version was drawn when the write began: a slow write indexes its own BM25 stats
+    # (under Postgres the lane that sends it does).
+    if not pg.enabled():
+        after_write.index_late_rows([embedding_row], ch=ch)
 
     # Post-insert (so the new row's UUID exists for the cross-link): flag
     # both the new row and every close-but-different peer as conflicted.

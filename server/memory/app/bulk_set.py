@@ -712,7 +712,7 @@ def _answer_conflict(
 
 async def _bulk_insert(ch: Any, state: _BulkWriteState) -> None:
     """Phase 10: the two core writes, the memory rows and their embedding rows. Under
-    Postgres the batch is committed and published through the publication batch, then
+    Postgres the batch is committed and published by the publication lanes, then
     announced. On ClickHouse the memory rows precede the embeddings, and once the
     memory rows are in the batch is announced even when the embedding insert or the tail
     after it fails: a retry of the same values writes nothing and would announce
@@ -768,17 +768,14 @@ async def _land_batch(
     if committed is not None:
         try:
             try:
-                # Waits for its flush: what follows (its projections, the overtaken-edge
-                # check) reads its rows in ClickHouse.
+                # Waits for its publication: what follows (its projections, the
+                # overtaken-edge check) reads its rows in ClickHouse.
                 with traced("pg.publish", wait=True):
-                    await pg_publish.publish(committed, documents=state.embedding_rows, ch=ch)
+                    await pg_publish.publish(committed)
             except pg_lease.PublicationPending as e:
                 # Committed: the batch's follow-ups still run, and the caller is told
                 # last (`_bulk_set_once`).
                 state.unpublished = e
-            # The entries' versions were drawn before the batch embedded: a slow batch
-            # indexes its own BM25 stats.
-            after_write.index_late_rows(state.embedding_rows, ch=ch)
         finally:  # committed: a failed follow-up must not also skip the announcement
             await _fence_and_announce(state, ch=ch)
         return
@@ -902,7 +899,11 @@ async def _commit_batch(
     while True:
         try:
             committed = await pg_publish.commit(
-                state.memory_rows, targets=targets, admission=admission, idempotent=True
+                state.memory_rows,
+                targets=targets,
+                admission=admission,
+                idempotent=True,
+                documents=state.embedding_rows,
             )
             break
         except AdmissionMoved as moved:
