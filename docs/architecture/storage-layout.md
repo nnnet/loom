@@ -1648,19 +1648,32 @@ boots, as requirement 8 does a flip's ClickHouse steps. A wave-4 merge inside Cl
 a backfill of the merged table, then the same retirement of the old ones; ClickHouse-only
 keeps the unmerged tables.
 
-A release whose upgrade is a full stop moves a table without a flip: no process of the
-build before it serves beside it. Its first boot under the Postgres authority copies the
+A release whose upgrade is a full stop moves a table without a flip, by a one-time step
+of its first boot under the Postgres authority. Only such a release adds a step, since
+no process of the build before it then runs a saga beside the step. The step copies the
 rows still owed from the ClickHouse table into Postgres once, a page at a time, before
 the process serves, then empties the ClickHouse table (`run_once` in
 `server/core/mode_steps.py`, each step named in `MODE_STEPS` in `server/boot.py`).
 `mode_step_passes` records each step: while it runs, the last key it committed, from
-which a boot cut short goes on; once it passed, its name and time. A step leaves out the
-rows of each saga the Postgres erasure ledger has not completed, and its clear deletes
-them with the rest. No erasure reaches the record, and a step reads a page before the
-transaction that inserts it, so no saga runs while a step is open: no process serves
-before every step passed, and the CLI refuses a command that runs a saga until then
-(`check_mode_steps` in `server/cli/_ch.py`). Under the ClickHouse authority the boot runs
-no step and the tables stay.
+which a boot cut short goes on; once it passed, its name and time, the key cleared in
+the same statement. A step runs under a session advisory lock on its name, so processes
+booting together take it in turn and the later ones find it passed.
+
+Each page is read from ClickHouse with sequential reads, since a replica behind would
+lose the last rows for good, and before the Postgres transaction that inserts it and
+advances the key, so no transaction stays open across a ClickHouse read. Once a page
+returns no key, the step submits its clear and only then records the pass: a boot
+stopped between the two submits the clear again. A step leaves out the rows of each saga
+the Postgres erasure ledger has not completed, abandoned ones included, and its clear
+deletes them with the rest, so a saga resumed later finds none brought back.
+
+No erasure reaches the record, and a saga that ran between a page's read and its insert
+would find its scope's rows written back, so no saga runs while a step is open: no
+process serves before every step passed, and the CLI refuses a command that runs a saga
+until then (`check_mode_steps` in `server/cli/_ch.py`). A write that runs no saga is not
+held back: it reaches no table a step copies, and the chart's upgrade hooks write before
+any process of the new build boots. Under the ClickHouse authority the boot runs no step
+and the tables stay.
 
 ### Restores
 

@@ -22,6 +22,8 @@ from server.settings import settings
 if TYPE_CHECKING:
     from server.core.cell_probe import Listener
     from server.core.leases import Lease
+    from server.core.mode_steps import Step
+    from server.erasure.domain.scopes import Unfinished
 
 # What a process that skipped the boot step is serving without — the pending migration files
 # named at boot, carried by /v1/health.
@@ -455,11 +457,11 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await carry_moved_queues(ch)
 
 
-# The one-time steps of the first boot under the Postgres authority, in the order they
-# run: each step's name and the module whose `mode_step(ch, unfinished)` returns its
-# `mode_steps.Step`. The CLI refuses to run a saga until each has passed
-# (`server.cli._ch.check_mode_steps`).
-MODE_STEPS: dict[str, str] = {}
+# The one-time steps of the first boot under the Postgres authority, in the order they run:
+# each step's name and the function that makes its `mode_steps.Step` from the ClickHouse
+# client and the scopes it leaves out, importing its plane's module itself. The CLI refuses
+# to run a saga until each has passed (`server.cli._ch.check_mode_steps`).
+MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {}
 
 
 async def carry_moved_queues(ch: Any) -> None:
@@ -468,8 +470,6 @@ async def carry_moved_queues(ch: Any) -> None:
     of a table this build moved to Postgres, then empties that table. The erasure
     ledger's sagas not completed are read once, and the steps leave their scopes' rows
     out. Under the ClickHouse authority, nothing."""
-    import importlib
-
     from server.core import mode_steps, pg
     from server.core.ch import query_tag
 
@@ -484,9 +484,8 @@ async def carry_moved_queues(ch: Any) -> None:
 
         left_out = unfinished(await pg_ledger.uncompleted_scopes())
     for name in pending:
-        step = importlib.import_module(MODE_STEPS[name]).mode_step(ch, left_out)
         with query_tag(f"boot.{name}"):
-            await mode_steps.run_once(name, step.page, step.clear)
+            await mode_steps.run_once(name, MODE_STEPS[name](ch, left_out))
 
 
 async def open_storage_authority() -> None:

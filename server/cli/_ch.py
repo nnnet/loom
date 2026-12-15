@@ -366,21 +366,19 @@ class ModeStepsOpen(SystemExit):
 
 
 async def check_mode_steps() -> None:
-    """Under the Postgres authority, refuse to run an erasure saga while a one-time step
-    of the first boot (`boot.MODE_STEPS`) has not passed, or its record cannot be read. A
-    step reads a page from ClickHouse before the transaction that inserts it, so a
-    saga's Postgres step run between the two would find its scope's rows written back. A
-    server process runs the steps before it serves and a CLI process runs none, so a
-    command calls this before its first saga. A write that runs no saga is not held
-    back: it reaches no table a step copies, and the chart's upgrade hooks write before
-    any process of the new build boots."""
+    """Under the Postgres authority, refuse an erasure saga while a one-time step of the
+    first boot (`boot.MODE_STEPS`) has not passed or its record cannot be read; a command
+    calls this before its first saga (docs/architecture/storage-layout.md, "How a table
+    moves")."""
     from server import boot
     from server.core import mode_steps, pg
 
     if not pg.enabled() or not boot.MODE_STEPS:
         return
     try:
-        pending = await mode_steps.open_steps(list(boot.MODE_STEPS))
+        pending = await asyncio.wait_for(
+            mode_steps.open_steps(list(boot.MODE_STEPS)), timeout=_STATE_READ_S
+        )
     except Exception as e:  # noqa: BLE001 — an unread record refuses the saga
         raise ModeStepsOpen(
             f"refusing: the first Postgres-mode boot's step records could not be read "

@@ -1010,10 +1010,9 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "with the last (org, namespace) it copied; no content."
     ),
     "loom.mode_step_passes": (
-        "a one-time step's name and when it passed; while the step runs, the last key its "
-        "copy committed, which may name a user and is cleared in the transaction that "
-        "marks the step passed. No process serves and the CLI runs no saga while a step "
-        "runs, so no erasure runs then; no content."
+        "a one-time step's name and when it passed; while it runs, the last key its copy "
+        "committed, which may name a user, cleared when it passes, and no saga runs until "
+        "then; no content."
     ),
     "loom.suite_sends": (
         "a random token and a deadline per row; no content, and no build writes it."
