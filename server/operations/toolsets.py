@@ -247,16 +247,16 @@ _MCP_CORE_OPS: frozenset[str] = frozenset(
 
 
 # The "coding" MCP toolset: the coding-agent archetype's listing. A coding
-# client saves, revises, reads, deletes memory, keeps a scratchpad, loads each
-# task's context, and reaches the code plane; it does not open conversation
-# threads, edit a profile, manage knowledge documents or namespaces, or file
-# erasures. The listing is the memory-side ops below plus _MCP_CODE_CORE_OPS
-# (the code tools ride the coding tier regardless of LOOM_MCP_CODE_TOOLS —
-# they are its point) plus the three synthetic tools. It carries what coding
-# clients actually call; everything else (memory.pin, blacklist.add,
-# memory.lock, …) stays callable by name, since the transport reads
-# the registry, not the roster. memory.update stays: it is the revision verb
-# the descriptions and the planning bench's revision tasks name.
+# client saves, revises, reads, deletes memory, records its decisions, keeps a
+# scratchpad, loads each task's context, and reaches the code plane; it does
+# not open conversation threads, edit a profile, manage knowledge documents or
+# namespaces, or file erasures. The listing is the memory-side ops below plus
+# _MCP_CODE_CORE_OPS (the code tools ride the coding tier regardless of
+# LOOM_MCP_CODE_TOOLS — they are its point) plus the three synthetic tools. It
+# carries what coding clients actually call; everything else (memory.pin,
+# blacklist.add, memory.lock, …) stays callable by name, since the transport
+# reads the registry, not the roster. memory.update stays: it is the revision
+# verb the descriptions and the planning bench's revision tasks name.
 _MCP_CODING_OPS: frozenset[str] = frozenset(
     {
         "memory.set",

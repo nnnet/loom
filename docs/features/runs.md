@@ -2105,7 +2105,8 @@ worker closes such a run once no request has named it for
   a run when its request ledger row carries the run's id, under any token and in any
   namespace: a `run_id` in the body, or the `X-Loom-Run-Id` header over HTTP. Over MCP
   a read is labelled with the session's run, so there only a call that passes the
-  run's `run_id` names it.
+  run's `run_id`, or a `decision.record` that takes the run `X-Loom-Run-Id` claims,
+  names it.
 - **What the close records.** `status` is `completed` and `metadata.closed_by` is
   `idle`. The close judges nothing: its outcome is `none`, so no memory is credited, and
   the run's memories are kept whatever `LOOM_MEMORY_RUN_COMPLETE_RETAIN` says.
@@ -2154,9 +2155,9 @@ MCP in a plugin session carries the plugin's run. Recorded in the session's name
 it is listed by the run's `run.get` and by the views of the runs linked to the pull
 request that run opens. Recorded in another namespace, such as a team decision in the
 repository's trunk code namespace, it carries the run too, but those views read the
-run's own namespace. A positive check is kept for 60 seconds per MCP session, so a
-decision recorded in that window can carry a run that closed in it. A connection without
-the header, such as the Codex plugin's, names its run with `run_id`; over HTTP a
+run's own namespace. A positive check is kept for 60 seconds per MCP session and token,
+so a decision recorded in that window can carry a run that closed in it. A connection
+without the header, such as the Codex plugin's, names its run with `run_id`; over HTTP a
 `decision.record` carries only the `run_id` it names.
 
 `run.begin` over MCP opens a second run under an id of its own, which the

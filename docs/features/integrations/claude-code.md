@@ -1327,9 +1327,11 @@ than its working directory. It sends:
   project, unless `LOOM_SHUNT_REPORT=off`: the server ties the session's code calls to
   the code hook's events of the same session.
 - `X-Loom-Run-Id: cc-<session id>`, the run the hooks open for that session, whatever
-  `LOOM_SHUNT_REPORT` says. Over MCP the server reads this header only on an assistant
-  connection, so on the plugin's connection it labels no call. Codex's fixed entry sends
-  none; its SessionStart tells the agent the run's id.
+  `LOOM_SHUNT_REPORT` says. Over MCP `run.intent` and `question.ask` take it as their
+  run when they name none, and a `decision.record` that names no run takes it when it is
+  the caller's active run in the connection's default namespace
+  ([MCP sessions](../runs.md#mcp-sessions)); no other call reads it. Codex's fixed entry
+  sends none; its SessionStart tells the agent the run's id.
 - `X-Loom-Repo: repo:<id>` outside code mode, also with `LOOM_MCP_CODE_SCOPE=off`: the
   repository of the project's checkout (the same `repo:<id>` tag the hooks put on
   captures). The server leaves out of the agent's memory searches and context packs the

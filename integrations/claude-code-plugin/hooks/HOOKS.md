@@ -1963,9 +1963,11 @@ they had already run; none had the flag on its first <program> run.` The
   report carries the stamp as `signal_seq`, so the server drops a report
   that arrives after a newer one. Off the record a report carries the turn
   and wait alone. The MCP headers helper sends
-  `X-Loom-Run-Id: cc-<session_id>`, which the server reads over MCP only on
-  an assistant connection; Codex's MCP connection names no session, so its
-  SessionStart tells the agent the session's run id instead, and where to ask
+  `X-Loom-Run-Id: cc-<session_id>`, which over MCP is the run of a
+  `run.intent`, `question.ask` or `decision.record` that names none, while
+  that run is active (for a decision, the caller's own active run); Codex's
+  MCP connection names no session, so its SessionStart tells the agent the
+  session's run id instead, and where to ask
   a question it cannot decide alone: in the conversation while a person
   attends it, and with `question.ask`, passing the id, only in a headless
   run; where CI or agent mode says no person attends, to ask with
