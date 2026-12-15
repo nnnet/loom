@@ -12,8 +12,9 @@ each under a lease it renews before every write phase, whose end bounds that pha
 inserts, so an erasure that fences the job waits for its last insert. A run that would
 still be writing when the pass's deadline cancels it is handed back instead and taken
 first by the next pass, which reads the org from the cursor this pass left. A run that
-Postgres or ClickHouse did not answer is retried; a batch whose runs stopped `_ATTEMPTS`
-times before they ended is failed.
+Postgres or ClickHouse did not answer keeps its job, and with it its namespace's turn,
+until a longer lease passes; a batch whose runs stopped `_ATTEMPTS` times before they
+ended is failed.
 """
 
 from __future__ import annotations
@@ -33,12 +34,7 @@ import pydantic
 from server.code.domain.index.scip_jobs import KIND
 from server.core import jobs, org_registry, pg, rmt_carry
 from server.core.datetimes import naive_utc_now
-from server.core.errors import (
-    BackendUnavailableError,
-    OverloadedError,
-    ValidationError,
-    caller_text,
-)
+from server.core.errors import BACKEND_NOT_NOW, ValidationError, caller_text
 from server.core.pg import PostgresUnavailableError
 from server.workers import pass_context
 from server.workers.status import record_pass
@@ -56,15 +52,14 @@ _LEASE_S = 120.0  # not a setting: what an erasure waits for a run's last insert
 # not answer, a pass too short for it, a process that stopped) is failed; a run handed back
 # mid-pass is not counted.
 _ATTEMPTS = 3  # not a setting: a bound on the runs of one upload
-# A run that Postgres or ClickHouse did not answer is due again this long after it stopped.
-_RETRY_S = 60.0  # not a setting: a short outage then costs one of the batch's runs
-# What a store answers when it is down or busy: the batch is not at fault.
-_PASSING = (BackendUnavailableError, OverloadedError, PostgresUnavailableError)
+# What a store answers when it is down, busy or past a statement's deadline: the batch is
+# not at fault.
+_PASSING = (*BACKEND_NOT_NOW, PostgresUnavailableError)
 # A run hands its job back rather than start a write phase this close to the pass's
 # deadline: longer than one phase of `APPLY_ROUND_FILES` files and the hand-back take.
 _PASS_END_S = 30.0  # not a setting: a bound on one write phase
 # The batches a pass applies at most, as the ClickHouse pick's 3 for each of 50 namespaces.
-_PER_PASS = 150
+_PER_PASS = 150  # not a setting: a bound on one pass
 _STOPPED = (
     f"the apply stopped {_ATTEMPTS} times before it ended (its lease lost, a store that "
     "did not answer, a whole pass too short for it or its process stopped)"
@@ -280,12 +275,13 @@ async def _apply_job(
 ) -> bool:
     """Apply a claimed job's batch and end the job under its token: done, or failed for
     good; False when the run was handed back at the pass's end. A run that loses the job
-    (an erasure fenced it, its renewals failed) leaves it to its lease."""
+    (an erasure fenced it, its renewals failed) or that a store did not answer leaves it to
+    its lease."""
     from server.code.store.index import pg_scip_jobs
 
     batch_id = str(job.payload["batch_id"])
     try:
-        if job.attempts - int(job.payload.get("handed_back") or 0) > _ATTEMPTS:
+        if _runs(job) > _ATTEMPTS:
             stopped = ValidationError(_STOPPED)
             await jobs.fail(job, caller_text(stopped))
             result.batches_failed += 1
@@ -308,9 +304,8 @@ async def _apply_job(
                 result.errors.append(f"{batch_id}: {text}")
                 pass_context.note_failure(e, job.namespace)
                 if isinstance(e, _PASSING):
-                    # Not the batch's fault: it runs again, and `_ATTEMPTS` bounds its runs.
-                    logger.warning("code_scip_apply: batch %s retried: %s", batch_id, text)
-                    await jobs.fail(held.job, text[:500], retry_after_s=_RETRY_S)
+                    logger.warning("code_scip_apply: batch %s runs again later: %s", batch_id, text)
+                    await _wait_for_the_store(held.job)
                     return True
                 logger.exception("code_scip_apply: batch %s failed", batch_id)
                 result.batches_failed += 1
@@ -326,6 +321,21 @@ async def _apply_job(
     result.symbols_new += stats.symbols_new
     result.edges_new += stats.edges_new
     return True
+
+
+def _runs(job: jobs.Job) -> int:
+    """The job's runs the cap counts: its claims less those handed back mid-pass."""
+    return job.attempts - int(job.payload.get("handed_back") or 0)
+
+
+async def _wait_for_the_store(job: jobs.Job) -> None:
+    """Leave a job whose run a store did not answer running, so its namespace's later
+    batches still wait behind it, under a lease of `_LEASE_S` times its runs: the next
+    claim takes it again once that passes, so the runs the cap allows span a few minutes
+    of a store's restart, and an erasure that fences it meanwhile waits that lease out.
+    When Postgres does not answer this either, the lease the job has stands."""
+    with contextlib.suppress(*_PASSING):
+        await jobs.renew(job, _LEASE_S * _runs(job))
 
 
 async def _apply_held(repo: CodeRepo, held: jobs.Held, pass_ends: float) -> ScipApplyStats:
