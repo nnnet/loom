@@ -262,12 +262,14 @@ async def test_a_user_erasure_takes_the_support_down_and_the_rules_left_unbacked
     assert {t: residue[t] for t in TABLES} == dict.fromkeys(TABLES, 0)
 
 
+@pytest.mark.parametrize("user", ["u1", "u\x00"])
 async def test_a_user_erasure_takes_the_drafts_whose_report_is_gone(
-    admin: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, monkeypatch: pytest.MonkeyPatch, user: str
 ) -> None:
     """A draft whose report ClickHouse still holds is kept; one whose report the reports'
     step deleted is deleted when pending and blanked when decided, its status read again
-    under the lock, so a draft decided after the read is blanked."""
+    under the lock, so a draft decided after the read is blanked. The same holds for a user
+    id Postgres cannot store, whose reports ClickHouse held."""
     org = unique_org("pg-learnings")
     draft = {"source_kind": "curator_draft", "memory_type": "definition"}
     for cid, report, status in (
@@ -297,13 +299,13 @@ async def test_a_user_erasure_takes_the_drafts_whose_report_is_gone(
             "VALUES ({org:String}, 'a', 'kept', 1, 'missing', 'open', 'p', 'r', now64(3))",
             {"org": org},
         )
-        residue = await steps_pg.pg_residue(org, "user_id", "u1")
+        residue = await steps_pg.pg_residue(org, "user_id", user)
         assert residue["pg:loom.learning_candidates"] == 3
 
         monkeypatch.setattr(steps_pg, "_held_reports", _decided_meanwhile)
-        assert await steps_pg.delete_pg_learnings_by_user(org, "u1") == 3
+        assert await steps_pg.delete_pg_learnings_by_user(org, user) == 3
         monkeypatch.setattr(steps_pg, "_held_reports", held)
-        residue = await steps_pg.pg_residue(org, "user_id", "u1")
+        residue = await steps_pg.pg_residue(org, "user_id", user)
         assert residue["pg:loom.learning_candidates"] == 0
     rows = await admin.fetch(
         "SELECT candidate_id, status, proposed_value, version FROM loom.learning_candidates "
@@ -343,9 +345,11 @@ async def test_each_read_of_the_step_reaches_its_rows_through_an_index(admin: An
     await admin.execute("VACUUM ANALYZE loom.learning_candidates")
     await admin.execute("VACUUM ANALYZE loom.learning_supporters")
     first = str(UUID(int=0))
-    supporters, candidates = (w[:2] for w in steps_pg._LEARNINGS_WALK)
     reads: list[tuple[str, str, list[str], list[str]]] = []
-    for table, cols in (supporters, candidates):
+    for table, cols in (
+        ("loom.learning_supporters", steps_pg._SUPPORTER_ROW),
+        ("loom.learning_candidates", ("candidate_id",)),
+    ):
         index = f"{table.removeprefix('loom.')}_pkey"
         after = [first, "", ""][: len(cols)]
         types = ["uuid", "text", "text"][: len(cols)]

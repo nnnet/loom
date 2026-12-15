@@ -1,8 +1,7 @@
 -- The learnings queue under the Postgres authority: the candidates a person promotes or
 -- rejects (ClickHouse's loom.learnings_queue) and the people whose turns back an
 -- assistant rule (loom.learnings_supporters). docs/architecture/storage-layout.md places
--- both tables. Every write of them holds the org's definition lock shared and each
--- transaction of their erasure step holds it alone (`pg.DEFINITION_LOCK_KEY`).
+-- both tables.
 
 -- One row per candidate, its latest version. `support_*` count an assistant rule's
 -- supporter rows (the people, their sessions, the writers and the sum of their
