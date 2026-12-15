@@ -406,18 +406,19 @@ def test_the_authoritys_scrub_clears_the_columns_clickhouse_clears() -> None:
     from server.memory.store import pg_memory
 
     cleared = {col: _literal(v) for col, v in _assignments(redaction._MEMORY_SCRUB).items()}
-    assert SCRUBBED == cleared
+    assert {c: list(v) if isinstance(v, tuple) else v for c, v in SCRUBBED.items()} == cleared
     assert cleared["rejection_reason"] == ""
     # Last, so no cleared value overwrites them.
     assert pg_memory._SCRUBBED.endswith("'redacted_at', $10::text, 'redaction_reason', $11::text)")
 
 
-def test_the_authority_chooses_the_redacted_rows_clickhouse_chooses() -> None:
+def test_both_stores_stamp_the_same_versions_under_the_authority() -> None:
     """A copy or a profile version redacted with its rejection reason left is scrubbed
     again in ClickHouse. No row of the authority holds such a reason, as the boot cleared
     it when it sealed them (`sealed_memory.seal_stored`): its heads and journal rewrite the
-    copies and profile versions not redacted yet. The lease lookup of a retry reads every
-    redacted row."""
+    copies and profile versions not redacted yet, and under the authority ClickHouse stamps
+    only those and the named version, so both keep a redacted copy's first time and reason.
+    The lease lookup of a retry reads every redacted row."""
     from server.memory.store import pg_memory
 
     assert redaction._REDACTED_ROWS.count(redaction._UNSCRUBBED) == 2
@@ -426,6 +427,61 @@ def test_the_authority_chooses_the_redacted_rows_clickhouse_chooses() -> None:
     for where in (pg_memory._REDACTED_HEADS, pg_memory._REDACTED, pg_memory._REDACTED_EVER):
         assert "rejection_reason" not in where
     assert "redacted_at" not in pg_memory._REDACTED_EVER
+    stamped = f"if(redacted_at IS NULL OR ({redaction._NAMED}), "
+    assert redaction._MARK_FIRST_REDACTED.count(stamped) == 2
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+async def test_under_the_authority_a_redacted_copy_keeps_its_first_time_and_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under Postgres the authority's rows of a copy an earlier redaction left its reason
+    on hold no reason (the boot cleared it), so the authority does not stamp them again:
+    ClickHouse clears the reason it holds and keeps the copy's first time and reason, as
+    the authority does. The named version and an unredacted copy take this call's. Fails
+    when the two stores answer a different redaction for one version."""
+    from server.core import pg
+    from server.memory.store import pg_memory
+    from tests.unit.clickhouse_local import ddl
+    from tests.unit.test_profile_redaction import _StatefulLocalCH
+
+    async def authority_redact(*_a: Any, **_k: Any) -> tuple[list[Any], list[int]]:
+        return [], [2, 3, 4]
+
+    async def no_wait(*_a: Any) -> None:
+        return None
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "wait_out", no_wait)
+    monkeypatch.setattr(pg_memory, "redact", authority_redact)
+    tables = ("memory", "memory_versions")
+    ch = _StatefulLocalCH(
+        *(ddl(t) for t in tables), *(row for t in tables for row in _version_rows(t))
+    )
+    await redaction.redact_versions(
+        _KEY, _MID, 1, when=datetime(2026, 1, 1), reason_blob="again|admin", head=None, ch=ch
+    )
+    for table in tables:
+        rows = await ch.query_all(
+            "SELECT version, rejection_reason, redaction_reason, toUnixTimestamp(redacted_at) "
+            f"AS at FROM loom.{table} ORDER BY version"
+        )
+        stored = {int(r["version"]): r for r in rows}
+        assert {v: r["rejection_reason"] for v, r in stored.items() if v != 5} == {
+            1: "",
+            2: "",
+            3: "",
+            4: "",
+            _PROFILE_VERSION: "",
+        }, table
+        # The first redaction's time is 1700000000; this call's is in 2026.
+        stamps = {
+            v: (int(r["at"]) == 1700000000, r["redaction_reason"])
+            for v, r in stored.items()
+            if v != 5
+        }
+        first, again = (True, "first|admin"), (False, "again|admin")
+        assert stamps == {1: again, 2: again, 3: first, 4: first, _PROFILE_VERSION: first}, table
 
 
 def test_a_version_served_from_clickhouse_for_a_cleared_payload_is_scrubbed_alike() -> None:
@@ -439,7 +495,7 @@ def test_a_version_served_from_clickhouse_for_a_cleared_payload_is_scrubbed_alik
     # Every column the scrub clears holds the secret, whatever its type.
     text = {
         col: ["hunter2"]
-        if isinstance(v, list)
+        if isinstance(v, tuple)
         else '{"text": "hunter2"}'
         if col == "value"
         else "hunter2"

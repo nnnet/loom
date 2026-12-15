@@ -39,7 +39,7 @@ async def stored_row(conn: Any, table: str, where: str, *args: Any) -> dict[str,
     return dict(found["row"])
 
 
-async def seal_stored(conn: Any) -> int:
+async def seal_as_boot(conn: Any) -> int:
     """Seal every row a test stored plain, as the boot does before anything serves
     (`content_keys.seal_tables`): readers open sealed rows only. The rows sealed."""
     from server import boot

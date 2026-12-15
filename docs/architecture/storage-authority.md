@@ -480,8 +480,9 @@ seals what an earlier build or the authority copy stored plain before anything s
 subquery still reads the statement's snapshot, taken before the commit inserted the key: a
 read that locks heads selects again, under the lock, the key of each head that came back
 without one (`pg_memory._with_keys`). No statement reads content in SQL: the length filter
-reads `value_len`, and a guidance read takes a procedure's whole body to open it. The
-delivery claim opens a row before its ClickHouse insert, so ClickHouse rows stay plain.
+reads `value_len`, and a guidance read takes a procedure's whole body to open it, and of
+another head only the plain fields it serves, without its key. The delivery claim opens a
+row before its ClickHouse insert, so ClickHouse rows stay plain.
 
 An erasure page deletes, in its transaction and after its rows, the key of each of its
 memories that no head or revision still holds ([erasure](#erasure)): a user's page
@@ -593,7 +594,11 @@ seal once, it walks each table whose writer seals (memory heads and revisions, k
 heads and deliveries, replay answers; `server/boot.py` names them) in key order, a page of
 rows a transaction, seals each plain row under its key, rewrites the five tables with
 `VACUUM FULL`, so no plain copy an update left in a freed page stays, and sets the mark.
-Readers open sealed rows only, so nothing serves before the walk ends. A memory row that an
+`VACUUM FULL` keeps a dead row version that an older snapshot can still see, so before it
+the boot waits until no session of the database, standby (through its feedback),
+replication slot or prepared transaction older than its last seal remains, naming each
+every 30 s; a lazy `VACUUM`, which holds back no row version, is not waited for. Readers
+open sealed rows only, so nothing serves before the walk ends. A memory row that an
 earlier build redacted and left its rejection reason in is sealed with the reason cleared,
 as a redaction now clears it: SQL cannot read a sealed reason, so a repeated redaction could
 no longer find the row to scrub it again. A page is up to 1,000 rows, and past the first
@@ -602,8 +607,15 @@ keys are read with each row's stored size alone, which reads no document; only t
 the page are then read whole, to lock and seal those stored plain. A boot cut short walks
 again and skips the sealed rows. A boot that finds no mark follows the
 [full stop](rolling-upgrades.md#the-first-release-after-14-needs-a-full-stop) or the
-[authority switch](authority-migration.md), and every booting process waits on the lock
-before it serves, so no request waits on the walk or the rewrite.
+[authority switch](authority-migration.md), and every booting process takes the lock
+before it serves, so no request waits on the walk or the rewrite. A process tries the lock
+every second rather than waiting in it: a statement waiting for a lock holds a snapshot,
+which the walk's wait before the rewrite would then wait for.
+
+A job's payload ([jobs](#jobs)) is stored plain. The memory and user content a job's kind
+carries in it is deleted or scrubbed with its job by an erasure or a redaction, but its
+bytes stay in freed pages, the WAL and base backups as a plain row's do: the bound above,
+which counts from a key partition's rewrite, does not cover them.
 
 ### Rejected layouts
 
@@ -1971,12 +1983,13 @@ restatement of the same value is a copy too) or its live head is reached: they a
 scrubbed with it (`redaction_lineage`), and a restore of a key so deleted answers
 `redacted: true` and writes nothing. Text written anew later is reached by redacting
 that later version. The named version takes the latest redaction's time and reason; a
-copy keeps its first, unless it is redacted and still stores a rejection reason in
-ClickHouse: that copy is scrubbed again and takes the latest
-([rolling upgrades](rolling-upgrades.md#the-rules)). No Postgres row stores one: the boot
-cleared it as it sealed the row ([content keys](#content-keys)). A retry names every copy
-again, so it reaches a store a failed call left, and `memory.redacted` is announced again
-for each. The copy writers (a lock,
+copy keeps its first. A copy that an earlier build redacted and left its rejection reason
+in is scrubbed again in ClickHouse, which clears the reason
+([rolling upgrades](rolling-upgrades.md#the-rules)), and keeps its first time and reason
+there, as in its Postgres rows, which store no reason: the boot cleared it when it sealed
+them ([content keys](#content-keys)), so the authority does not rewrite them again. A retry
+names every copy again, so it reaches a store a failed call left, and `memory.redacted` is
+announced again for each. The copy writers (a lock,
 a touch, an unpin, a verify, a move, an expiry, a delete's tombstone, a status mark, a
 supersession, a cascade tombstone, a label or demote by `memory.apply`, a proposal's
 decision, an entity or crystallize tag, a restore) are built from the head the authority

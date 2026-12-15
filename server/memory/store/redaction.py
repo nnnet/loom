@@ -138,6 +138,21 @@ _SHARED_SCRUB = """ALTER TABLE loom.shared UPDATE value = '"[REDACTED]"'"""
 # an insert, never a mutation.
 _SHARED_VERSIONS_SCRUB = """ALTER TABLE loom.shared_versions UPDATE value = '"[REDACTED]"'"""
 _MARK_REDACTED = ", redacted_at = {ts:DateTime}, redaction_reason = {rb:String}"
+# The named version, by the key.
+_NAMED = (
+    "namespace = {ns:String} AND agent = {agent:String} AND user_id = {u:String}"
+    " AND session_id = {sid:String} AND memory_key = {key:String} AND memory_id = {mid:UUID}"
+    " AND version = {v:UInt64}"
+)
+# Under Postgres a copy or a profile version already redacted keeps its first time and
+# reason here too, as the authority's rows do: the boot cleared the rejection reason an
+# earlier build's redaction left in them (`sealed_memory.seal_stored`), so the authority
+# does not rewrite such a version again, and ClickHouse only clears the reason it holds.
+_MARK_FIRST_REDACTED = (
+    ", redacted_at = if(redacted_at IS NULL OR (" + _NAMED + "), {ts:DateTime}, redacted_at)"
+    ", redaction_reason = if(redacted_at IS NULL OR (" + _NAMED + "), {rb:String}, "
+    "redaction_reason)"
+)
 # The user's profile versions whose trace names the memory among those they were
 # built from (`profile.fold:<label>:<id>,<id>,...`, a move's marker after it).
 # Redacted versions count too: a retried redact must reach the same profile keys as the
@@ -325,9 +340,10 @@ async def redact_versions(
         "ts": when,
         "rb": reason_blob,
     }
+    mark = _MARK_FIRST_REDACTED if pg.enabled() else _MARK_REDACTED
     for update in (_MEMORY_SCRUB, _VERSIONS_SCRUB):
         await ch.execute(
-            f"{update}{_MARK_REDACTED}\nWHERE {_REDACTED_ROWS}\nSETTINGS mutations_sync = 2",
+            f"{update}{mark}\nWHERE {_REDACTED_ROWS}\nSETTINGS mutations_sync = 2",
             params=params,
         )
     return copies

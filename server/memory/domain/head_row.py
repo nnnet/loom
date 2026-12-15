@@ -29,8 +29,13 @@ TYPED_HEAD_FIELDS = (
 
 def head_row(head: Mapping[str, Any]) -> dict[str, Any]:
     """The stored row of `head` (a read of `TYPED_HEAD_FIELDS`, `row` and `content_key`)
-    opened, with those columns laid over it, the id as text, as a row stores it."""
-    row = open_row(head["row"], head.get("content_key"))
-    row.update({col: head[col] for col in TYPED_HEAD_FIELDS})
-    row["memory_id"] = str(row["memory_id"])
-    return row
+    opened, with those columns laid over it (`typed_over`)."""
+    return typed_over(open_row(head["row"], head["content_key"]), head)
+
+
+def typed_over(row: Mapping[str, Any], head: Mapping[str, Any]) -> dict[str, Any]:
+    """`row` with the typed columns of `head` laid over it, the id as text, as a row stores
+    it."""
+    out = {**row, **{col: head[col] for col in TYPED_HEAD_FIELDS}}
+    out["memory_id"] = str(out["memory_id"])
+    return out

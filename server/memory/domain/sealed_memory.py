@@ -15,6 +15,7 @@ stores the cleared content (`SCRUBBED`) sealed under it. Pure: no I/O.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 from uuid import UUID
 
@@ -22,15 +23,18 @@ from server.core.seal import SEALED, KeyRef, SealedTable, open_fields, seal_fiel
 from server.memory.domain.redaction_lineage import REDACTED_VALUE
 
 # The fields a redaction clears, each with the value it leaves, as the ClickHouse scrub
-# writes them (`redaction._MEMORY_SCRUB`): what a sealed row seals.
-SCRUBBED: dict[str, Any] = {
-    "value": REDACTED_VALUE,
-    "value_json": "{}",
-    "evidence": "",
-    "rejection_reason": "",
-    "entities": [],
-    "concepts": [],
-}
+# writes them (`redaction._MEMORY_SCRUB`): what a sealed row seals. Read-only, its lists
+# as tuples, which seal as JSON arrays.
+SCRUBBED: Mapping[str, Any] = MappingProxyType(
+    {
+        "value": REDACTED_VALUE,
+        "value_json": "{}",
+        "evidence": "",
+        "rejection_reason": "",
+        "entities": (),
+        "concepts": (),
+    }
+)
 CONTENT_FIELDS = tuple(SCRUBBED)
 # The plain length of a sealed row's value, beside its ciphertext (`SEALED`).
 VALUE_LEN = "value_len"
@@ -66,20 +70,19 @@ def seal_row(row: Mapping[str, Any], key: bytes) -> dict[str, Any]:
 
 
 def seal_stored(row: Mapping[str, Any], key: bytes) -> dict[str, Any]:
-    """A row stored plain, sealed under `key` by the boot (`HEADS`, `REVISIONS`). A
-    redaction clears the rejection reason, which an earlier build's left in the row: a
-    redacted row's is cleared here, as SQL cannot read it once it is sealed."""
+    """A row stored plain, sealed under `key` by the boot (`HEADS`, `REVISIONS`). An
+    earlier build's redaction left the row's rejection reason, which a redaction now
+    clears and SQL cannot read once the row is sealed, so the boot clears it here."""
     if row.get("redacted_at"):
         row = {**row, "rejection_reason": ""}
     return seal_row(row, key)
 
 
 def open_row(row: Mapping[str, Any], key: bytes | None) -> dict[str, Any]:
-    """`row` with its content in place, opened with `key`, its memory's content key."""
-    if key is None:
-        # A key goes only with its memory's last row: the statement did not select it, or
-        # read it on a snapshot older than the row (a row lock that waited on a commit).
-        raise RuntimeError("a sealed memory row was read without its content key")
+    """`row` with its content in place, opened with `key`, its memory's content key. A key
+    goes only with its memory's last row, so a row read without one was read by a
+    statement that did not select it, or on a snapshot older than the row (a row lock that
+    waited on a commit): it fails."""
     out = open_fields(row, key)
     out.pop(VALUE_LEN, None)
     return out

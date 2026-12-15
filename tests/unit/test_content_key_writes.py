@@ -831,9 +831,10 @@ def test_an_answer_replays_only_opened() -> None:
         idempotency._done_hit(_AnswerConn(), owner, {**row, "response_headers": None})
     )
     assert (hit.status_code, hit.body) == (201, {"value": "v"})
-    plain = {"response_body": {"value": "v"}, "status_code": 201, "response_headers": None}
-    with pytest.raises(KeyError):
-        asyncio.run(idempotency._done_hit(_AnswerConn(), owner, plain))
+    for body in ({"value": "v"}, ["v"], "v"):
+        plain = {"response_body": body, "status_code": 201, "response_headers": None}
+        with pytest.raises(RuntimeError, match="a row stored plain was read; the boot seal"):
+            asyncio.run(idempotency._done_hit(_AnswerConn(), owner, plain))
 
 
 def _sealed_table_name(call: ast.Call, path: Path) -> str:

@@ -186,14 +186,46 @@ _READERS: dict[str, Callable[[Any], Awaitable[Any]]] = {
 }
 
 
-# The text each reader that opens a row serves from it.
-_OPENED = {
-    "heads": "the text of a",
-    "heads of the text's columns": "the text of b",
-    "claim_due": "said of kb://a",
-    "list_projection": "said of kb://b",
-    "contents": "the text of b",
-    "a replay answer": "the answer's value",
+_A = ("the text of a", "said of kb://a")
+_B = (ODD, "said of kb://b")
+# The text and description each reader that opens a row serves from it.
+_OPENED: dict[str, tuple[Callable[[Any], Any], Any]] = {
+    "heads": (
+        lambda a: {u: (h.row["content"], h.row["description"]) for u, h in a.items()},
+        {"kb://a": _A, "kb://b": _B},
+    ),
+    "heads of the text's columns": (
+        lambda a: {u: h.row for u, h in a.items()},
+        {
+            u: {"content": text, "superseded_at": None, "hidden_json": "", "hidden_visible": []}
+            for u, text in (("kb://a", _A[0]), ("kb://b", _B[0]))
+        },
+    ),
+    "claim_due": (
+        lambda a: [(ns, uri, d["content"], d["description"]) for ns, uri, d in a],
+        [("copy", "kb://a", *_A), ("n", "kb://a", *_A), ("n", "kb://b", *_B)],
+    ),
+    "list_projection": (
+        lambda a: (a["content_preview"], a["description"]),
+        (ODD.encode()[:220].decode("utf-8", "replace"), _B[1]),
+    ),
+    "contents": (lambda a: (a.content, a.description), _B),
+    "a replay answer": (lambda a: a, ANSWER),
+}
+# What each reader that reads no text serves, from the plain fields.
+_PLAIN = {
+    "heads of plain columns": (
+        lambda a: {u: (h.row["title"], h.row["tags"], "content" in h.row) for u, h in a.items()},
+        {"kb://a": ("title of kb://a", ["t"], False), "kb://b": ("title of kb://b", ["t"], False)},
+    ),
+    "head_revisions": (
+        lambda a: {u: (r.version, r.text_bytes) for u, r in a.items()},
+        {
+            "kb://a": (3, len(b"the text of a")),
+            "kb://b": (3, len(json.dumps(pg_documents.keep_text(ODD)))),
+        },
+    ),
+    "title_projection": (lambda a: a["title"], "title of kb://a"),
 }
 
 
@@ -201,14 +233,14 @@ _OPENED = {
 async def test_a_reader_serves_the_text_sealed_in_its_rows(conn: Any, reader: str) -> None:
     assert await _seal(conn) == 7  # three heads, three deliveries and the answer
     answer = await _READERS[reader](conn)
-    assert answer
-    assert _OPENED.get(reader, "") in repr(answer), answer
+    served, want = {**_OPENED, **_PLAIN}[reader]
+    assert served(answer) == want, answer
 
 
 @pytest.mark.parametrize("reader", sorted(_OPENED))
 async def test_a_reader_refuses_a_row_stored_plain(conn: Any, reader: str) -> None:
     """The boot seals every row stored plain before anything serves; a read of one fails."""
-    with pytest.raises(RuntimeError, match="without its content key"):
+    with pytest.raises(RuntimeError, match="a row stored plain was read; the boot seal"):
         await _READERS[reader](conn)
 
 

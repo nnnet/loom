@@ -40,6 +40,7 @@ from server.core.seal import (
     SEALED,
     KeyRef,
     SealedTable,
+    ciphertext,
     name_key_id,
     name_key_id_sql,
     seal,
@@ -457,13 +458,14 @@ async def _pg_renew(org: str, key: str, token: int) -> None:
 async def _done_hit(conn: Any, owner: Scope, row: Any) -> CacheHit:
     """The stored answer, opened with its key, read in a statement of its own: the row
     lock may have waited on the commit that stored it and made the key."""
+    sealed = ciphertext(row["response_body"])
     ref = _answer_key(owner.org, owner.key)
     key = (await content_keys.stored_keys(conn, [ref])).get(ref)
     if key is None:
         raise RuntimeError("a sealed replay answer was read without its content key")
     return CacheHit(
         status_code=int(row["status_code"] or 200),
-        body=unseal(row["response_body"][SEALED], key),
+        body=unseal(sealed, key),
         headers=dict(row["response_headers"] or {}),
     )
 

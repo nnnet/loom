@@ -19,7 +19,7 @@ from server.memory.domain.head_row import TYPED_HEAD_FIELDS
 from server.memory.store import pg_memory
 from server.memory.store.reads import _GUIDANCE_COLUMNS
 from tests.integration._pg_database import own_database
-from tests.integration._stored_memory import seal_stored
+from tests.integration._stored_memory import seal_as_boot
 
 pytestmark = pytest.mark.asyncio
 
@@ -52,7 +52,7 @@ async def conn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
             monkeypatch.setattr(pg, "durable_transaction", transaction)
             await _head(c, KEY, MEMORY_ID, seq=1)
             await _head(c, OTHER, OTHER_ID, seq=2, tags=["t"])
-            await seal_stored(c)
+            await seal_as_boot(c)
             yield c
         finally:
             await c.close()

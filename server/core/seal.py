@@ -51,13 +51,24 @@ def seal_fields(row: Mapping[str, Any], fields: tuple[str, ...], key: bytes) -> 
     return out
 
 
+def ciphertext(stored: Any) -> str:
+    """The ciphertext of a stored sealed value. A value stored plain fails, whatever its
+    JSON type, or a projection of one that selected a missing `enc` as null: the boot seals
+    every one before anything serves."""
+    sealed = stored.get(SEALED) if isinstance(stored, Mapping) else None
+    if not isinstance(sealed, str):
+        raise RuntimeError("a row stored plain was read; the boot seal did not run")
+    return sealed
+
+
 def open_fields(row: Mapping[str, Any], key: bytes | None) -> dict[str, Any]:
-    """`row` with what `seal_fields` sealed back in place. A row read without its key
-    fails."""
+    """`row` with what `seal_fields` sealed back in place. A row stored plain, or read
+    without its key, fails."""
+    sealed = ciphertext(row)
     if key is None:
         raise RuntimeError("a sealed row was read without its content key")
-    out = dict(row)
-    out.update(unseal(out.pop(SEALED), key))
+    out = {c: v for c, v in row.items() if c != SEALED}
+    out.update(unseal(sealed, key))
     return out
 
 

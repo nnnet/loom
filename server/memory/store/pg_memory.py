@@ -57,7 +57,7 @@ from server.core.pg_lease import lease_deadline
 from server.identity.domain.read_scope import ReadFilters
 from server.memory.domain import lock as _lock
 from server.memory.domain.admission import admit
-from server.memory.domain.head_row import TYPED_HEAD_FIELDS, head_row
+from server.memory.domain.head_row import TYPED_HEAD_FIELDS, head_row, typed_over
 from server.memory.domain.memory_types import is_embedded, is_namespace_definition
 from server.memory.domain.redaction_lineage import (
     REDACTED_VALUE,
@@ -67,6 +67,7 @@ from server.memory.domain.redaction_lineage import (
 )
 from server.memory.domain.review_policy import Rules
 from server.memory.domain.sealed_memory import (
+    CONTENT_FIELDS,
     SCRUBBED,
     VALUE_LEN,
     fields_sql,
@@ -2473,17 +2474,34 @@ async def pair_still_held(
     return bool(await _read(_PAIR_HELD, *args, durable=True))
 
 
+# Whether head `c` is a procedure, from its memory type, which a row stores plain.
+_PROCEDURAL = "c.row->>'memory_type' = 'procedural'"
+# `guidance_heads`' read: a procedure's row whole with its content key, for its body, and
+# another head's row cut to the plain fields bound as $7, with no key, so it is not opened.
+_GUIDANCE_HEADS = (
+    f"SELECT {_HEAD_TYPED}, {_PROCEDURAL} AS procedural, CASE WHEN {_PROCEDURAL} THEN c.row "
+    "ELSE coalesce((SELECT jsonb_object_agg(k, c.row->k) FROM unnest($7::text[]) AS f(k) "
+    "WHERE c.row ? k), '{}') END AS row, "
+    f"CASE WHEN {_PROCEDURAL} THEN {key_sql('c')} END AS content_key {_EXACT_KEYS}"
+)
+
+
 async def guidance_heads(
     keys: Sequence[IdentityKey], columns: tuple[str, ...]
 ) -> dict[IdentityKey, dict[str, Any]]:
-    """Current-head evidence and procedure lifecycle fields for authorized exact identities."""
+    """Current-head evidence and procedure lifecycle fields for authorized exact identities:
+    only a procedure's row is opened, as `columns` hold no sealed field."""
     keys = [k for k in keys if not pg.unstorable(k)]
     if not keys:
         return {}
-    rows = await pg.fetch(f"SELECT {_HEAD} {_EXACT_KEYS}", *_key_arrays(keys))
+    plain = [c for c in columns if c not in CONTENT_FIELDS]
+    rows = await pg.fetch(_GUIDANCE_HEADS, *_key_arrays(keys), plain)
     evidence = {}
     for row in rows:
-        decoded = decode_head(row)
+        if row["procedural"]:
+            decoded = decode_head(row)
+        else:
+            decoded = decode_row(typed_over(row["row"], row))
         metadata = {c: decoded[c] for c in columns if c in decoded}
         fields = _procedure_fields(decoded)
         if fields is not None:
@@ -3617,12 +3635,13 @@ _PROFILE_REVISIONS = (
 def _redacted_in(f: Mapping[str, str], p: Mapping[str, str], *, scrubbed_too: bool = False) -> str:
     """The redacted version of the key and the later versions of the key that copy its
     text (`$9`, `redaction_lineage.later_copies`), and the user's profile versions folded
-    from the memory: the rows `redaction._REDACTED_ROWS` chooses, in the table whose
-    fields are `f` (the key arm) and `p` (the profile arm). The named version takes the
-    latest call's time and reason; a copy or a profile version already scrubbed keeps its
-    first, and is left out unless `scrubbed_too` (a retry waits out its publishers all the
-    same). A row an earlier build redacted and left its rejection reason in had the reason
-    cleared when the boot sealed it (`sealed_memory.seal_stored`)."""
+    from the memory, in the table whose fields are `f` (the key arm) and `p` (the profile
+    arm). The named version takes the latest call's time and reason; a copy or a profile
+    version already redacted keeps its first, and is left out unless `scrubbed_too` (a
+    retry waits out its publishers all the same). ClickHouse (`redaction._REDACTED_ROWS`)
+    also scrubs again a version an earlier build redacted and left its rejection reason in,
+    keeping its first time and reason (`redaction._MARK_FIRST_REDACTED`): its rows here hold
+    no such reason, as the boot cleared it when it sealed them (`sealed_memory.seal_stored`)."""
     key = (
         f"user_id = $3 AND {f['agent']} = $5 AND {f['session_id']} = $6 AND {f['memory_key']} = $7"
     )

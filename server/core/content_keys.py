@@ -13,14 +13,20 @@ A boot that finds no mark in `loom.content_seal` seals them before it serves, un
 session advisory lock so that processes booting together seal once: it walks each table
 whose writer seals in key order, a page of rows a transaction, seals each plain row under
 its content id's key, then rewrites the tables (`VACUUM FULL`), so that no plain copy an
-update left in a freed page stays, and sets the mark. A boot cut short walks again from
-the first row and skips the sealed ones. A boot that finds no mark follows a full stop
-(upgrades.md) or the authority switch (authority-migration.md), and every booting process
-waits on the lock before it serves, so the rewrite's exclusive lock holds back no request.
+update left in a freed page stays, and sets the mark. The rewrite keeps a dead row version
+that a snapshot older than the seal can still see, so before it the boot waits until no
+session, standby, replication slot or prepared transaction holds one, and names those it
+waits for. A boot cut short walks again from the first row and skips the sealed ones. A
+boot that finds no mark follows a full stop (upgrades.md) or the authority switch
+(authority-migration.md), and every booting process takes the lock before it serves, so
+the rewrite's exclusive lock holds back no request. A process tries the lock every second
+rather than waiting in it, since a statement waiting for a lock holds a snapshot.
 """
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import logging
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -183,6 +189,43 @@ async def seal_tables(conn: Any, tables: Sequence[SealedTable]) -> int:
     return sealed
 
 
+# The sessions of this database, standbys (a walsender's feedback, which has no database),
+# replication slots and prepared transactions whose snapshot or transaction is older than
+# $1, an xid: each can still see a row version that an update before $1 left dead, which
+# VACUUM FULL then copies. A lazy VACUUM's snapshot holds back no row version.
+_OLDER_SNAPSHOTS = """
+SELECT format('session %s of %s', a.pid, coalesce(a.usename, 'a background process')) AS holder
+FROM pg_stat_activity a
+WHERE a.pid <> pg_backend_pid() AND (a.datname = current_database() OR a.datid IS NULL)
+  AND a.pid NOT IN (SELECT v.pid FROM pg_stat_progress_vacuum v)
+  AND (age(a.backend_xmin) > age($1::xid) OR age(a.backend_xid) > age($1::xid))
+UNION ALL
+SELECT format('replication slot %s', slot_name) FROM pg_replication_slots
+WHERE age(xmin) > age($1::xid)
+UNION ALL
+SELECT format('prepared transaction %s', gid) FROM pg_prepared_xacts
+WHERE database = current_database() AND age(transaction) > age($1::xid)
+"""
+
+
+async def _wait_for_older_snapshots(conn: Any) -> None:
+    """Wait until nothing that started before now can see a row version this session's
+    updates left dead (`_OLDER_SNAPSHOTS`), so that a rewrite copies none of them. A backup
+    or monitoring session that holds a snapshot is waited for, and named every 30 s."""
+    after = await conn.fetchval("SELECT pg_snapshot_xmax(pg_current_snapshot())::xid")
+    for waited in itertools.count():
+        holders = [r["holder"] for r in await conn.fetch(_OLDER_SNAPSHOTS, after)]
+        if not holders:
+            return
+        if waited % 30 == 0:
+            log.warning(
+                "the boot's seal of the rows stored plain waits for %s to end before it "
+                "rewrites their tables: each can still see the rows as they were stored",
+                ", ".join(holders),
+            )
+        await asyncio.sleep(1)
+
+
 async def seal_at_boot(tables: Sequence[SealedTable]) -> int:
     """Under the Postgres authority, seal the rows of `tables` stored plain unless an
     earlier boot did; the rows sealed."""
@@ -190,11 +233,17 @@ async def seal_at_boot(tables: Sequence[SealedTable]) -> int:
         return 0
     with query_tag("boot.content_seal"):
         async with pg.migration_session() as conn:
-            # Held until the session closes.
-            await conn.execute("SELECT pg_advisory_lock($1)", _LOCK_KEY)
+            # Tried, never waited for: a statement waiting for it holds a snapshot older
+            # than the seal, which `_wait_for_older_snapshots` would wait for in turn. Held
+            # until the session closes.
+            while True:
+                if await conn.fetchval("SELECT pg_try_advisory_lock($1)", _LOCK_KEY):
+                    break
+                await asyncio.sleep(1)
             if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM loom.content_seal)"):
                 return 0
             sealed = await seal_tables(conn, tables)
+            await _wait_for_older_snapshots(conn)
             await conn.execute(f"VACUUM FULL {', '.join(f'loom.{t.table}' for t in tables)}")
             await conn.execute(
                 "INSERT INTO loom.content_seal (sealed_at) VALUES (now()) ON CONFLICT DO NOTHING"
