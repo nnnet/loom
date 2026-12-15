@@ -17,6 +17,7 @@ from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import ReadFilters, scope_and
 from server.memory.domain.decision_schema import PROPOSED_TAG, SCHEMA_NAME
 from server.memory.domain.expire_reasons import ANONYMIZED_REASON, ANONYMIZED_SHA
+from server.memory.domain.pr_block_select import KeyRowFacts
 from server.memory.domain.temporal_sql import served_status_sql
 from server.memory.store.sql import _SEQUENTIAL
 
@@ -200,12 +201,13 @@ WHERE org = {org:String}
 GROUP BY memory_key"""
 
 # The decision rows of the keys inside a read scope, deleted ones included: who may know
-# of each key, who wrote each row's newest version, and whether the row is live now as
-# the upstream rule reads one (`server.memory.domain.upstream.alive`: standing, its stated
-# end not passed, its expiry not passed unless the expiry demotes it, and not the shell an
-# `anonymize` expiry leaves, which keeps its status and clears its expiry).
+# of each key, who wrote each row's newest version, what keeps a row from a public text
+# (its identity, scope tags and sensitivity), its files, and whether the row is live now
+# as the upstream rule reads one (`server.memory.domain.upstream.alive`: standing, its
+# stated end not passed, its expiry not passed unless the expiry demotes it, and not the
+# shell an `anonymize` expiry leaves, which keeps its status and clears its expiry).
 _DECISION_ROWS_IN_SCOPE = f"""
-SELECT memory_key, user_id, session_id, actor, version,
+SELECT memory_key, agent, user_id, session_id, actor, version, tags, sensitivity, files,
   tombstoned_at IS NULL AND {served_status_sql()}
     AND (valid_to IS NULL OR valid_to > now())
     AND (expires_at IS NULL OR expires_at > now() OR on_expire = 'demote')
@@ -621,17 +623,8 @@ async def decision_rows_in_scope(
     """key -> each decision row at it inside `scope`, deleted ones included, the keys
     bound a slice at a time. A withdrawn or superseded decision stays known to whoever
     could read its row; an erased one is gone. A key with no row in scope is absent."""
-    params: dict[str, Any] = {
-        "org": org,
-        "ns": namespace,
-        "schema": SCHEMA_NAME,
-        "keys": keys,
-        "anon_sha": ANONYMIZED_SHA,
-        "anon_reason": ANONYMIZED_REASON,
-    }
-    sql = _DECISION_ROWS_IN_SCOPE.replace("/*scope*/", scope_and(scope, params))
     out: dict[str, list[ScopedRow]] = {}
-    for r in await query_all_sliced(ch or _default_client(), sql, params, "keys"):
+    for r in await _rows_in_scope(org, namespace, keys, scope, ch):
         out.setdefault(str(r["memory_key"]), []).append(
             ScopedRow(
                 str(r["user_id"]),
@@ -642,6 +635,53 @@ async def decision_rows_in_scope(
             )
         )
     return out
+
+
+async def key_row_facts(
+    org: str,
+    namespace: str,
+    keys: Sequence[str],
+    *,
+    scope: ReadFilters,
+    ch: _CHClient | None = None,
+) -> list[KeyRowFacts]:
+    """Every decision row the namespace holds at `keys` inside the caller's read scope, of
+    every status, with its writer identity: what decides whether a decision is current and
+    whether a public text may show it (`pr_block_select.served_privacy`). `scope` is
+    required, as for every store reader of memory rows. ClickHouse's projection under
+    either authority."""
+    return [
+        KeyRowFacts(
+            str(r["memory_key"]),
+            str(r["agent"]),
+            str(r["user_id"]),
+            str(r["session_id"]),
+            tuple(map(str, r["tags"])),
+            str(r["sensitivity"]),
+            tuple(map(str, r["files"])),
+            bool(r["live"]),
+        )
+        for r in await _rows_in_scope(org, namespace, keys, scope, ch)
+    ]
+
+
+async def _rows_in_scope(
+    org: str,
+    namespace: str,
+    keys: Sequence[str],
+    scope: ReadFilters,
+    ch: _CHClient | None,
+) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {
+        "org": org,
+        "ns": namespace,
+        "schema": SCHEMA_NAME,
+        "keys": list(keys),
+        "anon_sha": ANONYMIZED_SHA,
+        "anon_reason": ANONYMIZED_REASON,
+    }
+    sql = _DECISION_ROWS_IN_SCOPE.replace("/*scope*/", scope_and(scope, params))
+    return await query_all_sliced(ch or _default_client(), sql, params, "keys")
 
 
 async def namespaces_holding(

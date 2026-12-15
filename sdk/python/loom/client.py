@@ -1185,6 +1185,15 @@ class DecisionOps:
             await self._agent.call("decision.outcome", body, **options),
         )
 
+    async def pr_block(
+        self, body: _ops.DecisionPrBlockBody | None = None, /, **options: Any
+    ) -> _ops.DecisionPrBlockOutput:
+        """`decision.pr_block`."""
+        return cast(
+            "_ops.DecisionPrBlockOutput",
+            await self._agent.call("decision.pr_block", body, **options),
+        )
+
     async def precedents(
         self, body: _ops.DecisionPrecedentsBody | None = None, /, **options: Any
     ) -> _ops.DecisionPrecedentsOutput:

@@ -7539,6 +7539,10 @@ OP_BUDGETS_P99_MS: dict[str, int] = {
     "curator.status": 1500,
     "decision.chain": 500,
     "decision.outcome": 1500,
+    # Per namespace read (the trunk and one or two more, four at once): the runs' keys
+    # from their field rows, then the keys' rows and active records side by side; the
+    # linked runs, the runs' PR markers and the merged PRs' files once each.
+    "decision.pr_block": 1000,
     "decision.precedents": 800,
     "decision.record": 1500,
     # A strict identity read of the names (150 ms), the preview counts in the 150 ms

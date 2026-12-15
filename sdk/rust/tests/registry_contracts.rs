@@ -8769,6 +8769,125 @@ fn decision_outcome() {
     );
 }
 #[test]
+fn decision_pr_block() {
+    let value: clickhouse_loom::DecisionPrBlockInput =
+        serde_json::from_str("{\"org\":\"sample\",\"namespace\":\"sample\"}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    let value: clickhouse_loom::DecisionPrBlockOutput = serde_json::from_str("{}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    assert_eq!(
+        encoded["block"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.pr_block:block"
+    );
+    assert_eq!(
+        encoded["hash"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.pr_block:hash"
+    );
+    assert_eq!(
+        encoded["offer_hash"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.pr_block:offer_hash"
+    );
+    assert_eq!(
+        encoded["preview"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.pr_block:preview"
+    );
+    assert_eq!(
+        encoded["body"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "decision.pr_block:body"
+    );
+    assert_eq!(
+        encoded["changed"],
+        serde_json::from_str::<serde_json::Value>("false").unwrap(),
+        "decision.pr_block:changed"
+    );
+    assert_eq!(
+        encoded["body_chars"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "decision.pr_block:body_chars"
+    );
+    assert_eq!(
+        encoded["decisions"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "decision.pr_block:decisions"
+    );
+    assert_eq!(
+        encoded["added"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "decision.pr_block:added"
+    );
+    assert_eq!(
+        encoded["removed"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "decision.pr_block:removed"
+    );
+    assert_eq!(
+        encoded["more"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "decision.pr_block:more"
+    );
+    assert_eq!(
+        encoded["elsewhere"],
+        serde_json::from_str::<serde_json::Value>("{\"count\":0,\"prs\":[]}").unwrap(),
+        "decision.pr_block:elsewhere"
+    );
+    assert_eq!(
+        encoded["withheld"],
+        serde_json::from_str::<serde_json::Value>(
+            "{\"private\":0,\"sensitive\":0,\"private_keys\":[]}"
+        )
+        .unwrap(),
+        "decision.pr_block:withheld"
+    );
+    assert_eq!(
+        encoded["not_current"],
+        serde_json::from_str::<serde_json::Value>("{\"superseded\":0,\"retired\":0,\"expired\":0}")
+            .unwrap(),
+        "decision.pr_block:not_current"
+    );
+    assert_eq!(
+        encoded["redacted"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "decision.pr_block:redacted"
+    );
+    assert_eq!(
+        encoded["runs"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "decision.pr_block:runs"
+    );
+    assert_eq!(
+        encoded["runs_from"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "decision.pr_block:runs_from"
+    );
+    assert_eq!(
+        encoded["edited"],
+        serde_json::from_str::<serde_json::Value>("false").unwrap(),
+        "decision.pr_block:edited"
+    );
+    assert_eq!(
+        encoded["forge"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.pr_block:forge"
+    );
+    assert_eq!(
+        encoded["degraded"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "decision.pr_block:degraded"
+    );
+    assert_eq!(
+        encoded["ignored_args"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "decision.pr_block:ignored_args"
+    );
+}
+#[test]
 fn memory_demonstrate() {
     let value: clickhouse_loom::MemoryDemonstrateInput =
         serde_json::from_str("{\"org\":\"sample\",\"namespace\":\"sample\",\"query\":\"sample\"}")

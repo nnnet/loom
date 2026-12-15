@@ -6271,6 +6271,12 @@ full stop covers it.
      `tests/integration/test_source_states_postgres.py` all of them on a live ClickHouse and
      Postgres; the mixed-version gate does not check this rule.
 
+323. **`decision.pr_block` is served by N only** (no migration): N-1 answers the op 404,
+     as for any op it does not know, and a caller reads that as a server older than the
+     op. The op reads existing tables and columns and writes nothing, so both builds
+     answer every other read alike, a rollback leaves nothing behind and no erasure is
+     affected. The mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

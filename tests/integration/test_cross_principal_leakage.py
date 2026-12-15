@@ -6203,6 +6203,87 @@ def test_check_texts_answer_an_unreadable_repository_and_namespace_as_unknown_on
     ]
 
 
+def test_pr_block_answers_an_unreadable_repository_as_unindexed(
+    control_plane_url: str, anchored_repo: _AnchoredRepo, mint_test_token
+) -> None:
+    """`decision.pr_block` answers a caller who cannot read a repository's trunk what it
+    answers for a repository Loom does not index: the decisions of the runs that linked
+    themselves to the PR, in the namespaces the caller reads, and no trunk decision, shown
+    or counted. A reference that names no repository is a 404, alike for a reader of the
+    trunk and for a caller who cannot read it, to whom the indexed repository's
+    `owner/name` names none. A reader of the trunk is served its decision (the positive
+    control)."""
+    from server.code.app.index import repo_registry
+    from server.memory.api.models_decision import DecisionRecordInput
+    from server.memory.app.decision import handle_decision_record
+
+    r, base = anchored_repo, control_plane_url
+    tag = uuid.uuid4().hex[:6]
+    ns = f"coding-{tag}"
+    reader = mint_test_token(
+        org=r.org, namespaces=[ns, r.code_ns], roles=["writer"], subject="reader"
+    )
+    stranger = mint_test_token(org=r.org, namespaces=[ns], roles=["writer"], subject="stranger")
+    at = {"org": r.org, "namespace": ns}
+
+    def decided(namespace: str, run_id: str, scenario: str) -> str:
+        record = DecisionRecordInput(
+            org=r.org,
+            namespace=namespace,
+            agent="a",
+            run_id=run_id,
+            category="design",
+            scenario=f"{scenario} {tag}",
+            reasoning="Retries absorb a flaky store.",
+            outcome=f"{scenario}: settled {tag}",
+        )
+        return _in_process.run(lambda: handle_decision_record(record)).memory_key
+
+    def linked_run(remote: str, scenario: str) -> tuple[str, str]:
+        """A run of `remote` that linked itself to PR 41, with one decision in `ns`."""
+        begun = _post(base, reader, "run.begin", {**at, "agent": "a", "goal": "g", "repo": remote})
+        assert begun.status_code == 200, begun.text[:300]
+        run_id = begun.json()["run_id"]
+        linked = _post(base, reader, "run.progress", {**at, "run_id": run_id, "pr_number": 41})
+        assert linked.status_code == 200 and linked.json()["skipped"] == [], linked.text[:300]
+        return run_id, decided(ns, run_id, scenario)
+
+    def block(token: str, repo: str) -> httpx.Response:
+        return _post(base, token, "decision.pr_block", {**at, "repo": repo, "pr_number": 41})
+
+    indexed, unindexed = repo_registry.remote_for(r.name), f"github.com/acme/none-{tag}"
+    run_x, key_x = linked_run(indexed, "Where uploads retry")
+    trunk_key = decided(r.code_ns, run_x, "Which store the trunk reads")
+    run_y, key_y = linked_run(unindexed, "How long a retry waits")
+
+    shown = block(reader, r.name)
+    assert shown.status_code == 200, shown.text[:300]
+    assert {(d["key"], d["namespace"]) for d in shown.json()["decisions"]} == {
+        (trunk_key, r.code_ns),
+        (key_x, ns),
+    }
+
+    unreadable, unknown = block(stranger, indexed), block(stranger, unindexed)
+    for answer, run_id, key in ((unreadable, run_x, key_x), (unknown, run_y, key_y)):
+        assert answer.status_code == 200, answer.text[:300]
+        body = answer.json()
+        assert [(d["key"], d["namespace"]) for d in body["decisions"]] == [(key, ns)]
+        assert body["runs"] == [run_id] and not body.get("degraded"), body
+    assert trunk_key not in unreadable.text and r.code_ns not in unreadable.text
+    varying = {"block", "hash", "offer_hash", "preview", "decisions", "added", "runs"}
+    assert {k: v for k, v in unreadable.json().items() if k not in varying} == {
+        k: v for k, v in unknown.json().items() if k not in varying
+    }
+
+    nothing = [
+        block(token, ref)
+        for token, ref in ((reader, "acme/nothing"), (stranger, "acme/nothing"), (stranger, r.name))
+    ]
+    assert [n.status_code for n in nothing] == [404, 404, 404]
+    assert len({json.dumps(n.json()["detail"], sort_keys=True) for n in nothing}) == 1
+    assert r.name not in nothing[2].text
+
+
 # ---- memory.for_file where the default scope is all_mine: the caller's rows elsewhere ----
 
 _SCOPE_SETTING = "memory_search_default_namespace_scope"

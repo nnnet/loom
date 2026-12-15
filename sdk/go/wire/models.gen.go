@@ -5930,6 +5930,47 @@ type DecisionOutcomeOutput struct {
 	MemoriesCredited *int64             `json:"memories_credited,omitempty"`
 }
 
+// DecisionPrBlockInput is the request to decision.pr_block.
+type DecisionPrBlockInput struct {
+	Org             string           `json:"org"`
+	Namespace       string           `json:"namespace"`
+	Repo            *string          `json:"repo,omitempty"`
+	PrNumber        *int64           `json:"pr_number,omitempty"`
+	RunID           *string          `json:"run_id,omitempty"`
+	Branch          *string          `json:"branch,omitempty"`
+	PrFiles         *[]string        `json:"pr_files,omitempty"`
+	PrFilesComplete *bool            `json:"pr_files_complete,omitempty"`
+	Body            Optional[string] `json:"body,omitempty"`
+	Namespaces      *[]string        `json:"namespaces,omitempty"`
+}
+
+// DecisionPrBlockOutput is the response from decision.pr_block.
+type DecisionPrBlockOutput struct {
+	IgnoredArgs *[]string          `json:"ignored_args,omitempty"`
+	DidYouMean  *map[string]string `json:"did_you_mean,omitempty"`
+	Mirrored    *bool              `json:"mirrored,omitempty"`
+	Degraded    *[]string          `json:"degraded,omitempty"`
+	Block       *string            `json:"block,omitempty"`
+	Hash        *string            `json:"hash,omitempty"`
+	OfferHash   *string            `json:"offer_hash,omitempty"`
+	Preview     *string            `json:"preview,omitempty"`
+	Body        Optional[string]   `json:"body,omitempty"`
+	Changed     *bool              `json:"changed,omitempty"`
+	BodyChars   *int64             `json:"body_chars,omitempty"`
+	Decisions   *[]PrBlockDecision `json:"decisions,omitempty"`
+	Added       *[]PrBlockDecision `json:"added,omitempty"`
+	Removed     *[]PrBlockRemoved  `json:"removed,omitempty"`
+	More        *int64             `json:"more,omitempty"`
+	Elsewhere   *PrBlockElsewhere  `json:"elsewhere,omitempty"`
+	Withheld    *PrBlockWithheld   `json:"withheld,omitempty"`
+	NotCurrent  *PrBlockNotCurrent `json:"not_current,omitempty"`
+	Redacted    *int64             `json:"redacted,omitempty"`
+	Runs        *[]string          `json:"runs,omitempty"`
+	RunsFrom    *[]string          `json:"runs_from,omitempty"`
+	Edited      *bool              `json:"edited,omitempty"`
+	Forge       *string            `json:"forge,omitempty"`
+}
+
 // DecisionPrecedentsInput is the request to decision.precedents.
 type DecisionPrecedentsInput struct {
 	Org             string    `json:"org"`
@@ -16643,6 +16684,48 @@ type PostingsState struct {
 	FilledByLastCheck       *int64           `json:"filled_by_last_check,omitempty"`
 	OrphansFoundByLastCheck *int64           `json:"orphans_found_by_last_check,omitempty"`
 	ResetRequestedAt        Optional[string] `json:"reset_requested_at,omitempty"`
+}
+
+// PrBlockDecision is a model used by Loom operations.
+type PrBlockDecision struct {
+	Key       string `json:"key"`
+	Namespace string `json:"namespace"`
+	Stage     string `json:"stage"`
+	Line      string `json:"line"`
+}
+
+// PrBlockElsewhere is a model used by Loom operations.
+type PrBlockElsewhere struct {
+	Count *int64   `json:"count,omitempty"`
+	Prs   *[]int64 `json:"prs,omitempty"`
+}
+
+// PrBlockKey is a model used by Loom operations.
+type PrBlockKey struct {
+	Key       string `json:"key"`
+	Namespace string `json:"namespace"`
+}
+
+// PrBlockNotCurrent is a model used by Loom operations.
+type PrBlockNotCurrent struct {
+	Superseded *int64 `json:"superseded,omitempty"`
+	Retired    *int64 `json:"retired,omitempty"`
+	Expired    *int64 `json:"expired,omitempty"`
+}
+
+// PrBlockRemoved is a model used by Loom operations.
+type PrBlockRemoved struct {
+	Key           string  `json:"key"`
+	Line          string  `json:"line"`
+	Why           string  `json:"why"`
+	SuccessorLine *string `json:"successor_line,omitempty"`
+}
+
+// PrBlockWithheld is a model used by Loom operations.
+type PrBlockWithheld struct {
+	Private     *int64        `json:"private,omitempty"`
+	Sensitive   *int64        `json:"sensitive,omitempty"`
+	PrivateKeys *[]PrBlockKey `json:"private_keys,omitempty"`
 }
 
 // Precision is a model used by Loom operations.

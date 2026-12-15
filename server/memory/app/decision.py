@@ -13,7 +13,7 @@ import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import HTTPException
 
@@ -171,7 +171,8 @@ async def _decision_records(
         rec["made_at"] = r.made_at.isoformat()
         rec["stage"] = svc.stage_of(r.proposed, rec)
         rec["record_id"] = r.record_id
-        rec["_identity"] = r.identity  # the writer's, read by `_decision_rows`; `_row` drops it
+        # The writer's, read by `_decision_rows` and `decisions_at_keys`; `_row` drops it.
+        rec["_identity"] = r.identity
         out[r.memory_key] = rec
     return out
 
@@ -271,6 +272,22 @@ async def decisions_for_runs(
     for rows in found.values():
         rows.sort(key=lambda row: row.made_at, reverse=True)
     return found
+
+
+class AtKey(NamedTuple):
+    row: DecisionRow  # the key's current decision, read from its active record
+    writer: tuple[str, str, str]  # (agent, user_id, session_id) that wrote that record
+
+
+async def decisions_at_keys(org: str, namespace: str, keys: Sequence[str]) -> dict[str, AtKey]:
+    """The current decision at each of `keys` in the namespace (its active record) with the
+    identity that wrote it, from one record read; a key with none has no entry. No writer
+    head and no trust field is read, as `decisions_for_runs` reads them."""
+    records = await _decision_records(get_client(), org, namespace, sorted(set(keys)))
+    return {
+        key: AtKey(_row(key, rec, namespace=namespace), rec["_identity"])
+        for key, rec in records.items()
+    }
 
 
 async def decision_versions(

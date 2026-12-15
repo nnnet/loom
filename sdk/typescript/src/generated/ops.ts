@@ -4637,6 +4637,79 @@ export interface DecisionOutcomeOutput {
   memories_credited?: number;
 }
 
+export interface DecisionPrBlockInput {
+  org: string;
+  namespace: string;
+  repo?: string;
+  pr_number?: number;
+  run_id?: string;
+  branch?: string;
+  pr_files?: string[];
+  pr_files_complete?: boolean;
+  body?: string | null;
+  namespaces?: string[];
+}
+
+export interface PrBlockDecision {
+  key: string;
+  namespace: string;
+  stage: "decided" | "proposed";
+  line: string;
+}
+
+export interface PrBlockRemoved {
+  key: string;
+  line: string;
+  why: "superseded" | "retired" | "expired" | "private";
+  successor_line?: string;
+}
+
+export interface PrBlockElsewhere {
+  count?: number;
+  prs?: number[];
+}
+
+export interface PrBlockWithheld {
+  private?: number;
+  sensitive?: number;
+  private_keys?: PrBlockKey[];
+}
+
+export interface PrBlockKey {
+  key: string;
+  namespace: string;
+}
+
+export interface PrBlockNotCurrent {
+  superseded?: number;
+  retired?: number;
+  expired?: number;
+}
+
+export interface DecisionPrBlockOutput {
+  block?: string;
+  hash?: string;
+  offer_hash?: string;
+  preview?: string;
+  body?: string | null;
+  changed?: boolean;
+  body_chars?: number;
+  decisions?: PrBlockDecision[];
+  added?: PrBlockDecision[];
+  removed?: PrBlockRemoved[];
+  more?: number;
+  elsewhere?: PrBlockElsewhere;
+  withheld?: PrBlockWithheld;
+  not_current?: PrBlockNotCurrent;
+  redacted?: number;
+  runs?: string[];
+  runs_from?: Array<"linked" | "run" | "block" | "branch">;
+  edited?: boolean;
+  forge?: "github" | "forgejo" | "";
+  degraded?: string[];
+  ignored_args?: string[];
+}
+
 export interface DecisionPrecedentsInput {
   org: string;
   namespace: string;
@@ -19277,6 +19350,7 @@ export type OpName =
   | "curator.status"
   | "decision.chain"
   | "decision.outcome"
+  | "decision.pr_block"
   | "decision.precedents"
   | "decision.record"
   | "entity.decide"
@@ -19807,6 +19881,7 @@ export interface OpMap {
   "curator.status": { input: CuratorStatusInput; output: CuratorStatusOutput };
   "decision.chain": { input: DecisionChainInput; output: DecisionChainOutput };
   "decision.outcome": { input: DecisionOutcomeInput; output: DecisionOutcomeOutput };
+  "decision.pr_block": { input: DecisionPrBlockInput; output: DecisionPrBlockOutput };
   "decision.precedents": { input: DecisionPrecedentsInput; output: DecisionPrecedentsOutput };
   "decision.record": { input: DecisionRecordInput; output: DecisionRecordOutput };
   "entity.decide": { input: EntityDecideInput; output: EntityDecideOutput };
@@ -20337,6 +20412,7 @@ export const OPS: readonly OpSpec[] = [
   { name: "curator.status", group: "curator", method: "status", idempotent: true, role: "admin", maturity: "experimental", budgetP99Ms: 1500, audit: false, readOnly: false },
   { name: "decision.chain", group: "decision", method: "chain", idempotent: true, role: "viewer", maturity: "experimental", budgetP99Ms: 500, audit: false, readOnly: true },
   { name: "decision.outcome", group: "decision", method: "outcome", idempotent: false, role: "writer", maturity: "experimental", budgetP99Ms: 1500, audit: true, readOnly: false },
+  { name: "decision.pr_block", group: "decision", method: "prBlock", idempotent: true, role: "viewer", maturity: "experimental", budgetP99Ms: 1000, audit: false, readOnly: true },
   { name: "decision.precedents", group: "decision", method: "precedents", idempotent: true, role: "viewer", maturity: "experimental", budgetP99Ms: 800, audit: false, readOnly: true, appliedFields: {"namespaces": ""} },
   { name: "decision.record", group: "decision", method: "record", idempotent: true, role: "writer", maturity: "experimental", budgetP99Ms: 1500, audit: true, readOnly: false, appliedFields: {"depends_on": ""} },
   { name: "entity.decide", group: "entity", method: "decide", idempotent: true, role: "admin", maturity: "experimental", budgetP99Ms: 300, audit: false, readOnly: false },

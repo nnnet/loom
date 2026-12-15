@@ -742,7 +742,13 @@ def test_decision_ops_do_not_honour_a_read_scope() -> None:
     # below the namespace for every op that does not honour a read scope.
     from server.identity.domain.read_scope import honours_read_scope
 
-    for name in ("decision.record", "decision.precedents", "decision.chain", "decision.outcome"):
+    for name in (
+        "decision.record",
+        "decision.precedents",
+        "decision.chain",
+        "decision.outcome",
+        "decision.pr_block",
+    ):
         assert not honours_read_scope(name), name
 
 

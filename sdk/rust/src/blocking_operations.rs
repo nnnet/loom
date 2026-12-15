@@ -4065,6 +4065,23 @@ impl crate::blocking::Client {
     ) -> Result<crate::CallResult<crate::DecisionOutcomeOutput>, crate::CallFailure> {
         self.call("decision.outcome", &request, options)
     }
+    /// Call `decision.pr_block`.
+    pub fn decision_pr_block(
+        &self,
+        request: crate::DecisionPrBlockInput,
+    ) -> Result<crate::DecisionPrBlockOutput, crate::Error> {
+        self.decision_pr_block_with_options(request, crate::CallOptions::default())
+            .map(|result| result.data)
+            .map_err(|failure| failure.error)
+    }
+    /// Call `decision.pr_block` with per-request options and metadata.
+    pub fn decision_pr_block_with_options(
+        &self,
+        request: crate::DecisionPrBlockInput,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<crate::DecisionPrBlockOutput>, crate::CallFailure> {
+        self.call("decision.pr_block", &request, options)
+    }
     /// Call `memory.demonstrate`.
     pub fn memory_demonstrate(
         &self,

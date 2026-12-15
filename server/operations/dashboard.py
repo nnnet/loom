@@ -242,6 +242,12 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
         "a chat client calls it for the message its user picks, and the user finds saved "
         "messages there",
     ),
+    # ---- a pull request's description, edited on the forge
+    {
+        "decision.pr_block": (
+            "a PR description is edited on the forge; the CLI and plugins render the block"
+        ),
+    },
     # ---- a repository's instruction files, read from a checkout
     dict.fromkeys(("memory.instructions_plan", "memory.instructions_sync"), NEEDS_CHECKOUT),
     # ---- the dashboard does this through another op

@@ -33,10 +33,12 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from server.code.domain.units import CodeUnit, unit_from_chunk
+from server.code.store.index import CodeRepo
 from server.core import bm25
 from server.embedding.normalize import normalize_whitespace
 from server.observability import degradations
@@ -204,6 +206,13 @@ async def history_for_numbers(
         "items": item_rows,
         "prs": prs,
     }
+
+
+async def merged_prs_files(org: str, namespace: str, prs: Sequence[int]) -> dict[int, list[str]]:
+    """The stored changed paths of the merged PRs among `prs` in code namespace
+    `namespace`, in one read; a PR with no merged row (an open one) is absent."""
+    rows = await CodeRepo().merged_prs_full(org, namespace, list(prs))
+    return {int(r["pr_number"]): [str(f) for f in r["files"]] for r in rows}
 
 
 async def _tracker_facts(org: str, ns: str, nums: list[int]) -> dict[int, dict[str, Any]]:

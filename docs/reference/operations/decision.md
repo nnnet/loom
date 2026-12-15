@@ -49,6 +49,49 @@ Close the loop on a decision once reality has answered: record what actually hap
 | `updated` | `bool` | Always true: a missing decision answers 404 instead. |
 | `memories_credited` | `int` | memories credited through the run ledger (run.complete memories_used). |
 
+## `decision.pr_block`
+
+Render the Loom decisions block of a pull request's description: the current decisions of the runs linked to the PR that the caller may read, spliced into `body`.
+
+`POST /v1/decision.pr_block` · MCP `loom_decision_pr_block` · role `viewer` · read · not listed under the MCP `all` toolset
+
+| Input field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `org` | `str` | required | The tenant (first element of the identity tuple). |
+| `namespace` | `str` | required | The caller's namespace: where the run `run_id` names lives, and the caller's runs on `branch`. |
+| `repo` | `str` | `''` | The repository, `host/owner/name` or `repo:<id>`; default the request's X-Loom-Repo header. |
+| `pr_number` | `int` | `0` | The PR's number; 0 before the PR exists. |
+| `run_id` | `str` | `''` | A run whose decisions go in; default the run the X-Loom-Run-Id header claims. |
+| `branch` | `str` | `''` | The PR's head branch: the caller's runs on it are read when no run is linked or named. |
+| `pr_files` | `list[str]` | *(computed)* | The PR's changed paths, at most 3,000; empty reads a merged PR's stored files. |
+| `pr_files_complete` | `bool` | `True` | False when `pr_files` may miss some of the PR's changed paths: a decision whose files miss them is then placed by link order, never given to another PR of the run. |
+| `body` | `str \| None` | `None` | The PR description; when sent, the answer splices the block into it and returns it. |
+| `namespaces` | `list[str]` | *(computed)* | Up to 10 more namespaces whose decisions of these runs go in; unreadable ones are skipped. |
+
+| Output field | Type | Meaning |
+| --- | --- | --- |
+| `block` | `str` | The block; "" when there is nothing to show and the sent body holds no block. |
+| `hash` | `str` | The block's hash (its marker's sha256=); "" for no block. |
+| `offer_hash` | `str` | The hash the same call answers from the PR's linked runs and `run_id` alone: what an offer compares and stores. |
+| `preview` | `str` | The block as reviewers read it, plain text, every decision expanded. |
+| `body` | `str \| None` | The sent body with the block spliced in; null when no body was sent. |
+| `changed` | `bool` | The spliced body differs from the sent one. |
+| `body_chars` | `int` | Characters of the sent body outside its block; 0 when no body was sent. |
+| `decisions` | `list[PrBlockDecision]` | The decisions the block shows, in its order. |
+| `added` | `list[PrBlockDecision]` | Shown decisions the sent block's marker does not name. |
+| `removed` | `list[PrBlockRemoved]` | Decisions the sent block's marker names that the block leaves out, with why. |
+| `more` | `int` | Readable public decisions past the 10 shown, or past the description's length. |
+| `elsewhere` | `PrBlockElsewhere` | Decisions of these runs that belong to their other PRs. |
+| `withheld` | `PrBlockWithheld` | Decisions kept private, by reason; also counted when already in the sent block. |
+| `not_current` | `PrBlockNotCurrent` | With no decision to show, why the runs' decisions are not current. |
+| `redacted` | `int` | Credential-shaped spans the block shows as [redacted]. |
+| `runs` | `list[str]` | The runs read, in the order found. |
+| `runs_from` | `list[Literal['linked', 'run', 'block', 'branch']]` | How each of `runs` was found, index for index: linked, run, block or branch. |
+| `edited` | `bool` | Text inside the sent block no longer matches its marker's hash. |
+| `forge` | `Literal['github', 'forgejo', '']` | Where the repository's PRs live: github, forgejo, or "" when not known. |
+| `degraded` | `list[str]` | Parts the call could not read or do, which a client never offers or applies. |
+| `ignored_args` | `list[str]` | Request fields not applied: `run_id` when it names a run the server keeps for itself. |
+
 ## `decision.precedents`
 
 BEFORE deciding, ask what was decided in similar situations: semantic search over past decisions (optionally within a category), each with its reasoning, rejected alternatives, and — when known…

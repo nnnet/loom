@@ -837,6 +837,50 @@ every decision row ([Decisions](#decisions)). Extracted into a repository's trun
 ([unified search](unified-search.md#reading-the-memory-section)); that surface marks no pin state, nor whether its
 source changed, so an extracted row reads there as any decision does.
 
+### Decisions in pull requests
+
+`decision.pr_block` renders the Loom decisions block a pull request description ends with
+([the block's format](code-index/history-and-prs.md#the-pr-plane)), on the server, so every client writes the same
+bytes. The call names the repository (`repo`: a remote URL, `host/owner/name` or `repo:<id>`; else the request's
+`X-Loom-Repo` header) and `pr_number`, and may send the PR's changed paths (`pr_files`, with `pr_files_complete: false`
+when the list may miss some), its `branch`, a run (`run_id`), more namespaces to read (`namespaces`) and the current
+description (`body`). It writes nothing: with `body` it answers the description with the block replaced, or appended
+after a blank line, and `changed`; the client writes that to the forge. Without `body` it answers the block alone.
+
+- **Runs.** The runs linked to the PR (at most five), the run the call names, and the runs the sent block's `Loom-Run:`
+  lines name. Only when no run is linked or named, the caller's own runs on `branch` in the call's namespaces, active
+  or closed in the last 14 days. `runs_from` says where each run was found.
+- **Decisions.** Each run's current decisions, at most 50 a run, read in the repository's trunk code namespace, the
+  runs' namespaces and `namespaces`, each only when the caller may read it, through the caller's read scope. The block
+  shows at most 10: those it already shows, then decided before proposed and newest first; it lists them oldest
+  first, and `more` counts the rest. A run that reported several PRs gives each decision to one of them: the PR whose
+  changed paths its `files` name, else the first PR the run linked after the decision was recorded, else the run's
+  latest. `elsewhere` counts the decisions that belong to another PR and names up to 10 of those PRs.
+- **What stays private.** The block is judged on the row whose writer wrote the decision's current record. A row
+  written for a user or a session, or tagged with a scope, counts in `withheld.private`; a `medium` or `high`
+  sensitivity row counts in `withheld.sensitive`. Neither is shown, and the block's last line says only how many are
+  private, never why. The block names no namespace and no host. A namespace the caller cannot read is not read, so its
+  decisions are counted nowhere.
+- **Later calls.** A decision the sent block shows is never cut, wherever it belongs. One that left is listed in
+  `removed` with `why`: `superseded` (with its successor's line in `successor_line`, when the block may show it),
+  `retired`, `expired`, or `private` once its row turns private. `added` lists the entries new to the block. The start
+  marker holds the hash of the block below it, so `edited` says whether someone changed the sent block by hand; the
+  answer renders the block again from the decisions, and an entry no read resolves is kept word for word. Text outside
+  the markers is kept byte for byte, and a block already current answers `changed: false`.
+- **Length.** While the description with the block is over 65,536 characters, the block shows one new entry fewer
+  (`more` counts it). With only the sent entries left, `degraded` holds `body_too_long` and `body` is the sent
+  description. Markers that do not make one block answer `block_markers_broken` with the description unchanged.
+- **Empty state.** With no decision to show, a description that holds a block keeps its markers around the line
+  `No current decisions to show here.` and the runs it names; a description without one gets none. `not_current`
+  counts how the runs' decisions left (`superseded`, `retired`, `expired`).
+
+`hash` is the block's hash and `offer_hash` the hash of the block the same call without `body`, `branch` or a sent
+block would answer, from the linked runs and the call's run only, so a client compares what it offered with what it
+applied. A reference that names no repository answers 404. A repository the caller cannot read answers as one Loom does
+not index: no trunk is read, and only runs that reported the PR themselves count as linked. A part that could not be
+read names itself in `degraded` (`runs_unread`, `decisions_unread:<count>`, `links_unread`, `files_unread`,
+`registry_unread`) and the block still renders. A token narrowed to a read scope is refused.
+
 ## Questions
 
 An agent that needs a person's choice asks it with `question.ask`: the question, two to six options and the one it

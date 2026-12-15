@@ -410,14 +410,18 @@ def render(
     return _framed(lines, keys, run_ids, redacted)
 
 
-def render_empty(run_ids: Sequence[str]) -> Rendered:
-    """The markers around the line that says no decision is current, which replaces a
-    block whose decisions all left."""
+def empty_line(run_ids: Sequence[str]) -> str:
+    """The line that says no decision is current: an emptied block's last line."""
     runs = _runs_text(run_ids)
     line = "No current decisions to show here." + (
         f" Recorded with ClickHouse Loom: {runs}." if runs else ""
     )
-    return _framed([HEADING, "", escape_folded(inert(line))], (), run_ids, 0)
+    return escape_folded(inert(line))
+
+
+def render_empty(run_ids: Sequence[str]) -> Rendered:
+    """The markers around `empty_line`, which replace a block whose decisions all left."""
+    return _framed([HEADING, "", empty_line(run_ids)], (), run_ids, 0)
 
 
 def splice(body: str, rendered: Rendered, found: Found | Broken | None) -> Spliced:
