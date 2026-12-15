@@ -320,27 +320,42 @@ def test_pg_written_after_counts_only_the_tables_the_steps_delete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each step's tables, by when a row was written, a namespace's source worker and suite
-    rows only in a namespace's scope, and the jobs by their enqueue; a scope Postgres cannot
-    store holds nothing, and no step left to run counts nothing, both without a
-    connection."""
+    rows only in a namespace's scope, and the jobs by their enqueue. The learnings step
+    counts a namespace's candidates by their proposal or decision and its supporters by
+    their creation; in a user scope, the user's supporters and the org's curator drafts
+    whose report is gone, whatever the user id. A scope Postgres cannot store holds
+    nothing, and no step left to run counts nothing, both without a connection."""
     import contextlib
 
     from server.core import pg
     from server.erasure.store import steps_pg
 
     asked: list[tuple[str, tuple[Any, ...]]] = []
+    drafts = [
+        {"namespace": "a", "candidate_id": "c1", "source_resource_id": "report:held"},
+        {"namespace": "a", "candidate_id": "c2", "source_resource_id": "report:gone"},
+    ]
 
     class _Conn:
         async def fetchval(self, sql: str, *args: Any) -> int:
             asked.append((sql, args))
             return 2
 
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, str]]:
+            asked.append((sql, args))
+            return drafts
+
     @contextlib.asynccontextmanager
     async def dedicated(**k: Any) -> Any:
         assert k == {"session_class": "long"}
         yield _Conn()
 
+    async def held_reports(org: str, pairs: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        assert org == "o" and pairs == [("a", "gone"), ("a", "held")]
+        return {("a", "held")}
+
     monkeypatch.setattr(pg, "dedicated", dedicated)
+    monkeypatch.setattr(steps_pg, "_held_reports", held_reports)
     after = _now()
     count = steps_pg.pg_written_after
     assert asyncio.run(count("o", "user_id", "u1", after, {"pg_knowledge.delete"})) == 2
@@ -362,6 +377,8 @@ def test_pg_written_after_counts_only_the_tables_the_steps_delete(
         "loom.suite_revisions": "written_at",
         "loom.suite_result_sets": "recorded_at",
         "loom.suite_drafts": "drafted_at",
+        "loom.learning_candidates": "greatest(proposed_at, decided_at)",
+        "loom.learning_supporters": "created_at",
     }
     for table, at in namespace_rows.items():
         assert f"{table} WHERE org = $1 AND namespace = ANY($2::text[]) AND {at} > $3" in sql
@@ -369,6 +386,21 @@ def test_pg_written_after_counts_only_the_tables_the_steps_delete(
     assert asyncio.run(count("o", "user_id", "u1", after, {"pg_cell_jobs.delete"})) == 2
     sql, args = asked.pop()
     assert sql == f"SELECT ({jobs.USER_ENQUEUED_AFTER})" and args == ("o", "u1", after)
+    # Two supporter rows and the one draft whose report is gone.
+    assert asyncio.run(count("o", "user_id", "u1", after, {"pg_learnings.delete"})) == 3
+    (sql, args), (drafts_sql, drafts_args) = asked
+    asked.clear()
+    assert sql == (
+        "SELECT (SELECT count(*) FROM loom.learning_supporters "
+        "WHERE org = $1 AND user_id = $2 AND created_at > $3)"
+    )
+    assert args == ("o", "u1", after) and drafts_args == ("o", after)
+    assert drafts_sql.startswith(steps_pg._REPORT_DRAFTS)
+    assert " AND greatest(proposed_at, decided_at) > $2 ORDER BY " in drafts_sql
+    # Postgres holds no supporter row of this user id, but the drafts are the org's.
+    assert asyncio.run(count("o", "user_id", "u\x00", after, {"pg_learnings.delete"})) == 1
+    assert [args for _, args in asked] == [("o", after)]
+    asked.clear()
     assert asyncio.run(count("o", "namespace", ["b\x00"], after, set(PG_ONLY_STEPS))) == 0
     assert asyncio.run(count("o\x00", "user_id", "u1", after, set(PG_ONLY_STEPS))) == 0
     assert asyncio.run(count("o", "user_id", "u1", after, {"idempotency.delete"})) == 0
