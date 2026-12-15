@@ -441,11 +441,12 @@ async def insert_versions_over_heads(
         ) from None
     if on_commit is not None:
         on_commit()
-    answer, failed = 0, None
+    answer, failed, returned = 0, None, False
     if then is not None:
         try:
             with pg_lease.leased(committed.deadline), sequential_reads():
                 answer = await then() or 0
+            returned = True
             if documented and not documents:
                 await _settle_documents(committed, documented, ch=ch)
         except pg_lease.PublicationPending:
@@ -453,7 +454,7 @@ async def insert_versions_over_heads(
         except Exception as e:  # noqa: BLE001 — raised once the commit is published
             failed = e
         try:
-            await pg_publish.hand_over(committed)
+            await pg_publish.hand_over(committed, returned=returned)
         except Exception as e:  # noqa: BLE001 — the lanes take them once the lease ends
             _log.warning("deliveries left to their lease's end: %s", error_summary(e))
     try:

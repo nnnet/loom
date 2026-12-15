@@ -944,22 +944,6 @@ class Workload:
                         )
                     )
                 observation = api_cost_sample(take("api_costs"), arm)
-                for index in range(5):
-                    value = take("worker", "kind arm index claimed published failed unanswered")
-                    equal(
-                        [
-                            value[k]
-                            for k in (
-                                "arm",
-                                "index",
-                                "claimed",
-                                "published",
-                                "failed",
-                                "unanswered",
-                            )
-                        ],
-                        [arm, index, 500, 500, 0, 0],
-                    )
                 value = take("delivery_block", "kind arm elapsed_seconds rows rps")
                 equal([value["arm"], value["rows"]], [arm, 2500])
                 need(
@@ -969,7 +953,7 @@ class Workload:
                     and type(value["rps"]) in {int, float}
                     and math.isfinite(value["rps"])
                     and value["rps"] > 0,
-                    "finite worker record",
+                    "finite delivery block record",
                 )
                 value = take("settled", "kind arm api_rows delivery_rows physical")
                 equal([value["arm"], value["api_rows"], value["delivery_rows"]], [arm, 2050, 2500])

@@ -6646,8 +6646,10 @@ class StorageSettings(BaseModel):
     pg_delivery_lease_seconds: int = Field(default=30, ge=5)
     # Publication of committed memory revisions (the publication lanes, which every
     # serving process runs) and knowledge documents a request did not publish (the
-    # pg_delivery and knowledge_pg_delivery workers). Off, no memory write reaches
-    # ClickHouse. The retention sweep workers run whatever it says.
+    # pg_delivery and knowledge_pg_delivery workers). Off, a memory write answers
+    # PUBLICATION_PENDING at its commit and reaches ClickHouse only when an admission or
+    # a search waiting on its namespace sends it. The retention sweep workers run
+    # whatever it says.
     pg_delivery_enabled: bool = True
     # Seconds between delivery and retention sweep passes while there is work.
     pg_delivery_interval_seconds: int = 2

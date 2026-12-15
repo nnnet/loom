@@ -566,62 +566,55 @@ def test_invalid_throughput_cannot_become_passing_number(value):
         gate._statistics(samples([1] * 5, [1] * 5, value))
 
 
+def _staged_block(rows: int) -> gate.Block:
+    block = gate.Block([{}] * rows, [{}] * rows, [{}] * rows)
+    block.seqs = [("org", "ns", i + 1) for i in range(rows)]
+    return block
+
+
 @pytest.mark.asyncio
-async def test_actual_production_lane_pass_runs_five_times_with_unchanged_batch(monkeypatch):
-    from server.core import pg
-    from server.llm import customer
-    from server.memory.app import pg_delivery as publish
-    from server.memory.store import pg_memory
+async def test_a_delivery_block_times_the_lanes_from_its_commit_until_none_is_owed(monkeypatch):
+    """The fixture's server runs the publication lanes: the driver sends nothing and reads
+    the block's deliveries until none owes a target."""
     from server.settings import settings
 
     monkeypatch.setattr(settings, "pg_delivery_batch_rows", 2)
-    monkeypatch.setattr(pg, "enabled", lambda: True)
-    claim = AsyncMock(return_value=[object(), object()])
-    monkeypatch.setattr(pg_memory, "claim_due", claim)
-    attribution = []
-
-    async def publish_pass(claims, **_kw):
-        attribution.append(customer._attribution.get())
-        assert len(claims) == 2
-        return publish._Pass(worker=True, landed=2)
-
-    monkeypatch.setattr(publish, "_publish_pass", publish_pass)
-    times = iter([0, 2_000_000_000])
-    monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: next(times))
+    monkeypatch.setattr(gate, "DRAIN_POLL_S", 0)
+    block = _staged_block(4)
+    block.committed_ns = 1_000_000_000
+    owed = AsyncMock(side_effect=[4, 2, 0])
+    monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: 3_000_000_000)
     events = []
-    assert (
-        await gate._delivery(args(), 2, emit=lambda kind, **kw: events.append((kind, kw)), arm=0)
-        == 5
+    rps = await gate._delivery(
+        SimpleNamespace(fetchval=owed),
+        block,
+        2,
+        emit=lambda kind, **kw: events.append((kind, kw)),
+        arm=0,
     )
-    assert claim.await_count == 5 and all(call.args == (2,) for call in claim.await_args_list)
-    assert len(attribution) == 5
-    assert all(
-        a.org == "org" and a.namespace == "ns" and a.subject == gate.SUBJECT for a in attribution
-    )
-    assert [kind for kind, _ in events] == ["worker"] * 5 + ["delivery_block"]
-    assert customer._attribution.get() is None
+    assert rps == 2
+    assert owed.await_count == 3
+    assert all(call.args[1:] == ("org", "ns", [1, 2, 3, 4]) for call in owed.await_args_list)
+    assert events == [("delivery_block", {"arm": 0, "elapsed_seconds": 2.0, "rows": 4, "rps": 2.0})]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "result",
-    [
-        {"claimed": 1, "published": 1},
-        {"claimed": 2, "published": 1},
-        {"claimed": 2, "published": 2, "failed": 1},
-        {"claimed": 2, "published": 2, "unanswered": 1},
-    ],
-)
-async def test_worker_count_failure_invalidates_block_without_retries(monkeypatch, result):
-    from server.memory.app import pg_delivery
+async def test_a_delivery_block_the_lanes_do_not_drain_invalidates_the_run(monkeypatch):
     from server.settings import settings
 
-    monkeypatch.setattr(settings, "pg_delivery_batch_rows", 2)
-    run = AsyncMock(return_value=pg_delivery.LanePass(**result))
-    monkeypatch.setattr(pg_delivery, "lane_pass", run)
-    with pytest.raises(gate.Invalid):
-        await gate._delivery(args(), 2, emit=lambda *_a, **_kw: None, arm=0)
-    assert run.await_count == 1
+    monkeypatch.setattr(settings, "pg_delivery_batch_rows", 1)
+    monkeypatch.setattr(gate, "DRAIN_POLL_S", 0)
+    monkeypatch.setattr(gate, "SETTLE_S", 0)
+    events = []
+    with pytest.raises(gate.Invalid, match="lanes drained the delivery block"):
+        await gate._delivery(
+            SimpleNamespace(fetchval=AsyncMock(return_value=1)),
+            _staged_block(1),
+            1,
+            emit=lambda kind, **kw: events.append(kind),
+            arm=0,
+        )
+    assert events == []
 
 
 @pytest.mark.asyncio
@@ -660,7 +653,7 @@ async def test_canonical_full_rows_audits_and_expected_vectors_use_real_fake_emb
 
 
 @pytest.mark.asyncio
-async def test_stage_calls_real_commit_interface_with_due_fresh_targets(monkeypatch):
+async def test_stage_commits_the_block_with_its_documents_through_the_real_interface(monkeypatch):
     from server.memory.store import pg_memory
 
     block = gate.Block(
@@ -678,17 +671,19 @@ async def test_stage_calls_real_commit_interface_with_due_fresh_targets(monkeypa
     commit = AsyncMock(return_value=committed)
     real = inspect.signature(pg_memory.commit_versions)
     monkeypatch.setattr(pg_memory, "commit_versions", commit)
-    conn = SimpleNamespace(fetchval=AsyncMock(side_effect=[0, 1]))
+    conn = SimpleNamespace(fetchval=AsyncMock(return_value=0))
     await gate._stage(conn, object(), block)
     assert commit.await_args.kwargs == {
         "writer": gate.SUBJECT,
         "rules": {("org", "ns"): ""},
         "targets": 7,
+        "documents": block.documents,
     }
     # The mock takes any call: the commit's own signature refuses one it cannot take.
     real.bind(*commit.await_args.args, **commit.await_args.kwargs)
     assert block.seqs == [("org", "ns", 1)]
-    assert [call.args[1] for call in debt.await_args_list] == [0, 1]
+    assert [call.args[1] for call in debt.await_args_list] == [0]
+    assert block.committed_ns > 0
     absent.assert_awaited_once()
 
 
@@ -706,6 +701,18 @@ async def test_stage_calls_real_commit_interface_with_due_fresh_targets(monkeypa
 def test_stored_payload_vector_version_and_audit_mismatch_refuse(field, expected, actual):
     with pytest.raises(gate.Invalid):
         gate._compare({field: expected}, {field: actual}, [field], "stored")
+
+
+def head_record(encoded, stored=None):
+    """A head as the verify statement reads it (`pg_memory._HEAD`): the typed columns
+    beside the stored row, as JSON text on a connection with no codecs."""
+    from server.memory.domain.head_row import TYPED_HEAD_FIELDS
+
+    return {
+        **{col: encoded[col] for col in TYPED_HEAD_FIELDS},
+        "row": json.dumps(encoded if stored is None else stored),
+        "content_key": None,
+    }
 
 
 def stored_bfloat16(vector):
@@ -1159,12 +1166,11 @@ async def test_composed_stored_verification_compares_authority_projection_vector
     monkeypatch.setattr(server.embedding, "get_embedder", lambda: FakeNGramEmbedder(dim=16))
     block = await gate._build_block(args(), 1)
     block.seqs = [("org", "ns", i + 1) for i in range(5)]
-    stored = [pg_memory.encode_row(row) for row in block.rows]
-    if sparse_storage:
-        stored = [pg_memory.sparse_row(row) for row in stored]
+    encoded = [pg_memory.encode_row(row) for row in block.rows]
+    stored = [pg_memory.sparse_row(row) for row in encoded] if sparse_storage else encoded
     records = [
         {
-            "head": json.dumps(stored[i]),
+            **head_record(encoded[i], stored[i]),
             "revision": json.dumps(stored[i]),
             "audit": json.dumps(pg_memory.encode_audit(audit)),
             "seq": i + 1,
@@ -1263,12 +1269,13 @@ async def test_api_authority_failure_names_only_the_failed_field(
             "status": "conflicted",
         }[fault]
     encoded = pg_memory.encode_row(head)
-    stored = json.dumps(pg_memory.sparse_row(encoded) if sparse_storage else encoded)
+    sparse = pg_memory.sparse_row(encoded) if sparse_storage else encoded
+    stored = json.dumps(sparse)
     conn = SimpleNamespace(
         fetch=AsyncMock(
             return_value=[
                 {
-                    "head": stored,
+                    **head_record(encoded, sparse),
                     "revision": stored,
                     "audit": json.dumps(pg_memory.encode_audit(audit)),
                     "seq": 1,

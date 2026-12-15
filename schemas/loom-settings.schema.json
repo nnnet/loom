@@ -6954,7 +6954,7 @@
         "pg_delivery_enabled": {
           "default": true,
           "type": "boolean",
-          "description": "Publication of committed memory revisions (the publication lanes, which every serving process runs) and knowledge documents a request did not publish (the pg_delivery and knowledge_pg_delivery workers). Off, no memory write reaches ClickHouse. The retention sweep workers run whatever it says."
+          "description": "Publication of committed memory revisions (the publication lanes, which every serving process runs) and knowledge documents a request did not publish (the pg_delivery and knowledge_pg_delivery workers). Off, a memory write answers PUBLICATION_PENDING at its commit and reaches ClickHouse only when an admission or a search waiting on its namespace sends it. The retention sweep workers run whatever it says."
         },
         "pg_delivery_idle_interval_seconds": {
           "default": 10,

@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 
 
 # The row's fields a writer's search document carries beyond `search_document_row`'s.
-_CARRIED = ("concepts", "temporal_anchor", "temporal_confidence")
+_CARRIED = ("concepts", "temporal_anchor", "temporal_confidence", "mentioned_at")
 
 
 def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict[str, Any]]:
@@ -52,7 +52,9 @@ def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict
     from server.embedding import get_embedder
     from server.memory.domain.embed_text import embedding_texts
 
-    embedder = get_embedder()
+    if not claims:
+        return []
+    model = get_embedder().model_name
     # A stub built here never had its writer's resolver mark: it owes the resolver a
     # judgement whenever it runs.
     owed_mark = None
@@ -66,13 +68,13 @@ def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict
         excerpt, _, key = embedding_texts(
             c.row["memory_type"], parse_memory_value(raw), raw, c.row["memory_key"]
         )
-        s = None if stub else _usable(c)
+        s = None if stub else _usable(c, model)
         embedding = s.embedding if s else []
         key_embedding = (s.key_embedding or [0.0] * len(embedding)) if s and key else []
         doc = search_document_row(
             c.row,
             conflict_checked_at=s.mark if s else owed_mark,
-            embedding_model=embedder.model_name,
+            embedding_model=model,
             embedding=embedding,
             key_embedding=key_embedding,
             key_text=key,
@@ -82,11 +84,9 @@ def _search_documents(claims: list[Claimed], *, stub: bool = False) -> list[dict
     return docs
 
 
-def _usable(c: Claimed) -> pg_memory.Staged | None:
-    """The vectors `c`'s writer staged, when they are the embedder's model's."""
-    from server.embedding import get_embedder
-
-    if c.staged is None or c.staged.embedding_model != get_embedder().model_name:
+def _usable(c: Claimed, model: str) -> pg_memory.Staged | None:
+    """The vectors `c`'s writer staged, when they are of `model`, the embedder's."""
+    if c.staged is None or c.staged.embedding_model != model:
         return None
     return c.staged
 
@@ -184,6 +184,8 @@ async def _publish(claims: list[Claimed], *, stub: bool = False) -> int:
 
     ch = get_client()
     deadline = min(c.deadline for c in claims)
+    # Read before anything is sent: a failure here leaves every target owed for a retry.
+    to_queue = await _rows_to_queue(claims)
     # A holder replaced on a lease that ended within the insert bound may still land its
     # audit row, which a read now would miss: it goes through the outbox, due once it cannot.
     bound = pg.insert_bound_s()
@@ -206,7 +208,7 @@ async def _publish(claims: list[Claimed], *, stub: bool = False) -> int:
     # A restore's rows are committed with no search document owed, and a request queues
     # only a batch it published itself. Here, before anything below can fail: a retry
     # no longer owes the memory row. The queue never raises.
-    await queue_written(await _rows_to_queue(claims), ch=ch)
+    await queue_written(to_queue, ch=ch)
     owed = [c for c in claims if c.targets & pg_memory.SEARCH_DOC]
     held = await pg_publish.held_document_keys(
         [pg_publish.document_key(c.row) for c in owed], ch=ch

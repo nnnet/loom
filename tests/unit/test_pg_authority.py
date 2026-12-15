@@ -2227,6 +2227,85 @@ async def test_delivery_queues_the_rows_it_publishes_without_a_vector(
     ]
 
 
+async def test_a_publish_reads_what_it_queues_before_it_sends_anything(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Postgres read that fails while a publish picks the rows to queue for the
+    embedding worker fails it before anything is sent: every target stays owed for a
+    retry, and no row lands unqueued."""
+    from server.memory.app import pg_delivery
+    from server.memory.store import pg_publish
+
+    identity = {"org": "o", "namespace": "n", "agent": "a", "user_id": "-", "session_id": "-"}
+    head = {"memory_type": "semantic", "sensitivity": "low", "tombstoned_at": None}
+    restored = replace(
+        _claim(1, pg_memory.MEMORY_ROW | pg_memory.AUDIT_ROW),
+        deadline=time.monotonic() + 60,
+        replaced_lease_s=0.0,  # its audit row would go through the outbox
+        row={**identity, **head, "memory_key": "k1", "version": 1},
+    )
+
+    async def down(keys: Any) -> set[Any]:
+        raise ConnectionError("postgres is down")
+
+    async def unsent(*a: Any, **kw: Any) -> None:
+        raise AssertionError("nothing is sent before the read")
+
+    monkeypatch.setattr("server.core.ch.get_client", lambda: object())
+    monkeypatch.setattr(pg_memory, "keys_owed_document", down)
+    monkeypatch.setattr(pg_memory, "defer_audits", unsent)
+    monkeypatch.setattr(pg_publish, "publish_rows", unsent)
+    assert pg_delivery._stored_without_vector(restored)
+    with pytest.raises(ConnectionError):
+        await pg_delivery._publish([restored])
+
+
+async def test_with_delivery_off_a_write_answers_pending_at_its_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No lane sends a commit with LOOM_PG_DELIVERY_ENABLED off: its writer answers
+    PUBLICATION_PENDING at once instead of reading Postgres until its lease ends."""
+    from server.memory.store import pg_publish
+    from server.settings import settings
+
+    async def owing(seqs: Any, owed: int) -> bool:
+        raise AssertionError("no lane publishes it: nothing to wait for")
+
+    monkeypatch.setattr(settings, "pg_delivery_enabled", False)
+    monkeypatch.setattr(pg_memory, "owing", owing)
+    committed = pg_memory.Committed(
+        rows=[], audits=[], seqs=[("o", "n", 1)], targets=[3], deadline=time.monotonic() + 60
+    )
+    with pytest.raises(pg_lease.PublicationPending):
+        await pg_publish.publish(committed)
+
+
+async def test_a_writer_reads_its_publication_less_often_the_longer_it_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each pause between a writer's reads of whether its commit is published doubles, up
+    to a lane pass: a writer the lanes are slow for reads Postgres a few times a pass."""
+    from server.memory.store import pg_publish
+    from server.settings import settings
+
+    reads = iter([True] * 5 + [False])
+    pauses: list[float] = []
+
+    async def owing(seqs: Any, owed: int) -> bool:
+        return next(reads)
+
+    async def sleep(s: float) -> None:
+        pauses.append(s)
+
+    monkeypatch.setattr(settings, "pg_delivery_enabled", True)
+    monkeypatch.setattr(settings, "pg_publish_interval_ms", 100)
+    monkeypatch.setattr(pg_memory, "owing", owing)
+    monkeypatch.setattr(pg_publish, "asyncio", SimpleNamespace(sleep=sleep))
+    assert await pg_publish._published([("o", "n", 1)], time.monotonic() + 60)
+    poll = pg_publish.POLL_S
+    assert pauses == pytest.approx([0.0, poll, 2 * poll, 0.1, 0.1, 0.1])
+
+
 async def test_a_delivery_withheld_by_admission_counts_no_success_or_failure(monkeypatch) -> None:
     from server.memory.app import pg_delivery
 
@@ -4581,7 +4660,9 @@ def test_a_claim_builds_its_document_from_the_vectors_its_writer_staged(
 ) -> None:
     """A lane embeds nothing: a claim with vectors staged under the embedder's model is
     sent with them and its writer's resolver mark; any other is sent as a stub for the
-    embedding worker, owing the resolver its judgement."""
+    embedding worker, owing the resolver its judgement. Each document carries the row's
+    concepts, temporal anchor and mention time, as its writer's did; the embedder's model
+    is read once a build, and not at all for none."""
     import server.embedding
     from server.memory.app import pg_delivery
     from server.memory.store.conflict_resolver import OWED_MARK
@@ -4591,9 +4672,21 @@ def test_a_claim_builds_its_document_from_the_vectors_its_writer_staged(
         raise AssertionError("a lane embeds nothing")
 
     embedder = SimpleNamespace(model_name="m", dim=4, embed_many=embed_many)
-    monkeypatch.setattr(server.embedding, "get_embedder", lambda: embedder)
+    reads: list[str] = []
+
+    def get_embedder() -> Any:
+        reads.append("embedder")
+        return embedder
+
+    monkeypatch.setattr(server.embedding, "get_embedder", get_embedder)
     monkeypatch.setattr(settings, "memory_conflict_resolver_enabled", True)
     mark = datetime(2026, 1, 1, tzinfo=UTC)
+    said = {
+        "concepts": ["billing"],
+        "temporal_anchor": datetime(2025, 3, 4),
+        "temporal_confidence": 0.75,
+        "mentioned_at": datetime(2025, 3, 5),
+    }
     staged = {
         1: pg_memory.Staged("m", [0.25] * 4, [0.75] * 4, mark),
         2: pg_memory.Staged("another model", [1.0] * 4, [1.0] * 4),
@@ -4602,16 +4695,19 @@ def test_a_claim_builds_its_document_from_the_vectors_its_writer_staged(
     claims = [
         replace(
             _claim(i, pg_memory.SEARCH_DOC),
-            row=_version_row(memory_key=f"key{i}", value=f"value {i}"),
+            row=_version_row(memory_key=f"key{i}", value=f"value {i}", **said),
             staged=s,
         )
         for i, s in staged.items()
     ]
+    assert pg_delivery._search_documents([]) == [] and reads == []
     docs = pg_delivery._search_documents(claims)
+    assert reads == ["embedder"]
     assert docs[0]["embedding"] == [0.25] * 4 and docs[0]["memory_key_embedding"] == [0.75] * 4
     assert docs[0]["conflict_checked_at"] == mark
     assert [d["embedding_dim"] for d in docs[1:]] == [0, 0]
     assert [d["conflict_checked_at"] for d in docs[1:]] == [OWED_MARK, OWED_MARK]
+    assert all({f: d[f] for f in said} == said for d in docs)
     stub = pg_delivery._search_documents(claims, stub=True)
     assert all(d["embedding_dim"] == 0 for d in stub)
 
@@ -8101,6 +8197,49 @@ async def test_a_commit_takes_its_namespaces_generation_only_in_its_last_stateme
     assert {m[1] for m in writes.findall(pg_memory._WRITE)} == set(tables.split("|"))
     [args] = conn.writes()
     assert (args.judged, args.seqs) == ([5], [6])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_ups", [False, True])
+async def test_a_commit_writes_its_deliveries_unsent_and_due_soon_and_stages_its_vectors(
+    monkeypatch: pytest.MonkeyPatch, follow_ups: bool
+) -> None:
+    """The write statement inserts each delivery unsent (`UNSENT_TOKEN`) and due
+    `DUE_AFTER_S` after the commit; a writer with follow-ups holds it as its first holder
+    (`FIRST_TOKEN`) for its request lease. A row's staged vectors are its writer's
+    document at its identity and version, as BFloat16 with the document's resolver mark;
+    a row with no document stages none."""
+    from server.settings import settings
+
+    assert "$42::bigint, now() + make_interval(secs => $29)" in pg_memory._WRITE
+    mark = datetime(2026, 1, 2, 3, 4, 5)
+    document = {
+        "org": "o",
+        "namespace": "n",
+        "agent": "a",
+        "user_id": "-",
+        "session_id": "-",
+        "memory_key": "k",
+        "version": 1,
+        "embedding_model": "model-a",
+        "embedding": [1.0, -2.5],
+        "memory_key_embedding": [0.5, 0.25],
+        "conflict_checked_at": mark,
+    }
+    conn = _JudgedConn([5], [True])
+    await _commit_on(monkeypatch, conn, ("n", "m"), documents=[document], follow_ups=follow_ups)
+    [args] = conn.writes()
+    if follow_ups:
+        assert args.delivery_token == pg_memory.FIRST_TOKEN
+        assert args.due_s == settings.pg_request_lease_seconds
+    else:
+        assert args.delivery_token == pg_memory.UNSENT_TOKEN
+        assert args.due_s == pg_memory.DUE_AFTER_S
+    assert args.stage_models == ["model-a", None]
+    assert args.stage_embeddings == [pg_memory.bfloat16_bytes([1.0, -2.5]), None]
+    assert args.stage_key_embeddings == [pg_memory.bfloat16_bytes([0.5, 0.25]), None]
+    assert args.stage_marks == [mark.replace(tzinfo=UTC), None]
+    assert pg_memory.bfloat16_floats(args.stage_embeddings[0]) == [1.0, -2.5]
 
 
 def _tries(conn: _JudgedConn) -> list[str]:

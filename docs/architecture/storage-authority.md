@@ -801,18 +801,18 @@ The search document is built, and its vector computed, by the writer before its 
 as on the ClickHouse authority. The commit stages its vectors as ClickHouse stores them
 (BFloat16), with the document's conflict resolver mark
 ([the journal and the vector stage](#the-journal-and-the-vector-stage)), and the lane
-builds the document from the committed row and those vectors, with the row's concepts and
-temporal anchor. A lane sends a document only while its key's head still serves it: the
-revision it was built from, or a newer copy of it with the same content (a pin, a touch, a
-conflict mark) whose own delivery owes no document, whose row the document then carries.
-One deleted, rewritten or redacted since has its own retirement or document, which this
-one would land live above. A delivery with no vectors staged (a crash or a failover
-emptied the stage, a writer that writes its document itself failed, or the vectors are of
-another model than the embedder's) is sent as a stub for the embedding worker once its
-commit is 2 s old (`pg_memory.STAGE_MISS_AFTER_S`), and held back 0.2 s while it is
-younger; the lanes embed nothing. The send admits a document only while the head it
-finds under its lock has the document's content and status; one it refuses stays owed,
-and its claim is released for a later pass.
+builds the document from the committed row and those vectors, with the row's concepts,
+temporal anchor and mention time. A lane sends a document only while its key's head still
+serves it: the revision it was built from, or a newer copy of it with the same content (a
+pin, a touch, a conflict mark) whose own delivery owes no document, whose row the document
+then carries. One deleted, rewritten or redacted since has its own retirement or document,
+which this one would land live above. A delivery with no vectors staged (a crash or a
+failover emptied the stage, a writer that writes its document itself failed, or the vectors
+are of another model than the embedder's) is sent as a stub for the embedding worker once
+its commit is 2 s old (`pg_memory.STAGE_MISS_AFTER_S`), and held back 0.2 s while it is
+younger; the lanes embed nothing. The send admits a document only while the head it finds
+under its lock has the document's content and status; one it refuses stays owed, and its
+claim is held back, due again in 0.2 s.
 
 A send treats any error after it passed its refusal fences (a timeout, a late start, a
 ClickHouse refusal, even a refusal known to precede the send) as one that may have started
@@ -919,10 +919,12 @@ the first claim, so that claim's completion deletes it at once; one a claim took
 another sender stays settled until the retention sweep has waited that sender out. A
 writer that writes ClickHouse rows of its own under its commit's lease (a copy's
 follow-ups, `lifecycle.insert_versions_over_heads`) is its deliveries' first holder, for
-`LOOM_PG_REQUEST_LEASE_SECONDS`, and hands them over to the lanes when it is done. A send
-ClickHouse refuses goes again in halves by namespace, then claim by claim, so a row it
-keeps refusing holds back only its own commit. A commit's stub (`embedding_dim = 0`) goes
-only once the commit's rows have landed, since the embedding worker fills a stub by the
+`LOOM_PG_REQUEST_LEASE_SECONDS`, and hands them over to the lanes when it is done. It sends
+none of their memory or audit rows: once every follow-up returned, none of its inserts can
+still land, so its lease ends the insert bound ago and the lane sends their audit rows at
+once. A send ClickHouse refuses goes again in halves by namespace, then claim by claim, so a
+row it keeps refusing holds back only its own commit. A commit's stub (`embedding_dim = 0`)
+goes only once the commit's rows have landed, since the embedding worker fills a stub by the
 head ClickHouse holds.
 
 Read-your-writes: `memory.get` and the other point reads answer from Postgres, current
@@ -1249,7 +1251,10 @@ process reads each sent table's partition key (`system.tables`): a partitioned t
 go in blocks of at most 100 partitions, which is all one insert may span on ClickHouse
 Cloud, and an unpartitioned one's in one insert. Every serving process runs them, whatever
 `LOOM_BACKGROUND_WORKERS` says, since nothing else sends what its requests commit;
-`LOOM_PG_DELIVERY_ENABLED` off stops them, and with them every memory write's publication.
+`LOOM_PG_DELIVERY_ENABLED` off stops them, and with them every memory write's publication: a
+memory write answers `PUBLICATION_PENDING` at its commit, and its rows reach ClickHouse only
+when an admission or a search waiting on its namespace sends them. It is no lever for a
+ClickHouse incident, which the lanes' outage mode rides out.
 
 **A send** publishes from the committed revision: the memory row, the audit row and, for a
 searchable write, the search document. The claim joins each revision's staged vectors
@@ -1417,10 +1422,9 @@ erased memories' ids past `LOOM_PG_ERASURE_EVIDENCE_HOURS` (with the usage count
 of each that no head holds) and taken-over settled deliveries past the insert bound;
 `knowledge_pg_retention_sweep` deletes erased documents' ids, settled knowledge
 deliveries and ingestion jobs no run has saved for 30 days. They run whatever
-`LOOM_PG_DELIVERY_ENABLED` says, so switching delivery off around a ClickHouse incident
-does not stop retention, on the delivery passes' busy and idle intervals, and run only
-under the Postgres authority. Two workers, one per plane, because each plane's sweeps
-live in its own store.
+`LOOM_PG_DELIVERY_ENABLED` says, so delivery switched off does not stop retention, on the
+delivery passes' busy and idle intervals, and run only under the Postgres authority. Two
+workers, one per plane, because each plane's sweeps live in its own store.
 
 Each sweep is one statement in the module that owns its table (`DELETE ... WHERE ctid IN
 (SELECT ... ORDER BY <time> LIMIT n FOR UPDATE SKIP LOCKED)`), batches of

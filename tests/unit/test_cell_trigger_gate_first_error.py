@@ -232,49 +232,29 @@ async def test_request_diagnostic_retains_request_or_required_record_failure(
     assert events[-1] == "request_error" and http_events[-1] == "http close"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("record", ["worker_error", "worker"])
-@pytest.mark.parametrize("first_kind", FIRST[1:])
-@pytest.mark.parametrize("output_kind", SECOND)
-async def test_worker_diagnostics_and_prior_results_retain_worker_failure(
-    monkeypatch, artifact_output, record, first_kind, output_kind
-):
-    from server.memory.app import pg_delivery
-    from server.settings import settings
-
-    first, output = failure(first_kind), failure(output_kind)
-    good = pg_delivery.LanePass(claimed=1, published=1)
-    outcomes = [good, first] if record == "worker" else [first]
-    monkeypatch.setattr(gate, "BATCHES", len(outcomes))
-    monkeypatch.setattr(settings, "pg_delivery_batch_rows", 1)
-    worker = AsyncMock(side_effect=outcomes)
-    monkeypatch.setattr(pg_delivery, "lane_pass", worker)
-    artifact, events = artifact_output({record: output})
-    assert await observed(lambda: gate._delivery(args(), 1, emit=artifact.emit, arm=0)) is first
-    assert worker.await_count == len(outcomes) and "worker_error" in events
-    if record == "worker":
-        assert events == ["worker_error", "worker"]
+def _drained_block() -> gate.Block:
+    """A staged block of one revision whose delivery the lanes have already sent."""
+    block = gate.Block([{}], [{}], [{}], seqs=[("org", "ns", 1)])
+    block.committed_ns = time.perf_counter_ns() - 1_000_000_000
+    return block
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("output_kind", SECOND)
-async def test_successful_worker_work_still_requires_result_output(
+async def test_a_drained_delivery_block_still_requires_its_result_output(
     monkeypatch, artifact_output, output_kind
 ):
-    from server.memory.app import pg_delivery
     from server.settings import settings
 
     output = failure(output_kind)
-    monkeypatch.setattr(gate, "BATCHES", 1)
     monkeypatch.setattr(settings, "pg_delivery_batch_rows", 1)
-    worker = AsyncMock(return_value=pg_delivery.LanePass(claimed=1, published=1))
-    monkeypatch.setattr(pg_delivery, "lane_pass", worker)
-    ticks = iter([0, 1_000_000_000])
-    monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: next(ticks))
-    artifact, events = artifact_output({"worker": output})
-    assert await observed(lambda: gate._delivery(args(), 1, emit=artifact.emit, arm=0)) is output
-    assert worker.await_count == 1
-    assert events == (["worker"] if output is not None else ["worker", "delivery_block"])
+    conn = SimpleNamespace(fetchval=AsyncMock(return_value=0))
+    artifact, events = artifact_output({"delivery_block": output})
+    block = _drained_block()
+    assert (
+        await observed(lambda: gate._delivery(conn, block, 1, emit=artifact.emit, arm=0)) is output
+    )
+    assert events == ["delivery_block"]
 
 
 @pytest.mark.asyncio

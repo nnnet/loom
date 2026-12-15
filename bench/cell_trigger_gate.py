@@ -42,6 +42,7 @@ from server.core.hashing import hash_text, sha256_value
 CALLS, WARMUP, ROUNDS, BATCHES = 2000, 50, 5, 5
 VALUE_BYTES, KEY_CEILING = 4096, 100_000
 IO_S, SETTLE_S, RESTORE_S = 30.0, 60.0, 15.0
+DRAIN_POLL_S = 0.01
 SUBJECT = "process:benchmark"
 _SHA = re.compile(r"[a-f0-9]{64}")
 _DB = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
@@ -1008,6 +1009,7 @@ class Block:
     audits: list[dict[str, Any]]
     documents: list[dict[str, Any]]
     seqs: list[tuple[str, str, int]] = field(default_factory=list)
+    committed_ns: int = 0  # `time.perf_counter_ns()` once `_stage` committed the block
 
 
 async def _build_block(args: argparse.Namespace, batch: int) -> Block:
@@ -1049,16 +1051,14 @@ async def _build_block(args: argparse.Namespace, batch: int) -> Block:
                 )
             )
             row = pg_memory.decode_row(pg_memory.encode_row(row))
-            document = await _expected_document(args, row, worker=True)
+            document = await _expected_document(args, row)
             rows.append(row)
             audits.append(pg_publish.audit_row_for(row, request_id="", writer=SUBJECT))
             documents.append(document)
     return Block(rows, audits, documents)
 
 
-async def _expected_document(
-    args: argparse.Namespace, row: dict[str, Any], *, worker: bool = False
-) -> dict[str, Any]:
+async def _expected_document(args: argparse.Namespace, row: dict[str, Any]) -> dict[str, Any]:
     from server.embedding import get_embedder
     from server.llm import customer
     from server.memory.domain.embed_text import embedding_texts
@@ -1072,14 +1072,8 @@ async def _expected_document(
     wanted = sorted({t for t in (text, key_text) if t})
     with customer.for_org(args.org, namespace=args.namespace, subject=SUBJECT):
         vectors = dict(zip(wanted, await embedder.embed_many(wanted), strict=True))
-    from server.memory.store.conflict_resolver import OWED_MARK
-    from server.settings import settings
-
     return search_document_row(
         row,
-        conflict_checked_at=OWED_MARK
-        if worker and settings.memory_conflict_resolver_enabled
-        else None,
         embedding_model=embedder.model_name,
         embedding=vectors.get(text, []),
         key_embedding=vectors.get(key_text, [0.0] * embedder.dim),
@@ -1111,12 +1105,15 @@ async def _stage(conn: Any, ch: Any, block: Block) -> None:
         # The fixture's namespace is the run's own and holds no review rule, so none is read.
         rules={(str(row["org"]), str(row["namespace"])): "" for row in block.rows},
         targets=pg_memory.MEMORY_ROW | pg_memory.SEARCH_DOC | pg_memory.AUDIT_ROW,
+        # Staged as a writer stages them: the lanes build each document from its vectors.
+        documents=block.documents,
     )
     _require(
         len(committed.seqs) == len(block.rows) and all(t == 7 for t in committed.targets),
         "staged delivery count/targets",
     )
     block.seqs = committed.seqs
+    block.committed_ns = time.perf_counter_ns()
     # The authority may canonicalize the full persisted row; retain its exact result.
     _require(
         len(committed.rows) == len(block.rows) and len(committed.audits) == len(block.audits),
@@ -1126,54 +1123,33 @@ async def _stage(conn: Any, ch: Any, block: Block) -> None:
         _compare(expected, actual, tuple(expected), "committed full row")
     for expected, actual in zip(block.audits, committed.audits, strict=True):
         _compare(expected, actual, tuple(expected), "committed full audit")
-    await _debt(conn, len(block.rows))
-    due = await conn.fetchval(
-        "SELECT count(*) FROM loom.memory_deliveries "
-        "WHERE targets=7 AND lease_until<=clock_timestamp() AND NOT held AND attempts=0"
-    )
-    _require(due == len(block.rows), "exact fresh due deliveries")
 
 
 async def _delivery(
-    args: argparse.Namespace, batch: int, *, emit: Callable[..., None], arm: int
+    conn: Any, block: Block, batch: int, *, emit: Callable[..., None], arm: int
 ) -> float:
-    from server.llm import customer
-    from server.memory.app import pg_delivery
+    """Time the cell's publication lanes, which the fixture's server runs as every serving
+    process does, draining the staged block: from its commit until none of its deliveries
+    owes a target."""
     from server.settings import settings
 
-    results: list[dict[str, Any]] = []
-    _index = 0
-    failure: BaseException | None = None
-    with customer.for_org(args.org, namespace=args.namespace, subject=SUBJECT):
-        started = time.perf_counter_ns()
-        try:
-            for _index in range(BATCHES):
-                _require(settings.pg_delivery_batch_rows == batch, "unchanged delivery batch")
-                result = await pg_delivery.lane_pass()
-                results.append(asdict(result))
-                _require(
-                    result.claimed == result.published == batch
-                    and result.failed == result.unanswered == 0,
-                    "real lane pass claimed/published/failure",
-                )
-        except BaseException as error:
-            failure = error
-            try:
-                emit("worker_error", arm=arm, index=_index, error_type=type(error).__name__)
-            except BaseException:  # noqa: BLE001 — diagnostics cannot replace the worker failure.
-                pass
-            raise
-        finally:
-            elapsed = (time.perf_counter_ns() - started) / 1_000_000_000
-            for result_index, outcome in enumerate(results):
-                try:
-                    emit("worker", arm=arm, index=result_index, **outcome)
-                except BaseException:  # Prior results cannot replace failed work.
-                    if failure is None:
-                        raise
-    _require(math.isfinite(elapsed) and elapsed > 0, "positive worker block elapsed")
-    rps = BATCHES * batch / elapsed
-    emit("delivery_block", arm=arm, elapsed_seconds=elapsed, rows=BATCHES * batch, rps=rps)
+    _require(settings.pg_delivery_batch_rows == batch, "unchanged delivery batch")
+    org, namespace = block.seqs[0][0], block.seqs[0][1]
+    seqs = [seq for _, _, seq in block.seqs]
+    end = time.monotonic() + SETTLE_S
+    while await conn.fetchval(
+        "SELECT count(*) FROM loom.memory_deliveries WHERE org=$1 AND namespace=$2 "
+        "AND seq=ANY($3::bigint[]) AND targets<>0",
+        org,
+        namespace,
+        seqs,
+    ):
+        _require(time.monotonic() < end, "lanes drained the delivery block")
+        await asyncio.sleep(DRAIN_POLL_S)
+    elapsed = (time.perf_counter_ns() - block.committed_ns) / 1_000_000_000
+    _require(math.isfinite(elapsed) and elapsed > 0, "positive delivery block elapsed")
+    rps = len(block.rows) / elapsed
+    emit("delivery_block", arm=arm, elapsed_seconds=elapsed, rows=len(block.rows), rps=rps)
     return rps
 
 
@@ -1272,8 +1248,9 @@ async def _verify(
     for offset in range(0, len(wanted), 100):
         group = wanted[offset : offset + 100]
         ids = [uuid.UUID(str(r["memory_id"])) for r in group]
+        # The head as its readers read it: the typed columns laid over the stored row.
         stored = await conn.fetch(
-            "SELECT c.row::text AS head, r.row::text AS revision, "
+            f"SELECT {pg_memory._HEAD}, r.row::text AS revision, "
             "r.audit::text AS audit, r.seq, d.targets, d.attempts, "
             "d.last_error FROM loom.memory_current c JOIN "
             "loom.memory_revisions r ON "
@@ -1286,7 +1263,7 @@ async def _verify(
             ids,
         )
         _require(len(stored) == len(group), "exact authority head/revision count")
-        by_id = {json.loads(r["head"])["memory_id"]: r for r in stored}
+        by_id = {str(r["memory_id"]): r for r in stored}
         params = {
             "org": args.org,
             "ns": args.namespace,
@@ -1318,9 +1295,8 @@ async def _verify(
                 and record["last_error"] in (None, ""),
                 "delivery settled without failure",
             )
-            head, revision = (
-                pg_memory.decode_row(json.loads(record[name])) for name in ("head", "revision")
-            )
+            head = pg_memory.decode_head({**record, "row": json.loads(record["row"])})
+            revision = pg_memory.decode_row(json.loads(record["revision"]))
             audit = json.loads(record["audit"])
             _compare(head, revision, tuple(head), "authority full row")
             if block:
@@ -1554,7 +1530,7 @@ async def _run(
             except BaseException as error:
                 await _stage_failure(conn, block, artifact, arm, stage_started, error)
                 raise
-            rps = await _delivery(args, batch, emit=artifact.emit, arm=arm)
+            rps = await _delivery(conn, block, batch, emit=artifact.emit, arm=arm)
             async with asyncio.timeout(SETTLE_S):
                 await _verify(conn, ch, args, block)
                 artifact.emit(

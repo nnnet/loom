@@ -1662,16 +1662,22 @@ async def complete(
     _record_lags(searchable)
 
 
-async def hand_over(seqs: Sequence[tuple[str, str, int]]) -> None:
+async def hand_over(seqs: Sequence[tuple[str, str, int]], *, returned: bool) -> None:
     """End the lease a writer with follow-ups holds (`FIRST_TOKEN`) on these deliveries
     once its follow-ups are done: the lanes, or an admission waiting on them, take them
-    at once."""
+    at once. The writer sends none of their memory or audit rows. `returned`: every
+    follow-up returned, so no insert of the writer's can still land, and the lease ends
+    the insert bound ago: the lane that takes them sends their audit rows at once
+    (`pg_delivery._publish`), and a redaction waits nothing for the writer. Otherwise it
+    ends now, and the writer's inserts that may still land are waited out."""
     if not seqs:
         return
     await pg.execute(
-        f"UPDATE loom.memory_deliveries d SET lease_until = LEAST(d.lease_until, now()) "
+        "UPDATE loom.memory_deliveries d "
+        "SET lease_until = LEAST(d.lease_until, now() - make_interval(secs => $5)) "
         f"FROM {_HELD_LIST} WHERE {_HELD_MATCH} AND NOT d.settled",
         *_held_keys(seqs, FIRST_TOKEN),
+        pg.insert_bound_s() if returned else 0.0,
     )
 
 
@@ -4369,7 +4375,8 @@ async def hold(seqs: Sequence[tuple[str, str, int]], targets: Sequence[int]) -> 
         await pg.fetchval(
             "WITH h AS (INSERT INTO loom.memory_deliveries AS d (org, namespace, seq, targets, "
             "lease_token, lease_until, fenced_until, last_error, committed_at) "
-            "SELECT t.org, t.namespace, t.seq, t.targets, 1, 'infinity', now(), $5, now() "
+            f"SELECT t.org, t.namespace, t.seq, t.targets, {FIRST_TOKEN}, 'infinity', "
+            "now(), $5, now() "
             "FROM unnest($1::text[], $2::text[], $3::bigint[], $4::smallint[]) "
             "AS t(org, namespace, seq, targets) JOIN loom.memory_revisions r "
             "ON (r.org, r.namespace, r.seq) = (t.org, t.namespace, t.seq) "

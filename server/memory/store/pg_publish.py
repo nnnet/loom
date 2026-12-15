@@ -208,7 +208,8 @@ async def commit(
 # What a read of ClickHouse sees of a commit, which its writer waits for: all it owes
 # but a deleted decision's record, which the lanes retire without a word to the writer.
 WAITED = pg_memory.MEMORY_ROW | AUDIT_ROW | pg_memory.SEARCH_DOC | pg_memory.OLD_VECTORS
-# not a setting: how often a writer reads whether the lanes published its commit
+# not a setting: a writer's first pause between its reads of whether the lanes published
+# its commit; each later pause doubles, up to a lane pass (`LOOM_PG_PUBLISH_INTERVAL_MS`)
 POLL_S = 0.025
 
 # The commit this request answered before its publication, and its lease's end.
@@ -220,25 +221,31 @@ _own_write: contextvars.ContextVar[tuple[list[tuple[str, str, int]], float] | No
 async def _published(
     seqs: list[tuple[str, str, int]], deadline: float, *, after_s: float = 0.0
 ) -> bool:
-    """Wait until these deliveries owe nothing `WAITED`, polled every `POLL_S` from
-    `after_s` on; False when they still do at `deadline` (monotonic)."""
+    """Wait until these deliveries owe nothing `WAITED`, read from `after_s` on, `POLL_S`
+    apart at first and twice as long after each read; False when they still do at
+    `deadline` (monotonic), and at once with LOOM_PG_DELIVERY_ENABLED off, when no lane
+    sends them."""
+    if not settings.pg_delivery_enabled:
+        return False
     await asyncio.sleep(max(0.0, min(after_s, deadline - time.monotonic())))
+    pause = POLL_S
     while await pg_memory.owing(seqs, WAITED):
         left = deadline - time.monotonic()
         if left <= 0:
             return False
-        await asyncio.sleep(min(POLL_S, left))
+        await asyncio.sleep(min(pause, left))
+        pause = min(2 * pause, max(POLL_S, settings.pg_publish_interval_ms / 1000))
     return True
 
 
 async def publish(committed: Committed, *, wait: bool = True) -> None:
     """Wait for the publication lanes to publish a commit: its memory rows, audit rows,
     search documents and old vectors' retirement. The commit stands whatever happens
-    there: one not published by its lease's end (`Committed.deadline`) is
-    PublicationPending (`committed`), never an error a retry without an idempotency key
-    would write again; the lanes go on with it. `wait` False: return at once, at the
-    commit; the request's graph fences that read `loom.memory`, and its entity
-    projection, wait for it (`own_write_published`)."""
+    there: one not published by its lease's end (`Committed.deadline`), or at once with
+    LOOM_PG_DELIVERY_ENABLED off, is PublicationPending (`committed`), never an error a
+    retry without an idempotency key would write again; the lanes go on with it. `wait`
+    False: return at once, at the commit; the request's graph fences that read
+    `loom.memory`, and its entity projection, wait for it (`own_write_published`)."""
     if not wait:
         _own_write.set((list(committed.seqs), committed.deadline))
         return
@@ -264,10 +271,11 @@ async def own_write_published() -> None:
         log.warning("own write's publication not confirmed: %s", error_summary(e))
 
 
-async def hand_over(committed: Committed) -> None:
+async def hand_over(committed: Committed, *, returned: bool) -> None:
     """End a writer's lease on its commit's deliveries once its follow-ups are done
-    (`commit(follow_ups=True)`): the lanes take what is left at once."""
-    await pg_memory.hand_over(committed.seqs)
+    (`commit(follow_ups=True)`): the lanes take what is left at once. `returned`: every
+    follow-up returned, so none of its inserts can still land (`pg_memory.hand_over`)."""
+    await pg_memory.hand_over(committed.seqs, returned=returned)
 
 
 async def publish_rows(

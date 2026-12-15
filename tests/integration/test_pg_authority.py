@@ -2315,8 +2315,9 @@ async def test_a_namespace_erasure_deletes_its_journal_staged_and_redaction_rows
 async def test_a_redact_scrubs_the_journal_rows_and_drops_the_versions_staged_vectors(
     call: Any, pg_conn: Any, org: str
 ) -> None:
-    """The redacted version's journal payload is scrubbed and its staged vectors deleted;
-    the later version and another key keep theirs."""
+    """The redacted version's journal payload is scrubbed, its staged vectors deleted and
+    a redaction row records it with its identity for ClickHouse history reads; the later
+    version and another key keep theirs."""
     ns = f"pg-{uuid.uuid4().hex[:8]}"
     first = (await call("memory.set", _set(ns, "k", "the token is hunter2"))).json()
     second = (await call("memory.set", _set(ns, "k", "the token was rotated"))).json()
@@ -2354,6 +2355,15 @@ async def test_a_redact_scrubs_the_journal_rows_and_drops_the_versions_staged_ve
     assert sorted((str(s["memory_id"]), s["version"]) for s in staged) == sorted(
         [(second["memory_id"], second["version"]), (other["memory_id"], other["version"])]
     )
+    redactions = await pg_conn.fetch(
+        "SELECT memory_id::text, version, agent, user_id, session_id, reason "
+        "FROM loom.memory_redactions WHERE org = $1 AND namespace = $2",
+        org,
+        ns,
+    )
+    assert [tuple(r.values()) for r in redactions] == [
+        (first["memory_id"], first["version"], "a", "-", "-", journal[0]["reason"])
+    ]
 
 
 async def test_concurrent_boots_apply_each_migration_once(
@@ -2573,7 +2583,7 @@ def _owed_at_hand_over(monkeypatch: pytest.MonkeyPatch, pg_conn: Any) -> dict[in
     owed: dict[int, int] = {}
     hand_over = pg_publish.hand_over
 
-    async def spy(committed: Any) -> None:
+    async def spy(committed: Any, *, returned: bool) -> None:
         for org, ns, seq in committed.seqs:
             owed[seq] = await pg_conn.fetchval(
                 "SELECT targets FROM loom.memory_deliveries "
@@ -2582,7 +2592,7 @@ def _owed_at_hand_over(monkeypatch: pytest.MonkeyPatch, pg_conn: Any) -> dict[in
                 ns,
                 seq,
             )
-        await hand_over(committed)
+        await hand_over(committed, returned=returned)
 
     monkeypatch.setattr(pg_publish, "hand_over", spy)
     return owed
@@ -5648,6 +5658,38 @@ async def test_a_claim_measures_the_lease_it_replaced_by_its_fence(own_pg: Any, 
     assert 15 < claim.replaced_lease_s <= 20
 
 
+@pytest.mark.parametrize("returned", [True, False])
+async def test_a_writer_with_follow_ups_hands_its_lease_over_ended_as_far_back_as_is_safe(
+    own_pg: Any, org: str, returned: bool
+) -> None:
+    """A writer with follow-ups holds its commit's deliveries until it hands them over,
+    and sends none of their rows. When every follow-up returned, none of its inserts can
+    still land, so the lease it hands over ended the insert bound ago and the lane that
+    claims them sends their audit rows at once; otherwise the lease ends at the hand-over
+    and the lane defers them (`pg_delivery._publish`)."""
+    from server.core import pg
+    from server.memory.store import pg_memory
+    from server.memory.store.pg_publish import audit_row_for
+
+    ns = f"pg-{uuid.uuid4().hex[:8]}"
+    row = _written(org, ns, "k", "a fact")
+    try:
+        committed = await pg_memory.commit_versions(
+            [row],
+            [audit_row_for(row, request_id="", writer="")],
+            writer="human:test",
+            rules={},
+            follow_ups=True,
+        )
+        assert await pg_memory.claim_due(10, scope=(org, ns), refused=[]) == []
+        await pg_memory.hand_over(committed.seqs, returned=returned)
+        (claim,) = await pg_memory.claim_due(10, scope=(org, ns), refused=[])
+    finally:
+        await pg.close_pool()
+    assert claim.lease_token == pg_memory.FIRST_TOKEN + 1
+    assert (claim.replaced_lease_s <= -pg.insert_bound_s()) is returned
+
+
 async def test_a_user_erasure_run_again_waits_out_what_an_earlier_run_removed(
     call: Any, pg_conn: Any, org: str
 ) -> None:
@@ -5719,20 +5761,18 @@ async def test_a_same_key_write_in_another_session_retires_a_first_write_at_once
     assert statuses == {"s1": "superseded", "s2": "active"}
 
 
-@pytest.mark.usefixtures("pg_authority")
 async def test_a_handed_over_delivery_is_due_at_once_and_only_under_the_commits_token(
-    call: Any, pg_conn: Any, org: str
+    own_pg: Any, org: str
 ) -> None:
-    """A flush hands over what it will not send (`pg_memory.hand_over`): the commit's
-    lease on it ends now, so the delivery worker takes it at once; a delivery another
-    publisher has taken since, under a newer token, keeps its lease."""
+    """A writer hands over what it will not send (`pg_memory.hand_over`): the commit's
+    lease on it ends now, so a lane takes it at once; a delivery another publisher has
+    taken since, under a newer token, keeps its lease."""
     from server.core import pg
     from server.memory.store import pg_memory
 
     ns = f"pg-{uuid.uuid4().hex[:8]}"
-    for key in ("k1", "k2"):
-        assert (await call("memory.set", _set(ns, key, f"a fact {key}"))).status_code == 200
-    await _published(pg_conn, org)
+    pg_conn = own_pg
+    await _committed(pg_conn, *(_written(org, ns, key, f"a fact {key}") for key in ("k1", "k2")))
     an_hour = timedelta(hours=1)
     mine = await _unpublished(
         pg_conn, org, ns, "k1", {"tags": ["x"]}, pg_memory.MEMORY_ROW, an_hour
@@ -5748,7 +5788,7 @@ async def test_a_handed_over_delivery_is_due_at_once_and_only_under_the_commits_
         taken,
     )
     try:
-        await pg_memory.hand_over([(org, ns, mine), (org, ns, taken)])
+        await pg_memory.hand_over([(org, ns, mine), (org, ns, taken)], returned=False)
     finally:
         await pg.close_pool()
     due = {
@@ -5762,11 +5802,6 @@ async def test_a_handed_over_delivery_is_due_at_once_and_only_under_the_commits_
         )
     }
     assert due == {mine: True, taken: False}
-    await pg_conn.execute(  # the worker would wait out the taken one's hour
-        "UPDATE loom.memory_deliveries SET lease_until = now() WHERE org = $1 AND seq = $2",
-        org,
-        taken,
-    )
 
 
 async def _owing_old_vectors(pg_conn: Any, org: str, ns: str) -> int:
@@ -8847,10 +8882,11 @@ async def test_the_clearing_read_walks_its_index_in_order(pg_conn: Any, monkeypa
 async def test_a_cleared_head_is_sent_from_its_head_row_and_a_cleared_older_version_parks(
     own_pg: Any, ch_client: Any, org: str
 ) -> None:
-    """A cleared revision that is still its key's head is held and claimed with the head's
-    row (the same version); one superseded has nothing to send: `hold` leaves it out, and
-    a delivery it owes anyway (one held as a pass cleared it) parks at its claim with that
-    reason instead of failing every pass."""
+    """A cleared revision that is still its key's head is held, its row copied into the
+    journal at the hold's time, and claimed with the head's row (the same version); one
+    superseded has nothing to send: `hold` leaves it out, and a delivery it owes anyway
+    (one held as a pass cleared it) parks at its claim with that reason instead of
+    failing every pass."""
     from server.core import pg
     from server.core.ch import get_client
     from server.memory.app import pg_delivery
@@ -8886,6 +8922,16 @@ async def test_a_cleared_head_is_sent_from_its_head_row_and_a_cleared_older_vers
     try:
         assert await pg_memory.hold([(org, ns, old_seq), (org, ns, head_seq)], [1, 1]) == 1
         assert set(await _deliveries()) == {head_seq}
+        copies = await pg_conn.fetch(
+            "SELECT j.seq, j.version, j.payload->'row'->>'value' AS value "
+            "FROM loom.memory_journal j JOIN loom.memory_deliveries d "
+            "USING (org, namespace, seq, committed_at) WHERE j.org = $1 AND j.namespace = $2",
+            org,
+            ns,
+        )
+        assert [(c["seq"], c["version"], json.loads(c["value"])) for c in copies] == [
+            (head_seq, int(head["version"]), "the second version")
+        ]
         await pg_conn.execute(
             "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_until) "
             "VALUES ($1, $2, $3, 1, now() - interval '1 s') "
