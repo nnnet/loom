@@ -54,7 +54,6 @@ from server.operations.toolsets import (
     cap_assistant_lists,
 )
 from server.tasks.app.run_resolve import claimed_active_run
-from server.tasks.domain.session_runs import is_reserved_run_id
 from server.transport import access_refusal as ar
 from server.transport import gates
 from server.transport import mcp_runs as _mcp_runs
@@ -673,9 +672,10 @@ async def _input_with_readable_run(call: _AdmittedCall) -> BaseModel:
     return call.input_obj
 
 
-# Ops whose session-run stamp gives way to the run the X-Loom-Run-Id header claims: a
-# decision joins its PR's block only under the plugin's run (decisions_for_runs matches
-# run ids exactly). Every other op keeps the session run.
+# Ops that take the run the X-Loom-Run-Id header claims in place of the session's: a
+# decision is listed with the plugin's run (run.get, the runs linked to its PR) only
+# under that run's id (decisions_for_runs matches run ids exactly). Every other op keeps
+# the session run.
 CLAIM_FIRST_OPS: Final = frozenset({"decision.record"})
 # (MCP session, token subject, org, namespace, claimed run) → the run was the caller's
 # active run when checked. A session id is the client's choice, so the subject is part
@@ -688,15 +688,19 @@ _CLAIMED: TtlCache[tuple[str, str, str, str, str], bool] = TtlCache(
 async def _input_with_claimed_run(
     call: _AdmittedCall, defaults: dict[str, str] | None
 ) -> BaseModel:
-    """The admitted input of a CLAIM_FIRST_OPS call that named no run: the session run
-    stamped into it is replaced by the run the header claims, when that run is an active
-    run of the caller in the connection's default namespace. A positive check is kept
-    60 s per MCP session; a negative one is never kept, so a run begun a moment later
-    is found on the next call."""
-    if not (call.stamped_run and call.op.name in CLAIM_FIRST_OPS and defaults):
+    """The admitted input of a CLAIM_FIRST_OPS call that named no run: it takes the run
+    the header claims, in place of the session run stamped into it or of none, when that
+    run is an active run of the caller in the connection's default namespace. A positive
+    check is kept 60 s per MCP session; a negative one is never kept, so a run begun a
+    moment later is found on the next call."""
+    if call.op.name not in CLAIM_FIRST_OPS or not defaults:
+        return call.input_obj
+    # A run the caller named is kept. The session stamp may have left none: a begin that
+    # failed a moment ago, or a request with no Mcp-Session-Id.
+    if not call.stamped_run and named(str(call.arguments.get("run_id") or "")):
         return call.input_obj
     claimed = claimed_run()
-    if not claimed or is_reserved_run_id(claimed):
+    if not claimed:
         return call.input_obj
     org, ns = defaults.get("org", ""), defaults.get("namespace", "")
     key = (call.mcp_session_id, _mcp_runs.subject_of(call.auth), org, ns, claimed)
@@ -710,6 +714,8 @@ async def _input_with_claimed_run(
         _CLAIMED.put(key, True)
     call.arguments["run_id"] = claimed
     call.input_obj = call.input_obj.model_copy(update={"run_id": claimed})
+    # Not the caller's argument: the replay hash leaves it out, as a session stamp.
+    call.stamped_run = True
     return call.input_obj
 
 
@@ -1324,7 +1330,8 @@ class _AdmittedCall:
     rl_ns: str
     rl_org: str
     target: gates.Target
-    # The session's implicit run was stamped into `run_id` (not the caller's).
+    # The server stamped `run_id` (the session's run, or the run a decision claims), not
+    # the caller.
     stamped_run: bool = False
 
 

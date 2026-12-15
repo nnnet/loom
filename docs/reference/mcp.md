@@ -354,9 +354,11 @@ What a client gets with and without a plugin is in
   caller's default namespace; writes carry its `run_id` (except `run.*`, which
   names its own run, `code.*`, which acts as the deployment's code identity,
   `working_memory.*` and `conversation.update`, where `run_id` scopes or binds the
-  row, `session.brief_save`, where it names the run whose summary the save fills, and
+  row, `session.brief_save`, where it names the run whose summary the save fills,
   `knowledge.reports.submit` in a namespace other than the run's, which
-  [checks its run there](../features/runs.md#mcp-sessions)), and reads are
+  [checks its run there](../features/runs.md#mcp-sessions), and a `decision.record`
+  naming no run, which takes the run `X-Loom-Run-Id` claims when that run is the
+  caller's active run in the default namespace), and reads are
   labelled with it but not filtered, the reads that write a read receipt and take no `run_id` included (`search.query`, `knowledge.get`,
   `memory.get_by_id`, `memory.for_file`, `procedure.match`). A run opened with `run.begin` has an id
   of its own and records the session's run in `metadata.session_run`, so the

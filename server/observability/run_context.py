@@ -82,9 +82,9 @@ def set_session_run(run_id: object) -> Token[str]:
 
 def claimed_run() -> str:
     """The run the request's `X-Loom-Run-Id` header claims ('' for none, and in an
-    assistant call, whose header is an answer id). Only the run resolver reads it: an op
-    that takes its run from the header accepts it only for an active run of the caller's
-    own namespace."""
+    assistant call, whose header is an answer id). The run resolver and the MCP claim step
+    (`mcp_call._input_with_claimed_run`) read it, and each accepts it only for an active
+    run the caller may act on."""
     return claimed_run_var.get()
 
 

@@ -2760,13 +2760,16 @@ CODING_TOOL_DESCRIPTIONS: dict[str, str] = {
         "`repo_group` adds `cross_repo`, the group's repositories that consume it. "
         "For a rename, call code.rename_plan."
     ),
-    # A coding session records its choices so the PR that ships them can show them; the
-    # edge and precedent detail stays on `all`.
+    # A coding session records its choices under its run; the edge and precedent detail
+    # stays on `all`. A connection without the run header (Codex) is given its run id at
+    # session start. A revised choice settles its upstream notes, so the user hears of it.
     "decision.record": (
         "Record a choice between options: the outcome, why, and each rejected option as "
         "'<option>, because <why it was rejected>', with the files it is about. A team "
         "decision goes in the repository's trunk code namespace; if that write is refused, "
-        "in this session's namespace. Name no run_id: the session's run is used."
+        "in this session's namespace. Name a run_id only when your session start gives you "
+        "one; otherwise the session's run is used. If notes_settled is not empty, tell the "
+        "user which upstream changes it cleared."
     ),
     # Every save / don't-save / revision / TTL sentence is the core text; the
     # chat confirmation habit goes: the coding client shows the tool result

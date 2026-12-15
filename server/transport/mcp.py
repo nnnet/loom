@@ -145,8 +145,9 @@ def answer_run_of(request: Any, toolset: str | None, auth: Any) -> str:
 
 def claimed_run_of(request: Any, toolset: str | None) -> str:
     """The run the `X-Loom-Run-Id` header claims, which an op that takes its run from it
-    resolves (`resolve_run`); '' on the assistant toolset, where the header is an
-    answer's id, never a run."""
+    resolves (`resolve_run`) and a `decision.record` naming no run takes
+    (`mcp_call._input_with_claimed_run`); '' on the assistant toolset, where the header
+    is an answer's id, never a run."""
     if assistant_connection(toolset):
         return ""
     return request.headers.get("X-Loom-Run-Id") or ""

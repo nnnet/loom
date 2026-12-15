@@ -7,6 +7,7 @@ session and token. Handlers and the run read are stubbed; no ClickHouse."""
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -65,10 +66,10 @@ def _call(
     claim: str = CLAIM,
     session: str = "s",
     auth: Any = MAYA,
-) -> tuple[str, dict[str, Any]]:
+) -> mcp_call._AdmittedCall:
     """One admitted `tools/call` of `op_name` in MCP session `session`, whose request
     claims `claim`: the session stamp, then the claim step, as `_call_tool` runs them.
-    Returns the `run_id` of the input the handler gets, and the call's arguments."""
+    Returns the call as the handler gets it."""
     op = OPERATIONS_BY_NAME[op_name]
     arguments = {**DEFAULTS, **arguments}
     run_context.set_claimed_run(claim)
@@ -87,13 +88,47 @@ def _call(
         stamped_run=stamped,
     )
     served = asyncio.run(mcp_call._input_with_claimed_run(admitted, DEFAULTS))
-    return served.model_dump()["run_id"], arguments
+    assert served is admitted.input_obj
+    return admitted
 
 
 def test_claimed_active_run_replaces_the_session_run(monkeypatch: pytest.MonkeyPatch) -> None:
     checks = _checks(monkeypatch, True)
-    served, arguments = _call("decision.record", DECISION)
-    assert served == arguments["run_id"] == CLAIM
+    call = _call("decision.record", DECISION)
+    assert call.input_obj.run_id == call.arguments["run_id"] == CLAIM
+    assert call.stamped_run, "the claimed run is left out of the replay hash"
+    assert checks.asked == [("acme", "home", CLAIM)]
+
+
+def test_a_team_decision_in_another_namespace_takes_the_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A team decision goes in the repository's trunk code namespace. The session stamps
+    it there too, and the claim is still checked where the run lives: the connection's
+    default namespace."""
+    checks = _checks(monkeypatch, True)
+    call = _call("decision.record", {**DECISION, "namespace": "code-acme"})
+    assert call.input_obj.run_id == CLAIM
+    assert checks.asked == [("acme", "home", CLAIM)]
+
+
+@pytest.mark.parametrize("unstamped", ["begin-failed", "no-session"])
+def test_an_unstamped_call_still_takes_the_claim(
+    monkeypatch: pytest.MonkeyPatch, unstamped: str
+) -> None:
+    """The session stamp leaves no run while a failed begin waits out its interval, and
+    on a request with no Mcp-Session-Id. The input still named none, so it takes the
+    claim, kept out of the replay hash as a stamp is."""
+    checks = _checks(monkeypatch, True)
+    session = "s"
+    if unstamped == "begin-failed":
+        run_id = mcp_runs.session_label(session, DEFAULTS, mcp_runs.Caller().subject)
+        mcp_runs._BEGIN_FAILED_AT.put(run_id, time.monotonic())
+    else:
+        session = ""
+    call = _call("decision.record", DECISION, session=session)
+    assert call.input_obj.run_id == call.arguments["run_id"] == CLAIM
+    assert call.stamped_run
     assert checks.asked == [("acme", "home", CLAIM)]
 
 
@@ -105,36 +140,35 @@ def test_inactive_or_foreign_run_keeps_the_session_run(
     session's `mcp-` run, and no answer is kept: the next call checks again."""
     checks = _checks(monkeypatch, answer)
     for _ in range(2):
-        served, arguments = _call("decision.record", DECISION)
-        stamped = arguments["run_id"]
+        call = _call("decision.record", DECISION)
+        stamped = call.arguments["run_id"]
         assert is_reserved_run_id(stamped) and stamped.startswith("mcp-")
-        assert served == stamped
+        assert call.input_obj.run_id == stamped
     assert len(checks.asked) == 2
     assert len(mcp_call._CLAIMED) == 0
 
 
-@pytest.mark.parametrize("claim", ["", "mcp-" + "0" * 40])
-def test_no_claim_or_a_reserved_one_reads_nothing(
-    monkeypatch: pytest.MonkeyPatch, claim: str
-) -> None:
+def test_no_claim_reads_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     checks = _checks(monkeypatch, True)
-    served, arguments = _call("decision.record", DECISION, claim=claim)
-    assert served == arguments["run_id"] != claim
+    call = _call("decision.record", DECISION, claim="")
+    assert call.input_obj.run_id == call.arguments["run_id"]
+    assert call.input_obj.run_id.startswith("mcp-")
     assert checks.asked == []
 
 
 def test_named_run_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
     checks = _checks(monkeypatch, True)
-    served, arguments = _call("decision.record", {**DECISION, "run_id": "cx-7"})
-    assert served == arguments["run_id"] == "cx-7"
+    call = _call("decision.record", {**DECISION, "run_id": "cx-7"})
+    assert call.input_obj.run_id == call.arguments["run_id"] == "cx-7"
+    assert not call.stamped_run
     assert checks.asked == []
 
 
 def test_other_ops_are_not_claimed(monkeypatch: pytest.MonkeyPatch) -> None:
     checks = _checks(monkeypatch, True)
-    served, arguments = _call("memory.set", {"memory_key": "k", "value": "v"})
-    assert arguments["run_id"].startswith("mcp-")
-    assert served == arguments["run_id"]
+    call = _call("memory.set", {"memory_key": "k", "value": "v"})
+    assert call.arguments["run_id"].startswith("mcp-")
+    assert call.input_obj.run_id == call.arguments["run_id"]
     assert checks.asked == []
 
 
@@ -143,8 +177,7 @@ def test_positive_answer_is_cached_per_session(monkeypatch: pytest.MonkeyPatch) 
     the same session id, is checked on its own."""
     checks = _checks(monkeypatch, True)
     for _ in range(2):
-        served, _ = _call("decision.record", DECISION)
-        assert served == CLAIM
+        assert _call("decision.record", DECISION).input_obj.run_id == CLAIM
     assert len(checks.asked) == 1
     _call("decision.record", DECISION, session="s2")
     assert len(checks.asked) == 2

@@ -266,7 +266,8 @@ _MCP_CODING_OPS: frozenset[str] = frozenset(
         "working_memory.set",
         "context.pack",
         # A choice between options, with each rejected option and why: a coding session
-        # records it so the PR that ships the change can show it (decision.pr_block).
+        # records it so its run, and the runs linked to the PR that ships the change,
+        # list it (run.get, the linked-run views).
         "decision.record",
         # "What introduced this crash", "is someone already doing this PR" and "what
         # does my diff break" are a coding session's questions (~1.5k listing tokens);

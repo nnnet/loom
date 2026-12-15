@@ -282,9 +282,10 @@ run in this order:
 2. Else the run the `X-Loom-Run-Id` header names, when that run is active in the call's
    namespace. The Python SDK's run scope sends the header over HTTP, and an orchestrator
    can send it on the MCP connection of an agent it started under its run. Over MCP the
-   header names the run of `run.intent` and `question.ask`, and of a `decision.record` that
-   names no run ([MCP sessions](#mcp-sessions)): every other MCP call files its reads under
-   the session's run, and a connection to the `assistant` toolset names no run with it.
+   header names the run of `run.intent` and `question.ask` only: every other MCP call
+   files its reads under the session's run, a `decision.record` that names no run takes
+   the header's run by its own rule ([MCP sessions](#mcp-sessions)), and a connection to
+   the `assistant` toolset names no run with it.
 3. Else the call is refused with 422 `RUN_REQUIRED`: pass `run_id`.
 
 The header is a claim, not an address: a header that names a run that is absent, closed
@@ -2144,15 +2145,19 @@ about another namespace's item is filed without the session's run, and a report
 in the default namespace waits for the run's row inside its latency budget and
 is filed without the run when the row is not written by then.
 
-A `decision.record` that names no run carries the run the `X-Loom-Run-Id` header
-claims instead, when that run is an active run of the caller in the connection's
-default namespace: the Claude Code plugin sends its `cc-` run there, so a decision
-recorded through MCP in a plugin session belongs to the plugin's run, and to the pull
-request that run opens. A header naming a closed run, another principal's run or a run
-of another namespace leaves the session's run. A positive check is kept for 60 seconds
-per MCP session, so a decision recorded in that window can carry a run that closed in
-it. A connection without the header, such as the Codex plugin's, names its run with
-`run_id`.
+A `decision.record` that names no run carries the run the `X-Loom-Run-Id` header claims
+instead, when that run is an active run of the caller in the connection's default
+namespace. A header naming a closed run, another principal's run or a run of another
+namespace leaves the session's run. The Claude Code plugin sends its `cc-` run in the
+header, with the token its hooks began that run under, so a decision recorded through
+MCP in a plugin session carries the plugin's run. Recorded in the session's namespace,
+it is listed by the run's `run.get` and by the views of the runs linked to the pull
+request that run opens. Recorded in another namespace, such as a team decision in the
+repository's trunk code namespace, it carries the run too, but those views read the
+run's own namespace. A positive check is kept for 60 seconds per MCP session, so a
+decision recorded in that window can carry a run that closed in it. A connection without
+the header, such as the Codex plugin's, names its run with `run_id`; over HTTP a
+`decision.record` carries only the `run_id` it names.
 
 `run.begin` over MCP opens a second run under an id of its own, which the
 agent passes on its writes. A `run_id` on a read filters to the run's own rows,

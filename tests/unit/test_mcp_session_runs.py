@@ -553,13 +553,6 @@ def test_call_tool_stamps_writes_only_and_binds_the_ledger_run() -> None:
     # authorized and before admission; begun only once the call is admitted, and before
     # the handler.
     assert stamp_at < validate_at < authorized_at < slot_at < admitted_at < begin_at < handler_at
-    # A stamp its handler reads is settled after the begin, and a decision's claimed run
-    # replaces the session's after that.
-    begin = inspect.getsource(mcp_call._begin_session_run)
-    bound_at = begin.index("await _bind_session_run(call.op, defaults, call.mcp_session_id")
-    held_at = begin.index("await _input_with_readable_run(call)")
-    claimed_at = begin.index("await _input_with_claimed_run(call, defaults)")
-    assert bound_at < held_at < claimed_at
     src = inspect.getsource(mcp_call._stamp_session_run)
     assert src.count('arguments["run_id"] =') == 1
     assert "set_ledger_run(session_run_id)" in inspect.getsource(mcp_call._bind_session_run)
@@ -568,6 +561,50 @@ def test_call_tool_stamps_writes_only_and_binds_the_ledger_run() -> None:
     named_at = src.index('if not run_id or named(str(arguments.get("run_id") or "")):')
     guard_at = src.index("if _mcp_runs.stamps_run(op, at_home=")
     assert named_at < guard_at < src.index('arguments["run_id"] = run_id')
+
+
+def test_the_run_begins_before_the_input_takes_its_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session run begins, then a stamp its handler reads is settled, then a
+    decision's claimed run replaces the session's, and the handler gets that input."""
+    order: list[str] = []
+
+    async def bind(*_: Any) -> None:
+        order.append("begin")
+
+    async def readable(call: Any) -> Any:
+        order.append("readable")
+        return call.input_obj
+
+    async def claimed(*_: Any) -> bool:
+        order.append("claim")
+        return True
+
+    monkeypatch.setattr(mcp_call, "_bind_session_run", bind)
+    monkeypatch.setattr(mcp_call, "_input_with_readable_run", readable)
+    monkeypatch.setattr(mcp_call, "claimed_active_run", claimed)
+    op = OPERATIONS_BY_NAME["decision.record"]
+    arguments = {**DEFAULTS, "category": "c", "scenario": "s", "reasoning": "r", "outcome": "o"}
+    caller, stamped = mcp_call._stamp_session_run(op, arguments, DEFAULTS, "s")
+    call = mcp_call._AdmittedCall(
+        1,
+        op,
+        op.input_model.model_validate(arguments),
+        arguments,
+        None,
+        "r",
+        "s",
+        "",
+        "",
+        SimpleNamespace(),
+        stamped,
+    )
+    token = run_context.set_claimed_run("cc-1")
+    try:
+        served = asyncio.run(mcp_call._begin_session_run(call, DEFAULTS, caller))
+    finally:
+        run_context.claimed_run_var.reset(token)
+    assert order == ["begin", "readable", "claim"]
+    assert served is call.input_obj and served.run_id == "cc-1"
 
 
 # ---- an op that reads its run in the call's namespace ----

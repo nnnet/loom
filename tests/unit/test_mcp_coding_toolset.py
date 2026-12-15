@@ -267,7 +267,12 @@ def test_coding_descriptions_derive_from_the_core_texts():
     assert _shown(listed, "coding", "loom_memory_update", TOOL_DESCRIPTIONS["memory.update"])
     record = CODING_TOOL_DESCRIPTIONS["decision.record"]
     assert _shown(listed, "coding", "loom_decision_record", record)
-    for must in ("rejected option", "trunk code namespace", "Name no run_id"):
+    for must in (
+        "rejected option",
+        "trunk code namespace",
+        "Name a run_id only when your session start gives you one",
+        "notes_settled",
+    ):
         assert must in record, must
     # the core tier does not see the coding texts
     core = {t["name"]: t for t in _listing("core", True)}
