@@ -236,7 +236,7 @@ def test_only_the_reset_command_writes_the_reset_slot() -> None:
     asks for a reset on its own), on a request that writes another slot of the table,
     and on a copy of the statement outside the store module. Under the Postgres authority
     the slot has its own statement in core's Postgres module, with its slot a literal, and
-    nothing calls its writer yet."""
+    only the store's reset request calls its writer."""
     sources = _sources()
     rendered = index_state.write_layered_sql("loom.chunk_vector_state", terms.TERMS_RESET)
     assert store.WRITE_TERMS_RESET == rendered
@@ -272,10 +272,13 @@ def test_only_the_reset_command_writes_the_reset_slot() -> None:
     assert f", '{terms.TERMS_RESET}', " in written
     assert "clock_timestamp()" in pg_state.WRITE_TERMS_RESET
     assert not any(f"'{slot}'" in written for slot in (*vi.SLOTS, terms.TERMS))
-    # Postgres's writer of the slot has no caller yet.
+    # Postgres's writer of the slot is called by the store's reset request alone.
     reset = re.compile(r"(?<![\w.])(?:\w+\.)*write_terms_reset\(")
-    assert not any(
-        reset.search(line) and not line.lstrip().startswith(("async def ", "def "))
-        for text in sources.values()
-        for line in text.splitlines()
-    )
+    assert {
+        path
+        for path, text in sources.items()
+        if any(
+            reset.search(line) and not line.lstrip().startswith(("async def ", "def "))
+            for line in text.splitlines()
+        )
+    } == {"server/knowledge/store/chunk_terms.py"}

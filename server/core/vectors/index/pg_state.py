@@ -1,6 +1,7 @@
-"""The document vector index's state under the Postgres authority: every statement on
+"""The document vector index's state under the Postgres authority: the statements on
 `loom.chunk_vector_state` in Postgres (schemas/pg_migrations/051_chunk_vector_state.sql),
-for the index's slots and the postings' slots. The memory index's state stays in
+for the index's slots and the postings' slots, but for an erasure's delete of a
+namespace's rows (`server/erasure/store/steps_pg.py`). The memory index's state stays in
 ClickHouse in both modes.
 
 A slot of a namespace is one row, updated in place. Each write is one autocommit
@@ -24,10 +25,9 @@ no state, a reset leaves it out and a write of one writes nothing.
 The reads return the rows and Postgres's clock; `domain`'s functions compute from them
 what ClickHouse's statements compute in SQL, so every decision on the state is shared.
 
-Last, the module holds the boot's copy of the ClickHouse table
-(`server/knowledge/app/vector_state_boot.py`): its read of a page of that table, the
-only ClickHouse statement here, and the copy's statements on its marker row in
-`loom.chunk_vector_state_copy`.
+Last, the module holds the Postgres side of the boot's copy of the ClickHouse table
+(`server/knowledge/app/vector_state_boot.py`): the insert of the copied rows and the
+statements on the copy's marker row in `loom.chunk_vector_state_copy`.
 """
 
 from __future__ import annotations
@@ -407,15 +407,6 @@ async def delete_build_row(org: str, namespace: str) -> None:
 
 # --- The boot copy of the ClickHouse table ---
 
-# A page of the ClickHouse table in key order after `(org, ns, slot)`, each version in
-# epoch milliseconds, read with sequential consistency so no acknowledged row is missed.
-COPY_PAGE = (
-    "SELECT org, namespace, slot, value, detail, actor, "
-    "toUnixTimestamp64Milli(written_at) AS written_ms FROM loom.chunk_vector_state FINAL "
-    "WHERE (org, namespace, slot) > ({org:String}, {ns:String}, {slot:String}) "
-    "ORDER BY org, namespace, slot LIMIT {n:UInt32}"
-)
-COPY_PAGE_SETTINGS: dict[str, Any] = {"select_sequential_consistency": 1}
 # The marker row: made by the first boot, then read for the walk's cursor and its end.
 OPEN_COPY = (
     "INSERT INTO loom.chunk_vector_state_copy (id) VALUES (true) ON CONFLICT (id) DO NOTHING"
@@ -465,6 +456,29 @@ def copied_row(row: dict[str, Any]) -> tuple[str, str, str, str, str, str, int] 
         _actor(str(row["actor"])),
         int(row["written_ms"]),
     )
+
+
+async def open_copy(conn: Any) -> None:
+    """Make the copy's marker row, unless a boot made it before."""
+    await conn.execute(OPEN_COPY)
+
+
+async def copy_cursor(conn: Any) -> tuple[str, str, str] | None:
+    """The key the copy's walk goes on after, or None once the copy has ended."""
+    marker = await conn.fetchrow(READ_COPY)
+    if marker["ended_at"] is not None:
+        return None
+    return (marker["after_org"], marker["after_namespace"], marker["after_slot"])
+
+
+async def try_copy_lock(conn: Any) -> bool:
+    """Whether the session now holds the walk's lock."""
+    return bool(await conn.fetchval(TRY_COPY_LOCK))
+
+
+async def copy_unlock(conn: Any) -> None:
+    """Give back the walk's lock."""
+    await conn.fetchval(COPY_UNLOCK)
 
 
 async def copy_page(conn: Any, rows: Sequence[tuple[Any, ...]], *, last: bool) -> int:

@@ -34,11 +34,11 @@ from typing import Any, Final, NamedTuple
 from server.core.bm25 import MIN_TERM_LEN
 from server.core.vectors.index.domain import (
     FILL_STARTED_AT,
+    from_epoch_ms,
     graph_bytes,
     json_text,
     stamp_age_ms,
     stamp_ms,
-    written_at,
 )
 
 # A term is a word of `MIN_TERM_LEN` to this many bytes: the floor is the one the
@@ -406,11 +406,11 @@ def postings_rows(
                 "state": value if value in (FILLING, COMPLETE) else UNCHECKED,
                 "chunk_rows": int(count.get("chunk_rows") or 0),
                 "rankable_chunks": int(count.get("rankable_chunks") or 0),
-                "checked_at": None if checked_ms is None else written_at(checked_ms),
+                "checked_at": None if checked_ms is None else from_epoch_ms(checked_ms),
                 # Each count as ClickHouse's JSONExtractUInt reads it.
                 "filled_by_last_check": graph_bytes(checked.get("missing")),
                 "orphans_found_by_last_check": graph_bytes(checked.get(SUSPECTS)),
-                "reset_requested_at": written_at(reset) if pending else None,
+                "reset_requested_at": from_epoch_ms(reset) if pending else None,
             }
         )
     return sorted(out, key=lambda r: (-r["rankable_chunks"], r["namespace"]))

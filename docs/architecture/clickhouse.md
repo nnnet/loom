@@ -1078,17 +1078,16 @@ and whose chunk row after it. An index is whole only once those chunks have been
 into it.
 
 Under the Postgres authority the state is a row of Postgres's `loom.chunk_vector_state`
-instead, one row per slot updated in place (`server/core/vectors/index/pg_state.py`),
-and no process reads or writes the ClickHouse table but the boot's copy of the rows a
+instead, one row per slot updated in place (`server/core/vectors/index/pg_state.py`), and no
+process reads or writes the ClickHouse table but the boot's copy of the rows a
 ClickHouse-only deployment left and a namespace erasure's delete. A write is one
-`INSERT … ON CONFLICT DO UPDATE`: Postgres locks the slot's row and decides the version,
-a reset's condition and the times a build row keeps on its latest committed version, and
-a version is a whole millisecond of Postgres's clock, at least one after the held row's.
-The read an org's writes and searches keep 30 s holds each row's namespace, slot and
-value alone, and two misses of one org in flight together share one read. A state
-Postgres cannot answer is a state that cannot be read: no index, never a read of the
-ClickHouse table. The memory index's state, `memory_vector_state`, stays in ClickHouse
-in both modes.
+`INSERT … ON CONFLICT DO UPDATE`: Postgres locks the slot's row and decides the version, a
+reset's condition and the times a build row keeps on its latest committed version, and a
+version is a whole millisecond of Postgres's clock, at least one after the held row's. The
+read an org's writes and searches keep 30 s holds each row's namespace, slot and value
+alone. A state Postgres cannot answer is a state that cannot be read: no index, never a read
+of the ClickHouse table. The memory index's state, `memory_vector_state`, stays in
+ClickHouse in both modes.
 
 **Setting the method.** `knowledge.vector_search_set`
 (`server/knowledge/app/vector_search_option.py`) writes the `method` row, for a
@@ -2116,21 +2115,20 @@ A part of `chunks` written before `doc_len` computes the length at each read. Wh
 active part stores no `doc_len` and the table has no unfinished mutation, a pass sends
 `ALTER TABLE loom.chunks MATERIALIZE COLUMN doc_len` once and does not wait for it.
 
-**The fill and an erasure.** A fill statement that read a chunk before
-`chunks.supersede` stamped or deleted it could write the chunk's postings after the
-erasure deleted them. The `chunk_terms.erase` step therefore reads the newest fill
-start in the `terms` rows of its scope, the named namespaces or every namespace of the
-org for a user, and waits what is left of 130 s since then before it deletes: the
-statement's 120 s limit, 5 s between the row's write and the statement's start, and 5 s
-for ClickHouse to stop the statement. The statement holds itself to that start: it
-carries ClickHouse's clock as the worker read it before it wrote the row, plus 5 s, and
-refuses to start later. Under the Postgres authority the row's fill start is Postgres's
-clock and the step reads its age by Postgres's clock, so each bound compares times of
-one clock, and the row is written after the read that bounds the statement. One that
-would start later, sent again after a network error or held behind other statements,
-writes nothing, and the next pass fills the batch from the cursor. A fill statement that
-starts after `chunks.supersede` ended reads no erased chunk: its select skips a stamped
-chunk as the view does. `tests/integration/test_chunk_terms_worker_ch.py` runs an
+**The fill and an erasure.** A fill statement that read a chunk before `chunks.supersede`
+stamped or deleted it could write the chunk's postings after the erasure deleted them. The
+`chunk_terms.erase` step therefore reads the newest fill start in the `terms` rows of its
+scope, the named namespaces or every namespace of the org for a user, and waits what is left
+of 130 s since then before it deletes: the statement's 120 s limit, 5 s between the row's
+write and the statement's start, and 5 s for ClickHouse to stop the statement. The statement
+holds itself to that start: it carries ClickHouse's clock as the worker read it before it
+wrote the row, plus 5 s, and refuses to start later. One that would start later, sent again
+after a network error or held behind other statements, writes nothing, and the next pass
+fills the batch from the cursor. Under the Postgres authority the row's fill start is
+Postgres's clock and the step reads its age by Postgres's clock, so each bound compares
+times of one clock, and the row is written after the read that bounds the statement. A fill
+statement that starts after `chunks.supersede` ended reads no erased chunk: its select skips
+a stamped chunk as the view does. `tests/integration/test_chunk_terms_worker_ch.py` runs an
 erasure against a fill whose rows land late.
 
 Filling 300,000 chunks of one namespace, 439 MB of text, took 15 fill statements that

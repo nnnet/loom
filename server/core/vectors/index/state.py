@@ -38,18 +38,16 @@ With the spec's cap setting at 0 the index is turned off for the deployment: eve
 reads as having no indexed namespace (`disabled`), and no state statement is sent for
 a write or a search.
 
-Under the Postgres authority the state of a spec that says `pg_state` (the document
-index's) is Postgres's alone: each function here sends `pg_state`'s statement in place of
-ClickHouse's, and Postgres decides each write under the held row's lock, so the order
-above holds on every cluster shape. An org's state read there holds each row's
-namespace, slot and value alone, which is all its callers read, and a request whose
-legs miss the cache together share one read. The memory index's state stays in
-ClickHouse in both modes, and it alone writes the `purge` and `size` slots.
+Under the Postgres authority the state of a spec that says `state_in_postgres` (the
+document index's) is Postgres's alone: each function here sends `pg_state`'s statement
+in place of ClickHouse's, and Postgres decides each write under the held row's lock, so
+the order above holds on every cluster shape. An org's state read there holds each row's
+namespace, slot and value alone, which is all its callers read. The memory index's state
+stays in ClickHouse in both modes, and it alone writes the `purge` and `size` slots.
 """
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import json
 import logging
@@ -309,7 +307,7 @@ def sql(spec: IndexSpec) -> StateSql:
 def in_postgres(spec: IndexSpec) -> bool:
     """Whether the spec's state is Postgres's: the document index's under the Postgres
     authority. Decided in the process, before any statement."""
-    return spec.pg_state and pg.enabled()
+    return spec.state_in_postgres and pg.enabled()
 
 
 def disabled(spec: IndexSpec) -> bool:
@@ -594,8 +592,9 @@ class Verified(NamedTuple):
 
 
 _cache: dict[tuple[IndexSpec, str], tuple[float, _State]] = {}
-# A read of an org's state in flight in Postgres, which a miss beside it waits for.
-_reading: dict[tuple[IndexSpec, str], asyncio.Future[_State | None]] = {}
+# How many times this process forgot each org's state. A read begun before a `forget`
+# keeps nothing, so it cannot cache rows from before a method set over newer ones.
+_forgets: dict[tuple[IndexSpec, str], int] = {}
 # The fleet's newest beat below each spec's migration, with when this process read it,
 # and the state of each org read beside it.
 _fleet: dict[IndexSpec, tuple[float, int]] = {}
@@ -605,7 +604,7 @@ _verified: dict[tuple[IndexSpec, str], Verified] = {}
 def reset_cache() -> None:
     """Tests only."""
     _cache.clear()
-    _reading.clear()
+    _forgets.clear()
     _fleet.clear()
     _verified.clear()
 
@@ -614,38 +613,18 @@ def forget(spec: IndexSpec, org: str) -> None:
     """Drop what this process holds of the org's state: the process that changed a
     namespace's method reads the change at its next write and search, every other one
     within the cache period."""
+    _forgets[(spec, org)] = _forgets.get((spec, org), 0) + 1
     _cache.pop((spec, org), None)
-    _reading.pop((spec, org), None)
     _verified.pop((spec, org), None)
 
 
-def _read_ended(key: tuple[IndexSpec, str], done: asyncio.Future[_State | None]) -> None:
-    if _reading.get(key) is done:
-        del _reading[key]
-
-
 async def _state(spec: IndexSpec, org: str, *, fresh: bool = False) -> _State | None:
-    """The org's state, from the cache unless `fresh`; None when it cannot be read.
-    From Postgres a miss waits for a read of the org already in flight: a search's
-    vector and lexical legs miss together. A fresh read is its own, begun after its
-    caller asked."""
-    hit = _cache.get((spec, org))
-    if not fresh and hit is not None and hit[0] > time.monotonic():
-        return hit[1]
-    if fresh or not in_postgres(spec):
-        return await _read(spec, org, fresh=fresh)
-    key = (spec, org)
-    reading = _reading.get(key)
-    if reading is None:
-        reading = _reading[key] = asyncio.ensure_future(_read(spec, org, fresh=False))
-        reading.add_done_callback(functools.partial(_read_ended, key))
-    # A caller cancelled leaves the read to the others.
-    return await asyncio.shield(reading)
-
-
-async def _read(spec: IndexSpec, org: str, *, fresh: bool) -> _State | None:
-    """The org's state read now and kept; None when it cannot be read."""
+    """The org's state, from the cache unless `fresh`; None when it cannot be read."""
     now = time.monotonic()
+    hit = _cache.get((spec, org))
+    if not fresh and hit is not None and hit[0] > now:
+        return hit[1]
+    forgets = _forgets.get((spec, org))
     from server.core.ch import get_client
 
     if getattr(get_client(), "_client", "absent") is None:
@@ -664,7 +643,8 @@ async def _read(spec: IndexSpec, org: str, *, fresh: bool) -> _State | None:
         )
         return None
     state = _State(rows, indexed, width)
-    _cache[(spec, org)] = (now + STATE_CACHE_SECONDS, state)
+    if _forgets.get((spec, org)) == forgets:
+        _cache[(spec, org)] = (now + STATE_CACHE_SECONDS, state)
     return state
 
 
@@ -740,7 +720,7 @@ async def verified_states(spec: IndexSpec, org: str) -> Verified | None:
         hit = _verified.get((spec, org))
         if hit is not None:
             return hit
-        now = time.monotonic()
+        now, forgets = time.monotonic(), _forgets.get((spec, org))
         with own_write_reads():
             states = await org_build_states(spec, org)
     except Exception as e:  # noqa: BLE001 — an unreadable state or fleet is "no index to read", never an error
@@ -751,7 +731,8 @@ async def verified_states(spec: IndexSpec, org: str) -> Verified | None:
         )
         return None
     found = Verified({s.namespace: s for s in states}, fleet[1], now)
-    if _fleet.get(spec) is fleet:  # a search that read the fleet again meanwhile keeps its own
+    # A search that read the fleet again meanwhile keeps its own; a forget meanwhile, none.
+    if _fleet.get(spec) is fleet and _forgets.get((spec, org)) == forgets:
         _verified[(spec, org)] = found
     return found
 

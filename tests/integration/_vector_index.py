@@ -68,7 +68,7 @@ async def store_now_ms() -> int:
 
 def stamp(ms: int) -> str:
     """A time as a writer stamps it in a detail (`YYYY-MM-DD HH:MM:SS.mmm`, UTC)."""
-    return vi.written_at(ms).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    return vi.from_epoch_ms(ms).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 async def build_until_ready(org: str, namespace: str, *, model: str) -> vi.IndexState:

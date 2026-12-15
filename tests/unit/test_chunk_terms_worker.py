@@ -589,7 +589,11 @@ def test_the_worker_writes_only_the_terms_slot() -> None:
             for line in text.splitlines()
         )
     }
-    assert callers == {"server/knowledge/workers/chunk_terms.py"}
+    # the worker, and the store's Postgres writer under that authority
+    assert callers == {
+        "server/knowledge/store/chunk_terms.py",
+        "server/knowledge/workers/chunk_terms.py",
+    }
     written = pg_state.WRITE_TERMS.split(" FROM ")[0]
     assert f", '{terms.TERMS}', " in written and "clock_timestamp()" in pg_state.WRITE_TERMS
     assert not any(f"'{slot}'" in written for slot in (*vi.SLOTS, terms.TERMS_RESET))

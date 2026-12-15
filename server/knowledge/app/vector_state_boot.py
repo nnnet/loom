@@ -29,6 +29,7 @@ from typing import Any
 from server.core import pg
 from server.core.ch import query_tag
 from server.core.vectors.index import pg_state
+from server.knowledge.store import vector_state_copy
 
 log = logging.getLogger("loom.knowledge.vector_state_boot")
 
@@ -46,13 +47,13 @@ async def copy_at_boot(ch: Any) -> int:
     with query_tag("boot.vector_state_copy"):
         # The boot's own session: no statement timeout, and the lock is held by it.
         async with pg.migration_session() as conn:
-            await conn.execute(pg_state.OPEN_COPY)
-            while not await _ended(conn):
-                if await conn.fetchval(pg_state.TRY_COPY_LOCK):
+            await pg_state.open_copy(conn)
+            while await pg_state.copy_cursor(conn) is not None:
+                if await pg_state.try_copy_lock(conn):
                     try:
                         copied = await _walk(conn, ch)
                     finally:
-                        await conn.fetchval(pg_state.COPY_UNLOCK)
+                        await pg_state.copy_unlock(conn)
                     if copied:
                         log.info(
                             "copied %d vector index state rows a ClickHouse-only deployment left",
@@ -63,26 +64,16 @@ async def copy_at_boot(ch: Any) -> int:
     return 0
 
 
-async def _ended(conn: Any) -> bool:
-    marker = await conn.fetchrow(pg_state.READ_COPY)
-    return marker["ended_at"] is not None
-
-
 async def _walk(conn: Any, ch: Any) -> int:
     """The walk from the marker's cursor to the end; nothing when it has ended
     since this process last read the marker."""
-    marker = await conn.fetchrow(pg_state.READ_COPY)
-    if marker["ended_at"] is not None:
-        return 0
     # Where the next page is read from: the last key read, which may be a row left out.
-    after = (marker["after_org"], marker["after_namespace"], marker["after_slot"])
+    after = await pg_state.copy_cursor(conn)
+    if after is None:
+        return 0
     copied = 0
     while True:
-        page = await ch.query_all(
-            pg_state.COPY_PAGE,
-            params={"org": after[0], "ns": after[1], "slot": after[2], "n": PAGE_ROWS},
-            settings=pg_state.COPY_PAGE_SETTINGS,
-        )
+        page = await vector_state_copy.page(after, PAGE_ROWS, ch=ch)
         rows = [row for r in page if (row := pg_state.copied_row(r)) is not None]
         last = len(page) < PAGE_ROWS
         copied += await pg_state.copy_page(conn, rows, last=last)

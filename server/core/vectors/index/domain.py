@@ -59,7 +59,7 @@ class IndexSpec:
     cap: Callable[[], int]
     # Whether the state is Postgres's under the Postgres authority (`pg_state`), in place
     # of `state_table`: the document index's is.
-    pg_state: bool = False
+    state_in_postgres: bool = False
 
     @property
     def index_name(self) -> str:

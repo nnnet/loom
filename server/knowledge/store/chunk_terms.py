@@ -673,6 +673,8 @@ _ORG_NAMESPACES = (
     "WITH (SELECT groupUniqArray(toString(namespace)) FROM loom.chunks "
     f"WHERE {_IN_ORG} AND embedding_model = {{model:String}}) AS namespace_set "
 )
+# A namespace one side of a join lacks reads as that side's empty values.
+_JOIN_EMPTY = " SETTINGS join_use_nulls = 0"
 
 
 def _postings_sql(scope: str, live: str, names: str = "") -> str:
@@ -711,7 +713,7 @@ def _postings_sql(scope: str, live: str, names: str = "") -> str:
         "AS reset_requested_at "
         f"FROM ({_counts_sql(scope, live, names)}) AS counted "
         f"FULL JOIN ({state}) AS state USING (namespace) "
-        "ORDER BY rankable_chunks DESC, namespace SETTINGS join_use_nulls = 0"
+        f"ORDER BY rankable_chunks DESC, namespace{_JOIN_EMPTY}"
     )
 
 
@@ -735,7 +737,6 @@ ORG_POSTINGS = _postings_sql(
     _IN_ORG, live_chunk_sql(namespace_set="namespace_set", model="model"), _ORG_NAMESPACES
 )
 # The counts alone, which the Postgres authority joins with its rows.
-_JOIN_EMPTY = " SETTINGS join_use_nulls = 0"
 COUNTS = _counts_sql(_IN_NAMESPACES, live_chunk_sql(namespaces="nss", model="model")) + _JOIN_EMPTY
 ORG_COUNTS = (
     _counts_sql(

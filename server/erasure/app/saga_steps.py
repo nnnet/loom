@@ -632,7 +632,9 @@ async def drop_chunk_vectors_of_build(org: str, namespace: str) -> int:
 async def delete_chunk_vector_build_row(org: str, namespace: str) -> None:
     """The `build` row of a namespace that holds no `method` row: what an index build
     left that wrote it after an erasure deleted the namespace's state."""
-    if index_state.in_postgres(DOCUMENT_INDEX):
+    from server.core import pg
+
+    if pg.enabled():
         await pg_state.delete_build_row(org, namespace)
     else:
         await ledger_steps.delete_index_build_row(org, namespace)
