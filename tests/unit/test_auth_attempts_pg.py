@@ -9,6 +9,7 @@ tests/integration/test_auth_attempts_pg.py; here `pg_attempts` is faked."""
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -179,6 +180,48 @@ def test_a_block_is_a_quarter_of_the_last_slot_within_its_caps(
     assert _run(attempts.admit_new("tiny", 900, 100)) and [
         c[1] for c in postgres.calls if c[1][0] == "tiny"
     ] == [("tiny", 1)]
+
+
+def test_concurrent_new_keys_share_one_take(postgres: _Postgres, monkeypatch) -> None:
+    """Calls that find a busy process's block empty while its take is in flight wait for
+    that take and spend what it was given: one take, nothing it granted lost."""
+    take = postgres.take
+
+    async def slow_take(*args: Any) -> tuple[int, float]:
+        await asyncio.sleep(0.01)
+        return await take(*args)
+
+    monkeypatch.setattr(pg_attempts, "take", slow_take)
+    attempts._blocks["oidc.start"] = attempts._Block(ends=math.inf, used_before=400)
+
+    async def burst() -> list[bool]:
+        return await asyncio.gather(
+            *(attempts.admit_new("oidc.start", 900, 100_000) for _ in range(8))
+        )
+
+    assert all(_run(burst()))
+    assert [c for c in postgres.calls if c[0] == "take"] == [("take", ("oidc.start", 64))]
+    assert attempts._blocks["oidc.start"].left == 64 - 8
+
+
+def test_calls_waiting_on_a_refused_take_are_refused_without_another(
+    postgres: _Postgres, monkeypatch
+) -> None:
+    monkeypatch.setattr(settings, "auth_attempts_new_keys_per_window", 1)
+    postgres.admitted["oidc.start"] = 1  # spent elsewhere
+    take = postgres.take
+
+    async def slow_take(*args: Any) -> tuple[int, float]:
+        await asyncio.sleep(0.01)
+        return await take(*args)
+
+    monkeypatch.setattr(pg_attempts, "take", slow_take)
+
+    async def burst() -> list[bool]:
+        return await asyncio.gather(*(attempts.admit_new("oidc.start", 900, 1) for _ in range(4)))
+
+    assert not any(_run(burst()))
+    assert sum(c[0] == "take" for c in postgres.calls) == 1
 
 
 def test_health_names_the_refused_kinds() -> None:

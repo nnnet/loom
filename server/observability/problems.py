@@ -1084,9 +1084,11 @@ def _auth_attempt_problems(state: HealthState) -> list[Problem]:
         Problem(
             "auth_attempts_full",
             "warn",
-            f"attempts from new addresses or identifiers reached their bound for {kinds} "
-            "(seen by this process within 15 minutes), so such attempts answer 429 until "
-            "older ones leave the window; keys that already made an attempt are let in.",
+            f"attempts from keys with no attempt in their window (an address, identifier or "
+            f"workload trust) reached their bound for {kinds} (seen by this process within "
+            "15 minutes), so every such attempt answers 429 until older ones leave the "
+            "window, even from a person who has signed in before; only keys that made an "
+            "attempt within the window are let in.",
             "Rate-limit the sign-in, sign-up and token routes by network at the proxy, or "
             "raise LOOM_AUTH_ATTEMPTS_NEW_KEYS_PER_WINDOW when the traffic is real.",
             source="runtime",

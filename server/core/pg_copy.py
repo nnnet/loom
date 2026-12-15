@@ -55,7 +55,7 @@ class Copy:
 
 
 async def copy_at_boot(ch: Any, copies: Sequence[Copy]) -> int:
-    """Under the Postgres authority, finish each of `copies` (`server.boot.table_copies`)
+    """Under the Postgres authority, finish each of `copies` (`server.boot.copy_tables`)
     an earlier boot did not; the rows copied."""
     if not pg.enabled():
         return 0

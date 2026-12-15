@@ -1579,8 +1579,20 @@ hashed key and 10 seconds, read and raised on the Postgres clock and deleted onc
 longest window their kind counts over (`server/auth/pg_attempts.py`), and the rows keys with
 no attempt in the window may write are bounded per kind: such a key spends one of
 `LOOM_AUTH_ATTEMPTS_NEW_KEYS_PER_WINDOW` admissions per window, counted across processes in
-`loom.auth_attempt_slots`, and past the bound it is refused with 429 while a key that
-already made an attempt is counted as before ([storage layout](storage-layout.md)).
+`loom.auth_attempt_slots`, and past the bound it is refused with 429 while a key that made
+an attempt within the window is counted as before ([storage layout](storage-layout.md)).
+
+That bound trades availability for a strict limit on the rows unauthenticated traffic
+writes. A key holds a row only while its last attempt is inside its kind's window (15
+minutes for a password or OIDC sign-in), so a person who has not tried within it is a new
+key too: while a kind's bound is spent, every such attempt is refused, theirs included, for
+every org of the deployment. About 550 attempts a second from keys not seen in the window
+(distinct addresses or IPv6 /64s for an address-keyed kind; distinct identifiers from about
+10,000 /64s for `login.identifier`, as each /64 may make 50 sign-in attempts a window) keep
+that kind refused for as long as they last. `/v1/health` reports `auth_attempts_full`; a
+per-network rate limit at the proxy in front of Loom, or a higher
+`LOOM_AUTH_ATTEMPTS_NEW_KEYS_PER_WINDOW` (read live), is the remedy. ClickHouse-only has no
+such bound, and so neither this refusal nor a limit on the rows such traffic writes.
 
 ### An org's own sign-in connection
 
