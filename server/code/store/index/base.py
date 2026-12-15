@@ -373,6 +373,18 @@ class CodeRepoBase:
         )
         return {str(r["state_key"]): str(r["state_value"]) for r in rows}
 
+    async def state_of_keys(self, org: str, ns: str, keys: list[str]) -> dict[str, str]:
+        """key -> value of the namespace's non-empty state rows among `keys`."""
+        rows = await self._ch.query_all(
+            """
+            SELECT state_key, state_value FROM loom.code_index_state FINAL
+            WHERE org = {org:String} AND namespace = {ns:String}
+              AND state_key IN {keys:Array(String)} AND state_value != ''
+            """,
+            {"org": org, "ns": ns, "keys": sorted(keys)},
+        )
+        return {str(r["state_key"]): str(r["state_value"]) for r in rows}
+
     async def delete_state_keys(self, org: str, ns: str, keys: list[str]) -> None:
         """Every version of those state rows: a cursor that named an address leaves no
         older version behind."""

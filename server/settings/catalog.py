@@ -3905,8 +3905,13 @@ class MemorySettings(BaseModel):
     # still show the stored states but no longer hide a memory, as nothing keeps them
     # current.
     memory_code_links_enabled: bool = True
-    # Seconds between link passes.
+    # Seconds between link passes; under the Postgres authority also how long a pass's link
+    # phase starts new pages of memory writes, so an erasure waits at most about this for
+    # the lease the phase holds.
     memory_code_links_interval_seconds: int = 60
+    # Seconds before the next link pass when one under the Postgres authority left a
+    # namespace's writes unread (at least 1).
+    memory_code_links_behind_interval_seconds: int = Field(default=5, ge=1)
     # Seconds a code-links pass may run before the supervisor abandons it.
     memory_code_links_max_pass_seconds: float = Field(default=600.0, gt=0)
     # Rows per page of memory writes to link or pending links to recheck (at least 1).
@@ -3918,7 +3923,8 @@ class MemorySettings(BaseModel):
     # inserts running at the same moment are visible before the cursor passes them (at
     # least 10). A write visible later than this is passed and stays unlinked until a
     # backfill reads it; a longer wait makes that rarer and links every write that much
-    # later.
+    # later. ClickHouse-only: under the Postgres authority the pass reads committed
+    # revisions by seq, which needs no wait.
     memory_code_links_settle_seconds: int = Field(default=60, ge=10)
     # Days to retry a code-shaped name absent from trunk, measured when each pending scan starts.
     memory_code_links_pending_days: int = Field(default=14, ge=1)

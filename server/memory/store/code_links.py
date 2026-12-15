@@ -737,6 +737,79 @@ async def backfill_page(
     return idents, await _heads(ch, idents)
 
 
+async def rescan_page(
+    org: str,
+    namespace: str,
+    after: tuple[str, ...] | None,
+    limit: int,
+    code_namespaces: Sequence[str],
+    *,
+    ch: _CHClient | None = None,
+) -> tuple[list[tuple[str, ...]], list[dict[str, Any]]]:
+    """`backfill_page` within one org's range of loom.memory's sort key, or one namespace's
+    ('' for the whole org), after `after`; Postgres mode's rescan of a repositioned range.
+    Beside `backfill_page`'s legs it reads the identities that hold live PR and issue refs,
+    which lose them once they name no repository. Run under `ch.sequential_reads()`: it
+    must see every row published before the caller's watermark read."""
+    ch = ch or _default_client()
+    start = after or (org, namespace, "", "", "", "")
+    params = {"org": org, "ns": namespace, "cns": list(code_namespaces), "lim": int(limit)}
+    params |= after_key_params(start)
+    within = "org = {org:String}" + (" AND namespace = {ns:String}" if namespace else "")
+    within += f" AND {after_key_sql(IDENTITY, ('String',) * 6)}"
+    order = "ORDER BY org, namespace, agent, user_id, session_id, memory_key"
+    keys = await ch.query_all(
+        f"""
+        SELECT org, namespace, agent, user_id, session_id, memory_key
+        FROM (
+            SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key
+            FROM loom.memory
+            WHERE {within} AND tombstoned_at IS NULL
+              AND (arrayExists(t -> startsWith(t, 'repo:'), tags)
+                   OR namespace IN {{cns:Array(String)}})
+            {order} LIMIT {{lim:UInt32}}
+            UNION DISTINCT
+            SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key
+            {_LIVE} AND {within}
+            {order} LIMIT {{lim:UInt32}}
+            UNION DISTINCT
+            SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key
+            FROM {REFS_TABLE} WHERE {within} AND tombstoned_at IS NULL
+            {order} LIMIT {{lim:UInt32}}
+        )
+        {order} LIMIT {{lim:UInt32}}
+        """,
+        params=params,
+    )
+    idents = [tuple(str(k[c]) for c in IDENTITY) for k in keys]
+    return idents, await _heads(ch, idents)
+
+
+async def queue_namespaces(since_us: int, *, ch: _CHClient | None = None) -> list[tuple[str, str]]:
+    """The (org, namespace) of every write queued at or after `since_us` (µs), by the
+    queue's sort key: the namespaces Postgres mode's first pass rescans for the writes the
+    queue's reader had not linked. Run under `ch.sequential_reads()`."""
+    rows = await (ch or _default_client()).query_all(
+        "SELECT DISTINCT org, namespace FROM loom.memory_code_link_queue "
+        "WHERE queued_at >= fromUnixTimestamp64Micro(toInt64({since:Int64}))",
+        params={"since": int(since_us)},
+    )
+    return sorted((str(r["org"]), str(r["namespace"])) for r in rows)
+
+
+QUEUE_VIEW = "memory_code_link_queue_mv"
+
+
+async def queue_view_listed(*, ch: _CHClient | None = None) -> bool:
+    """Whether `system.tables` lists the view that queues every loom.memory insert."""
+    row = await (ch or _default_client()).query_one(
+        "SELECT count() AS n FROM system.tables WHERE database = currentDatabase() "
+        "AND name = {view:String}",
+        params={"view": QUEUE_VIEW},
+    )
+    return bool(row and int(row["n"]))
+
+
 _IDENTS = "Array(Tuple(String, String, String, String, String, String))"
 
 
@@ -816,6 +889,14 @@ async def memory_heads_in(ids: Sequence[tuple[str, str, str]]) -> list[dict[str,
     of orgs, in one durable read: every head of each triple's namespace that holds its
     id."""
     return [_pg_head(h) for h in await pg_memory.heads_holding_ids_in(ids)]
+
+
+async def revision_page(shares: Sequence[pg_memory.LinkShare]) -> pg_memory.LinkPage:
+    """Under Postgres, a page of committed revisions and their heads
+    (`pg_memory.link_page`), the heads in `_HEADS`' columns."""
+    page = await pg_memory.link_page(shares)
+    page.heads = [_pg_head(h) for h in page.heads]
+    return page
 
 
 # A memory as a link names it: its identity without the org, then its memory_id.

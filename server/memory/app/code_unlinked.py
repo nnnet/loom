@@ -10,6 +10,7 @@ and the pass's own cursors. Nothing is resolved again.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any
@@ -18,15 +19,19 @@ from server.code.app import memory_links as code
 from server.code.app.anchor_reads import Cursor
 from server.code.domain.anchor import mentions
 from server.code.domain.index.repos import configured_repos, derived_once
+from server.core import pg
+from server.core.ch import sequential_reads
 from server.memory.app import code_link_pass as link_pass
+from server.memory.app.code_link_cursors import SeqCursor, rescan_after
 from server.memory.app.code_link_reads import (
     code_namespace_for,
     memory_inputs,
     readable_namespaces,
 )
 from server.memory.app.code_links import AWAITING_INDEX
-from server.memory.domain.code_link_keys import IDENTITY
+from server.memory.domain.code_link_keys import IDENTITY, rescan_key, seq_key
 from server.memory.store import code_links as store
+from server.memory.store import pg_memory
 
 # The causes, in the order namespace.validate lists them.
 NO_REPOSITORY = "no_repository"  # it names no indexed repository the caller may read
@@ -76,6 +81,49 @@ class _Pass:
         return self.backfilled or ident <= self.backfill_at
 
 
+class _Revisions:
+    """Under Postgres, how far the link pass has read a namespace: its cursor, the rescan
+    entries of the namespace and of its org, the cell-wide backfill, and the seq of the
+    head of each memory asked about."""
+
+    def __init__(
+        self,
+        cursor: SeqCursor,
+        rescans: list[tuple[str, ...] | None],
+        backfill: dict[str, Any],
+        seqs: dict[str, int],
+    ) -> None:
+        self.cursor, self.rescans, self.seqs = cursor, rescans, seqs
+        self.backfilled = bool(backfill.get("done"))
+        self.backfill_at = tuple(str(v) for v in backfill.get("after") or ())
+
+    @classmethod
+    async def read(cls, org: str, namespace: str, heads: list[dict[str, Any]]) -> _Revisions:
+        names = [seq_key(org, namespace), rescan_key(org, namespace), rescan_key(org), "backfill"]
+        with sequential_reads():  # a cursor moved or an entry written on another replica
+            found = await code.named_worker_cursors(names, namespace=code.MEMORY_CURSOR_NS)
+        seq = found.get(names[0])
+        return cls(
+            SeqCursor.from_json(seq) if seq else SeqCursor(),
+            [rescan_after(found[n]) for n in names[1:3] if n in found],
+            json.loads(found.get("backfill") or "{}"),
+            await pg_memory.head_seqs(org, namespace, [str(h["mid"]) for h in heads]),
+        )
+
+    def has_read(self, org: str, memory: dict[str, Any]) -> bool:
+        """The pass read `memory` as it is now: its cursor is at or past its head's seq and
+        does not list it as parked, and neither a rescan of its range nor the cell-wide
+        backfill still has its identity ahead."""
+        seq = self.seqs.get(str(memory["mid"]))
+        parked = {s for s, _ in self.cursor.parked}
+        if seq is None or seq > self.cursor.seq or seq in parked:
+            return False
+        ident = (org, *(str(memory[c]) for c in IDENTITY[1:]))
+        if any(after is None or ident > after for after in self.rescans):
+            return False
+        return self.backfilled or ident <= self.backfill_at
+
+
 async def unlinked(
     org: str, namespace: str, keys: Sequence[str] | None = None
 ) -> dict[str, list[dict[str, str]]]:
@@ -106,7 +154,7 @@ async def unlinked(
         org, namespace, [m for m, c in named.items() if c in readable]
     ):
         made[a["mid"]].append(a)
-    read: _Pass | None = None
+    read: _Pass | _Revisions | None = None
     for h in heads:
         cns = named[h["mid"]]
         row = {"memory_key": str(h["memory_key"]), "memory_id": str(h["mid"])}
@@ -121,6 +169,8 @@ async def unlinked(
             waits = "index" if any(a["qualified_name"] == AWAITING_INDEX for a in mine) else "trunk"
             out[PENDING].append(row | {"waits_for": waits})
             continue
+        if read is None and pg.enabled():
+            read = await _Revisions.read(org, namespace, heads)
         read = read or await _Pass.read()
         if not read.has_read(org, h):
             out[PENDING].append(row | {"waits_for": "link_pass"})

@@ -117,12 +117,24 @@ async def backfill(
     that fell behind the queue's TTL), and drop the links of memories no longer stored.
     Returns where the next page starts; None when the scan is done."""
     idents, heads = await store.backfill_page(after, limit, code.code_namespaces())
+    await link_identities(idents, heads, result, refused=refused)
+    return idents[-1] if len(idents) == limit else None
+
+
+async def link_identities(
+    idents: Sequence[tuple[str, ...]],
+    heads: list[dict[str, Any]],
+    result: link_pass.PassResult,
+    *,
+    refused: Collection[str],
+) -> None:
+    """Link the `heads` a page of identities (`idents`) read, and drop the links of the
+    identities no longer stored."""
     stored = {tuple(str(h[c]) for c in IDENTITY) for h in heads}
     gone = await store.for_identities([i for i in idents if i not in stored])
     await store.insert(store.tombstones(gone))
     result.unlinked += len(gone)
     await link_memories(heads, result, refused=refused)
-    return idents[-1] if len(idents) == limit else None
 
 
 async def _link_org(

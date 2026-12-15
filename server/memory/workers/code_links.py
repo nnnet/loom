@@ -7,10 +7,11 @@ every repository's links to its indexed head and run the memories' `revise` poli
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from server.core import org_registry
+from server.core import org_registry, pg
 from server.memory.store.key_write_lock import LeaseBusy
 from server.workers import pass_context
 from server.workers.status import log_pass_errors, record_pass
@@ -82,22 +83,47 @@ class Backfill:
 
 
 async def _link_writes(batch: int, result: PassResult) -> None:
-    """Link the queued writes, the backfill's next page and the event backfill's next
-    pages, and sweep unlinkable memories' links and refs."""
+    """Link the writes since the last pass (the queue's, or under Postgres the revisions'),
+    the backfill's next page and the event backfill's next pages, and sweep unlinkable
+    memories' links and refs."""
     from server.code.app import memory_links as code
     from server.code.app.anchor_reads import Cursor
-    from server.memory.app import code_links, event_refs
+    from server.memory.app import code_links
     from server.memory.store import code_links as store
 
     # One read for the whole pass; a shut gate takes nothing and keeps every cursor.
     refused = await org_registry.work_refused()
     if refused is None:
         return
+    if pg.enabled():
+        await _link_revisions(batch, result, refused)
+    else:
+        await _link_queue(batch, result, refused)
+    ns = code.MEMORY_CURSOR_NS
+    sweep_cursor = Cursor[dict[str, Any]]("sweep", {}, namespace=ns)
+    swept, dropped = await code_links.sweep_unlinkable(await sweep_cursor.read(), batch, result)
+    result.unlinked += dropped
+    await sweep_cursor.write(swept)
+    event_sweep = Cursor[dict[str, Any]]("event_sweep", {}, namespace=ns)
+    swept, dropped = await code_links.sweep_unlinkable(
+        await event_sweep.read(), batch, result, table=store.REFS_TABLE
+    )
+    result.event_refs_dropped += dropped
+    await event_sweep.write(swept)
+
+
+async def _link_queue(batch: int, result: PassResult, refused: list[str]) -> None:
+    """ClickHouse-only: link the queued writes, the backfill's next page and the event
+    backfill's next pages."""
+    from server.code.app import memory_links as code
+    from server.code.app.anchor_reads import Cursor
+    from server.memory.app import code_links, event_refs
+    from server.memory.store import code_links as store
+
     ns = code.MEMORY_CURSOR_NS
     queue_cursor = Cursor[list[Any] | None]("queue", None, namespace=ns)
     backfill_cursor = Cursor[dict[str, Any]]("backfill", {}, namespace=ns)
     repos_cursor = Cursor[list[list[str]]]("repos", [], namespace=ns)
-    sweep_cursor = Cursor[dict[str, Any]]("sweep", {}, namespace=ns)
     queue = await queue_cursor.read()
     stored = backfill = Backfill.from_json(await backfill_cursor.read())
     if queue is None:
@@ -139,15 +165,37 @@ async def _link_writes(batch: int, result: PassResult) -> None:
             backfill = backfill.read_to(page)
         await backfill_cursor.write(backfill.to_json())
         await event_refs.event_backfill(batch, result, refused=refused)
-    swept, dropped = await code_links.sweep_unlinkable(await sweep_cursor.read(), batch, result)
-    result.unlinked += dropped
-    await sweep_cursor.write(swept)
-    event_sweep = Cursor[dict[str, Any]]("event_sweep", {}, namespace=ns)
-    swept, dropped = await code_links.sweep_unlinkable(
-        await event_sweep.read(), batch, result, table=store.REFS_TABLE
+
+
+async def _link_revisions(batch: int, result: PassResult, refused: list[str]) -> None:
+    """Under Postgres: link the revisions committed since the last pass, read by seq, and
+    the ranges they leave to rescan (`code_link_cursors`), then the backfill's next page
+    and the event backfill's next pages. No new page starts once the link phase has run an
+    interval: the erasure steps of the link tables wait for the lease it holds."""
+    from server.code.app import memory_links as code
+    from server.code.app.anchor_reads import Cursor
+    from server.code.domain.index.repos import RegistryUnread
+    from server.memory.app import code_link_cursors, code_links, event_refs
+    from server.settings import settings
+
+    deadline = time.monotonic() + float(settings.memory_code_links_interval_seconds)
+    try:
+        configured = code.configured_code_namespaces()
+    except RegistryUnread:
+        configured = []
+    if not configured:
+        return  # nothing links, and every cursor stays where it is, as the queue's does
+    await code_link_cursors.link_revisions(
+        batch, result, refused=refused, configured=configured, deadline=deadline
     )
-    result.event_refs_dropped += dropped
-    await event_sweep.write(swept)
+    ns = code.MEMORY_CURSOR_NS
+    await Cursor[list[list[str]]]("repos", [], namespace=ns).write(configured)
+    backfill_cursor = Cursor[dict[str, Any]]("backfill", {}, namespace=ns)
+    backfill = Backfill.from_json(await backfill_cursor.read())
+    if not backfill.done:
+        page = await code_links.backfill(backfill.after, batch, result, refused=refused)
+        await backfill_cursor.write(backfill.read_to(page).to_json())
+    await event_refs.event_backfill(batch, result, refused=refused)
 
 
 __all__ = ["run_pass"]

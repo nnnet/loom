@@ -102,6 +102,10 @@ _CALLERS = {
     "an undelivered keeper answers the caller, and its usage event may name an id a "
     "failover leaves unheld (a first version) or on the key's older revision, which it "
     "then reinforces",
+    "server/memory/app/code_link_cursors.py": "the code-link worker's generations and "
+    "watermarks are read durably, and no cursor is set above them",
+    "server/memory/app/code_unlinked.py": "the heads' seqs tell a read memory from an "
+    "unread one for a report; sends nothing",
     "server/memory/app/conflicts.py": "refuses a write before its commit",
     "server/memory/app/curation.py": "scrubs delete; a row kept for a head a failover "
     "loses is residue the reconcile removes; the versions a history lists answer the "

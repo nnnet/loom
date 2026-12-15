@@ -122,3 +122,28 @@ def test_the_audit_log_is_checked_and_the_verifier_named(monkeypatch: pytest.Mon
     _, grade, detail = doctor._doctor_replica_consistency_check(SimpleNamespace())
     assert "audit_log" in asked[0]["tables"]
     assert grade == doctor.WARN and "an audit verifier pass" in detail
+
+
+@pytest.mark.parametrize("postgres", [True, False])
+def test_the_code_link_worker_s_tables_are_checked_under_postgres_only(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """Under Postgres the code-link worker's rescans, its first pass's read of the queue's
+    tail and its cursor reads rest on a sequential read seeing every acknowledged insert.
+    ClickHouse-only reads the queue a settle lag behind instead, and its line is
+    unchanged."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    asked: list[dict[str, list[str]]] = []
+
+    def query(_s: object, _sql: str, params: dict[str, list[str]]) -> list[dict[str, object]]:
+        asked.append(params)
+        return [{"table": "code_index_state", "total_replicas": 2}]
+
+    monkeypatch.setattr(doctor, "_doctor_ch_query", query)
+    _, grade, detail = doctor._doctor_replica_consistency_check(SimpleNamespace())
+    worker = {"memory", "memory_code_link_queue", "code_index_state"}
+    assert (worker <= set(asked[0]["tables"])) is postgres
+    assert ("the code-link worker's rescans" in detail) is postgres
+    assert grade == doctor.WARN

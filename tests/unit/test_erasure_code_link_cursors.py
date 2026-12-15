@@ -103,3 +103,71 @@ async def test_the_scrub_deletes_older_versions_when_the_current_one_names_someo
     # and each cursor read costs a synchronous delete
     assert "startsWith(state_key, {seen:String})" in read
     assert params["seen"] == f"{steps._SEEN_PREFIX}o/"
+
+
+class _RescanCH(_CH):
+    """The cursors of `_CH` and, under Postgres, the org's rescan entries."""
+
+    def __init__(self, entries: dict[str, Any]) -> None:
+        super().__init__()
+        self.entries = entries
+
+    async def query_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        if "{entries:String}" in sql:
+            self.sql.append((sql, dict(params or {})))
+            return [
+                {"state_key": k, "state_value": json.dumps(v), "version": 5}
+                for k, v in self.entries.items()
+            ]
+        return await super().query_all(sql, params)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("namespaces", "user"), [({"ns"}, ""), (set(), "alice")])
+async def test_under_postgres_a_rescan_entry_naming_an_erased_memory_reads_from_its_start(
+    monkeypatch: pytest.MonkeyPatch, namespaces: set[str], user: str
+) -> None:
+    # Fails on main: nothing reads the rescan entries, whose `after` names a memory.
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    entries = {
+        "rescan/o/": {"after": _BACKFILL["after"]},
+        "rescan/o/other": {"after": ["o", "other", "agent", "bob", "s1", "k"]},
+    }
+    ch = _RescanCH(entries)
+    await steps._scrub_link_cursors("o", namespaces, user, ch)  # type: ignore[arg-type]
+    assert [(r["state_key"], r["state_value"], r["version"]) for r in ch.inserted[-1:]] == [
+        ("rescan/o/", "{}", 6)
+    ]
+    read = next(params for sql, params in ch.sql if "{entries:String}" in sql)
+    assert read["entries"] == "rescan/o/"  # the erasing org's entries only
+    # every entry read drops its older versions, the one naming bob too
+    deletes = [p["key"] for sql, p in ch.sql if sql.startswith("DELETE") and "key" in p]
+    assert {"rescan/o/", "rescan/o/other"} <= set(deletes)
+
+
+@pytest.mark.asyncio
+async def test_clickhouse_only_scrubs_no_rescan_entry() -> None:
+    ch = _RescanCH({"rescan/o/": {"after": _BACKFILL["after"]}})
+    await steps._scrub_link_cursors("o", {"ns"}, "", ch)  # type: ignore[arg-type]
+    assert not any("{entries:String}" in sql for sql, _ in ch.sql)
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_namespace_erasure_deletes_its_cursor_and_rescan_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    ch = _RescanCH({})
+
+    async def counted(*args: Any, **kwargs: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(steps, "count_then_mutate", counted)
+    await steps.delete_code_links_by_namespace("o", ["ns", "ns2"], ch=ch)  # type: ignore[arg-type]
+    (delete, params), *_ = [(s, p) for s, p in ch.sql if "state_key IN" in s and "DELETE" in s]
+    assert params["keys"] == ["rescan/o/ns", "rescan/o/ns2", "seq/o/ns", "seq/o/ns2"]
+    assert "lightweight_deletes_sync = 2" in delete

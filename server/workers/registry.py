@@ -564,6 +564,7 @@ _WORKERS: tuple[_Worker, ...] = (
         "memory_code_links_interval_seconds",
         # a recheck of a big range writes as it goes and resumes; this bounds one pass
         max_pass_setting="memory_code_links_max_pass_seconds",
+        behind_interval="memory_code_links_behind_interval_seconds",
     ),
     _Worker(
         "code_doc_anchors",

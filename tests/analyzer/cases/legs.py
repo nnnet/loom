@@ -1025,6 +1025,36 @@ async def _link_pages(ch: RecordingCH, c: dict[str, Any]) -> None:
     await _unlinkable_under_postgres(ch, {ORG: {mid}}, code_links.TABLE)
 
 
+async def _revision_cursors(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """Postgres mode's link worker: a rescan page of a namespace or of the whole org, the
+    first pass's queue-tail and view reads, a read of named cursors, and the erasure's
+    scrub and delete of the cursors and rescan entries of the erased namespaces."""
+    from server.code.store.index.base import CodeRepoBase
+    from server.erasure.store import steps_memory
+    from server.memory.store import code_links
+
+    await code_links.rescan_page(ORG, "" if c["whole_org"] else NS, None, 5, ["code-a"], ch=ch)
+    await code_links.queue_namespaces(0, ch=ch)
+    await code_links.queue_view_listed(ch=ch)
+    await CodeRepoBase(ch).state_of_keys(ORG, "memory_code_links", [f"seq/{ORG}/{NS}"])  # type: ignore[arg-type]
+    await steps_memory._scrub_rescan_entries(ORG, {NS}, "bob", ch)  # type: ignore[arg-type]
+    await steps_memory._delete_namespace_cursors(ORG, {NS}, ch)  # type: ignore[arg-type]
+
+
+# The scrub finds one rescan entry whose `after` names a memory of the erased namespace.
+_RESCAN_ROWS = rows_by_substring(
+    {
+        "startsWith(state_key": [
+            {
+                "state_key": f"rescan/{ORG}/{NS}",
+                "state_value": f'{{"after": ["{ORG}", "{NS}", "{AGENT}", "-", "-", "k"]}}',
+                "version": 3,
+            }
+        ],
+    }
+)
+
+
 async def _unlinkable_under_postgres(
     ch: RecordingCH, by_org: dict[str, set[str]], table: str
 ) -> None:
@@ -1269,6 +1299,13 @@ def cases() -> list[Case]:
             "server.memory.store.code_links",
             _link_pages,
             {"after": (False, True)},
+        ),
+        Case(
+            "code_links.revision_cursors",
+            "server.memory.store.code_links",
+            _revision_cursors,
+            {"whole_org": (False, True)},
+            rows=_RESCAN_ROWS,
         ),
         Case(
             "code_links.unlinked_reads",

@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 
 from clickhouse_connect.driver.exceptions import DatabaseError
 
-from server.core import leases, object_store
+from server.core import leases, object_store, pg
 from server.core.background import gather_or_cancel
 from server.core.ch import class_timeout_s, own_write_reads, sequential_reads, statement_timeout
 from server.core.ch_errors import error_code
@@ -64,7 +64,7 @@ from server.knowledge.domain.chunk_terms import CHUNK_ROWS, FENCE_SECONDS, TERM_
 from server.knowledge.domain.ingest_states import OPEN_STATES
 from server.knowledge.domain.owed_originals import NEEDS_ORIGINAL, OPEN_JOB, OWED_SHAS
 from server.memory.domain import spelling_rollup_sql
-from server.memory.domain.code_link_keys import IDENTITY, LINK_KEY, REF_KEY
+from server.memory.domain.code_link_keys import IDENTITY, LINK_KEY, REF_KEY, rescan_key, seq_key
 from server.memory.domain.entity_identity import PERSON_KINDS
 from server.settings import settings
 
@@ -1414,28 +1414,71 @@ async def _scrub_link_cursors(
         },
     )
     for r in rows:
-        version = int(r["version"])
         value = _scrubbed(str(r["state_key"]), str(r["state_value"]), org, namespaces, user_id)
-        if value is not None:
-            version += 1
-            await ch.insert(
-                _CURSORS,
-                [
-                    {
-                        "org": "",
-                        "namespace": _LINK_CURSOR_NS,
-                        "state_key": r["state_key"],
-                        "state_value": value,
-                        "updated_at": naive_utc_now(),
-                        "version": version,
-                    }
-                ],
-            )
+        await _rewrite_link_cursor(ch, str(r["state_key"]), value, int(r["version"]))
+    if pg.enabled():
+        await _scrub_rescan_entries(org, namespaces, user_id, ch)
+
+
+async def _rewrite_link_cursor(ch: _CHClient, key: str, value: str | None, version: int) -> None:
+    """Write `value` over the link worker's cursor `key` read at `version` (none when it
+    is None), and delete every older version of it."""
+    if value is not None:
+        version += 1
+        await ch.insert(
+            _CURSORS,
+            [
+                {
+                    "org": "",
+                    "namespace": _LINK_CURSOR_NS,
+                    "state_key": key,
+                    "state_value": value,
+                    "updated_at": naive_utc_now(),
+                    "version": version,
+                }
+            ],
+        )
+    await ch.execute(
+        f"DELETE FROM {_CURSORS} WHERE org = '' AND namespace = {{ns:String}} "
+        "AND state_key = {key:String} AND version < {v:UInt64} "
+        "SETTINGS lightweight_deletes_sync = 2",
+        params={"ns": _LINK_CURSOR_NS, "key": key, "v": version},
+    )
+
+
+async def _scrub_rescan_entries(
+    org: str, namespaces: set[str], user_id: str, ch: _CHClient
+) -> None:
+    """Under Postgres, the org's rescan entries (`code_link_keys.rescan_key`) whose `after`
+    names an erased memory read their range again from its start; every older version of
+    them is deleted. An entry's key names a range, never a memory."""
+    rows = await ch.query_all(
+        f"SELECT state_key, state_value, version FROM {_CURSORS} FINAL "
+        "WHERE org = '' AND namespace = {ns:String} AND startsWith(state_key, {entries:String})",
+        params={"ns": _LINK_CURSOR_NS, "entries": rescan_key(org)},
+    )
+    for r in rows:
+        after = json.loads(str(r["state_value"]) or "{}").get("after")
+        names = (
+            bool(after)
+            and after[_ORG] == org
+            and (after[_NS] in namespaces or bool(user_id) and after[_UID] == user_id)
+        )
+        await _rewrite_link_cursor(
+            ch, str(r["state_key"]), "{}" if names else None, int(r["version"])
+        )
+
+
+async def _delete_namespace_cursors(org: str, namespaces: set[str], ch: _CHClient) -> None:
+    """Under Postgres, the erased namespaces' cursors over their revisions and their rescan
+    entries: the next pass reads each namespace from seq 0, past the erased seqs, which
+    read empty."""
+    keys = sorted(k for ns in namespaces for k in (seq_key(org, ns), rescan_key(org, ns)))
+    for part in chunks(keys):
         await ch.execute(
             f"DELETE FROM {_CURSORS} WHERE org = '' AND namespace = {{ns:String}} "
-            "AND state_key = {key:String} AND version < {v:UInt64} "
-            "SETTINGS lightweight_deletes_sync = 2",
-            params={"ns": _LINK_CURSOR_NS, "key": r["state_key"], "v": version},
+            "AND state_key IN {keys:Array(String)} SETTINGS lightweight_deletes_sync = 2",
+            params={"ns": _LINK_CURSOR_NS, "keys": part},
         )
 
 
@@ -1459,6 +1502,8 @@ async def delete_code_links_by_namespace(
             ch=ch,
         )
     names = {namespace} if isinstance(namespace, str) else set(namespace)
+    if pg.enabled():
+        await _delete_namespace_cursors(org, names, ch or _default_client())
     await _scrub_link_cursors(org, names, "", ch)
     return n
 
@@ -1918,8 +1963,6 @@ async def _others_owed_originals(org: str, user_id: str, pairs: list[_Original])
     extraction artifacts of other writers' unpublished commits in the org are, or the
     originals their open ingestion jobs read: one batch's worth at most, however many
     deliveries or jobs are open."""
-    from server.core import pg
-
     # No delivery or job holds an org, or a namespace, Postgres cannot store.
     pairs = [p for p in pairs if not pg.unstorable(list(p))]
     if not pg.enabled() or pg.unstorable([org]) or not pairs:

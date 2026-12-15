@@ -728,6 +728,18 @@ async def worker_cursors(prefix: str, *, namespace: str) -> dict[str, str]:
     return await CodeRepo().state_with_prefix("", namespace, prefix)
 
 
+async def named_worker_cursors(names: Sequence[str], *, namespace: str) -> dict[str, str]:
+    """name -> value of those of a worker's cursors under `namespace` that are set."""
+    return await CodeRepo().state_of_keys("", namespace, list(names))
+
+
+async def write_worker_cursors(values: Mapping[str, str], *, namespace: str) -> None:
+    """Several of a worker's cursors: one version read and one insert for each group of
+    names one parameter carries (`CodeRepo.set_states`)."""
+    if values:
+        await CodeRepo().set_states("", namespace, dict(values))
+
+
 async def delete_worker_cursors(names: Sequence[str], *, namespace: str) -> None:
     """Every version of those cursors."""
     if names:

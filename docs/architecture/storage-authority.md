@@ -1527,6 +1527,62 @@ searches in those namespaces wait for it at the barrier. A redaction or an erasu
 a claimed delivery waits behind that commit up to `LOOM_PG_COMMIT_LOCK_TIMEOUT_MS`, then
 answers its retryable 503, as its own commit would while the standby is down.
 
+### The code-link worker's cursors
+
+Under the Postgres authority the code-link worker reads each namespace's committed revisions
+by `seq` from `memory_revisions` (`server/memory/app/code_link_cursors.py`); ClickHouse-only
+reads the queue `memory_code_link_queue`. The worker's keys are rows of `code_index_state`
+(org `''`, namespace `memory_code_links`), written only under its `code_links/queue` lease:
+
+- `seq/<org>/<namespace>`, the namespace's cursor: the last `seq` read, the parked
+  memory-row seqs at or below it still to read, and `at`, a time no unread revision was
+  committed more than an hour before, which bounds a read of the hourly-partitioned journal.
+  It holds seqs and never a memory id.
+- `rescan/<org>/<namespace>` or `rescan/<org>/`, a range of `loom.memory` to read again,
+  with the identity its rescan has reached; an entry written again starts from the range's
+  start.
+- `revisions`, the marker that the first pass has run.
+
+A pass reads its generations once, inside `pg.durable_transaction()`, leaving out policy
+scopes and deleted orgs, and writes no cursor above them, so no failover takes back a seq a
+cursor has passed. Its pages read the revisions after each cursor, with their heads, in one
+durable transaction, and give each namespace a share of the batch; a share that reads one
+more revision than it processes keeps its cursor at the last one processed, and a short
+share moves the cursor to the generation. The marker, cursor and entry read, the rescan
+pages and the first pass's queue read run under `ch.sequential_reads()`, so whichever
+replica answers sees every key written and every row published before them.
+
+A cursor is moved past revisions only to its link watermark: one below the namespace's first
+revision whose memory row is owed to ClickHouse and not parked, or its generation when none
+is. The parked seqs at or below it are listed in the cursor, so a parked first write is
+linked from its Postgres head, and the namespace's rescan entry is written before the cursor
+moves, so the rows ClickHouse holds below it are read again. A cursor is moved so by:
+
+- the first pass, which sets every cursor at its watermark and writes an entry for each
+  namespace the queue holds writes of after the queue reader's cursor (or restarts the
+  cell-wide backfill when that cursor is missing or older than the queue's TTL), then the
+  marker; a pass cut before the marker runs it again whole. Without the marker and with the
+  view gone, the pass writes the marker and every namespace starts from seq 0;
+- a repository configured since the last pass, the queue reader's last pass included, which
+  writes its org's entry and moves each of the org's cursors to the lesser of itself and its
+  watermark;
+- the Behind rule, for a namespace whose first unread revision is older than the queue's
+  TTL;
+- a rewind, for a cursor above its generation.
+
+A refused org's cursors and entries hold, and are read once the org is active again. The
+keys of an org the generation read returns no namespace of, a deleted org's, are deleted. A
+namespace erasure deletes the namespace's cursor and entry, and the next pass reads it from
+seq 0, past the erased seqs, which read empty. A user or namespace erasure resets the
+`after` of an entry that names an erased memory.
+
+After a Postgres restore, `loom reconcile --restored postgres --apply` deletes each cursor
+above its restored generation, writing its namespace's entry first, since a later commit
+would reuse the seqs above it.
+
+`tests/unit/test_link_cursor_model.py` explores these steps against failover, restore,
+parked deliveries, lagging replicas and refused orgs.
+
 ### Retention sweeps
 
 Rows that have served their time are deleted by two always-on workers, not by the

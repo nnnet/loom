@@ -326,8 +326,8 @@ async def event_backfill(
 ) -> None:
     """Extract a few pages of every memory that may name code, once per `CUE_VERSION`:
     the queue delivers only what is written after a build starts extracting. An hour
-    after the scan finishes, re-read the queue once (`_catch_up`). A newer build's scan
-    is left alone."""
+    after the scan finishes, re-read the queue once (`_catch_up`), or under Postgres run
+    the scan once more. A newer build's scan is left alone."""
     cursor = Cursor[dict[str, Any]]("event_backfill", {}, namespace=code.MEMORY_CURSOR_NS)
     eb = EventBackfill.from_json(await cursor.read())
     if eb.cue_version > CUE_VERSION:
@@ -344,7 +344,10 @@ async def event_backfill(
             eb = eb.read_to(idents[-1] if len(idents) == batch else None)
             await cursor.write(eb.to_json())  # after each page: a failed pass resumes here
         waited = time.time_ns() - eb.done_at > _CATCH_UP_AFTER_S * 10**9
-        if eb.done and not eb.caught_up and waited:
+        if eb.done and not eb.caught_up and waited and pg.enabled():
+            # Postgres mode reads no queue: the scan runs once more instead
+            await cursor.write(replace(eb, after=None, done=False, caught_up=True).to_json())
+        elif eb.done and not eb.caught_up and waited:
             eb = await _catch_up(eb, batch, result, refused=refused, deadline=deadline)
             await cursor.write(eb.to_json())
 

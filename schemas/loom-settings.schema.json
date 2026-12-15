@@ -5137,6 +5137,12 @@
           "type": "integer",
           "description": "Rows per page of memory writes to link or pending links to recheck (at least 1)."
         },
+        "memory_code_links_behind_interval_seconds": {
+          "default": 5,
+          "minimum": 1,
+          "type": "integer",
+          "description": "Seconds before the next link pass when one under the Postgres authority left a namespace's writes unread (at least 1)."
+        },
         "memory_code_links_enabled": {
           "default": true,
           "type": "boolean",
@@ -5145,7 +5151,7 @@
         "memory_code_links_interval_seconds": {
           "default": 60,
           "type": "integer",
-          "description": "Seconds between link passes."
+          "description": "Seconds between link passes; under the Postgres authority also how long a pass's link phase starts new pages of memory writes, so an erasure waits at most about this for the lease the phase holds."
         },
         "memory_code_links_max_pass_seconds": {
           "default": 600.0,
@@ -5188,7 +5194,7 @@
           "default": 60,
           "minimum": 10,
           "type": "integer",
-          "description": "Seconds the memory code-link pass stays behind the newest queued memory write, so inserts running at the same moment are visible before the cursor passes them (at least 10). A write visible later than this is passed and stays unlinked until a backfill reads it; a longer wait makes that rarer and links every write that much later."
+          "description": "Seconds the memory code-link pass stays behind the newest queued memory write, so inserts running at the same moment are visible before the cursor passes them (at least 10). A write visible later than this is passed and stays unlinked until a backfill reads it; a longer wait makes that rarer and links every write that much later. ClickHouse-only: under the Postgres authority the pass reads committed revisions by seq, which needs no wait."
         },
         "memory_code_links_sweep_interval_s": {
           "default": 3600,

@@ -4589,8 +4589,14 @@ settings:
   # states but no longer hide a memory, as nothing keeps them current. [restart]
   # memory_code_links_enabled: true
 
-  # Seconds between link passes. [restart]
+  # Seconds between link passes; under the Postgres authority also how long a pass's
+  # link phase starts new pages of memory writes, so an erasure waits at most about this
+  # for the lease the phase holds. [restart]
   # memory_code_links_interval_seconds: 60
+
+  # Seconds before the next link pass when one under the Postgres authority left a
+  # namespace's writes unread (at least 1). [restart]
+  # memory_code_links_behind_interval_seconds: 5
 
   # Seconds a code-links pass may run before the supervisor abandons it. [restart]
   # memory_code_links_max_pass_seconds: 600.0
@@ -4607,7 +4613,8 @@ settings:
   # inserts running at the same moment are visible before the cursor passes them (at
   # least 10). A write visible later than this is passed and stays unlinked until a
   # backfill reads it; a longer wait makes that rarer and links every write that much
-  # later. [restart]
+  # later. ClickHouse-only: under the Postgres authority the pass reads committed
+  # revisions by seq, which needs no wait. [restart]
   # memory_code_links_settle_seconds: 60
 
   # Days to retry a code-shaped name absent from trunk, measured when each pending scan

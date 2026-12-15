@@ -382,6 +382,10 @@ _SEQUENTIAL_TABLES = (
     "chunk_vector_state",
     "audit_log",
 )
+# Under the Postgres authority also the code-link worker's: its rescans of loom.memory,
+# its first pass's read of the queue's tail, and its read of its cursors, rescan entries
+# and first-pass marker, each of which must see every row acknowledged before it.
+_SEQUENTIAL_TABLES_PG = ("memory", "memory_code_link_queue", "code_index_state")
 
 
 def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
@@ -394,7 +398,12 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     evidence read, the originals sweep's read, a skill save's compare-and-set and
     per-namespace bounds, a skill fetch's archive gate, a vector index reset, the
     state read of a write an erasure overtook or an audit verifier pass on one replica
-    can miss another's write. SharedMergeTree and one server are exact."""
+    can miss another's write; under the Postgres authority so can the code-link worker's
+    rescans and its reads of the queue's tail and of its cursors, which then leave a
+    write unlinked until it is rewritten. SharedMergeTree and one server are exact."""
+    from server.core import pg
+
+    tables = [*_SEQUENTIAL_TABLES, *(_SEQUENTIAL_TABLES_PG if pg.enabled() else ())]
     sql = (
         "SELECT table, total_replicas FROM system.replicas WHERE database = {db:String} "
         "AND table IN {tables:Array(String)} AND total_replicas > 1 AND table IN ("
@@ -402,24 +411,29 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
         "AND engine LIKE 'Replicated%') FORMAT JSONEachRow"
     )
     try:
-        rows = _doctor_ch_query(
-            settings, sql, {"db": database(), "tables": list(_SEQUENTIAL_TABLES)}
-        )
+        rows = _doctor_ch_query(settings, sql, {"db": database(), "tables": tables})
     except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
         return ("replica_consistency", WARN, f"could not read system.replicas: {e}")
     if not rows:
         return ("replica_consistency", PASS, "sequential reads see every acknowledged insert")
-    tables = ", ".join(f"loom.{r['table']} ({r['total_replicas']} replicas)" for r in rows)
+    named = ", ".join(f"loom.{r['table']} ({r['total_replicas']} replicas)" for r in rows)
     return (
         "replica_consistency",
         WARN,
-        f"{tables}: a sign-in limit, a signing-key retire, a task.create retry, a "
+        f"{named}: a sign-in limit, a signing-key retire, a task.create retry, a "
         "coverage ready event, the document bucket's walk or user erasure, a knowledge "
         "delete's read after a restore, a knowledge head's check, an erasure's evidence "
         "read, the originals sweep's read, a skill save's compare-and-set and "
         "per-namespace bounds, a skill fetch's archive gate, a vector index reset, the "
         "state read of a write an erasure overtook or an audit verifier pass on one "
-        "replica can miss another's write. Send every Loom process to one replica.",
+        "replica can miss another's write"
+        + (
+            "; the code-link worker's rescans and its reads of the queue's tail and of its "
+            "cursors can miss one and leave a write unlinked"
+            if pg.enabled()
+            else ""
+        )
+        + ". Send every Loom process to one replica.",
     )
 
 

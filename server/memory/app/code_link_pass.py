@@ -46,6 +46,9 @@ class PassResult:
     errors: list[str] = field(default_factory=list)
     # legs left alone because this host has no mirror of their repository, each with why
     skipped: list[str] = field(default_factory=list)
+    # under Postgres, the reads by seq (`code_link_cursors`): revisions read, namespaces
+    # left behind and since when, rescan entries pending
+    revisions: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -62,7 +65,7 @@ class PassResult:
             "event_refs_dropped": self.event_refs_dropped,
             "skipped": self.skipped[:5],
             "errors": len(self.errors),
-        }
+        } | ({"revisions": self.revisions} if self.revisions is not None else {})
 
     def skip(self, leg: str, why: str) -> None:
         """A leg (one repository's link or recheck) not run because this host has no
