@@ -64,13 +64,11 @@ from server.erasure.app.saga import (
 )
 from server.erasure.app.saga_steps import (
     CH_AUTHORITY_STEPS,
-    NAMESPACE_STEPS,
     PG_AUTHORITY_STEPS,
     PG_ONLY_STEPS,
-    SESSION_STEPS,
-    USER_STEPS,
     ErasureStepError,
     erased_scope,
+    steps_for,
 )
 from server.erasure.domain.failure_reason import REPLAY_PENDING_REASON
 from server.erasure.domain.scopes import parse_namespace_list, parse_session_scope, shown_scope
@@ -131,20 +129,11 @@ async def copy_refusals(entries: Sequence[Mapping[str, Any]], point: datetime) -
     return copied
 
 
-def _saga_steps(scope_type: str) -> tuple[tuple[str, Any], ...]:
-    """The Loom steps of a scope's saga, in saga order."""
-    if scope_type == "user_id":
-        return USER_STEPS
-    if scope_type == "session":
-        return SESSION_STEPS
-    return NAMESPACE_STEPS
-
-
 def _replayed(scope_type: str, restored: Restored) -> list[tuple[str, Any]]:
     """The Loom steps a replay runs on the restored store, in saga order (the external
     backends and the census are never among them). A session saga's steps all reach
     ClickHouse only, so a Postgres restore replays none of them."""
-    steps = _saga_steps(scope_type)
+    steps = steps_for(scope_type)
     if restored == "clickhouse":
         left_out = PG_AUTHORITY_STEPS | CH_AUTHORITY_STEPS
         return [(n, step) for n, step in steps if n not in left_out]
@@ -256,7 +245,7 @@ async def replay(entry: Mapping[str, Any], restored: Restored, point: datetime) 
     )
     steps = [s for s in _replayed(input.scope_type, restored) if s[0] not in done]
     await _run_steps(input, erasure_id, steps, row)
-    names = [n for n, _ in _saga_steps(input.scope_type)]
+    names = [n for n, _ in steps_for(input.scope_type)]
     await checkpoint(
         row=row,
         status="completed",

@@ -2567,8 +2567,8 @@ and always re-runs `verify.residue`. Every step deletes, none tombstones: lightw
 rest, each mutation tagged and polled to completion, and the census counts every row of the
 scope. `tests/unit/test_every_table_is_classified.py` fails on a table in none of the four
 lists. A lightweight delete leaves its rows masked in their parts until the compaction pass
-rewrites them. The first pass that started after the saga completed and left no table of its
-scope masked stamps its `storage_clear_at` ([the compaction
+rewrites them. The first pass that started after the saga completed and left masked no table
+the saga deletes stamps its `storage_clear_at` ([the compaction
 pass](../features/memory/retention-and-erasure.md#the-compaction-pass)).
 
 A user-scope step reaches a table with no `user_id` column through a predicate that holds

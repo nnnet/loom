@@ -982,3 +982,13 @@ SESSION_STEPS: tuple[SessionStep, ...] = (
     ("run_ledger.delete", ledger_steps.delete_run_ledger_by_session),
     ("instance_transfers.drop", _step_drop_transfers_of_session),
 )
+
+
+def steps_for(scope_type: str) -> tuple[tuple[str, Any], ...]:
+    """The Loom steps of a scope's saga, in saga order: a user's, a session's, and a
+    namespace's for every namespace scope (one name or a list)."""
+    if scope_type == "user_id":
+        return USER_STEPS
+    if scope_type == "session":
+        return SESSION_STEPS
+    return NAMESPACE_STEPS

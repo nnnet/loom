@@ -116,7 +116,7 @@ Check the status of an in-flight erasure request (queued, running, completed, fa
 | `residue` | `dict[str, int]` | Nonzero counts by substrate; `{}` for a withheld mirror receipt does not prove absence. |
 | `verified_at` | `datetime \| None` | Census completion time (UTC), or `None` when incomplete, never run or withheld; a flat platform admin retains marked evidence. |
 | `census` | `dict[str, int] \| None` | Complete census counts including zeros, or `None` when unavailable or withheld. |
-| `storage_clear_at` | `datetime \| None` | When the rows the saga deleted had left every active ClickHouse part (UTC): the time the first compaction pass that started after the saga completed, and left no table of its scope masked, went through its tables. |
+| `storage_clear_at` | `datetime \| None` | When the rows the saga deleted had left every active ClickHouse part (UTC): the time the first compaction pass that started after the saga completed, and left masked no table the saga deletes, went through its tables. |
 | `purge` | `bool` | Whether the saga deleted its scope's rows: true for every saga this build runs; false for one an older build may have tombstoned (`loom erasure-re-verify --purge`). |
 | `sources_without_reader` | `list[SourceWithoutReader] \| None` | For a `user_id` erasure, the org's active sources (at most 100) in collections no person, group, agent or everyone grant reads now; `[]` for none or another scope, `None` when it could not be read. |
 | `sources_without_reader_truncated` | `bool` | True when the list is not whole: the org's collections hold more than the 1000 sources examined, or more than 100 of those have no reader. |

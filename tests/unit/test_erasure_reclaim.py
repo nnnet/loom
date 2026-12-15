@@ -1,11 +1,12 @@
 """The erasure compaction pass rewrites every table with masked parts, one at a time, once
 an `erasure_compaction_interval_hours`, and stamps `storage_clear_at` on the receipts of
-the erasures completed before it whose scope it left no table masked in.
+the erasures completed before it whose saga deletes no table it left masked.
 
 The tables go fewest masked bytes first. A table with no masked part when its turn comes
 gets no statement; a table with a mutation running gets its `APPLY DELETED MASK` only once
 the mutation is done, and the pass waits for the mask before the next table. A table that
-fails, or outruns the pass, is left masked while the others go on."""
+fails, or outruns the pass, is left masked while the others go on; past the pass's deadline
+each table left gets its mask without a wait."""
 
 from __future__ import annotations
 
@@ -183,9 +184,11 @@ def test_a_table_rewritten_since_the_listing_gets_no_mask(
     assert outcome == {"tables": 0, "left": 0, "stamped": 0} and stamps[0][2] == set()
 
 
-def test_a_mask_that_outlasts_the_pass_holds_back_only_larger_tables(
+def test_a_slow_mask_masked_again_before_every_pass_holds_back_no_other_table(
     monkeypatch: pytest.MonkeyPatch, stamps: list[Any]
 ) -> None:
+    """The daily retired purge masks loom.chunk_terms again before each pass; the larger
+    table after it still gets its mask in the first pass, and the next pass finds it done."""
     clock = ManualClock()
 
     class _Slow(_CH):
@@ -197,11 +200,29 @@ def test_a_mask_that_outlasts_the_pass_holds_back_only_larger_tables(
     monkeypatch.setattr(reclaim.time, "monotonic", clock.monotonic)
     sizes = {"loom.chunk_terms": 10**9, "loom.memory": 10**12, "loom.read_receipts": 10**6}
     ch = _Slow(set(sizes), sizes=sizes, mask_polls={"loom.chunk_terms": 1})
-    outcome, _ = _run(ch, monkeypatch)
-    applied = [table for op, table in ch.ops if op == "apply"]
-    assert applied == ["loom.read_receipts", "loom.chunk_terms"]
-    assert outcome == {"tables": 1, "left": 2, "stamped": 0}
-    assert stamps[0][2] == {"loom.chunk_terms", "loom.memory"}
+    passes = []
+    for _ in range(3):
+        ch.masked.add("loom.chunk_terms")
+        ch.ops.clear()
+        outcome, _ = _run(ch, monkeypatch)
+        passes.append(([table for op, table in ch.ops if op == "apply"], outcome))
+    assert passes[0] == (
+        ["loom.read_receipts", "loom.chunk_terms", "loom.memory"],
+        {"tables": 1, "left": 2, "stamped": 0},
+    )
+    assert passes[1] == passes[2] == (["loom.chunk_terms"], {"tables": 0, "left": 1, "stamped": 0})
+    # the last pass lists loom.chunk_terms alone
+    assert ch.ops == [
+        ("running", "loom.chunk_terms=0"),
+        ("running", "loom.chunk_terms=0"),
+        ("masked", "loom.chunk_terms=True"),
+        ("apply", "loom.chunk_terms"),
+    ]
+    assert [left for _, _, left in stamps] == [
+        {"loom.chunk_terms", "loom.memory"},
+        {"loom.chunk_terms"},
+        {"loom.chunk_terms"},
+    ]
 
 
 def test_a_pass_starts_an_interval_after_the_last_one_started(
@@ -262,9 +283,12 @@ def test_a_failing_mask_leaves_its_table_and_the_pass_goes_on(
     assert ctx.cursor == _cursor(_NOW, _NOW - _DAY)
 
 
+@pytest.mark.parametrize("earlier_mask", [False, True])
 def test_a_mutation_that_never_finishes_is_left_at_the_deadline(
-    monkeypatch: pytest.MonkeyPatch, stamps: list[Any]
+    monkeypatch: pytest.MonkeyPatch, stamps: list[Any], earlier_mask: bool
 ) -> None:
+    """The table gets its mask behind the mutation, to run after the pass, unless the
+    mutation is an earlier pass's mask."""
     clock = ManualClock()
 
     async def poll(seconds: float) -> None:
@@ -273,13 +297,16 @@ def test_a_mutation_that_never_finishes_is_left_at_the_deadline(
     monkeypatch.setattr(reclaim.asyncio, "sleep", poll)
     monkeypatch.setattr(reclaim.time, "monotonic", clock.monotonic)
     ch = _CH({"loom.chunks", "loom.memory"}, running={"loom.chunks": [1] * 100})
+    if earlier_mask:
+        ch.masks["loom.chunks"] = {"mutation_1.txt": 100}
     outcome, ctx = _run(ch, monkeypatch)
-    assert ("apply", "loom.memory") in ch.ops and ("apply", "loom.chunks") not in ch.ops
+    applied = [table for op, table in ch.ops if op == "apply"]
+    assert applied == (["loom.memory"] if earlier_mask else ["loom.memory", "loom.chunks"])
     assert outcome["left"] == 1 and stamps[0][2] == {"loom.chunks"} and ctx.count == 1
     assert ctx.cursor == _cursor(_NOW)  # no earlier clean pass: this one counts from now
 
 
-def test_a_table_reached_after_the_deadline_gets_no_mask(
+def test_a_table_reached_after_the_deadline_gets_its_mask_without_a_wait(
     monkeypatch: pytest.MonkeyPatch, stamps: list[Any]
 ) -> None:
     clock = ManualClock()
@@ -287,13 +314,21 @@ def test_a_table_reached_after_the_deadline_gets_no_mask(
     class _Slow(_CH):
         async def execute(self, sql: str, params: Any = None, **_: Any) -> None:
             clock.advance(reclaim._TABLES_DEADLINE_S + 1)  # this mask outlasts the pass
+            self.masked.discard("loom.read_receipts")  # a merge rewrote its masked parts
             await super().execute(sql, params)
 
     monkeypatch.setattr(reclaim.time, "monotonic", clock.monotonic)
-    ch = _Slow({"loom.chunks", "loom.memory"})
+    ch = _Slow({"loom.chunks", "loom.memory", "loom.read_receipts"})
+    ch.masks["loom.memory"] = {"mutation_1.txt": 0}  # an earlier pass's, finished
     outcome, _ = _run(ch, monkeypatch)
-    assert [op for op in ch.ops if op[0] == "apply"] == [("apply", "loom.chunks")]
-    assert outcome["left"] == 1 and stamps[0][2] == {"loom.memory"}
+    # past the deadline no read of running mutations, and no wait for the mask sent
+    assert ch.ops[-3:] == [
+        ("masked", "loom.memory=True"),
+        ("apply", "loom.memory"),
+        ("masked", "loom.read_receipts=False"),
+    ]
+    assert outcome == {"tables": 1, "left": 1, "stamped": 0}
+    assert stamps[0][2] == {"loom.memory"}
 
 
 def test_a_mask_killed_before_it_finished_leaves_its_table(

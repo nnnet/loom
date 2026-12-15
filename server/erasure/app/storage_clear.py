@@ -18,12 +18,13 @@ saga's rows; ClickHouse deletes the parts the pass replaced after their
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import datetime
+from functools import cache
 from typing import Any
 
 from server.core import org_registry
-from server.erasure.app.saga_steps import NAMESPACE_STEPS, SESSION_STEPS, USER_STEPS
+from server.erasure.app.saga_steps import steps_for
 from server.erasure.domain.scopes import census_scope_type
 from server.erasure.store import census as erasure_census
 from server.erasure.store import ledger as erasure_ledger
@@ -33,13 +34,6 @@ from server.workers import pass_context
 # Receipts read and stamped by one pair of statements.
 _PAGE = 1000  # not a setting: bounds one statement's list of ids; the pass reads every page
 
-# The steps of each scope's saga, by the scope its census counts.
-_STEPS: dict[str, tuple[tuple[str, Any], ...]] = {
-    "namespace": NAMESPACE_STEPS,
-    "user_id": USER_STEPS,
-    "session": SESSION_STEPS,
-}
-
 
 async def stamp(started: datetime, ended: datetime, left: Collection[str], *, ch: Any) -> int:
     """Stamp `ended` on the receipts of the sagas completed before `started` whose scope's
@@ -48,7 +42,12 @@ async def stamp(started: datetime, ended: datetime, left: Collection[str], *, ch
     refused = await org_registry.work_refused()
     if refused is None:
         return 0
-    held = {scope for scope in _STEPS if _deleted_tables(scope).intersection(left)}
+
+    @cache
+    def held(scope_type: str) -> bool:
+        """The pass left a table the saga of this census scope deletes."""
+        return not _deleted_tables(scope_type).isdisjoint(left)
+
     stamped = 0
     after: str | None = None
     while True:
@@ -69,13 +68,13 @@ def _deleted_tables(scope_type: str) -> set[str]:
     """The tables a scope's saga deletes: the scope's census tables and the tables of its
     steps that the census leaves out."""
     tables = set(erasure_census.census_tables(scope_type))
-    for step, _ in _STEPS[scope_type]:
+    for step, _ in steps_for(scope_type):
         tables.update(erasure_census.STEP_ONLY_TABLES.get(step, ()))
     return tables
 
 
-def _clear(row: dict[str, Any], held: set[str]) -> bool:
-    """The saga deleted its rows, and the pass left none of its scope's tables masked."""
+def _clear(row: dict[str, Any], held: Callable[[str], bool]) -> bool:
+    """The saga deleted its rows, and the pass left masked no table its saga deletes."""
     if may_have_tombstoned(row, completed=True):
         return False
-    return census_scope_type(str(row["scope_type"])) not in held
+    return not held(census_scope_type(str(row["scope_type"])))

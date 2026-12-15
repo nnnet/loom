@@ -734,7 +734,7 @@ written by a build that keeps no census. The receipt's fields:
   above). False on a row an older build wrote, whose saga may have tombstoned them.
 - `storage_clear_at`: when the rows the saga deleted had left every active ClickHouse part:
   the time the first [compaction pass](#the-compaction-pass) that started after the saga
-  completed, and left no table of its scope masked, went through its tables. Null until
+  completed, and left masked no table the saga deletes, went through its tables. Null until
   then, and always null where `purge` is false. Backups taken before it may still hold the
   rows, until they expire.
 - The subject is the status's `org`, `scope_type` and `scope_value`; the times are its
@@ -848,9 +848,12 @@ last one. It lists the tables with masked parts, and on each in turn, the fewest
 bytes first, waits out any mutation running there, runs `ALTER TABLE … APPLY DELETED MASK`
 and waits for it; the tables with a mutation running when the pass starts go last. A table
 with no masked part when its turn comes gets no statement. A table whose mask fails or is
-killed, or that still waits on a mutation or on its mask 90 minutes into the pass, is left
-masked for the next pass, and the pass goes on to the next table. A pass cut before the end
-of its tables starts again ten minutes later from the tables still masked.
+killed is left masked for the next pass, and the pass goes on to the next table. 90 minutes
+into the pass it stops waiting: a table whose mask still runs is left masked, and so is each
+table it has not masked yet, which gets its mask at once, behind any mutation running there,
+to run after the pass. So a slow mask holds back no other table's rewrite past the pass. A
+pass cut before the end of its tables starts again ten minutes later from the tables still
+masked.
 
 Once it has gone through its tables, the pass stamps `storage_clear_at` on the receipt of
 each erasure completed before it started, unless it left masked a table the erasure's saga

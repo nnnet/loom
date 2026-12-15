@@ -441,10 +441,11 @@ pass](../features/memory/retention-and-erasure.md#the-compaction-pass)). Read it
 
 - Partial passes: the pass left a table masked, and its first failed leg names the table
   (`mask of <table>`). A ClickHouse error there is the mask's own, and "the mask stopped
-  before it finished" means it was killed. A `TimeoutError` means a mutation on that table,
-  the mask among them, still ran 90 minutes into the pass: find it in `system.mutations`
-  (`is_done = 0` and its `latest_fail_reason`) and fix its cause, or kill it. The next pass
-  masks the table again.
+  before it finished" means it was killed. A `TimeoutError` means the table's mask, or a
+  mutation before it, still ran 90 minutes into the pass, or its turn came after that and
+  its mask was sent without a wait: the mask goes on after the pass. A table left this way
+  pass after pass has a mutation that does not finish: find it in `system.mutations`
+  (`is_done = 0` and its `latest_fail_reason`) and fix its cause, or kill it.
 - Passes that fail or time out before the end of their tables: the error is on the pass's
   row and in the worker's log.
 

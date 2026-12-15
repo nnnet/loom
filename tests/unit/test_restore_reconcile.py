@@ -1162,7 +1162,7 @@ def _steps(monkeypatch: pytest.MonkeyPatch, order: list[str], fail: bool = False
 
     for steps in ("USER_STEPS", "NAMESPACE_STEPS"):
         fakes = tuple((n, step(n)) for n, _ in getattr(saga_steps, steps))
-        monkeypatch.setattr(replay, steps, fakes)
+        monkeypatch.setattr(saga_steps, steps, fakes)
     monkeypatch.setattr(namespace_write_marks, "bump", bump)
 
 
@@ -1292,7 +1292,7 @@ def test_the_replay_runs_each_step_over_the_scope_its_saga_did(
 
     steps = saga_steps.USER_STEPS if scope_type == "user_id" else saga_steps.NAMESPACE_STEPS
     attr = "USER_STEPS" if scope_type == "user_id" else "NAMESPACE_STEPS"
-    monkeypatch.setattr(replay, attr, tuple((n, step(n)) for n, _ in steps))
+    monkeypatch.setattr(saga_steps, attr, tuple((n, step(n)) for n, _ in steps))
     monkeypatch.setattr(replay, "checkpoint", none)
 
     async def nothing_done(org: str, erasure_id: str, **kw: Any) -> None:
@@ -2250,6 +2250,7 @@ _SESSION = json.dumps({"namespace": "n", "session_id": "s1"}, sort_keys=True)
 def test_session_saga_replayed_after_clickhouse_restore(monkeypatch: pytest.MonkeyPatch) -> None:
     """A ClickHouse restore replays a session delete: each of its steps over the session,
     and the completed row names them all."""
+    from server.erasure.app import saga_steps
     from server.erasure.app.saga_steps import SESSION_STEPS
     from server.erasure.store import ledger
 
@@ -2270,7 +2271,7 @@ def test_session_saga_replayed_after_clickhouse_restore(monkeypatch: pytest.Monk
     async def none(*a: Any, **kw: Any) -> None:
         return None
 
-    monkeypatch.setattr(replay, "SESSION_STEPS", tuple((n, step(n)) for n, _ in SESSION_STEPS))
+    monkeypatch.setattr(saga_steps, "SESSION_STEPS", tuple((n, step(n)) for n, _ in SESSION_STEPS))
     monkeypatch.setattr(replay, "checkpoint", checkpoint)
     monkeypatch.setattr(ledger, "trusted_row", none)
     monkeypatch.setattr(replay.audit, "emit", none)

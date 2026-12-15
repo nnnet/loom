@@ -12,12 +12,16 @@ worker looks every 10 minutes). It lists the tables of Loom's databases with mas
 and, one table at a time, waits out any mutation running there, runs
 `ALTER TABLE … APPLY DELETED MASK`, which rewrites only the masked parts without their
 masked rows, and waits for it. The tables go in order of their masked bytes, smallest
-first, and those with a mutation running at the start go last: a mask that outlasts the
-pass holds back only the tables with more masked bytes, and by the next pass it has
-finished or its table goes last. A table with no masked part when its turn comes gets no
-statement: a mutation or a merge may have rewritten its masked parts since the listing. A
-table whose mask fails or is killed, or whose mutations still run 90 minutes into the pass,
-is left masked: a failed leg of the pass, which goes on to the next table.
+first, and those with a mutation running at the start go last. A table with no masked part
+when its turn comes gets no statement: a mutation or a merge may have rewritten its masked
+parts since the listing. A table whose mask fails or is killed is left masked: a failed leg
+of the pass, which goes on to the next table.
+
+90 minutes into the pass it stops waiting: a table whose mask still runs then is left
+masked, and so is each table it has not masked yet, which gets its mask at once, behind any
+mutation running there, to run after the pass (none where an earlier mask still runs). So a
+slow mask, even on a table masked again before every pass, delays no other table's rewrite
+past the pass.
 
 Once it has gone through the tables, the pass leaves its start as the cursor on its status
 row, so the next pass starts an interval later even when a table was left. Then it stamps
@@ -55,8 +59,8 @@ WORKER = "erasure_reclaim"
 # The supervisor cuts a pass here. The alert allows two hours past the interval, which
 # covers a look's 10 minutes and the tables' 90.
 MAX_PASS_SECONDS = 7200.0  # not a setting: the alert's margin
-# Seconds into a pass after which a table is left for the next one, so the cursor and the
-# receipts are written before the pass is cut.
+# Seconds into a pass after which it waits for no table, so the cursor and the receipts are
+# written before the pass is cut.
 _TABLES_DEADLINE_S = 5400.0  # not a setting: inside MAX_PASS_SECONDS, which the alert fixes
 # Seconds between two reads of a table's running mutations.
 _POLL_S = 5.0  # not a setting: one read of system.mutations
@@ -129,15 +133,16 @@ def _cursor() -> tuple[int, int] | None:
 
 async def _compact(ch: Any, table: str, deadline: float) -> bool:
     """Apply `table`'s deleted mask after the mutations running there, and wait for it.
-    False when it needed none: dropped, or no part left masked. Raises TimeoutError past
-    `deadline` (monotonic)."""
-    if time.monotonic() > deadline:
-        raise TimeoutError("the pass ran out of time before this table")
-    await _wait_out(ch, table, deadline)
+    False when it needed none: dropped, or no part left masked. Past `deadline`
+    (monotonic) it waits for nothing: it sends the mask unless an earlier one still runs,
+    and raises TimeoutError."""
+    in_time = await _wait_out(ch, table, deadline)
     # A mutation or a merge may have rewritten the masked parts since the listing.
     if not await reclaim_store.is_masked(ch, table):
         return False
     earlier = await reclaim_store.masks(ch, table)
+    if not all(earlier.values()):
+        raise TimeoutError("an earlier mask still runs on this table")
     try:
         await reclaim_store.apply_deleted_mask(ch, table)
     except Exception as e:
@@ -145,17 +150,20 @@ async def _compact(ch: Any, table: str, deadline: float) -> bool:
         if error_code(e) != UNKNOWN_TABLE_CODE:
             raise
         return False
+    if not in_time:
+        raise TimeoutError("the pass ran out of time: the mask runs after it")
     await _wait_for_mask(ch, table, earlier, deadline)
     return True
 
 
-async def _wait_out(ch: Any, table: str, deadline: float) -> None:
-    """Wait until no mutation runs on `table`."""
-    while await reclaim_store.mutations_running(ch, table):
-        if time.monotonic() > deadline:
-            raise TimeoutError("a mutation still runs on this table")
+async def _wait_out(ch: Any, table: str, deadline: float) -> bool:
+    """Wait until no mutation runs on `table`; False once `deadline` has passed."""
+    while time.monotonic() <= deadline:
+        if not await reclaim_store.mutations_running(ch, table):
+            return True
         pass_context.check_stop()
         await asyncio.sleep(_POLL_S)
+    return False
 
 
 async def _wait_for_mask(ch: Any, table: str, earlier: dict[str, bool], deadline: float) -> None:
