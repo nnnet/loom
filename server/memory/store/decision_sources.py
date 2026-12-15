@@ -29,6 +29,7 @@ from server.memory.domain.lineage import (
     DECIDABLE_STATUSES,
     ERASURE_CAUSE,
     EXTRACTOR_AGENT,
+    PR_CITATION_PREFIX,
     LineageEdge,
     MemoryKey,
     citation_prefix,
@@ -671,7 +672,8 @@ async def document_fingerprints(
 @dataclass(frozen=True, slots=True)
 class CandidateEdge:
     """One edge of a candidate key that is not deleted, with its document as ClickHouse
-    holds it (`present` 0 with no row) and whether it is an earlier incarnation's."""
+    holds it (`present` 0 with no row; a PR's address reads live) and whether it is an
+    earlier incarnation's."""
 
     doc_namespace: str
     source_uri: str
@@ -718,7 +720,9 @@ FROM
     SELECT e.memory_key AS memory_key, e.memory_id AS memory_id,
            e.doc_namespace AS doc_namespace, e.source_uri AS source_uri, e.state AS state,
            e.cause AS cause, e.kept_by AS kept_by, e.changed_at AS changed_at,
-           e.judged_version AS judged_version, d.present AS present, d.live AS live,
+           e.judged_version AS judged_version, d.present AS present,
+           -- a PR's description has no document row and never reads gone
+           toUInt8(d.live = 1 OR e.pr) AS live,
            d.superseded_at AS superseded_at, d.doc_id AS doc_id,
            m.row_live AS row_live, m.row_decidable AS row_decidable,
            m.row_version AS row_version,
@@ -729,14 +733,15 @@ FROM
            (m.row_live = 1 AND m.row_decidable = 0 AND m.row_version <= e.judged_version)
                AS settled,
            -- a privacy removal of this very document; never a deferred record
-           (d.live = 0 AND (has({{privacy:Array(String)}}, e.cause)
+           (d.live = 0 AND NOT e.pr AND (has({{privacy:Array(String)}}, e.cause)
                             OR (notEmpty(r.removed_ids)
                                 AND (d.present = 0 OR has(r.removed_ids, d.doc_id)))))
                AS privacy
     FROM
     (
         SELECT memory_key, toString(memory_id) AS memory_id, doc_namespace, source_uri, state,
-               cause, kept_by, changed_at, judged_version
+               cause, kept_by, changed_at, judged_version,
+               startsWith(source_uri, {{pr:String}}) AS pr
         FROM loom.decision_sources FINAL
         WHERE {_PREFIX} AND state IN ('live', 'refused', 'kept', 'retired')
     ) AS e
@@ -832,7 +837,8 @@ async def candidates(
 ) -> list[Candidate]:
     """The namespace's decision keys the cascade has work for, keys with a fresh gone
     document first, the rest in an order `rotation` re-seeds, at most `limit`. A missing
-    document reads gone and a missing head reads as none."""
+    document reads gone, except at a PR's address (`lineage.is_pr_address`), and a missing
+    head reads as none."""
     rows = await (ch or _default_client()).query_all(
         _CANDIDATES,
         {
@@ -841,6 +847,7 @@ async def candidates(
             "doc_nss": sorted(set(doc_namespaces)),
             "privacy": list(PRIVACY_CAUSES),
             "decidable": list(DECIDABLE_STATUSES),
+            "pr": PR_CITATION_PREFIX,
             "rotation": rotation,
             "limit": limit,
         },
@@ -974,6 +981,7 @@ async def unbacked_keys(
     *,
     after: str = "",
     doc: tuple[str, str] | None = None,
+    exact: bool = False,
     ch: _CHClient | None = None,
 ) -> list[str]:
     """The keys after `after` of the namespace's standing extractor rows that cite a
@@ -983,18 +991,26 @@ async def unbacked_keys(
     (doc_namespace, source_uri), the rows citing that document with no own edge at it:
     the anti-join reads that address alone, which the source_uri bloom filter serves,
     and a row whose own edge is at another document is answered, since a run on `doc`
-    writes it one there."""
+    writes it one there. With `exact`, a row cites `doc` when its citation is the
+    `source_uri` itself, as a PR description's `pr:` citation is."""
     params: dict[str, Any] = {"org": org, "ns": namespace, "after": after, "limit": limit}
     at_doc = ""
+    cites = "startsWith(source_resource_id, {cited:String})"
     if doc is None:
         params["cited"] = "knowledge:"
     else:
-        params |= {"cited": citation_prefix(*doc), "dns": doc[0], "uri": doc[1]}
+        params |= {
+            "cited": doc[1] if exact else citation_prefix(*doc),
+            "dns": doc[0],
+            "uri": doc[1],
+        }
         at_doc = " AND doc_namespace = {dns:String} AND source_uri = {uri:String}"
+        if exact:
+            cites = "source_resource_id = {cited:String}"
     rows = await (ch or _default_client()).query_all(
         f"""SELECT memory_key FROM loom.memory FINAL
         WHERE {_PREFIX} AND memory_key > {{after:String}} AND tombstoned_at IS NULL
-          AND memory_type = 'decision' AND startsWith(source_resource_id, {{cited:String}})
+          AND memory_type = 'decision' AND {cites}
           AND (memory_key, memory_id) NOT IN (
               SELECT memory_key, memory_id FROM loom.decision_sources
               WHERE {_PREFIX} AND state != 'deleted'{at_doc})
@@ -1028,10 +1044,45 @@ async def content_authors(
     return {str(r["memory_key"]): str(r["author"]) for r in rows}
 
 
+@dataclass(frozen=True, slots=True)
+class LastVersion:
+    """A key's newest version: its row, whether it is a tombstone, and its trace."""
+
+    memory_id: str
+    tombstoned: bool
+    trace: str
+
+
+async def last_versions(
+    org: str, namespace: str, keys: Sequence[str], *, ch: _CHClient | None = None
+) -> dict[str, LastVersion]:
+    """key → the newest version of each extractor key; a key with no version is absent.
+    No FINAL: `memory_versions` is the append-only history, and argMax over `version`
+    picks the newest."""
+    if not keys:
+        return {}
+    rows = await query_all_sliced(
+        ch or _default_client(),
+        f"""SELECT memory_key, toString(argMax(memory_id, version)) AS memory_id,
+            argMax(tombstoned_at IS NOT NULL, version) AS gone,
+            argMax(source_trace, version) AS trace
+        FROM loom.memory_versions
+        WHERE {_PREFIX} AND memory_key IN {{keys:Array(String)}}
+        GROUP BY memory_key""",
+        {"org": org, "ns": namespace, "keys": sorted(set(keys))},
+        "keys",
+    )
+    return {
+        str(r["memory_key"]): LastVersion(str(r["memory_id"]), bool(r["gone"]), str(r["trace"]))
+        for r in rows
+    }
+
+
 __all__ = [
     "TABLE",
     "Candidate",
     "CandidateEdge",
+    "LastVersion",
     "candidates",
     "cascade_counts",
     "content_authors",
@@ -1044,6 +1095,7 @@ __all__ = [
     "extractor_namespaces",
     "kept_edges",
     "kept_ids",
+    "last_versions",
     "orphans",
     "rewrite_edges",
     "set_edge_state",

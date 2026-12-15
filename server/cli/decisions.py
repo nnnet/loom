@@ -1,5 +1,7 @@
 """`loom decisions extract`: mine a knowledge document into decision records
-(server/memory/app/decision_extract.py). In-process, with no token: operator only."""
+(server/memory/app/decision_extract.py); `loom decisions extract-pr`: read one merged
+pull request's description into decision records, as read-back does
+(server/memory/app/pr_decision_extract.py). In-process, with no token: operator only."""
 
 from __future__ import annotations
 
@@ -49,6 +51,11 @@ _ACTIONS: dict[Action, tuple[str, str]] = {
     "not_ours": ("not revised", "would not revise"),
     "outcome_known": ("not revised", "would not revise"),
     "already_recorded": ("skipped", "would skip"),
+    "already_in_block": ("already in the PR's block", "already in the PR's block"),
+    "deleted_by_person": (
+        "not rewritten: deleted by a person",
+        "would not rewrite: deleted by a person",
+    ),
     "rejected": ("not revised, marked wrong", "would not revise, marked wrong"),
     "reviewer_corrected": ("unchanged, corrected in review", "unchanged, corrected in review"),
 }
@@ -117,6 +124,24 @@ def register_decisions_cli(sub: Any) -> None:
     )
     add_apply_flags(p_ext, writes="write the decision records")
     p_ext.set_defaults(func=_cmd_extract)
+    p_pr = dsub.add_parser(
+        "extract-pr",
+        help="Read one merged pull request's description into decision records, as "
+        "read-back would: its title and description without the Loom decisions block, HTML "
+        "comments, checkbox lines and CI blocks, at most 5 decisions, each with an exact "
+        "quote of its outcome and reason, written undecided into the repository's trunk "
+        "code namespace citing pr:<host>/<owner>/<name>#<n>. A description under "
+        "LOOM_CODE_PR_DECISIONS_MIN_CHARS calls no model. Dry run by default (still calls "
+        "the model); --apply writes. Runs whether read-back is on or off, for any merged "
+        "PR. Exits 1 when it could not run (not a trunk code namespace, the PR not merged "
+        "or not readable on the forge, no usable model), 2 when a write or a read it "
+        "needed was refused or failed.",
+    )
+    p_pr.add_argument("--org", required=True, help="The repository's org")
+    p_pr.add_argument("--namespace", required=True, help="The repository's trunk code namespace")
+    p_pr.add_argument("--pr", type=int, required=True, help="The merged PR's number")
+    add_apply_flags(p_pr, writes="write the decision records")
+    p_pr.set_defaults(func=_cmd_extract_pr)
 
 
 def _cmd_extract(args: argparse.Namespace) -> int:
@@ -132,6 +157,72 @@ def _cmd_extract(args: argparse.Namespace) -> int:
             into=args.into,
             max_per_section=args.max_per_section,
             window_chars=args.window_chars,
+        )
+        print_report(report)
+        return exit_code(report)
+
+    return run_connected(_run, orgs=dry_run_orgs(args))
+
+
+def _cmd_extract_pr(args: argparse.Namespace) -> int:
+    from server.clients.github import GitHubError
+    from server.code.app.index.repo_registry import refresh_db_repos
+    from server.code.app.repo_scope import trunk_namespace_of
+    from server.code.app.run_links import repo_id_of_entry
+    from server.code.domain.event_coverage import display_repo
+    from server.code.domain.index.repos import repo_for_namespace
+    from server.code.domain.pr_lexemes import strip_for_read_back
+    from server.code.workers import pr_history
+    from server.memory.app.pr_decision_extract import PrText, extract_pr
+    from server.memory.domain import decision_extract as dx
+    from server.memory.domain import pr_block
+    from server.memory.domain.lineage import pr_citation
+    from server.settings import settings
+
+    async def _run(_ch: Any) -> int:
+        await refresh_db_repos(force=True)
+        cfg = repo_for_namespace(args.org, args.namespace)
+        if cfg is None or trunk_namespace_of(args.org, args.namespace) != args.namespace:
+            print(
+                f"error: {args.namespace} is not a repository's trunk code namespace",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            pr = await pr_history.merged_pr(cfg, args.pr)
+        except GitHubError as e:
+            print(f"error: #{args.pr} of {cfg.repo} could not be read: {e}", file=sys.stderr)
+            return 1
+        if pr is None:
+            print(f"error: #{args.pr} is not a merged PR of {cfg.repo}", file=sys.stderr)
+            return 1
+        repo = display_repo(cfg)
+        stripped = strip_for_read_back(pr.title, pr.body)
+        if dx.too_short(pr.title, stripped, settings.code_pr_decisions_min_chars):
+            print(
+                f"{pr_citation(repo, pr.number)}: too short ({len(stripped)} characters); "
+                "read-back calls no model"
+            )
+            return 0
+        found = pr_block.find_block(pr.body)
+        report = await extract_pr(
+            args.org,
+            args.namespace,
+            PrText(
+                repo=repo,
+                repo_id=repo_id_of_entry(cfg),
+                number=pr.number,
+                title=pr.title,
+                body=stripped,
+                files=tuple(pr.files),
+                merged_at=pr.merged_at,
+                author_association=pr.author_association,
+                forge=cfg.pr_source,
+                block_claims=(
+                    pr_block.block_claims(found) if isinstance(found, pr_block.Found) else ()
+                ),
+            ),
+            dry_run=bool(args.dry_run),
         )
         print_report(report)
         return exit_code(report)
@@ -177,6 +268,8 @@ def print_report(report: ExtractReport) -> None:
         if report.dry_run:
             for name in rec.unresolved:
                 print(f"    unresolved: {name}")
+            for quote in rec.quotes:
+                print("    quote: " + json.dumps(quote, ensure_ascii=False))
         if report.dry_run or rec.action in (
             "flagged",
             "already_flagged",

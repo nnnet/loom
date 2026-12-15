@@ -252,3 +252,59 @@ def test_check_flags_round_trip_and_read_defaults() -> None:
     (bare,) = lineage.flags_from_json('[{"text": "x"}]')
     assert bare.char_start == 0 and bare.quote_index is None
     assert lineage.flags_from_json("{}") == ()
+
+
+def test_pr_citation_round_trip() -> None:
+    cited = lineage.pr_citation("github.com/a/b", 7)
+    assert cited == "pr:github.com/a/b#7"
+    assert lineage.parse_pr_citation(cited) == lineage.PrCitation("github.com/a/b", 7)
+    assert lineage.parse_pr_citation("pr:git.example.org/team/sub/repo#12") == (
+        lineage.PrCitation("git.example.org/team/sub/repo", 12)
+    )
+    for other in (
+        "pr:a/b#7",
+        "pr:github.com/a/b#0",
+        "pr:github.com//b#7",
+        "pr:github.com/a/b#",
+        "pr:github.com/a/b#-1",
+        "pr:github.com/a/b#٣",
+        f"pr:github.com/a/b#{2**31}",
+        "pr:github.com/a/b#" + "9" * 5000,
+        "knowledge:x/y#z",
+    ):
+        assert lineage.parse_pr_citation(other) is None, other
+    # A PR citation is no knowledge citation: the cascade's backfill never meets one.
+    assert lineage.parse_citation(cited) is None
+
+
+def test_pr_metadata_reads_origin_document() -> None:
+    md = {"source_kind": "pr", "source_item_type": "pr_description"}
+    assert lineage.origin_of(md) == "document"
+    assert lineage.item_type_of(md) == "pr_description"
+
+
+def test_read_back_never_freezes_its_own_rows() -> None:
+    assert lineage.PR_DECISIONS_ACTOR in lineage.EXTRACTOR_ACTORS
+
+
+@dataclass(frozen=True)
+class _Edge:
+    memory_id: str
+    state: str = "live"
+
+
+def test_a_principals_delete_is_a_tombstone_of_the_live_edges_row_by_no_cascade() -> None:
+    edge = _Edge("m1")
+    assert lineage.deleted_by_principal(edge, "m1", True, "")
+    assert lineage.deleted_by_principal(edge, "m1", True, "memory.delete_version:4")
+    assert not lineage.deleted_by_principal(edge, "m1", False, "")  # standing
+    assert not lineage.deleted_by_principal(edge, "m2", True, "")  # another row's tombstone
+    assert not lineage.deleted_by_principal(edge, "m1", True, "decision_cascade:deleted")
+    assert not lineage.deleted_by_principal(edge, "m1", True, "decision_cascade:privacy:erasure")
+    for state in ("retired", "kept", "refused"):
+        assert not lineage.deleted_by_principal(_Edge("m1", state), "m1", True, ""), state
+
+
+def test_a_pr_address_is_told_by_its_prefix() -> None:
+    assert lineage.is_pr_address(lineage.pr_citation("github.com/a/b", 7))
+    assert not lineage.is_pr_address("design/pr.md")

@@ -310,6 +310,7 @@
  "code_pr_check_mass_files": 200,
  "code_pr_check_merged_days": 365,
  "code_pr_check_related_threshold": 0.2,
+ "code_pr_decisions_min_chars": 280,
  "code_pr_history_enabled": false,
  "code_pr_history_interval_seconds": 900,
  "code_pr_overlay_cache_ttl_s": 60.0,

@@ -58,6 +58,7 @@ from server.memory.domain.lineage import (
     LineageEdge,
     MemoryKey,
     cited_section,
+    is_pr_address,
     item_time_of,
     item_type_of,
     origin_of,
@@ -520,7 +521,7 @@ async def _read_batch(
     """Everything a batch decides on: the keys' edges as stored, their heads, the
     documents they cite where the last write is (any owner), the removal records of the
     gone ones, each gone edge's cause, the served heads' authors, and for each revive
-    candidate whether another writer holds the key."""
+    candidate whether another writer holds the key. A PR's address is live with no read."""
     keys = [(namespace, EXTRACTOR_AGENT, "-", "-", r.memory_key) for r in rows]
     with own_write_reads():
         stored = await store.edges_of_decisions(org, keys)
@@ -533,10 +534,10 @@ async def _read_batch(
     )
     heads = {k[5]: row for k, row in found.items()}
     every = [e for es in edges.values() for e in es]
-    facts = await _facts(org, every)
+    facts = await _facts(org, [e for e in every if not is_pr_address(e.source_uri)])
 
     def live(ref: tuple[str, str]) -> bool:
-        return is_copy_address(ref[1]) or not decision_causes.is_gone(facts, ref)
+        return _doc_live(facts, ref)
 
     removed = await _records(org, [e.address for e in every if not live(e.address)])
     causes = await decision_causes.causes(
@@ -562,6 +563,14 @@ async def _read_batch(
 
 def _address(e: LineageEdge) -> tuple[str, str]:
     return e.address
+
+
+def _doc_live(facts: Mapping[tuple[str, str], HeadFacts], ref: tuple[str, str]) -> bool:
+    """Whether a cited document is live where its last write is (`facts`, `_facts`). A
+    copy's address is, and so is a PR's, which no document backs."""
+    return (
+        is_copy_address(ref[1]) or is_pr_address(ref[1]) or not decision_causes.is_gone(facts, ref)
+    )
 
 
 async def _facts(org: str, edges: Sequence[LineageEdge]) -> dict[tuple[str, str], HeadFacts]:

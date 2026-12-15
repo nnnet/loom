@@ -74,6 +74,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import secrets
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field, replace
@@ -110,10 +111,12 @@ from server.memory.domain.lineage import (
     Quote,
     citation_prefix,
     cut_quote,
+    deleted_by_principal,
     item_time_of,
     origin_of,
     quote_sha256,
 )
+from server.memory.domain.provenance import DeclaredSourceClass
 from server.memory.domain.quote_turns import locate_quotes, said_time
 from server.memory.domain.review_state import standing_reject
 from server.memory.domain.trust import confirmed, row_content_sha256, verification_state
@@ -126,6 +129,7 @@ from server.memory.store import (
     get_by_key,
     live_writer_record,
     memory_rows_by_identity_keys,
+    records,
 )
 from server.observability import degradations
 from server.observability.genai import llm_stage
@@ -152,7 +156,13 @@ Action = Literal[
     "row_changed",
     "not_ours",
     "outcome_known",
+    # A pinned or attested row under another key reads as the candidate, or a team decision
+    # a run linked to the PR recorded states it.
     "already_recorded",
+    # A line of the PR's unedited Loom decisions block states the candidate.
+    "already_in_block",
+    # A person deleted the decision this source states again: it is not rewritten.
+    "deleted_by_person",
     # A row a person marked wrong (status `rejected`): the extractor leaves it.
     "rejected",
     # The extractor's row whose current text a person's correction in review wrote: the
@@ -174,6 +184,8 @@ class RecordReport:
     # Pull request numbers and setting names, for a human to resolve into files.
     unresolved: list[str] = field(default_factory=list)
     note: str = ""
+    # The candidate's quotes of the source, outcome first, as a dry run prints them.
+    quotes: tuple[str, ...] = ()
     # "deleted" or "rewritten": the row the reconcile read or a tag write found deleted or
     # rewritten since the run read it.
     race: str = ""
@@ -431,6 +443,52 @@ class Target:
         return "" if self.rows_namespace == self.code_namespace else self.repo_tag
 
 
+@dataclass(frozen=True, slots=True)
+class ExtractSource:
+    """What one run reads, whatever its source: a knowledge document (`extract_document`)
+    or a merged PR's description (`pr_decision_extract.extract_pr`)."""
+
+    # "pr:<host>/<owner>/<name>#<n>", or the document's uri
+    source_uri: str
+    title: str
+    windows: list[Window]
+    profile: dx.Profile
+    # The edge's origin, item type, item time and source name are read from it.
+    metadata: dict[str, Any]
+    # The source's kind tag first, then the repository's for a PR.
+    tags: tuple[str, ...]
+    # The document's user_id, `-` for a PR (the edge's `doc_user_id`)
+    owner: str
+    # The document's revision, 0 for a PR
+    revision: int
+    # A PR's changed paths; () for a document
+    files: tuple[str, ...]
+    source_class: DeclaredSourceClass
+    valid_at: datetime | None
+    # What the PR's unedited Loom block states (`pr_block.block_claims`), and the
+    # statements of the team decisions its linked runs recorded; () for a document.
+    block_claims: tuple[str, ...]
+    recorded: tuple[str, ...]
+    # The most decisions the run keeps; 0 for no cap.
+    max_candidates: int
+    # What quotes are located in (`_located`); a PR's quotes are left unlocated.
+    located: _Located
+
+    def cite(self, doc_namespace: str, section: str) -> str:
+        """A row's source_resource_id: the PR citation itself, or a document section's
+        `knowledge:<ns>/<uri>#<section>`."""
+        if self.profile == "pr_description":
+            return self.source_uri
+        return source_resource_id(doc_namespace, self.source_uri, section)
+
+    def cited_section(self, doc_namespace: str, resource_id: str) -> str | None:
+        """The section a row's citation names when it cites this source, else None."""
+        if self.profile == "pr_description":
+            return "" if resource_id == self.source_uri else None
+        prefix = citation_prefix(doc_namespace, self.source_uri)
+        return resource_id.removeprefix(prefix) if resource_id.startswith(prefix) else None
+
+
 Into = Literal["repo", "source"]
 
 
@@ -542,53 +600,93 @@ async def extract_document(
             return report
         from server.settings import settings
 
-        report.image_only = dx.image_only_sections(doc.content or "")
+        image_only = dx.image_only_sections(doc.content or "")
         chars = window_chars or settings.memory_decision_extract_window_chars
-        wins = _windows(chunks, set(report.image_only), chars)
-        report.windows = len(wins)
-        # One scan of the extractor's rows on this document and their records, for the prompts
-        # and the retire step; rows this run writes are skipped by the retire step.
-        lineage = _Lineage()
-        try:
-            own, report.error = await _read_own(org, t, source_uri, lineage, dry_run=dry_run)
-        except _REPORTED_ERRORS as e:
-            # Before any model call: a run that cannot see its own rows reads nothing.
-            report.error = f"could not read the extractor's rows: {_refusal(e)}"
-        if report.error:
-            return report
-        known = _known_decisions(own)
-        statements = {row.memory_key: dx.stored_statement(record) for row, record in own}
-        state, answered = await _candidates(
+        source = ExtractSource(
+            source_uri=source_uri,
+            title=doc.title or "",
+            windows=_windows(chunks, set(image_only), chars),
+            profile="design_doc",
+            metadata={**(doc.metadata or {}), "_tags": doc.tags or []},
+            tags=(DESIGN_DOC_TAG,),
+            owner=await _document_owner(org, namespace, source_uri),
+            revision=int(doc.revision or 0),
+            files=(),
+            source_class="derived",
+            valid_at=None,
+            block_claims=(),
+            recorded=(),
+            max_candidates=0,
+            located=await _located(org, namespace, source_uri, doc),
+        )
+        report = await extract_source(
             org,
             t,
-            source_uri,
-            wins,
-            max_per_section,
-            report,
-            known,
-            statements,
-            doc.title or "",
-            read_deadline,
+            source,
+            dry_run=dry_run,
+            max_per_section=max_per_section,
+            read_deadline=read_deadline,
+            may_write=may_write,
+            writes=writes,
         )
-        state.edges, state.authors = lineage.edges, lineage.authors
-        state.reviews = lineage.reviews
-        if wins and not answered and not report.error:
-            report.error = (
-                "no window was read: every model call failed, was answered by the fake model, "
-                "came back unreadable, or answered nothing and failed when read again"
-            )
-        if report.error:
-            # Held, out of time or nothing read: such a run must not write or retire anything.
-            return report
-        state.located = await _located(org, namespace, source_uri, doc)
-        # An empty TaskSet is falsy: the caller's is told apart from none by `is None`.
-        units = TaskSet() if writes is None else writes
-        written = await _write_kept(org, t, source_uri, state, dry_run, report, may_write, units)
-        if not dry_run:
-            await _record_edges(org, t, source_uri, doc, state, report, may_write)
-        if written is not None:
-            await _retire(report, own, state, written, t.row_tag, may_write, units)
+        report.image_only = image_only
         return report
+
+
+async def extract_source(
+    org: str,
+    t: Target,
+    source: ExtractSource,
+    *,
+    dry_run: bool,
+    max_per_section: int,
+    read_deadline: float | None,
+    may_write: Callable[[], bool] | None,
+    writes: TaskSet | None,
+) -> ExtractReport:
+    """Mine `source` into decision records at `t`, as `extract_document` describes. Its
+    loader checked the model and the target and built the source; this reads the
+    extractor's rows on it, the windows and the support checks, then writes, records the
+    edges and retires."""
+    report = ExtractReport(source.source_uri, dry_run)
+    report.windows = len(source.windows)
+    # One scan of the extractor's rows on this source and their records, for the prompts
+    # and the retire step; rows this run writes are skipped by the retire step.
+    lineage = _Lineage()
+    deleted: list[_Deleted] = []
+    try:
+        own, report.error = await _read_own(org, t, source, lineage, dry_run=dry_run)
+        if not report.error:
+            deleted = await _deleted_by_person(org, t, source, lineage)
+    except _REPORTED_ERRORS as e:
+        # Before any model call: a run that cannot see its own rows reads nothing.
+        report.error = f"could not read the extractor's rows: {_refusal(e)}"
+    if report.error:
+        return report
+    known = _known_decisions(own)
+    statements = {row.memory_key: dx.stored_statement(record) for row, record in own}
+    state, answered = await _candidates(
+        org, t, source, max_per_section, report, known, statements, deleted, read_deadline
+    )
+    state.edges, state.authors = lineage.edges, lineage.authors
+    state.reviews = lineage.reviews
+    if source.windows and not answered and not report.error:
+        report.error = (
+            "no window was read: every model call failed, was answered by the fake model, "
+            "came back unreadable, or answered nothing and failed when read again"
+        )
+    if report.error:
+        # Held, out of time or nothing read: such a run must not write or retire anything.
+        return report
+    state.located = source.located
+    # An empty TaskSet is falsy: the caller's is told apart from none by `is None`.
+    units = TaskSet() if writes is None else writes
+    written = await _write_kept(org, t, source, state, dry_run, report, may_write, units)
+    if not dry_run:
+        await _record_edges(org, t, source, state, report, may_write)
+    if written is not None:
+        await _retire(report, own, state, written, t.row_tag, may_write, units)
+    return report
 
 
 async def _located(org: str, namespace: str, source_uri: str, doc: Any) -> _Located:
@@ -615,8 +713,7 @@ async def _located(org: str, namespace: str, source_uri: str, doc: Any) -> _Loca
 async def _record_edges(
     org: str,
     t: Target,
-    source_uri: str,
-    doc: Any,
+    source: ExtractSource,
     state: _Kept,
     report: ExtractReport,
     may_write: Callable[[], bool] | None,
@@ -637,47 +734,46 @@ async def _record_edges(
     if not keys:
         return
     try:
-        mined = await _wanted_edges(org, t, source_uri, doc, state, cands, keys)
+        mined = await _wanted_edges(org, t, source, state, cands, keys)
         if mined and _may_go_on(report, may_write):
-            owner = await _document_owner(org, t.doc_namespace, source_uri)
             missed = await decision_lineage.record_mined(
-                org, [(row, replace(fresh, doc_user_id=owner)) for row, fresh in mined]
+                org, [(row, replace(fresh, doc_user_id=source.owner)) for row, fresh in mined]
             )
             report.edges_moved += [e.key[4] for e in missed]
     except Exception as e:  # noqa: BLE001 — the decisions are written; a later run or the lineage worker adds their edges
-        log.warning("decisions extract: edges of %s not written: %s", source_uri, e)
+        log.warning("decisions extract: edges of %s not written: %s", source.source_uri, e)
         report.edges_unwritten += [f"{key}: {_refusal(e)}" for key in keys]
 
 
 async def _wanted_edges(
     org: str,
     t: Target,
-    source_uri: str,
-    doc: Any,
+    source: ExtractSource,
     state: _Kept,
     cands: dict[str, dx.Candidate],
     keys: list[str],
 ) -> list[tuple[MemoryRow, LineageEdge]]:
-    """Each of `keys`' rows citing this document, paired with the edge just mined for it,
+    """Each of `keys`' rows citing this source, paired with the edge just mined for it,
     where `edge_wanted` says the edge read before the writes is to be written."""
     idents = [(org, t.rows_namespace, EXTRACTOR_AGENT, "-", "-", k) for k in keys]
     rows = await memory_rows_by_identity_keys(idents, sequential=True)
-    cited = citation_prefix(t.doc_namespace, source_uri)
-    md = {**(doc.metadata or {}), "_tags": doc.tags or []}
     mined: list[tuple[MemoryRow, LineageEdge]] = []
     for ident in idents:
         row = rows.get(ident)
-        if row is None or not row.source_resource_id.startswith(cited):
+        section = (
+            None if row is None else source.cited_section(t.doc_namespace, row.source_resource_id)
+        )
+        if row is None or section is None:
             continue
         quotes = state.quotes.get(row.memory_key) or _quotes(cands[row.memory_key], state.located)
         fresh = decision_lineage.fresh_edge(
             org,
             row,
             doc_namespace=t.doc_namespace,
-            source_uri=source_uri,
-            section=row.source_resource_id.removeprefix(cited),
-            doc_revision=int(doc.revision or 0),
-            doc_metadata=md,
+            source_uri=source.source_uri,
+            section=section,
+            doc_revision=source.revision,
+            doc_metadata=source.metadata,
             quotes=quotes,
             check_flags=(),
         )
@@ -697,7 +793,7 @@ async def _document_owner(org: str, namespace: str, source_uri: str) -> str:
 async def _write_kept(
     org: str,
     t: Target,
-    source_uri: str,
+    source: ExtractSource,
     state: _Kept,
     dry_run: bool,
     report: ExtractReport,
@@ -708,7 +804,9 @@ async def _write_kept(
     None when a hold on an embedding or `may_write` stopped the writes: the run then
     retires nothing, and a later run goes on from what it wrote. A candidate that restates
     a stored decision not found gone is not written, under a new key or the key of a
-    stored decision not found stated."""
+    stored decision not found stated; nor is one that states a decision a person deleted,
+    a line of the PR's unedited block or a team decision a run linked to the PR recorded
+    (`_held`)."""
     written: set[str] = set()
     discoveries = 0
     # One under the key of a row the text states is reconciled as that row's candidate.
@@ -726,6 +824,10 @@ async def _write_kept(
                 Dropped(section, f"restates {kept_by[key]}, not found gone", cand.quote)
             )
             continue
+        if held := _held(org, t, source, cand, section, key, state):
+            report.records.append(held)
+            written.add(key)
+            continue
         if dropped := _refused_by_review(cand, section, state.reviews):
             # Handled this run: the retire step must not judge the key either.
             report.dropped.append(dropped)
@@ -737,7 +839,7 @@ async def _write_kept(
                 _reconcile(
                     org,
                     t,
-                    source_uri,
+                    source,
                     cand,
                     section,
                     texts,
@@ -776,6 +878,31 @@ async def _write_kept(
         if rec.action == "flagged":
             report.flagged.append(rec.memory_key)
     return written
+
+
+def _held(
+    org: str,
+    t: Target,
+    source: ExtractSource,
+    cand: dx.Candidate,
+    section: str,
+    key: str,
+    state: _Kept,
+) -> RecordReport | None:
+    """The report of a candidate that writes nothing because the support check (or its
+    key) matched it to a decision a person deleted, a line of the PR's unedited block or
+    a team decision a run linked to the PR recorded; else None. A person's delete comes
+    first: it is a Contract the writer asked for, and the other two only skip a copy."""
+    held: tuple[tuple[Action, set[str], str], ...] = (
+        ("deleted_by_person", state.deleted, "a person deleted it; the source states it again"),
+        ("already_in_block", state.in_block, "the PR's decisions block lists it"),
+        ("already_recorded", state.in_runs, "a run linked to the PR recorded it"),
+    )
+    hit = next(((action, note) for action, keys, note in held if key in keys), None)
+    if hit is None:
+        return None
+    body = record_body(_record_input(org, t, source, cand, section, []))
+    return RecordReport(key, hit[0], body, note=hit[1], quotes=tuple(cand.quotes()))
 
 
 def _refused_by_review(cand: dx.Candidate, section: str, guards: _ReviewGuards) -> Dropped | None:
@@ -833,11 +960,13 @@ def _windows(chunks: list[CorpusChunk], skipped: set[str], window_chars: int) ->
 class _Lineage:
     """The run's own rows on this document as their lineage edges name them: key -> the
     edge here paired with its row, and key -> the author of the row's current content
-    (`decision_sources.content_authors`; a key it lacks has an unknown author)."""
+    (`decision_sources.content_authors`; a key it lacks has an unknown author); and key
+    -> every edge of the extractor's at this address, in any state, from the same read."""
 
     edges: dict[str, LineageEdge] = field(default_factory=dict)
     authors: dict[str, str] = field(default_factory=dict)
     reviews: _ReviewGuards = field(default_factory=lambda: _ReviewGuards())
+    cited: dict[str, LineageEdge] = field(default_factory=dict)
 
 
 @dataclass
@@ -930,19 +1059,24 @@ async def _edge_rows(
 
 
 async def _read_own(
-    org: str, t: Target, source_uri: str, lineage: _Lineage, *, dry_run: bool
+    org: str, t: Target, source: ExtractSource, lineage: _Lineage, *, dry_run: bool
 ) -> tuple[list[tuple[MemoryRow, dict[str, Any]]], str]:
-    """The extractor's rows on this document where the run writes, with their records
+    """The extractor's rows on this source where the run writes, with their records
     (`_own_records`), found by their lineage edges, which fill `lineage`; and why the run
-    must not go on, or '': its rows for the document have no edge yet in a dry run
-    (`_backfill`), are in the other namespace a run may write them to
+    must not go on, or '': its rows for the source have no edge yet in a dry run
+    (`_backfill`, `_backfill_pr`), are in the other namespace a run may write them to
     (`_rows_elsewhere`), or carry another repository's tag (any, for a run without
     `--repo` or a repository with no remote), which the run would drop or add to.
     Reconcile and retire read one namespace, so going on would leave the document's
     decisions in two places, or linked to the wrong repository."""
     from server.code.app.repo_scope import trunk_namespace_of
 
-    if error := await _backfill(org, t.rows_namespace, t.doc_namespace, source_uri, dry_run):
+    source_uri = source.source_uri
+    if source.profile == "pr_description":
+        error = await _backfill_pr(org, t, source, dry_run=dry_run)
+    else:
+        error = await _backfill(org, t.rows_namespace, t.doc_namespace, source_uri, dry_run)
+    if error:
         return [], error
     every: list[LineageEdge] = []
     paired = await _edge_rows(
@@ -972,6 +1106,7 @@ async def _read_own(
                 "them (with no --repo, or its --repo and --into), or delete them there first"
             )
     lineage.edges = {row.memory_key: edge for row, edge in paired}
+    lineage.cited = {e.key[4]: e for e in every if _is_extractor(*e.key[1:4])}
     # Sequential, as the rows were read: a replica without a row's newest version would
     # answer no author, and the run would read its own row as frozen.
     with own_write_reads():
@@ -1002,6 +1137,114 @@ async def _backfill(
             "with --apply, which writes them first, or once the lineage worker has"
         )
     return ""
+
+
+# not a setting: a PR's read writes at most dx.PR_MAX_CANDIDATES rows
+PR_BACKFILL_MAX = 100
+
+
+async def _backfill_pr(org: str, t: Target, source: ExtractSource, *, dry_run: bool) -> str:
+    """Give each extractor row in the trunk whose citation is exactly this PR and that has
+    no own edge at it the live edge its read would have written, without quotes, so the
+    run reads it as its own; why the run must not go on, or ''. The knowledge backfill
+    and the lineage worker read `knowledge:` citations only, so a row whose edge write
+    failed would read as another writer's for good. A merged PR's description is always
+    there, so no head is read. A dry run writes nothing and stops when an edge is owed, as
+    `_backfill` does for a document. The run's `_record_edges` then rewrites the edge
+    with its quotes (`edge_wanted`: a live edge that differs)."""
+    keys = await decision_sources.unbacked_keys(
+        org,
+        t.rows_namespace,
+        PR_BACKFILL_MAX,
+        doc=(t.doc_namespace, source.source_uri),
+        exact=True,
+    )
+    if not keys:
+        return ""
+    if dry_run:
+        return (
+            f"this pull request's decisions in {org}/{t.rows_namespace} have no lineage "
+            "edge yet; run with --apply, which writes them first"
+        )
+    idents = [(org, t.rows_namespace, EXTRACTOR_AGENT, "-", "-", k) for k in keys]
+    rows = await memory_rows_by_identity_keys(idents, sequential=True)
+    await decision_lineage.record_mined(
+        org,
+        [
+            (
+                row,
+                replace(
+                    decision_lineage.fresh_edge(
+                        org,
+                        row,
+                        doc_namespace=t.doc_namespace,
+                        source_uri=source.source_uri,
+                        section="",
+                        doc_revision=source.revision,
+                        doc_metadata=source.metadata,
+                        quotes=(),
+                        check_flags=(),
+                    ),
+                    doc_user_id=source.owner,
+                ),
+            )
+            for row in rows.values()
+            if row.source_resource_id == source.source_uri
+        ],
+    )
+    return ""
+
+
+@dataclass(frozen=True, slots=True)
+class _Deleted:
+    """A decision a person deleted that this source stated: its key, category and
+    scenario, and its last record's statement (`dx.stored_statement`)."""
+
+    key: str
+    category: str
+    scenario: str
+    statement: str
+
+
+async def _deleted_by_person(
+    org: str, t: Target, source: ExtractSource, lineage: _Lineage
+) -> list[_Deleted]:
+    """The extractor's keys whose newest version is a principal's delete of the row their
+    `live` edge at this source names (`lineage.deleted_by_principal`), while the source
+    still holds the edge's outcome quote: the decision a person deleted, stated again in
+    the same words. Matched later by key or by the support check's `same_as`, so a read
+    that words the scenario otherwise or quotes another span of the same text still finds
+    it. A key with a live row of its own here is not looked up, and neither is one whose
+    outcome quote the source no longer holds: it now states the decision in other words."""
+    from server.settings import settings
+
+    texts = [c.text for w in source.windows for c in w.chunks]
+    quoted = [
+        k
+        for k, e in lineage.cited.items()
+        if k not in lineage.edges
+        and e.state == "live"
+        and e.quotes
+        and dx.find_span(e.quotes[0].text, texts)
+    ]
+    if not quoted:
+        return []
+    with own_write_reads():
+        last = await decision_sources.last_versions(org, t.rows_namespace, quoted)
+        gone = [
+            k
+            for k in quoted
+            if (v := last.get(k)) is not None
+            and deleted_by_principal(lineage.cited[k], v.memory_id, v.tombstoned, v.trace)
+        ][: settings.memory_decision_extract_known_max]
+        history = await records.decision_record_history(org, t.rows_namespace, gone) if gone else {}
+    out: list[_Deleted] = []
+    for key in gone:
+        if (h := history.get(key)) is not None:
+            rec = svc.parse_record_json(h.newest_json)
+            category, scenario = str(rec.get("category") or ""), str(rec.get("scenario") or "")
+            out.append(_Deleted(key, category, scenario, dx.stored_statement(rec)))
+    return out
 
 
 async def _rows_elsewhere(org: str, other: str, doc_namespace: str, source_uri: str) -> bool:
@@ -1120,17 +1363,16 @@ async def _call(
 async def _read_window(
     llm: Any,
     system: str,
-    w: Window,
+    body: str,
     section: str,
     report: ExtractReport,
     *,
     fake_chosen: bool,
-    title: str,
     deadline: float | None = None,
 ) -> list[dx.Candidate] | None:
-    """The model's candidates for one window, or None when the read is lost (`_call`) or
-    its reply is unreadable, a dropped line marked `refused` under `section`. The
-    window's text opens with the document's `title` when it has one."""
+    """The model's candidates for one window, sent as `body` (`_Sent`), or None when the
+    read is lost (`_call`) or its reply is unreadable, a dropped line marked `refused`
+    under `section`."""
     from server.llm.json_text import strip_code_fence
 
     # Read once per call: the override is live, and a cut reply names the cap it used.
@@ -1138,7 +1380,7 @@ async def _read_window(
     got = await _call(
         llm,
         system,
-        dx.user_prompt(w, title),
+        body,
         section,
         report,
         cap=cap,
@@ -1159,26 +1401,28 @@ async def _read_window(
 
 async def _read_support(
     llm: Any,
-    w: Window,
+    sent: _Sent,
     grounded: list[tuple[dx.Candidate, str, list[str]]],
     stored: list[tuple[str, str]],
     section: str,
     report: ExtractReport,
     *,
+    profile: dx.Profile,
     fake_chosen: bool,
-    title: str,
     deadline: float | None = None,
 ) -> dx.Verdicts | None:
     """The support check's verdicts on one window's grounded candidates and the stored
-    rows, or None when the call is lost (`_call`) or its reply is unreadable, a dropped
-    line marked `refused` under `section`."""
+    statements, over the text its read was sent, or None when the call is lost (`_call`)
+    or its reply is unreadable, a dropped line marked `refused` under `section`."""
     from server.llm.json_text import strip_code_fence
 
-    user = dx.support_prompt(dx.user_prompt(w, title), [c for c, _s, _t in grounded], stored)
+    cands = [c for c, _s, _t in grounded]
+    user = dx.support_prompt(sent.body, cands, stored, profile=profile)
+    deleted = any(key.startswith(dx.DELETED_ID_PREFIX) for key, _s in stored)
     cap = llm_max_tokens("decision_support")
     got = await _call(
         llm,
-        dx.support_system(bool(stored)),
+        dx.support_system(bool(stored), profile=profile, deleted=deleted),
         user,
         section,
         report,
@@ -1203,6 +1447,8 @@ class _Kept:
     extractor's stored rows."""
 
     max_per_section: int
+    # The most candidates the run keeps over every window; 0 for no cap.
+    max_total: int = 0
     # (candidate, its section, the texts it was checked against)
     kept: list[tuple[dx.Candidate, str, list[str]]] = field(default_factory=list)
     per_section: dict[str, int] = field(default_factory=dict)
@@ -1222,6 +1468,12 @@ class _Kept:
     heir_votes: dict[str, list[tuple[bool, str]]] = field(default_factory=dict)
     # Keys this run recorded (written or revised), which can take a retired row's place.
     recorded: set[str] = field(default_factory=set)
+    # Candidate keys that write nothing (`_held`): a candidate the support check names as
+    # a line of the PR's unedited block, as a team decision a run linked to the PR
+    # recorded, or as a decision a person deleted; `deleted` starts with the deleted keys.
+    in_block: set[str] = field(default_factory=set)
+    in_runs: set[str] = field(default_factory=set)
+    deleted: set[str] = field(default_factory=set)
     # The run's own rows on this document (`_Lineage`): key -> its edge here, and key ->
     # the author of its current content.
     edges: dict[str, LineageEdge] = field(default_factory=dict)
@@ -1232,6 +1484,24 @@ class _Kept:
     located: _Located | None = None
     # key -> the located quotes of the candidate written under it, outcome first
     quotes: dict[str, tuple[Quote, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _Sent:
+    """One window as the run sends it: the window and the user message both its read and
+    its support checks carry (one fence token for a PR description's window)."""
+
+    window: Window
+    body: str
+
+    @property
+    def section(self) -> str:
+        return dx.breadcrumb(self.window.chunks[0].section_path)
+
+
+def _fence_token() -> str:
+    """The token of one window's fence: 8 hex, drawn per window."""
+    return secrets.token_hex(4)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1264,7 +1534,7 @@ def _verdict(verdicts: list[bool], windows: int) -> bool | None:
 
 async def _confirm_gone(
     read_support: Callable[..., Coroutine[Any, Any, dx.Verdicts | None]],
-    wins: list[Window],
+    wins: list[_Sent],
     stored: list[tuple[str, str]],
     state: _Kept,
     report: ExtractReport,
@@ -1290,7 +1560,7 @@ async def _confirm_gone(
         return
     again: dict[str, list[bool]] = {}
     for w in wins:
-        verdicts = await read_support(w, [], gone, dx.breadcrumb(w.chunks[0].section_path), report)
+        verdicts = await read_support(w, [], gone, w.section, report)
         if report.reads_stopped():
             break
         if verdicts is None:
@@ -1309,20 +1579,23 @@ _EMPTY_REPLY = "the model's reply held no decision; the window was read once mor
 async def _candidates(
     org: str,
     t: Target,
-    source_uri: str,
-    wins: list[Window],
+    source: ExtractSource,
     max_per_section: int,
     report: ExtractReport,
     known: list[tuple[str, str, str]],
     statements: dict[str, str],
-    title: str,
+    deleted: list[_Deleted],
     deadline: float | None = None,
 ) -> tuple[_Kept, int]:
     """The run's kept candidates and verdicts (`_Kept`), and how many windows the model
     answered with a readable reply. Each window is read, its candidates grounded in its
-    text (`dx.ground`), and the support check run over them and over the stored rows
-    (`statements`, key -> statement); a candidate kept passes the check, is no
-    duplicate, fits decision.record, and is within `max_per_section` for its section.
+    text (`dx.ground`, `dx.ground_pr` for a PR description), and the support check run
+    over them and over the stored statements: the extractor's rows (`statements`, key ->
+    statement), and beside them the PR's unedited block lines, its linked runs' team
+    decisions and the decisions a person deleted (`deleted`), each of which a candidate
+    restating it writes nothing. A candidate kept passes the check, is no duplicate,
+    fits decision.record, and is within `max_per_section` for its section and the
+    source's `max_candidates`.
 
     A window gets at most one extra read: when its reply holds no decision though its
     text is more than a caption. A window whose support check is lost keeps nothing and
@@ -1330,41 +1603,52 @@ async def _candidates(
     from server.llm.client import get_llm_client
 
     llm = get_llm_client()
-    system = dx.system_prompt(max_per_section, [(c, s) for _k, c, s in known])
+    profile = source.profile
+    asked = [(c, sc) for _k, c, sc in known] + [(d.category, d.scenario) for d in deleted]
+    system = dx.system_prompt(max_per_section, asked, profile=profile)
     read = functools.partial(
-        _read_window, llm, system, fake_chosen=_fake_chosen(), title=title, deadline=deadline
+        _read_window, llm, system, fake_chosen=_fake_chosen(), deadline=deadline
     )
     read_support = functools.partial(
-        _read_support, llm, fake_chosen=_fake_chosen(), title=title, deadline=deadline
+        _read_support, llm, profile=profile, fake_chosen=_fake_chosen(), deadline=deadline
     )
-    state = _Kept(max_per_section)
+    state = _Kept(
+        max_per_section, max_total=source.max_candidates, deleted={d.key for d in deleted}
+    )
     stored = [(key, statements[key]) for key, _c, _s in known]
+    # Read only with candidates to compare them to: none of them is the extractor's row.
+    others = (
+        [(f"{dx.BLOCK_ID_PREFIX}{i}", claim) for i, claim in enumerate(source.block_claims)]
+        + [(f"{dx.RUN_ID_PREFIX}{i}", st) for i, st in enumerate(source.recorded)]
+        + [(f"{dx.DELETED_ID_PREFIX}{i}", d.statement) for i, d in enumerate(deleted)]
+    )
+    sent = [_Sent(w, _user_message(source, w)) for w in source.windows]
     answered = 0
     # Not gated here by the namespace's cost cap: the operator's command spends as asked,
     # and the sync worker checks the cap before each document.
-    for w in wins:
-        first = dx.breadcrumb(w.chunks[0].section_path)
-        cands = await read(w, first, report)
+    for w in sent:
+        cands = await read(w.body, w.section, report)
         if report.reads_stopped():
             break
-        if cands == [] and dx.more_than_a_caption("\n\n".join(c.text for c in w.chunks)):
-            report.retried.append(Retried(first, _EMPTY_REPLY))
-            cands = await read(w, first, report)
+        if cands == [] and dx.more_than_a_caption("\n\n".join(c.text for c in w.window.chunks)):
+            report.retried.append(Retried(w.section, _EMPTY_REPLY))
+            cands = await read(w.body, w.section, report)
         if report.reads_stopped():
             break
         if cands is None:
             continue
         answered += 1
-        grounded = _ground_window(w, cands, report)
+        grounded = _ground_window(w.window, cands, report, profile)
         if not grounded and not stored:
             continue
-        verdicts = await read_support(w, grounded, stored, first, report)
+        compared = stored + others if grounded else stored
+        verdicts = await read_support(w, grounded, compared, w.section, report)
         if report.reads_stopped():
             break
         if verdicts is not None:
-            _check_window(org, t, source_uri, grounded, verdicts, state, report)
+            _check_window(org, t, source, grounded, verdicts, state, report)
     if not report.reads_stopped():
-        await _confirm_gone(read_support, wins, stored, state, report)
+        await _confirm_gone(read_support, sent, stored, state, report)
     if report.held is not None:
         report.error = _held_error(org, report.held)
     elif report.out_of_time:
@@ -1372,13 +1656,22 @@ async def _candidates(
     return state, answered
 
 
+def _user_message(source: ExtractSource, w: Window) -> str:
+    """One window's user message: a PR description's fenced with a token of its own."""
+    if source.profile == "pr_description":
+        return dx.pr_user_prompt(w, source.title, token=_fence_token())
+    return dx.user_prompt(w, source.title)
+
+
 def _ground_window(
-    w: Window, cands: list[dx.Candidate], report: ExtractReport
+    w: Window, cands: list[dx.Candidate], report: ExtractReport, profile: dx.Profile
 ) -> list[tuple[dx.Candidate, str, list[str]]]:
     """(candidate, its section, the window's texts) for each candidate whose outcome has
     a quote in the window's text outside a recap section, its claims grounded
-    (`dx.ground`); each dropped candidate and left-out claim reported."""
+    (`dx.ground`; for a PR description `dx.ground_pr`, which needs a quoted reason); each
+    dropped candidate and left-out claim reported."""
     texts = [c.text for c in w.chunks]
+    ground = dx.ground_pr if profile == "pr_description" else dx.ground
 
     def section_of(quote: str) -> str:
         # Located by the text's own span: a stored quote is on one line, without labels.
@@ -1386,7 +1679,7 @@ def _ground_window(
 
     out: list[tuple[dx.Candidate, str, list[str]]] = []
     for cand in cands:
-        grounded, notes = dx.ground(cand, texts)
+        grounded, notes = ground(cand, texts)
         section = section_of(grounded.quote if grounded else cand.quote)
         for note in notes:
             report.dropped.append(Dropped(section, note, cand.quote))
@@ -1405,7 +1698,7 @@ def _ground_window(
 def _check_window(
     org: str,
     t: Target,
-    source_uri: str,
+    source: ExtractSource,
     grounded: list[tuple[dx.Candidate, str, list[str]]],
     verdicts: dx.Verdicts,
     state: _Kept,
@@ -1413,15 +1706,21 @@ def _check_window(
 ) -> None:
     """Keep each grounded candidate of one window that the support check supports, with
     only its supported claims, in `state`, reporting each dropped one and each left-out
-    claim; and record the window's verdicts on the stored rows."""
+    claim; and record the window's verdicts on the stored rows. A verdict on a block
+    line, a run's decision or a deleted decision is no stored row's: the candidate it
+    names as the same is held (`_held`)."""
     keys: dict[int, str] = {}
     for i, (cand, section, texts) in enumerate(grounded):
         checked, notes = dx.supported(i, cand, verdicts)
+        if checked is not None and source.profile == "pr_description" and not checked.reasons:
+            # A decision read from a PR description states its reason.
+            notes.append(dx.PR_NO_SUPPORTED_REASON)
+            checked = None
         for note in notes:
             report.dropped.append(Dropped(section, note, cand.quote))
         if checked is None:
             continue
-        reason, key = _duplicate_or_unfit(org, t, source_uri, checked, section, state)
+        reason, key = _duplicate_or_unfit(org, t, source, checked, section, state)
         outcome = collapse_ws(checked.outcome).casefold()
         if reason:
             report.dropped.append(Dropped(section, reason, cand.quote))
@@ -1436,14 +1735,25 @@ def _check_window(
         state.keys.add(key)
         state.outcomes[outcome] = key
         state.kept.append((checked, section, texts))
+    # Tested with `is not None`: a set that is still empty is falsy.
+    named = {
+        dx.BLOCK_ID_PREFIX: state.in_block,
+        dx.RUN_ID_PREFIX: state.in_runs,
+        dx.DELETED_ID_PREFIX: state.deleted,
+    }
     for key, (still, heir) in verdicts.stored.items():
+        into = next((held for prefix, held in named.items() if key.startswith(prefix)), None)
+        if into is not None:
+            if heir is not None and heir in keys:
+                into.add(keys[heir])
+            continue
         state.verdicts.setdefault(key, []).append(still)
         if heir is not None and heir in keys and keys[heir] != key:
             state.heir_votes.setdefault(key, []).append((still, keys[heir]))
 
 
 def _duplicate_or_unfit(
-    org: str, t: Target, source_uri: str, cand: dx.Candidate, section: str, state: _Kept
+    org: str, t: Target, source: ExtractSource, cand: dx.Candidate, section: str, state: _Kept
 ) -> tuple[str, str]:
     """(why a candidate the support check kept is still dropped, or ''; its key)."""
     try:
@@ -1455,23 +1765,30 @@ def _duplicate_or_unfit(
         return "same key as an earlier candidate", key
     if collapse_ws(cand.outcome).casefold() in state.outcomes:
         return "same decision as an earlier candidate", key
-    if not _fits(org, t, source_uri, cand, section):
+    if not _fits(org, t, source, cand, section):
         # Checked before it takes a slot, a key or a code lookup.
         return "does not fit decision.record", key
     if state.per_section.get(section, 0) >= state.max_per_section:
         return f"the section already has --max-per-section {state.max_per_section}", key
+    if state.max_total and len(state.kept) >= state.max_total:
+        return f"the pull request already has {state.max_total} decisions", key
     return "", key
 
 
 def _record_input(
-    org: str, t: Target, source_uri: str, cand: dx.Candidate, section: str, files: list[str]
+    org: str,
+    t: Target,
+    source: ExtractSource,
+    cand: dx.Candidate,
+    section: str,
+    files: list[str],
 ) -> DecisionRecordInput:
     """The decision.record input for a candidate; raises ValidationError when it does not
     fit the op's field limits (`_fits` checks first). A decision the document gives no
     reason for is recorded with its outcome as its reasoning, which its statement reads
-    as no stated reason."""
-    tags = [DESIGN_DOC_TAG, *([CONSTRAINT_TAG] if cand.is_constraint else [])]
-    if t.row_tag:
+    as no stated reason. A decision read from a PR description is always proposed."""
+    tags = [*source.tags, *([CONSTRAINT_TAG] if cand.is_constraint else [])]
+    if t.row_tag and t.row_tag not in tags:
         tags.append(t.row_tag)
     return DecisionRecordInput(
         org=org,
@@ -1485,20 +1802,21 @@ def _record_input(
         # MAX_ALTERNATIVES), but uncut.
         alternatives=svc.clean_alternatives(cand.rejected(), cut=False),
         confidence=EXTRACTED_CONFIDENCE,
-        stage=cand.stage,
+        stage="proposed" if source.profile == "pr_description" else cand.stage,
         tags=tags,
         files=files,
-        source_class="derived",
-        source_resource_id=source_resource_id(t.doc_namespace, source_uri, section),
+        source_class=source.source_class,
+        valid_at=source.valid_at,
+        source_resource_id=source.cite(t.doc_namespace, section),
     )
 
 
-def _fits(org: str, t: Target, source_uri: str, cand: dx.Candidate, section: str) -> bool:
+def _fits(org: str, t: Target, source: ExtractSource, cand: dx.Candidate, section: str) -> bool:
     """The candidate fits decision.record's field limits. Checked with no files: the files
     a run adds pass through normalize_files, capped at the FileRefs limits, so they never
     make a fitting candidate unfit."""
     try:
-        _record_input(org, t, source_uri, cand, section, [])
+        _record_input(org, t, source, cand, section, [])
     except ValidationError:
         return False
     return True
@@ -1573,7 +1891,7 @@ def _said(
 async def _reconcile(
     org: str,
     t: Target,
-    source_uri: str,
+    source: ExtractSource,
     cand: dx.Candidate,
     section: str,
     texts: list[str],
@@ -1592,11 +1910,16 @@ async def _reconcile(
     )
     # A path the document writes out (`src/Storages/MergeTreeData.cpp`) is a file too; the
     # explicit list turns off decision.record's own detection, so it is merged in here.
-    files = normalize_files([*files, *detect_value_files("\n".join(cand.quotes()))])
-    inp = _record_input(org, t, source_uri, cand, section, files)
+    files = [*files, *detect_value_files("\n".join(cand.quotes()))]
+    if source.profile == "pr_description":
+        # Only the PR's files, those the candidate names first.
+        files = dx.pr_files_for(files, source.files, cand.quotes())
+    inp = _record_input(org, t, source, cand, section, normalize_files(files))
     key = svc.decision_key(inp.category, inp.scenario)
     inp = _said(inp, key, cand, state)
-    rec = RecordReport(key, "written", record_body(inp), signals, unresolved)
+    rec = RecordReport(
+        key, "written", record_body(inp), signals, unresolved, quotes=tuple(cand.quotes())
+    )
     writer = await live_writer_record(org, namespace, key)
     if writer is None:
         peer = await _frozen_restatement(org, namespace, key, inp)

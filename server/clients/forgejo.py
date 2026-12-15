@@ -65,6 +65,15 @@ async def _get_page(
 ) -> tuple[list[dict[str, Any]], bool]:
     """One list page's objects and whether the server names a next page. Every failure
     is a `GitHubError` (a 429 its `RateLimited` subclass)."""
+    body, resp = await _get(url, token, params)
+    if not isinstance(body, list):
+        raise GitHubError(f"GET {url} -> expected a JSON array, got {type(body).__name__}")
+    return [item for item in body if isinstance(item, dict)], _has_next(resp)
+
+
+async def _get(url: str, token: str, params: dict[str, Any]) -> tuple[Any, httpx.Response]:
+    """One response's JSON body and the response. Every failure is a `GitHubError` (a 429
+    its `RateLimited` subclass)."""
     try:
         resp = await get_client().get(url, headers=_headers(token), params=params)
     except httpx.RequestError as e:
@@ -77,12 +86,9 @@ async def _get_page(
     if resp.status_code >= 400:
         raise GitHubError(f"GET {url} -> {resp.status_code}: {resp.text[:200]}")
     try:
-        body = resp.json()
+        return resp.json(), resp
     except ValueError as e:
         raise GitHubError(f"GET {url} -> {resp.status_code}: body is not JSON") from e
-    if not isinstance(body, list):
-        raise GitHubError(f"GET {url} -> expected a JSON array, got {type(body).__name__}")
-    return [item for item in body if isinstance(item, dict)], _has_next(resp)
 
 
 def _parse_dt(s: str | None) -> datetime | None:
@@ -128,6 +134,19 @@ async def _hydrate_pr(
         target_branch=pr_base_ref(pr),
         head_ref=pr_head_ref(pr),
     )
+
+
+async def merged_pr(repo: str, token: str, number: int) -> MergedPR | None:
+    """One PR of `repo` (the API base `<host>/api/v1/repos/<owner>/<name>`) with its
+    files, or None when it is not merged."""
+    url = f"{repo}/pulls/{int(number)}"
+    pr, _resp = await _get(url, token, {})
+    if not isinstance(pr, dict):
+        raise GitHubError(f"GET {url} -> expected a JSON object, got {type(pr).__name__}")
+    merged = _merged_into(pr, "")
+    if merged is None:
+        return None
+    return await _hydrate_pr(repo, token, pr, merged, _parse_dt(pr.get("updated_at")))
 
 
 def _merged_into(pr: dict[str, Any], base: str) -> datetime | None:

@@ -1797,6 +1797,12 @@
           "type": "number",
           "description": "Score at or above which a candidate is `related`."
         },
+        "code_pr_decisions_min_chars": {
+          "default": 280,
+          "minimum": 0,
+          "type": "integer",
+          "description": "Characters of a merged PR's title and description, stripped of the Loom block, HTML comments, checkbox lines and CI blocks, below which read-back calls no model."
+        },
         "code_pr_history_enabled": {
           "default": false,
           "type": "boolean",

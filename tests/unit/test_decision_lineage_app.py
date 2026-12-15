@@ -534,3 +534,32 @@ async def test_a_refusal_is_replaced_and_a_failure_counts_in_none(
     assert sorted(fake.restored) == sorted(r.memory_key for r in rows)
     assert [ids for ids, _kw in fake.written] == [[M4]]
     assert noted == ["decisions_deferred"]
+
+
+async def test_pr_edges_count_as_live_elsewhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row that also cites a merged PR's description stays when its document goes: the PR
+    edge is live with no head read, a removed document's is not."""
+    pr = "pr:github.com/acme/shop#7"
+    with_pr, without = _row("decision:pr"), _row("decision:gone")
+    heads = {decision_lineage.memory_key_of(r): r for r in (with_pr, without)}
+    edges = {
+        decision_lineage.memory_key_of(with_pr): [
+            _edge(with_pr),
+            _edge(with_pr, pr, doc_namespace="ns", item_type="pr_description"),
+        ],
+        decision_lineage.memory_key_of(without): [_edge(without), _edge(without, "gone.md")],
+    }
+    asked: list[str] = []
+
+    async def edges_of_decisions(org: str, keys: Any, **kw: Any) -> Any:
+        return {k: edges[k] for k in keys}
+
+    async def head_facts(org: str, ns: str, uris: Any) -> dict[str, HeadFacts]:
+        asked.extend(uris)
+        return {u: HeadFacts(1, True, None, "-", "d", 1, {}, ()) for u in uris}
+
+    monkeypatch.setattr(decision_sources, "edges_of_decisions", edges_of_decisions)
+    monkeypatch.setattr(document_state, "head_facts", head_facts)
+    got = await decision_lineage._live_elsewhere("o", "docs", {"a.md"}, heads)
+    assert got == {decision_lineage.memory_key_of(with_pr)}
+    assert asked == ["gone.md"]

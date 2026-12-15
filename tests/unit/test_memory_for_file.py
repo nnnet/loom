@@ -435,6 +435,37 @@ def test_an_extracted_decision_is_served_as_it_is() -> None:
     )
 
 
+def _read_back(source_class: str, tags: list[str]) -> dict[str, Any]:
+    """A decision read back from a merged PR description, undecided, at its PR citation."""
+    return _row(
+        "decision:abc",
+        json.dumps("Proposed retry with backoff because a fixed delay overloaded the store."),
+        memory_type="decision",
+        tags=tags,
+        pinned=0,
+        namespace="code-repo",
+        agent="loom-decisions",
+        actor="worker:code-pr-decisions",
+        source_class=source_class,
+        source_resource_id="pr:github.com/acme/shop#7",
+        updated_at=datetime(2026, 9, 22, 12),
+    )
+
+
+def test_an_external_read_back_row_names_its_author_unverified() -> None:
+    tagged = ["decision", "decision:proposed", "source-kind:pr_description"]
+    unverified = "(undecided, from an unverified PR author) Retry with backoff"
+    text, _, _ = mff.render_block(
+        "src/a.cpp", [_read_back("external", tagged)], 10_000, home="me", now=_NOW
+    )
+    assert f"): {unverified}" in text
+    assert served_label.UNVERIFIED_PR_PART in text
+    for row in (_read_back("derived", tagged), _read_back("external", tagged[:2])):
+        text, _, _ = mff.render_block("src/a.cpp", [row], 10_000, home="me", now=_NOW)
+        assert "): (undecided) Retry with backoff" in text
+        assert served_label.UNVERIFIED_PR_PART not in text
+
+
 def test_a_row_that_is_not_a_decision_gets_no_decision_marks() -> None:
     # No head or source; its value is printed as text like every row's.
     rule = _decision("rules/r", "Keep 64.", memory_type="semantic", tags=["constraint"])

@@ -49,6 +49,7 @@ from server.memory.domain.decision_schema import (
     CONSTRAINT_TAG,
     DECISION_TAG,
     FAILURE_TAG,
+    PR_SOURCE_TAG,
     SCHEMA_NAME,
     is_decision,
     is_whole_row,
@@ -349,9 +350,10 @@ def _stage_of(hit: dict[str, Any]) -> _Stage:
     attestation columns."""
     stage = memory_stage.row_stage(hit)
     said_by = memory_stage.said_by_of(hit.get("tags") or ())
+    unverified = _unverified_pr(hit)
     return _Stage(
         stage,
-        served_label.label(stage, said_by),
+        served_label.label(stage, said_by, unverified_pr=unverified),
         served_label.line_label(
             stage,
             said_by,
@@ -359,8 +361,15 @@ def _stage_of(hit: dict[str, Any]) -> _Stage:
             contradicted_on=str(hit.get("contradicted_by_user") or ""),
             upstream=hit.get("upstream_change"),
             scope=printed_scope_label(hit),
+            unverified_pr=unverified,
         ),
     )
+
+
+def _unverified_pr(hit: Mapping[str, Any]) -> bool:
+    """A row read back from a merged PR description whose author the forge does not show
+    as trusted: `external`, with the PR source tag. `_select` reads both columns."""
+    return hit.get("source_class") == "external" and PR_SOURCE_TAG in (hit.get("tags") or ())
 
 
 def _event(hit: Mapping[str, Any]) -> Mapping[str, Any]:

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
+from server.code.domain.run_links import PR_NUMBER_MAX
 from server.knowledge.domain.discussion import discussion_kind
 from server.knowledge.domain.removals import PRIVACY_CAUSES
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
@@ -23,15 +24,29 @@ from server.memory.domain.provenance import cli_actor
 # One identity for every row the extractor writes: `loom.memory` keys rows by identity, so
 # a key written from another would be a second live row beside the first.
 EXTRACTOR_AGENT: Final = "loom-decisions"
+# The actor read-back of merged pull request descriptions writes as.
+PR_DECISIONS_ACTOR: Final = "worker:code-pr-decisions"
 # The actors whose versions never freeze a row (frozen rule 3): the sync worker, the
-# `loom decisions extract` command, and rows written before rows carried an actor. A new
-# caller of `extract_document` under another actor joins this set, or its rows read as
+# `loom decisions` commands, read-back, and rows written before rows carried an actor. A
+# new caller of the extractor under another actor joins this set, or its rows read as
 # edited by a person.
-EXTRACTOR_ACTORS: Final = frozenset({SYNC_WORKER_ACTOR, cli_actor("decisions"), ""})
+EXTRACTOR_ACTORS: Final = frozenset(
+    {SYNC_WORKER_ACTOR, cli_actor("decisions"), PR_DECISIONS_ACTOR, ""}
+)
 CASCADE_ACTOR: Final = "worker:decision-cascade"
 MemoryKey = tuple[str, str, str, str, str]  # (namespace, agent, user_id, session_id, memory_key)
+# A PR description's edge reads `document`: every read serves `origin` as this closed list.
 ORIGINS: Final = ("meeting", "chat", "document", "recorded")
-ITEM_TYPES: Final = ("meeting_transcript", "slack_thread", "slack_channel_day", "other_document")
+ITEM_TYPES: Final = (
+    "meeting_transcript",
+    "slack_thread",
+    "slack_channel_day",
+    "other_document",
+    "pr_description",
+)
+# The citation of a decision read back from a merged PR's description:
+# `pr:<host>/<owner>/<name>#<n>`.
+PR_CITATION_PREFIX: Final = "pr:"
 # item_time_of answers None outside [ITEM_TIME_MIN, ITEM_TIME_MAX): a writer's error.
 ITEM_TIME_MIN: Final = datetime(1970, 1, 1, tzinfo=UTC)
 ITEM_TIME_MAX: Final = datetime(2100, 1, 1, tzinfo=UTC)
@@ -192,6 +207,40 @@ def parse_citation(resource_id: str) -> tuple[str, list[str]] | None:
     return ns, [rest[:i] for i in reversed(cuts)]
 
 
+@dataclass(frozen=True, slots=True)
+class PrCitation:
+    repo: str  # host/owner/name
+    number: int
+
+
+def pr_citation(repo: str, number: int) -> str:
+    """The citation of PR `number` of `repo` (host/owner/name)."""
+    return f"{PR_CITATION_PREFIX}{repo}#{number}"
+
+
+def parse_pr_citation(resource_id: str) -> PrCitation | None:
+    """`pr:<host>/<owner>/<name>#<n>` → its parts; None for any other form: no prefix,
+    fewer than three non-empty path parts, or a number that is not 1 to PR_NUMBER_MAX."""
+    if not resource_id.startswith(PR_CITATION_PREFIX):
+        return None
+    repo, sep, number = resource_id.removeprefix(PR_CITATION_PREFIX).rpartition("#")
+    parts = repo.split("/")
+    # A digit run longer than PR_NUMBER_MAX's is out of range, and int() of one past
+    # 4,300 digits refuses it.
+    digits = number.isascii() and number.isdecimal() and len(number) <= len(str(PR_NUMBER_MAX))
+    if not sep or len(parts) < 3 or not all(parts) or not digits:
+        return None
+    n = int(number)
+    return PrCitation(repo, n) if 1 <= n <= PR_NUMBER_MAX else None
+
+
+def is_pr_address(source_uri: str) -> bool:
+    """Whether an edge's address is a PR description's (`pr_citation`). A merged PR's
+    description stays where it is and no knowledge document backs it, so the edge never
+    reads gone."""
+    return source_uri.startswith(PR_CITATION_PREFIX)
+
+
 def pick_cited(candidates: Sequence[str], known: Collection[str]) -> str:
     """The document a citation names: the longest candidate that has a document, live or
     deleted, else the shortest."""
@@ -247,6 +296,27 @@ def own_edges[E: _HasMemoryId](memory_id: str | None, edges: Sequence[E]) -> lis
 def earlier_edges[E: _HasMemoryId](memory_id: str | None, edges: Sequence[E]) -> list[E]:
     """The edges an earlier incarnation of the key was mined from: they name another row."""
     return [e for e in edges if memory_id is not None and e.memory_id != memory_id]
+
+
+class _EdgeOfRow(_HasMemoryId, Protocol):
+    @property
+    def state(self) -> str: ...
+
+
+def deleted_by_principal(edge: _EdgeOfRow, memory_id: str, tombstoned: bool, trace: str) -> bool:
+    """Whether a key's newest version (its `memory_id`, whether it is a tombstone, its
+    `source_trace`) is a principal's delete of the row `edge` names. A tombstone carries
+    the deleted row's own actor, so the edge and the trace tell who deleted it: the
+    extractor's own retire drops the row's edge, the cascade turns it `retired` or stamps
+    its tombstone `decision_cascade:`, and the decision purge blanks its address. A `live`
+    edge naming the row under any other tombstone is memory.delete, memory.apply,
+    memory.move or a blacklist sweep."""
+    return (
+        tombstoned
+        and edge.state == "live"
+        and memory_id == edge.memory_id
+        and not is_cascade(trace)
+    )
 
 
 def _iso(at: datetime | None) -> str | None:

@@ -39,6 +39,7 @@ from server.memory.domain.lineage import (
     Quote,
     cut_quote,
     frozen_reason,
+    is_pr_address,
     item_time_of,
     item_type_of,
     origin_of,
@@ -304,7 +305,8 @@ def _in_call(edge: LineageEdge, doc_namespace: str, called: set[str]) -> bool:
 async def _live_elsewhere(
     org: str, doc_namespace: str, called: set[str], heads: Mapping[MemoryKey, MemoryRow]
 ) -> set[MemoryKey]:
-    """The keys whose row also cites a live document outside the call."""
+    """The keys whose row also cites a live document outside the call. A merged PR's
+    description stays where it is, so a PR edge counts as live with no head read."""
     if not heads:
         return set()
     every = await store.edges_of_decisions(org, list(heads))
@@ -318,10 +320,13 @@ async def _live_elsewhere(
         if refs:
             other[k] = refs
     by_ns: dict[str, set[str]] = defaultdict(set)
+    live: set[DocRef] = set()
     for refs in other.values():
         for ns, uri in refs:
-            by_ns[ns].add(uri)
-    live: set[DocRef] = set()
+            if is_pr_address(uri):
+                live.add((ns, uri))
+            else:
+                by_ns[ns].add(uri)
     for ns, uris in by_ns.items():
         found = await document_state.head_facts(org, ns, uris)
         live |= {(ns, uri) for uri, facts in found.items() if not facts.deleted}

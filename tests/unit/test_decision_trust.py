@@ -5,16 +5,19 @@ decision's own copy of the words and no link."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
 from server.knowledge.app import discussion_reads
 from server.knowledge.app.discussion_reads import ItemFacts
 from server.knowledge.app.document_state import HeadFacts
+from server.memory.api import models_trust
 from server.memory.api.models_crud import _MemoryListEntry
 from server.memory.api.models_graph import _MemoryRelatedHit
 from server.memory.api.models_temporal import _MemoryTimelineEntry
@@ -27,6 +30,7 @@ from server.memory.app.decision_trust import (
     trust_fields,
     unread_row_origins,
 )
+from server.memory.domain import lineage
 from server.memory.domain.lineage import EXTRACTOR_AGENT, LineageEdge, Quote
 from server.memory.store import decision_reviews
 from server.observability import degradations
@@ -626,3 +630,14 @@ async def test_a_record_whose_edges_are_unread_reads_document_and_says_so(reads)
 async def test_no_recorded_key_reads_edges(reads):
     assert await unread_row_origins(ORG, [_key(_row("by-agent", agent="claude-code"))]) == {}
     assert reads.edge_calls == 0
+
+
+def test_every_origin_an_edge_can_hold_is_served():
+    """An origin lineage can write must be one the served enum and the dashboard's words
+    hold: an origin added to lineage alone would fail every read that serves its row."""
+    words = (Path(__file__).resolve().parents[2] / "frontend/src/lib/decisionWords.ts").read_text()
+    start = words.index("export const ORIGIN_WORDS")
+    block = words[start : words.index("\n}", start)]
+    keys = set(re.findall(r"^  ([a-z]+): \{", block, re.MULTILINE))
+    assert set(get_args(models_trust.Origin)) == set(lineage.ORIGINS)
+    assert keys == set(lineage.ORIGINS)

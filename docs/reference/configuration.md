@@ -554,6 +554,7 @@ The code index's network git (clone, fetch, ls-remote, submodule update) through
 | --- | --- | --- | --- | --- |
 | `LOOM_CODE_PR_HISTORY_ENABLED` | `bool` | `False` |  | Merged-PR history sync (GitHub REST, or the REST API of a Forgejo host; cursor-resumable). |
 | `LOOM_CODE_PR_HISTORY_INTERVAL_SECONDS` | `int` | `900` |  | Seconds between PR-history sync passes. |
+| `LOOM_CODE_PR_DECISIONS_MIN_CHARS` | `int` | `280` |  | Characters of a merged PR's title and description, stripped of the Loom block, HTML comments, checkbox lines and CI blocks, below which read-back calls no model. |
 
 ### The set-wide backport report
 

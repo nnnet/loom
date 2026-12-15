@@ -1936,6 +1936,11 @@ settings:
   # Seconds between PR-history sync passes. [restart]
   # code_pr_history_interval_seconds: 900
 
+  # Characters of a merged PR's title and description, stripped of the Loom block, HTML
+  # comments, checkbox lines and CI blocks, below which read-back calls no model.
+  # [restart]
+  # code_pr_decisions_min_chars: 280
+
   # --- the set-wide backport report ---
 
   # Nightly pass: runs `code.backport_gap(exact, history)` for every trunk PR of the

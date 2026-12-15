@@ -294,6 +294,28 @@ async def test_each_arm_selects_a_key_with_work_and_no_other() -> None:
     )
 
 
+async def test_a_pr_edge_never_reads_gone() -> None:
+    """A PR's description has no document row: its live edge selects neither a served row
+    nor one a person deleted, and a row that also cites a gone document is selected by
+    that document's edge alone."""
+    pr = "pr:github.com/acme/shop#7"
+    rows = [
+        edge("pr_served", pr, "live"),
+        head("pr_served"),
+        edge("pr_deleted", pr, "live"),
+        head("pr_deleted", tombstoned=True),
+        edge("mixed", pr, "live"),
+        edge("mixed", "m.md", "live"),
+        head("mixed"),
+        doc("m.md", gone=True),
+    ]
+    got = await decision_sources.candidates(
+        ORG, NS, [DNS], 2001, rotation=0, ch=LocalCH(*TABLES, *rows)
+    )
+    assert [c.memory_key for c in got] == ["mixed"]
+    assert {e.source_uri: e.live for e in got[0].edges} == {pr: True, "m.md": False}
+
+
 async def test_fresh_keys_come_first_and_the_rotation_reorders_the_rest() -> None:
     marked = [
         r

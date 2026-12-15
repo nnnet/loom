@@ -146,6 +146,53 @@ async def test_github_items_since_keeps_progress_when_a_later_page_is_rate_limit
         await gh.github_items_since("o/r", "tok", None, max_pages=3, pace_s=0)
 
 
+def _pr_get(pr: dict[str, Any], urls: list[str]) -> Any:
+    """A `_get` answering the PR object at `/pulls/<n>` and one changed file at its
+    `/files`, recording each URL asked."""
+
+    async def _get(url: str, token: str, params: dict[str, Any] | None = None) -> Any:
+        urls.append(url)
+        return [{"filename": "src/a.py"}] if url.endswith("/files") else pr
+
+    return _get
+
+
+_PR: dict[str, Any] = {
+    "number": 7,
+    "title": "Retry with backoff",
+    "user": {"login": "ana"},
+    "body": "Why: a fixed delay overloaded the store.",
+    "merged_at": "2026-09-22T12:00:00Z",
+    "updated_at": "2026-09-22T12:00:00Z",
+    "base": {"ref": "main"},
+    "author_association": "member",
+}
+
+
+@pytest.mark.asyncio
+async def test_merged_pr_none_when_not_merged() -> None:
+    from server.clients import github as gh
+
+    urls: list[str] = []
+    with patch.object(gh, "_get", _pr_get({**_PR, "merged_at": None}, urls)):
+        assert await gh.merged_pr("o/r", "tok", 7) is None
+    assert urls == ["https://api.github.com/repos/o/r/pulls/7"], "no file read"
+
+
+@pytest.mark.asyncio
+async def test_hydrate_reads_author_association() -> None:
+    from server.clients import github as gh
+
+    urls: list[str] = []
+    with patch.object(gh, "_get", _pr_get(_PR, urls)):
+        pr = await gh.merged_pr("o/r", "tok", 7)
+    assert pr is not None
+    assert (pr.number, pr.author_association, pr.files) == (7, "MEMBER", ["src/a.py"])
+    with patch.object(gh, "_get", _pr_get({**_PR, "author_association": None}, [])):
+        bare = await gh.merged_pr("o/r", "tok", 7)
+    assert bare is not None and bare.author_association == ""
+
+
 def test_items_cursor_is_positional_not_the_page_maximum() -> None:
     from datetime import datetime
 

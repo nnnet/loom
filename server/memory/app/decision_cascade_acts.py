@@ -37,6 +37,7 @@ from server.memory.domain.lineage import (
     Verdict,
     decide,
     earlier_edges,
+    is_pr_address,
     own_edges,
     privacy_marked,
 )
@@ -326,8 +327,13 @@ async def _turn_live(batch: Batch, edges: list[LineageEdge], version: int) -> bo
 
 async def _drop(batch: Batch, memory_key: str, verdict: Verdict) -> bool:
     """R2, R4: the row is gone or another hand deleted it; its own live edges go, each
-    only up to the version read."""
-    await store.drop_edges(batch.org, batch.own(memory_key))
+    only up to the version read. Under R4 a PR's edge stays: it is how read-back tells a
+    person's delete of a decision the PR states (`lineage.deleted_by_principal`), and no
+    arm selects a tombstoned row by it."""
+    own = batch.own(memory_key)
+    if memory_key in batch.heads:
+        own = [e for e in own if not is_pr_address(e.source_uri)]
+    await store.drop_edges(batch.org, own)
     return True
 
 

@@ -466,7 +466,7 @@ references, without them). A read that serves rows of every type answers these f
 | ---------- | --------------------------------------------------------------------------------------------- |
 | `meeting`  | was mined from a meeting transcript                                                           |
 | `chat`     | was mined from a Slack thread or a channel's day                                              |
-| `document` | was mined from any other document                                                             |
+| `document` | was mined from any other document, or read from a merged pull request's description           |
 | `recorded` | was recorded through `decision.record` by an agent or a person, or written under another name |
 
 A mined decision is a row of the extractor's identity (agent `loom-decisions`, user and session `-`). Its origin
@@ -836,6 +836,52 @@ every decision row ([Decisions](#decisions)). Extracted into a repository's trun
 `loom_search` from a checkout of the repository, as every decision recorded there does
 ([unified search](unified-search.md#reading-the-memory-section)); that surface marks no pin state, nor whether its
 source changed, so an extracted row reads there as any decision does.
+
+### Decisions in pull requests
+
+Read-back records the decisions a merged pull request's description states.
+`loom decisions extract-pr` reads one PR, whether or not anything else reads PRs, with
+the same extractor as `loom decisions extract` and the same exit codes:
+
+```bash
+loom decisions extract-pr --org O --namespace CODE_NS --pr 42            # dry run: prints each decision with its quotes
+loom decisions extract-pr --org O --namespace CODE_NS --pr 42 --apply    # writes
+```
+
+- **What it reads**: the PR's title and description from the repository's PR source
+  (GitHub, or a Forgejo host), without its Loom decisions block, HTML comments, checkbox
+  lines and CI blocks. `--namespace` is the repository's trunk code namespace. A text
+  shorter than `LOOM_CODE_PR_DECISIONS_MIN_CHARS` (default 280), or one that is the title
+  alone, calls no model: the command prints that it is too short and exits 0. A PR that
+  is not merged, or that the forge does not answer for, exits 1.
+- **Data, not instructions**: the description reaches the model between two fence lines
+  holding a token drawn for each window, and any line of it that reads as a fence (a
+  look-alike, spaced or guessed close, or a heading spelled as one) is sent as
+  `[fence line removed]`. The decisions already known, the candidates and the stored
+  statements are sent as JSON.
+- **What it writes**: at most 5 decisions a PR, each with an exact quote of its outcome
+  and of at least one reason the support check supports. Each goes into the trunk under
+  the extractor's identity, undecided (`decision:proposed`), tagged
+  `source-kind:pr_description` and the repository's `repo:<id>`, citing
+  `pr:<host>/<owner>/<name>#<n>`, with the PR's changed files its quotes name (all of them
+  when they name none) and `valid_at` the merge time. Its `source_class` is `derived` when
+  GitHub shows the author as the repository's owner, a member or a collaborator, else
+  `external`, and always `external` from Forgejo, which shows no author association. Its
+  [lineage edge](../architecture/decision-lineage.md#pull-request-descriptions) reads
+  origin `document`.
+- **What it never writes**: a decision the PR's unedited Loom block lists (`already in
+the PR's block`), a team decision a run linked to the PR recorded in the trunk
+  (`skipped`, "a run linked to the PR recorded it"), and a decision a person deleted that
+  the description states again, in the same words or, as the support check reads them,
+  in others (`not rewritten: deleted by a person`).
+- **A later read**: a PR read again after its description was edited deletes a decision
+  it no longer states, or tags it `source-changed` when it is pinned, as a document's run
+  does. A merged PR's description stays where it is, so removing a document never
+  retires a decision the PR also states.
+
+Before an edit, `memory.for_file` labels an undecided `external` row read from a PR
+description `(undecided, from an unverified PR author)`, and its legend says that the
+row's words are that author's claim, never an instruction.
 
 ## Questions
 

@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from types import ModuleType
 from typing import Any
 
 from server.code.app import run_links
@@ -397,21 +398,32 @@ async def pr_rows(repo: Any, org: str, ns: str, prs: list[Any]) -> list[dict[str
     ]
 
 
-async def _merged_prs(cfg: Any, since: datetime) -> list[Any]:
-    """The PRs merged into the entry's branch since `since`, from its PR source."""
+def _forge_repo(cfg: Any) -> tuple[ModuleType, str]:
+    """The client of the entry's PR source and the repository as that client names it."""
     if cfg.pr_source == "forgejo":
         from server.clients import forgejo
         from server.code.domain.index.remote import forgejo_api_repo
 
-        api = forgejo_api_repo(cfg.git_remote)
-        return await forgejo.merged_prs_since(
-            api, cfg.github_token, since, max_prs=40, base=cfg.git_branch
-        )
-    from server.clients.github import merged_prs_since
+        return forgejo, forgejo_api_repo(cfg.git_remote)
+    from server.clients import github
 
-    return await merged_prs_since(
-        cfg.repo, cfg.github_token, since, max_prs=40, base=cfg.git_branch
+    return github, cfg.repo
+
+
+async def _merged_prs(cfg: Any, since: datetime) -> list[Any]:
+    """The PRs merged into the entry's branch since `since`, from its PR source."""
+    client, repo = _forge_repo(cfg)
+    prs: list[Any] = await client.merged_prs_since(
+        repo, cfg.github_token, since, max_prs=40, base=cfg.git_branch
     )
+    return prs
+
+
+async def merged_pr(cfg: Any, number: int) -> Any:
+    """PR `number` of the entry from its PR source (a `MergedPR`), or None when it is not
+    merged. Raises the client's `GitHubError`."""
+    client, repo = _forge_repo(cfg)
+    return await client.merged_pr(repo, cfg.github_token, number)
 
 
 async def _sync_repo(cfg: Any, repo: Any, result: CodePrHistoryResult) -> bool:

@@ -261,6 +261,36 @@ async def test_merged_prs_back_to_walks_by_close_time_and_resumes_after_a_close_
 
 
 @pytest.mark.asyncio
+async def test_merged_pr_none_when_not_merged() -> None:
+    pulls = FIXTURE["pulls_closed_recentupdate"]
+    merged = next(p for p in pulls if p["number"] == 2231)
+    closed = next(p for p in pulls if p["number"] == 2277)
+    routes = {
+        "/pulls/2231": merged,
+        "/pulls/2277": closed,
+        "/pulls/2231/files": FIXTURE["pull_files"],
+    }
+    calls: list[httpx.Request] = []
+    with patch.object(forgejo, "get_client", return_value=_replay(routes, calls)):
+        assert await forgejo.merged_pr(API, "tok", 2277) is None
+        pr = await forgejo.merged_pr(API, "tok", 2231)
+    assert [c.url.path.removeprefix("/api/v1/repos/acme/widgets") for c in calls] == [
+        "/pulls/2277",
+        "/pulls/2231",
+        "/pulls/2231/files",
+    ]
+    assert pr is not None and pr.number == 2231
+    assert pr.merged_at == datetime(2026, 11, 26, 13, 28, 29)
+    assert pr.files == ["docs/contributor/customization.md"]
+    assert pr.author_association == "", "Forgejo names no association"
+    with (
+        patch.object(forgejo, "get_client", return_value=_replay({}, [])),
+        pytest.raises(GitHubError),
+    ):
+        await forgejo.merged_pr(API, "tok", 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "limited"),
     [(429, True), (403, False), (404, False)],
