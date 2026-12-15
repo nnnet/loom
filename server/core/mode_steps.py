@@ -1,25 +1,8 @@
-"""The one-time steps of a deployment's first boot under the Postgres authority.
-
-A build that moves a table from ClickHouse to Postgres copies the rows still owed from
-the ClickHouse table once, before any of its processes serves, and then empties the
-ClickHouse table (`boot.carry_moved_queues` runs every step `boot.MODE_STEPS` names).
-`loom.mode_step_passes` records each step: while it runs, the last key its copy
-committed, so a boot cut off goes on from there; once it passed, only its name and time.
-
-`run_once` runs a step on the boot's own session (`pg.migration_session`, no statement
-timeout) under a session advisory lock on its name, so processes booting together take
-it in turn and the later ones find it passed. Each page is read from ClickHouse under
-`sequential_reads()`, since a replica behind would lose the last rows for good, and
-before the Postgres transaction that inserts it and advances the cursor opens, so no
-transaction idles across a ClickHouse read. Once a page returns no key, the step's
-`clear` is submitted and only then is the pass recorded, the cursor cleared in the same
-statement: a process stopped between the two submits the clear again at its next boot.
-
-No erasure reaches the table, and a copy reads each page before its insert, so a step is
-sound only while no erasure runs: no process serves before every step passed, and the
-CLI refuses to run a saga until then (`server.cli._ch.check_mode_steps`). The rows of a
-saga the erasure ledger has not completed are left out by the step's pages and go with
-its clear.
+"""The one-time steps of a deployment's first boot under the Postgres authority: each copies
+the rows still owed of a table a full-stop release moved from ClickHouse to Postgres, then
+empties the ClickHouse table, and `loom.mode_step_passes` records it
+(`boot.carry_moved_queues` runs them). Why a step is sound and what holds the erasure sagas
+back while one runs: docs/architecture/storage-layout.md, "How a table moves".
 """
 
 from __future__ import annotations
@@ -68,36 +51,33 @@ _PASSED = (
 )
 
 
-async def run_once(
-    step: str,
-    page: Callable[[Any], Awaitable[Page]],
-    clear: Callable[[], Awaitable[None]] | None = None,
-) -> int:
-    """Run `step` from its recorded cursor unless it has passed; the rows it inserted."""
+async def run_once(name: str, step: Step) -> int:
+    """Run the step `name` from its recorded cursor, under a session advisory lock on its
+    name, unless it has passed; the rows it inserted."""
     copied = 0
     async with pg.migration_session() as conn:
         # Held until the session ends: a process booting beside this one waits here and
         # then finds the step passed.
-        await conn.execute(_LOCK, step)
-        row = await conn.fetchrow(_READ, step)
+        await conn.execute(_LOCK, name)
+        row = await conn.fetchrow(_READ, name)
         if row is not None and row["passed_at"] is not None:
             return 0
         after = None if row is None else row["cursor"]
         while True:
             with sequential_reads():
-                read = await page(after)
+                read = await step.page(after)
             async with conn.transaction():
                 if read.insert is not None:
                     copied += await read.insert(conn)
                 if read.last is not None:
-                    await conn.execute(_ADVANCE, step, read.last)
+                    await conn.execute(_ADVANCE, name, read.last)
             if read.last is None:
                 break
             after = read.last
-        if clear is not None:
-            await clear()
-        await conn.execute(_PASS, step)
-    log.info("one-time step %s passed: %d rows copied", step, copied)
+        if step.clear is not None:
+            await step.clear()
+        await conn.execute(_PASS, name)
+    log.info("one-time step %s passed: %d rows copied", name, copied)
     return copied
 
 

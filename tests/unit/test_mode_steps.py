@@ -8,10 +8,10 @@ authority only; the CLI refuses a saga, and only a saga, until every step has pa
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
-import sys
-import types
-from collections.abc import AsyncIterator, Callable
+import importlib
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,7 @@ from server.core import mode_steps, pg
 from server.core.ch import sequential_reads_active
 from server.erasure.domain.scopes import Unfinished, unfinished
 from server.erasure.store import pg_ledger
+from tests.unit.lifespan_calls import lifespan_calls
 
 ROOT = Path(__file__).resolve().parents[2]
 STEP = "queue_carried:test_queue"
@@ -112,6 +113,7 @@ class _Source:
         self.stop_at: int | None = None  # the read that fails, as a stopped process's
 
     async def page(self, after: Any) -> mode_steps.Page:
+        await asyncio.sleep(0)  # a read yields, as a ClickHouse read does
         if self.stop_at is not None and len(self.reads) == self.stop_at:
             raise ConnectionError("stopped")
         self.reads.append(after)
@@ -135,6 +137,9 @@ class _Source:
         self.clears += 1
         self.rows = []
 
+    def step(self) -> mode_steps.Step:
+        return mode_steps.Step(self.page, self.clear)
+
 
 def _rows(n: int, **identity: str) -> list[dict[str, Any]]:
     base = {"org": "o", "namespace": "ns", "user_id": "u", "session_id": "-"}
@@ -150,7 +155,7 @@ def db(monkeypatch: pytest.MonkeyPatch) -> _Postgres:
 
 
 async def _run(source: _Source) -> int:
-    return await mode_steps.run_once(STEP, source.page, source.clear)
+    return await mode_steps.run_once(STEP, source.step())
 
 
 @pytest.mark.asyncio
@@ -183,11 +188,12 @@ async def test_a_copy_stopped_after_a_page_resumes_at_the_next(db: _Postgres) ->
 
 @pytest.mark.asyncio
 async def test_two_processes_booting_together_copy_once(db: _Postgres) -> None:
+    # Each page read yields, so without the lock both boots would read no record and copy
+    # every row.
     first, second = _Source(_rows(5)), _Source(_rows(5))
-    copied = await asyncio.gather(_run(first), _run(second))
-    assert sorted(copied) == [0, 5]
+    assert list(await asyncio.gather(_run(first), _run(second))) == [5, 0]
     assert db.copied == [1, 2, 3, 4, 5]
-    assert first.clears + second.clears == 1
+    assert first.clears == 1 and second.clears == 0 and second.reads == []
 
 
 @pytest.mark.asyncio
@@ -279,17 +285,8 @@ async def test_a_step_record_read_before_the_migration_counts_every_step_open(
 
 
 def _register(monkeypatch: pytest.MonkeyPatch, source: Callable[[Unfinished], _Source]) -> None:
-    """One step in `boot.MODE_STEPS`, made by a module of the test's own."""
-    made: dict[str, Any] = {}
-
-    def mode_step(ch: Any, left_out: Unfinished) -> mode_steps.Step:
-        made["source"] = source(left_out)
-        return mode_steps.Step(made["source"].page, made["source"].clear)
-
-    module = types.ModuleType("loom_test_mode_step")
-    module.mode_step = mode_step  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "loom_test_mode_step", module)
-    monkeypatch.setattr(boot, "MODE_STEPS", {STEP: "loom_test_mode_step"})
+    """One step in `boot.MODE_STEPS`, made from the test's source."""
+    monkeypatch.setattr(boot, "MODE_STEPS", {STEP: lambda _ch, left_out: source(left_out).step()})
 
 
 @pytest.mark.asyncio
@@ -343,6 +340,37 @@ async def test_the_boot_runs_an_open_step_with_the_ledgers_unfinished_scopes(
     assert len(sources) == 1
 
 
+@pytest.mark.asyncio
+async def test_the_boot_carries_the_suites_then_the_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.knowledge.app import suites_boot
+
+    ran: list[str] = []
+
+    async def suites(ch: Any) -> None:
+        ran.append("suites")
+
+    async def steps(ch: Any) -> None:
+        ran.append("steps")
+
+    monkeypatch.setattr(suites_boot, "copy_at_boot", suites)
+    monkeypatch.setattr(boot, "carry_moved_queues", steps)
+    await boot.carry_clickhouse_only_rows(object())
+    assert ran == ["suites", "steps"]
+
+
+def test_the_lifespan_runs_the_steps_before_it_serves_or_starts_workers() -> None:
+    wanted = [
+        "boot.require_storage_authority",
+        "boot.carry_clickhouse_only_rows",
+        "_instances.start",
+        "_leader.decide_supervisor",
+        "_workers_child.worker_runner",
+    ]
+    assert [c for c in lifespan_calls() if c in wanted] == wanted
+
+
 # --- the CLI ------------------------------------------------------------------------------
 
 
@@ -352,7 +380,7 @@ def _steps_open(monkeypatch: pytest.MonkeyPatch, pending: list[str]) -> None:
         return pending
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(boot, "MODE_STEPS", {STEP: "loom_test_mode_step"})
+    monkeypatch.setattr(boot, "MODE_STEPS", {STEP: lambda _ch, _left_out: _Source([]).step()})
     monkeypatch.setattr(mode_steps, "open_steps", open_steps)
 
 
@@ -373,6 +401,21 @@ async def test_an_unread_step_record_refuses_a_cli_saga(monkeypatch: pytest.Monk
     _steps_open(monkeypatch, [])
     monkeypatch.setattr(mode_steps, "open_steps", down)
     with pytest.raises(_ch.ModeStepsOpen, match="could not be read"):
+        await _ch.check_mode_steps()
+
+
+@pytest.mark.asyncio
+async def test_a_step_record_read_with_no_answer_refuses_within_the_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def hangs(steps: list[str]) -> list[str]:
+        await asyncio.sleep(60)
+        return []
+
+    _steps_open(monkeypatch, [])
+    monkeypatch.setattr(mode_steps, "open_steps", hangs)
+    monkeypatch.setattr(_ch, "_STATE_READ_S", 0.01)
+    with pytest.raises(_ch.ModeStepsOpen, match="no answer within 0.01 s"):
         await _ch.check_mode_steps()
 
 
@@ -407,7 +450,7 @@ def _gc(monkeypatch: pytest.MonkeyPatch, *, erase: bool) -> list[str]:
     """`loom namespaces-gc`, its connect and its run replaced: what it ran."""
     ran: list[str] = []
 
-    def run_connected(run: Any, **_: Any) -> int:
+    def run_connected(run: Callable[[Any], Coroutine[Any, Any, int]], **_: Any) -> int:
         return asyncio.run(run(object()))
 
     async def gc_run(*_: Any, **__: Any) -> int:
@@ -436,9 +479,109 @@ def test_namespaces_gc_erase_is_refused_while_a_step_is_open(
     assert _gc(monkeypatch, erase=True) == ["gc"]
 
 
-def test_every_cli_module_that_runs_a_saga_waits_for_the_steps() -> None:
-    sagas = ("run_saga", "handle_erasure_request", "erase_namespaces", "namespace_gc")
+def _re_verify(monkeypatch: pytest.MonkeyPatch, *, resume: bool, erase: bool) -> list[str]:
+    """`loom erasure-re-verify`, its connect and its run replaced: what it ran."""
+    ran: list[str] = []
+
+    def run_connected(run: Callable[[Any], Coroutine[Any, Any, int]], **_: Any) -> int:
+        return asyncio.run(run(object()))
+
+    async def re_verify_run(*_: Any) -> int:
+        ran.append("re-verify")
+        return 0
+
+    monkeypatch.setattr(hygiene, "run_connected", run_connected)
+    monkeypatch.setattr(hygiene, "_bucket_client_installed", lambda: True)
+    monkeypatch.setattr(hygiene, "_re_verify_run", re_verify_run)
+    hygiene._cmd_erasure_re_verify(argparse.Namespace(resume=resume, erase=erase))
+    return ran
+
+
+def test_erasure_re_verify_resume_and_erase_are_refused_while_a_step_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _steps_open(monkeypatch, [STEP])
+    for flags in ({"resume": True, "erase": False}, {"resume": False, "erase": True}):
+        with pytest.raises(_ch.ModeStepsOpen):
+            _re_verify(monkeypatch, **flags)
+    # Without either it only reads.
+    assert _re_verify(monkeypatch, resume=False, erase=False) == ["re-verify"]
+    _steps_open(monkeypatch, [])
+    assert _re_verify(monkeypatch, resume=True, erase=True) == ["re-verify"]
+
+
+# The functions that run an erasure saga, by module.
+SAGA_ENTRIES = {
+    ("server.erasure.app.saga", "run_saga"),
+    ("server.erasure.app.saga", "begin_erasure"),
+    ("server.erasure.app.handlers", "handle_erasure_request"),
+    ("server.erasure.app.namespace_purge", "erase_namespaces"),
+    ("server.erasure.app.namespace_purge", "erase_namespaces_detached"),
+    ("server.identity.workers.namespace_gc", "run_pass"),
+}
+
+
+def _calls(fn: ast.AST, funcs: dict[str, ast.AST]) -> set[tuple[str, str]]:
+    """What `fn` calls, through the functions of its module it calls: a bare name as
+    `("", name)`, a module's function as `(module alias, name)`."""
+    found: set[tuple[str, str]] = set()
+    todo, seen = [fn], {id(fn)}
+    while todo:
+        for node in ast.walk(todo.pop()):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                found.add(("", node.func.id))
+                callee = funcs.get(node.func.id)
+                if callee is not None and id(callee) not in seen:
+                    seen.add(id(callee))
+                    todo.append(callee)
+            elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                found.add((node.func.value.id, node.func.attr))
+    return found
+
+
+def test_every_cli_command_that_runs_a_saga_waits_for_the_steps() -> None:
+    """Each command (`set_defaults(func=...)`) whose calls reach a saga calls the check;
+    `test_namespaces_gc_erase_is_refused_while_a_step_is_open` and
+    `test_erasure_re_verify_resume_and_erase_are_refused_while_a_step_is_open` pin which
+    of its runs it holds back."""
+    for module, name in SAGA_ENTRIES:
+        assert hasattr(importlib.import_module(module), name), (module, name)
+    gated: set[str] = set()
     for path in sorted((ROOT / "server" / "cli").glob("*.py")):
-        text = path.read_text()
-        if path.name != "_ch.py" and any(name in text for name in sagas):
-            assert "check_mode_steps()" in text, path.name
+        tree = ast.parse(path.read_text())
+        funcs: dict[str, ast.AST] = {
+            n.name: n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+        }
+        # The saga entries as this module calls them: by the name it imported, or as an
+        # attribute of the module it imported.
+        sagas: set[tuple[str, str]] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if (node.module, alias.name) in SAGA_ENTRIES:
+                        sagas.add(("", local))
+                    sagas.update(
+                        (local, entry)
+                        for mod, entry in SAGA_ENTRIES
+                        if mod == f"{node.module}.{alias.name}"
+                    )
+        commands = {
+            kw.value.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "set_defaults"
+            for kw in node.keywords
+            if kw.arg == "func" and isinstance(kw.value, ast.Name)
+        }
+        for command in sorted(commands & funcs.keys()):
+            called = _calls(funcs[command], funcs)
+            if called & sagas:
+                assert ("", "check_mode_steps") in called, f"{path.name}:{command}"
+                gated.add(command)
+    assert {"_cmd_namespaces_gc", "_cmd_erasure_re_verify"} <= gated
