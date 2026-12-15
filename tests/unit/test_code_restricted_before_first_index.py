@@ -281,6 +281,29 @@ def test_every_compiler_checkout_is_private_with_no_shared_gid(
         assert _mode(str(checkout)) == 0o700  # git init keeps the directory's mode
 
 
+def test_restricted_entry_jvm_checkout_is_private(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No build file infers the JVM tier, so the producers inference knows leave its
+    checkout out; restrict_entry walks every compiler tier's."""
+    from server.code.app.index import bootstrap
+
+    monkeypatch.setattr("server.settings.settings.code_repos_shared_gid", None)
+    checkout = tmp_path / "co"
+    cfg = repo_config(
+        git_dir=_mirror(tmp_path),
+        scip_checkout_dir=str(checkout),
+        scip_producer="go",
+        scip_extra_producers=("jvm",),
+        classification="restricted",
+    )
+    jvm = tmp_path / "co.jvm"
+    jvm.mkdir()
+    os.chmod(jvm, 0o755)
+    bootstrap.restrict_entry(cfg)
+    assert _mode(str(jvm)) == 0o700
+
+
 @pytest.mark.asyncio
 async def test_a_restriction_joins_the_snapshot_and_a_widening_drops_it(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch

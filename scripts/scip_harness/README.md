@@ -284,8 +284,9 @@ puts sibling artifacts in the local repository where a module's own build
 resolves them. mvn, scip-java and the git checkout never see
 `LOOM_API_KEY` — the writer credential stays with the uploader.
 
-Every build runs in a worktree of the indexed commit under the pass's temp
-directory (`git worktree add --detach`), removed when the pass ends. Each
+In upload and `DELTA_OUT` modes every build runs in a worktree of the indexed
+commit under the pass's temp directory (`git worktree add --detach`), removed
+when the pass ends. Each
 source compiles from scratch there, so every payload a scan finds is this
 pass's output; a reused checkout's `target/` would keep payloads an earlier
 build wrote, which a build that emits none for a file (the plugin removed, an
@@ -391,24 +392,49 @@ An upload applies only when the `code_scip_apply` worker runs — enable it
 (`code_scip_apply_enabled`, off by default), or the harness uploads its
 batches, waits out the status poll and exits nonzero with nothing applied.
 
-No worker of this deployment runs the JVM harness. In either mode every build
-goes through `jvm_build.py` as a repository job, which the harness runs from the
+No worker of this deployment runs the JVM harness yet. In upload and
+`DELTA_OUT` modes every build goes through `jvm_build.py` as a repository job, which the harness runs from the
 Loom root so the deployment's settings (its `.env`, `LOOM_SETTINGS_FILE`) apply
 wherever the harness was started, and an operator's
 `LOOM_CODE_SANDBOX_REQUIRED` is honoured. The build sees only an allowlist of the
 harness's environment (`PATH`, `HOME`, `JAVA_HOME`, `MAVEN_OPTS`, `LANG`,
 `TMPDIR` and the proxy variables). Inside the sandbox it may write only the
 worktree, its own temporary directory and the Maven cache, never the pass's
-lists or index, and its one route out is the job's relay: Maven reads no proxy
-variable, so the job writes the relay into a `settings.xml` of its own `HOME`
-and points `user.home` there. Maven there reaches public repositories through
+lists or index, and its one route out is the job's relay, which the command
+reaches behind `jvm_env.sh`. Maven reads no proxy variable, so `jvm_env.sh`
+writes the relay into a `settings.xml` of the job's own `HOME` and points
+`user.home` there; the JVM's own downloads (the Maven wrapper's downloader) read
+the `http(s).proxyHost` and `http(s).proxyPort` properties it adds to
+`MAVEN_OPTS`. It wires only the sandbox relay's form, `http://127.0.0.1:<port>`:
+any other `HTTPS_PROXY` (an operator's proxy, with or without credentials or a
+port) is not wired into Maven, and it prints one line saying so. It writes into
+`HOME` only when `JVM_OWN_HOME=1`, which `jvm_build.py` sets for a sandboxed job
+alone, so a build run without the sandbox never writes into the operator's home.
+Maven there reaches public repositories through
 the relay alone (Maven Central, unless a pom names another) and never reads the
 operator's `~/.m2/settings.xml`, so a build that resolves through a private
 mirror or a repository that needs credentials fails, and nothing uploads. A
 host without the sandbox, where `LOOM_CODE_SANDBOX_REQUIRED` is not set, runs
 the build as a plain child process of the harness's user, which sees only that
 allowlist. `JVM_BUILD_TIMEOUT` is the seconds each Maven or scip-java
-job may run (default 7200). `scip_to_delta.py` writes `delta_version` 3 for
+job may run (default 7200).
+
+Job mode (`JVM_JOB=1`, which needs `DELTA_OUT`; without it the harness exits 2)
+is for a caller that runs the whole harness as one repository job, as the
+in-server JVM worker does: every build runs directly inside that job behind
+`jvm_env.sh`, with no build-job helper, no nested sandbox and no worktree. The
+tree is the tier's own checkout, which the caller moves to `<head>` with a forced
+checkout and `git clean -ffdxq` before the job; the harness exits 2 when the
+checkout is at another commit, and only reads git there, since the job cannot
+write its `.git`. Maven installs into `JVM_M2` when it is set, and every JVM gets
+`-Xmx<JVM_HEAP_MB>m` (default 4096) and a `java.io.tmpdir` inside the pass's
+work directory: JVMs read neither `TMPDIR` nor the job's memory limit. Maven gets
+both through `MAVEN_OPTS`, with `-Dmaven.compiler.maxmem` for the javac it
+forks, and scip-java through `SCIP_JAVA_OPTS`; an inherited `MAVEN_OPTS` is
+replaced. The builds see the job's environment, so `JVM_OWN_HOME=1` belongs
+only in a job whose `HOME` is the pass's own.
+
+`scip_to_delta.py` writes `delta_version` 3 for
 any JVM producer (`scip-jvm`, `scip-java`, `jvm`), whoever runs it: a server
 that applies versions 1 and 2 only refuses the batch instead of applying it as
 the C++ tier's. A JVM upload names `--indexed-at`, the Unix second on the

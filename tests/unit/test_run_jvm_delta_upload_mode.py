@@ -5,9 +5,11 @@ builds a worktree of it, leaving the checkout as it was, stays quiet when the
 watermark is already there, leaves alone an entry that names no jvm
 producer, builds one index for the whole pass (the builds run as repository jobs
 and never see the writer token), and fails the whole pass when a module's
-producer fails. The server-side reads are a stub `python` that answers the
-identity line; the build helper is the real one on a host without the sandbox;
-scip-java and mvn run as stubs."""
+producer fails. In job mode, the in-server worker's, it builds in the checkout
+itself, which must be at head, with no worktree and no build job, and gives every
+JVM a heap and a temporary directory. The server-side reads are a stub `python`
+that answers the identity line; the build helper is the real one on a host
+without the sandbox; scip-java and mvn run as stubs."""
 
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -2000,3 +2003,169 @@ def test_an_upload_builds_no_module_outside_the_entry_s_prefixes(tmp_path: Path)
     assert done.returncode == 0, done.stderr
     assert "skip tools (the entry keeps none of its sources)" in done.stdout
     assert (tmp_path / "calls").read_text().count("scip-java index") == 1
+
+
+# ---- job mode: the in-server worker's, inside one repository job ------------------------
+
+# What a job-mode build sees, one line a stub run.
+_RECORDING_SCIP_JAVA = _FAKE_SCIP_JAVA.replace(
+    'echo "scip-java $*" >>"$(dirname "$0")/../calls"',
+    'echo "scip-java $*" >>"$(dirname "$0")/../calls"\n'
+    'echo "scip-java in $PWD" >>"$(dirname "$0")/../calls"\n'
+    'echo "SCIP_JAVA_OPTS=$SCIP_JAVA_OPTS" >>"$(dirname "$0")/../calls"',
+)
+_RECORDING_MVN = _FAKE_MVN.replace(
+    'echo "mvn $*" >>"$(dirname "$0")/../calls"',
+    'echo "mvn $*" >>"$(dirname "$0")/../calls"\n'
+    'echo "MAVEN_OPTS=$MAVEN_OPTS" >>"$(dirname "$0")/../calls"',
+)
+# The variables a job-mode run takes from its caller and no other: the test's own
+# environment must not decide what the build sees.
+_JOB_UNSET = ("DELTA_OUT", "MAVEN_OPTS", "JVM_HEAP_MB", "JVM_M2", "JVM_OWN_HOME", "HTTPS_PROXY")
+
+
+def _job_tree(tmp_path: Path, name: str = "A.java", text: str = "class A {}\n") -> tuple[Path, str]:
+    """A one-module Maven tree at a commit, checked out at it."""
+    work = tmp_path / "job-checkout"
+    work.mkdir()
+    _git(work, "init", "-q", "-b", "main")
+    (work / "pom.xml").write_text(_POM.replace("__ARTIFACT__", "root"))
+    (work / name).write_text(text)
+    return work, _commit_all(work, "init")
+
+
+def _job_pass(
+    tmp_path: Path, work: Path, head: str, base: str = "--full", **env: str
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "JVM_JOB": "1",
+        "DELTA_OUT": str(tmp_path / "out" / "delta.json"),
+        "HOME": str(tmp_path / "home"),
+        **env,
+    }
+    (tmp_path / "out").mkdir(exist_ok=True)
+    return _harness(tmp_path / "bin", str(work), base, head, unset=_JOB_UNSET, **env)
+
+
+def _calls(tmp_path: Path) -> list[str]:
+    return (tmp_path / "calls").read_text().splitlines()
+
+
+def test_job_mode_needs_delta_out(repos) -> None:
+    done = _harness(
+        Path(str(repos["bin"])),
+        str(repos["checkout"]),
+        "http://loom",
+        unset=_JOB_UNSET,
+        JVM_JOB="1",
+        LOOM_API_KEY="k",
+    )
+    assert done.returncode == 2
+    assert "JVM_JOB runs inside a repository job" in done.stderr
+    assert not Path(str(repos["calls"])).exists()  # nothing read, fetched or built
+
+
+def test_job_mode_builds_in_the_checkout(tmp_path: Path) -> None:
+    work, head = _job_tree(tmp_path)
+    _bins(tmp_path, scip_java=_RECORDING_SCIP_JAVA)
+    done = _job_pass(tmp_path, work, head)
+    assert done.returncode == 0, done.stderr
+    where = [line.removeprefix("scip-java in ") for line in _calls(tmp_path) if " in /" in line]
+    assert [Path(w).resolve() for w in where] == [work.resolve()]
+    assert _git(work, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_job_mode_refuses_checkout_not_at_head(tmp_path: Path) -> None:
+    work, first = _job_tree(tmp_path)
+    (work / "B.java").write_text("class B {}\n")
+    second = _commit_all(work, "second")
+    _git(work, "checkout", "-q", first)
+    _bins(tmp_path)
+    done = _job_pass(tmp_path, work, second)
+    assert done.returncode == 2
+    assert f"the checkout is at {first}, not {second}" in done.stderr
+    calls = tmp_path / "calls"
+    assert not calls.exists() or "scip-java" not in calls.read_text()
+
+
+def test_job_mode_runs_no_build_job(tmp_path: Path) -> None:
+    """Job mode is already the worker's repository job: a nested build job could not
+    start there (the job's seccomp filter refuses a new user namespace)."""
+    work, head = _job_tree(tmp_path)
+    failing_helper = _FAKE_PYTHON.replace(
+        'if [[ "$1" == *jvm_build.py ]]; then',
+        'if [[ "$1" == *jvm_build.py ]]; then\n'
+        '  echo "JVM BUILD JOB" >>"$(dirname "$0")/../calls"; exit 1',
+    )
+    _bins(tmp_path, python=failing_helper)
+    done = _job_pass(tmp_path, work, head)
+    assert done.returncode == 0, done.stderr
+    calls = (tmp_path / "calls").read_text()
+    assert "JVM BUILD JOB" not in calls
+    assert "mvn -B -ntp install -DskipTests" in calls and "scip-java index" in calls
+
+
+@pytest.mark.parametrize(("heap", "want"), [("2048", "2048"), ("", "4096")])
+def test_job_mode_jvm_options(tmp_path: Path, heap: str, want: str) -> None:
+    work, head = _job_tree(tmp_path)
+    _bins(tmp_path, scip_java=_RECORDING_SCIP_JAVA, mvn=_RECORDING_MVN)
+    m2 = tmp_path / "entry-m2"
+    env = {"JVM_M2": str(m2), "MAVEN_OPTS": "-Xmx64g -Dinherited=1"}
+    if heap:
+        env["JVM_HEAP_MB"] = heap
+    done = _job_pass(tmp_path, work, head, **env)
+    assert done.returncode == 0, done.stderr
+    calls = _calls(tmp_path)
+    maven = [line.removeprefix("MAVEN_OPTS=").split() for line in calls if "MAVEN_OPTS=" in line]
+    scip = [
+        line.removeprefix("SCIP_JAVA_OPTS=").split() for line in calls if "SCIP_JAVA_OPTS=" in line
+    ]
+    assert maven and scip
+    tmp = [
+        o.removeprefix("-Djava.io.tmpdir=") for o in maven[0] if o.startswith("-Djava.io.tmpdir=")
+    ]
+    assert len(tmp) == 1 and tmp[0].endswith("/jtmp")
+    # inside the pass's work directory, beside the delta
+    assert Path(tmp[0]).parent.parent == tmp_path / "out"
+    home = tmp_path / "home"
+    for opts in maven:
+        assert opts == [
+            f"-Xmx{want}m",
+            f"-Djava.io.tmpdir={tmp[0]}",
+            f"-Dmaven.repo.local={m2}",
+            f"-Dmaven.compiler.maxmem={want}m",
+            f"-Duser.home={home}",
+        ]
+    assert scip == [[f"-Xmx{want}m", f"-Djava.io.tmpdir={tmp[0]}"]]
+    assert m2.is_dir()
+
+
+def test_job_mode_relay_settings(tmp_path: Path) -> None:
+    work, head = _job_tree(tmp_path)
+    _bins(tmp_path)
+    done = _job_pass(tmp_path, work, head, JVM_OWN_HOME="1", HTTPS_PROXY="http://127.0.0.1:3128")
+    assert done.returncode == 0, done.stderr
+    root = ET.parse(tmp_path / "home" / ".m2" / "settings.xml").getroot()
+    proxies = sorted(
+        (p.findtext("protocol"), p.findtext("host"), p.findtext("port")) for p in root.iter("proxy")
+    )
+    assert proxies == [("http", "127.0.0.1", "3128"), ("https", "127.0.0.1", "3128")]
+
+
+def test_job_mode_writes_delta_version_3(tmp_path: Path) -> None:
+    """The real converter on a Scala tree no payload documents: its source retires."""
+    work, head = _job_tree(tmp_path, "a.scala", "object A {}\n")
+    real_converter = _FAKE_PYTHON.replace(
+        'if [[ "$1" == *utf8_paths.py || "$1" == "-c" ]]',
+        'if [[ "$1" == *utf8_paths.py || "$1" == *scip_to_delta.py || "$1" == "-c" ]]',
+    )
+    _bins(
+        tmp_path,
+        python=real_converter,
+        mvn='#!/usr/bin/env bash\necho "mvn $*" >>"$(dirname "$0")/../calls"\n',
+    )
+    done = _job_pass(tmp_path, work, head)
+    assert done.returncode == 0, done.stderr
+    delta = json.loads((tmp_path / "out" / "delta.json").read_text())
+    assert delta["delta_version"] == 3
+    assert delta["commit"] == head

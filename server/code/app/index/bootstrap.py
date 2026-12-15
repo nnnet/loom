@@ -174,14 +174,14 @@ def restrict_dir(path: str) -> None:
 
 
 def restrict_entry(cfg: Any) -> None:
-    """`repo_dir_mode` on the entry's bare mirror and on every compiler-tier checkout it may
-    have (`checkout_for` each producer). Sync: callers run it in a thread."""
-    from server.code.app.index.producer_inference import PRODUCERS
+    """`repo_dir_mode` on the entry's bare mirror and on every compiler tier's checkout
+    (`checkout_for` each tier producer). Sync: callers run it in a thread."""
+    from server.code.domain.index.compiler_tiers import TIER_PRODUCERS
     from server.code.domain.index.repos import checkout_for
 
     restrict_dir(cfg.git_dir)
     if cfg.scip_checkout_dir or settings.code_scip_checkout_dir:
-        for producer in PRODUCERS:
+        for producer in TIER_PRODUCERS:
             restrict_dir(checkout_for(cfg, producer))
 
 

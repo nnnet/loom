@@ -42,8 +42,8 @@ from server.code.app.index.bootstrap import (
     restrict_if_restricted,
 )
 from server.code.app.index.mirror_locks import fetch_lock_path, partial_mirror, try_lock
-from server.code.app.index.producer_inference import PRODUCERS
 from server.code.domain.index import repos
+from server.code.domain.index.compiler_tiers import TIER_PRODUCERS
 from server.code.store import index as code_store
 from server.core import readiness
 from server.core.background import detached_task
@@ -616,12 +616,12 @@ async def _named_paths() -> tuple[set[str], set[str]] | None:
         for p in (
             (c.scip_producer, *c.scip_extra_producers)
             if c.scip_producer
-            else (*PRODUCERS, *c.scip_extra_producers)
+            else (*TIER_PRODUCERS, *c.scip_extra_producers)
         )
     }
     for r in rows:
         base = repo_registry.checkout_dir_for(str(r["namespace"]))
-        checkouts |= {base, *(repos.sibling_checkout(base, p) for p in PRODUCERS)}
+        checkouts |= {base, *(repos.sibling_checkout(base, p) for p in TIER_PRODUCERS)}
     return mirrors, checkouts
 
 

@@ -553,6 +553,35 @@ async def test_the_sweep_keeps_the_tier_checkouts_of_an_entry_naming_no_producer
 
 
 @pytest.mark.asyncio
+async def test_named_paths_keep_jvm_checkout(monkeypatch, tmp_path) -> None:
+    """No build file infers the JVM tier, yet an entry naming no producer may run it
+    (an extra producer, or a worker that takes it): its `.jvm` checkout is named like
+    every other tier's, for a configured entry and for a registry row."""
+    from server.code.store import index as store
+
+    root = tmp_path / "self"
+    monkeypatch.setattr(settings, "code_repos_root", str(root))
+    monkeypatch.setattr(settings, "code_self_service_enabled", True)
+    for name in ("checkout-code-kept.jvm", "checkout-code-cfg.jvm", "checkout-code-gone.jvm"):
+        _old(root / name)
+
+    class _Repo:
+        async def registry_rows(self) -> list[dict[str, Any]]:
+            return [{"org": "o", "namespace": "code-kept", "repo": "o/kept", "active": True}]
+
+    cfg = _Cfg(str(root / "o__cfg.git"), "code-cfg")
+    cfg.scip_checkout_dir = str(root / "checkout-code-cfg")
+    monkeypatch.setattr(store, "CodeRepo", _Repo)
+    _repos(monkeypatch, [cfg])
+    removed = {os.path.basename(p) for p in await mirrors.sweep()}
+    assert removed == {"checkout-code-gone.jvm"}
+    assert sorted(p.name for p in root.iterdir() if p.is_dir()) == [
+        "checkout-code-cfg.jvm",
+        "checkout-code-kept.jvm",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_the_sweep_removes_a_tier_checkout_an_explicit_entry_no_longer_names(
     monkeypatch, tmp_path
 ) -> None:

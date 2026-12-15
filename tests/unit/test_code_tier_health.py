@@ -12,6 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -164,6 +165,80 @@ def test_a_file_error_is_recorded_with_the_file_and_a_permission_fix() -> None:
     text = recorder.error_text(error)
     assert text == "PermissionError: [Errno 13] Permission denied: '/r/checkout/.git/FETCH_HEAD'"
     health = tier_health.failed(None, "clang_full", text, T0)
+    assert health.kind == "permission"
+    assert "LOOM_CODE_REPOS_SHARED_GID" in health.fix
+
+
+def _permission_fix(error: recorder.ToolOutputError) -> str:
+    """The fix a tier's record of `error` carries, as `record` writes it."""
+    health = tier_health.failed(None, "jvm", recorder.error_text(error), T0, kind=error.kind)
+    assert health.kind == "permission"
+    return health.fix
+
+
+def test_permission_fix_for_a_cache_directory(tmp_path: Path) -> None:
+    from server.code.app.index import tier_caches
+
+    cfg = SimpleNamespace(org="o", namespace="ns")
+    entry = tmp_path / "unmarked" / "o" / "ns"
+    entry.mkdir(parents=True)
+    (entry / "file").write_text("theirs")
+    (tmp_path / "linked").mkdir()
+    (tmp_path / "linked" / "o").symlink_to(tmp_path / "unmarked" / "o")
+    for root in ("unmarked", "linked"):
+        with pytest.raises(recorder.ToolOutputError) as error:
+            tier_caches.ensure_entry(str(tmp_path / root), cfg, "jvm")
+        fix = _permission_fix(error.value)
+        assert "LOOM_CODE_SCIP_JVM_CACHE" in fix and "LOOM_CODE_SCIP_GO_MODCACHE" in fix
+        assert "LOOM_CODE_REPOS_SHARED_GID" not in fix
+
+
+def test_permission_fix_for_a_path_the_tier_cannot_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from server.code.app.index import tier_caches, tier_checkout
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError(13, "Permission denied", "b")
+
+    (tmp_path / "work").mkdir()
+    monkeypatch.setattr(shutil, "rmtree", refuse)
+    with pytest.raises(recorder.ToolOutputError) as removal:
+        tier_caches.remove_tree(tmp_path / "work")
+    clean = recorder.ToolOutputError(
+        tier_checkout._clean_refused(tmp_path, "warning: failed to remove x: Permission denied"),
+        kind="permission",
+    )
+    for error in (removal.value, clean):
+        fix = _permission_fix(error)
+        assert "chattr +i" in fix and "ownership" in fix
+        assert "LOOM_CODE_REPOS_SHARED_GID" not in fix
+
+
+def test_permission_fix_for_a_checkout_the_tier_did_not_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.code.app.index import tier_checkout
+    from server.settings import settings
+    from tests.unit.code_fixtures import repo_config
+
+    monkeypatch.setattr(settings, "code_scip_checkout_dir", str(tmp_path / "loom" / "checkout"))
+    clone = tmp_path / "work" / "myrepo"
+    (clone / ".git").mkdir(parents=True)
+    (clone / "notes.txt").write_text("mine")
+    with pytest.raises(recorder.ToolOutputError) as error:
+        tier_checkout.own_checkout(
+            repo_config(scip_checkout_dir=str(clone)), clone, "jvm", fresh=False
+        )
+    fix = _permission_fix(error.value)
+    assert "scip_checkout_dir" in fix and "LOOM_CODE_REPOS_SHARED_GID" not in fix
+
+
+def test_permission_fix_otherwise() -> None:
+    text = "GitError: git fetch failed: error: cannot open '.git/FETCH_HEAD': Permission denied"
+    health = tier_health.failed(None, "fetch", text, T0)
     assert health.kind == "permission"
     assert "LOOM_CODE_REPOS_SHARED_GID" in health.fix
 

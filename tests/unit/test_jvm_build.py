@@ -99,6 +99,12 @@ def test_a_failed_build_reports_its_diagnostic(tmp_path: Path) -> None:
 def _module_args(
     tmp_path: Path, maven_opts: str, *extra: str, mounts: str = "writable", sandboxed: bool = True
 ) -> list[str]:
+    captured = _job(tmp_path, maven_opts, *extra, sandboxed=sandboxed)
+    return [str(p) for p in captured.get(mounts, [])]
+
+
+def _job(tmp_path: Path, maven_opts: str, *extra: str, sandboxed: bool = True) -> dict:
+    """What main() hands run_job: the argv and the job's options."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     (checkout / ".git").mkdir()
@@ -144,7 +150,7 @@ def _module_args(
         ),
     ):
         assert _jvm_build.main() == 0
-    return [str(p) for p in captured.get(mounts, [])]
+    return captured
 
 
 def test_the_operator_maven_cache_is_mounted_in_the_sandbox(tmp_path: Path) -> None:
@@ -164,9 +170,8 @@ def test_the_repository_a_worktree_names_is_mounted_read_only(tmp_path: Path) ->
     build reads it and never writes it."""
     repo = tmp_path / "checkout-repo.git"
     readonly = _module_args(tmp_path, "", "--readonly", str(repo), mounts="readonly")
-    # nothing else: the relay step is an inline shell script, and run_job mounts the
-    # server's python itself
-    assert readonly == [str(tmp_path / "checkout" / ".git"), str(repo)]
+    # and the harness directory, for jvm_env.sh; run_job mounts the server's python itself
+    assert readonly == [str(tmp_path / "checkout" / ".git"), str(repo), str(_SCRIPT.parent)]
     again = tmp_path / "again"
     again.mkdir()
     assert str(repo) not in _module_args(again, "", "--readonly", str(repo))
@@ -214,7 +219,7 @@ def _settings_reader() -> str:
 
 def test_maven_in_the_sandbox_finds_the_relay_in_its_settings(tmp_path: Path) -> None:
     """Maven reads no proxy variable: the step before the build writes the job's
-    relay into the settings file of the job's HOME and points user.home there."""
+    relay into the settings file of the job's own HOME and points user.home there."""
     home = tmp_path / "job-home"
     home.mkdir()
     env = {
@@ -222,13 +227,37 @@ def test_maven_in_the_sandbox_finds_the_relay_in_its_settings(tmp_path: Path) ->
         "HOME": str(home),
         "HTTPS_PROXY": "http://127.0.0.1:3128",
         "MAVEN_OPTS": "-Xmx1g -Dmaven.repo.local=/m2",
+        "JVM_OWN_HOME": "1",
     }
     argv = _jvm_build.in_sandbox([sys.executable, "-c", _settings_reader()])
     done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     *proxies, opts = done.stdout.splitlines()
     assert sorted(proxies) == ["http 127.0.0.1 3128 true", "https 127.0.0.1 3128 true"]
-    assert opts == f"-Xmx1g -Dmaven.repo.local=/m2 -Duser.home={home}"
+    relay = "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=3128 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=3128"
+    assert opts == f"-Xmx1g -Dmaven.repo.local=/m2 {relay} -Duser.home={home}"
+
+
+def test_in_sandbox_runs_jvm_env(tmp_path: Path) -> None:
+    """A sandboxed build runs behind jvm_env.sh, which the job reads from the harness
+    directory, and owns its HOME: the sandbox's scratch home is the job's own."""
+    assert _jvm_build.in_sandbox(["mvn", "-v"]) == [
+        "bash",
+        str(_SCRIPT.with_name("jvm_env.sh")),
+        "mvn",
+        "-v",
+    ]
+    job = _job(tmp_path, "")
+    assert job["argv"] == _jvm_build.in_sandbox(["true"])
+    assert job["env"]["JVM_OWN_HOME"] == "1"
+    assert _SCRIPT.parent in job["readonly"]
+
+
+def test_unsandboxed_run_owns_no_home(tmp_path: Path) -> None:
+    """Without the sandbox HOME is the operator's: jvm_env.sh must never write there."""
+    job = _job(tmp_path, "", sandboxed=False)
+    assert job["argv"] == ["true"]
+    assert "JVM_OWN_HOME" not in job["env"]
 
 
 def test_only_a_sandboxed_build_is_given_the_relay_settings(tmp_path: Path) -> None:

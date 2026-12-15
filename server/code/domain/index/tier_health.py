@@ -532,6 +532,30 @@ def fix_for(kind: str, text: str, *, name_where: bool = True) -> str:
             "lines above `>> cmake configure failed` say which. The tier retries the "
             "run: fix the build, or give the host what the configure needs."
         )
+    # A tier's own directories, by the refusal's words (tier_caches, tier_checkout): the
+    # shared-root text below names a group no change to which would let the tier in.
+    if kind == "permission" and "keeps its cache" in text:
+        return (
+            "Loom keeps a tier's caches only in directories it made, and writes into no "
+            "directory its tier did not create. Remove or move the directory the error "
+            "names, or point the tier's cache root elsewhere: LOOM_CODE_SCIP_JVM_CACHE for "
+            "the JVM tier, LOOM_CODE_SCIP_GO_MODCACHE for the Go tier."
+        )
+    if kind == "permission" and "the tier cannot remove it" in text:
+        return (
+            "The tier made the tree writable and still could not remove the path the error "
+            "names: another user owns it, or the host set an attribute on it (chattr +i). "
+            "Give the server's user ownership of it, or clear the attribute; the next pass "
+            "removes it."
+        )
+    if kind == "permission" and "a checkout the" in text:
+        return (
+            "The tier force-checks-out and cleans its checkout on every pass, removing "
+            "untracked and ignored files, so it takes over no existing tree it did not "
+            "create. Point the entry's scip_checkout_dir at a missing or empty directory, "
+            "where Loom clones its own, or remove the named directory. A checkout Loom made "
+            "carries its mark and is kept."
+        )
     if kind == "permission":
         return (
             "The tier's user cannot read or write a file the error names, often one another user "

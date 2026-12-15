@@ -11,7 +11,8 @@ reads its parent pom and sibling modules); its `.git` and each `--readonly` path
 The harness runs this helper from the Loom root in its own environment, so the
 settings `run_job` reads resolve as the server's do (the `.env` there,
 `LOOM_SETTINGS_FILE`). The build itself sees only `build_env`'s allowlist of that
-environment: no writer token, no deployment credential.
+environment: no writer token, no deployment credential. In the sandbox the command
+runs behind `jvm_env.sh`, which gives the JVM tools the relay.
 
     jvm_build.py --cwd DIR --checkout DIR [--readonly DIR] --writable DIR
         --m2 DIR --timeout SECONDS -- <command> [args...]
@@ -49,27 +50,9 @@ _PASSED = (
     "all_proxy",
 )
 
-# Inside the sandbox the job's one route out is its relay, named by HTTPS_PROXY.
-# Maven reads no proxy variable, only the proxies of its settings file, so the job
-# writes one into its own HOME and points user.home there: the JVM takes user.home
-# from the password database, whose home the job cannot see.
-_MAVEN_RELAY = r"""
-relay=${HTTPS_PROXY:?the sandbox names no relay}
-relay=${relay#*://}
-relay=${relay%%/*}
-mkdir -p "$HOME/.m2"
-cat >"$HOME/.m2/settings.xml" <<EOF
-<settings>
-  <proxies>
-    <proxy><id>relay-https</id><active>true</active><protocol>https</protocol><host>${relay%:*}</host><port>${relay##*:}</port></proxy>
-    <proxy><id>relay-http</id><active>true</active><protocol>http</protocol><host>${relay%:*}</host><port>${relay##*:}</port></proxy>
-  </proxies>
-</settings>
-EOF
-MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }-Duser.home=$HOME"
-export MAVEN_OPTS
-exec "$@"
-"""
+# Inside the sandbox the job's one route out is its relay, named by HTTPS_PROXY, and
+# the command runs behind the step that wires it into each JVM tool.
+_JVM_ENV = Path(__file__).resolve().with_name("jvm_env.sh")
 
 
 def build_env(environ: Mapping[str, str]) -> dict[str, str]:
@@ -78,9 +61,9 @@ def build_env(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def in_sandbox(argv: list[str]) -> list[str]:
-    """`argv` behind the step that gives Maven the sandbox's relay. Outside the
-    sandbox the build runs as given: HOME is then the operator's own."""
-    return ["/bin/sh", "-c", _MAVEN_RELAY, "jvm-build", *argv]
+    """`argv` behind `jvm_env.sh`, which gives the JVM tools the sandbox's relay. Outside
+    the sandbox the build runs as given: HOME is then the operator's own."""
+    return ["bash", str(_JVM_ENV), *argv]
 
 
 def main() -> int:
@@ -125,8 +108,12 @@ def main() -> int:
 
     cwd, checkout = Path(args.cwd), Path(args.checkout)
     writable = [checkout, *(Path(p) for p in args.writable)]
-    readonly = [checkout / ".git", *(Path(p) for p in args.readonly)]
+    # the harness directory, where the job reads jvm_env.sh
+    readonly = [checkout / ".git", *(Path(p) for p in args.readonly), _JVM_ENV.parent]
     env = build_env(os.environ)
+    if sandboxed:
+        # the sandbox's scratch home is the job's own, so jvm_env.sh may write there
+        env["JVM_OWN_HOME"] = "1"
     # Every build in the pass shares one local repository: the root
     # `mvn install` publishes sibling artifacts there for module builds to
     # resolve. An operator's -Dmaven.repo.local in MAVEN_OPTS wins, and that

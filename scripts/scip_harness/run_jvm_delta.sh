@@ -8,7 +8,8 @@
 # `mvn install -DskipTests` puts sibling artifacts in the local repository
 # where a module's build resolves them, and emits the .semanticdb files
 # wherever a pom declares the plugin. Every build runs in a worktree of the
-# indexed commit under the pass's temp dir, never in the checkout.
+# indexed commit under the pass's temp dir, never in the checkout, except in job
+# mode, where the checkout is the tier's own.
 #
 # One batch means the watermark advances only when the whole window applied —
 # a partial application cannot strand an un-indexed module behind an advanced
@@ -19,6 +20,10 @@
 #   DELTA_OUT     DELTA_OUT=/path/delta.json run_jvm_delta.sh <checkout> <base|--full> <head>
 #                 offline output: index, convert, write the JSON delta; no
 #                 upload, no watermark read.
+#   job mode      JVM_JOB=1 DELTA_OUT=/path/delta.json run_jvm_delta.sh <checkout> <base|--full> <head>
+#                 the in-server worker's mode, inside one repository job: the
+#                 builds run directly in <checkout>, which the worker moved to
+#                 <head> and cleaned; no worktree, no build-job helper.
 #
 # The build commands (mvn, scip-java) run the repository's own build code:
 # they never see LOOM_API_KEY — the writer credential stays with the
@@ -34,7 +39,12 @@
 #      python), MODULES (offline output only: a newline list of module dirs
 #      to run instead of every pom.xml; the delta still covers the whole
 #      window), JVM_BUILD_TIMEOUT (the seconds each Maven or scip-java job
-#      may run, default 7200).
+#      may run, default 7200), JVM_JOB (job mode), JVM_M2 (the Maven local
+#      repository, default one in the pass's temp dir). In job mode the builds
+#      see this script's environment, so these reach them too: MAVEN_USER_HOME
+#      (the Maven wrapper's distributions), JVM_HEAP_MB (the heap of every JVM
+#      the build starts, default 4096), JVM_OWN_HOME (HOME belongs to this
+#      pass, so jvm_env.sh may write the relay settings there).
 set -euo pipefail
 
 # shellcheck source=lib.sh
@@ -52,6 +62,11 @@ CHECKOUT=$(absolute_dir "${1:?checkout path}")
 INDEXED_AT=0
 SCIP_JAVA=${SCIP_JAVA:-scip-java}
 MAVEN=${MAVEN:-mvn}
+JVM_JOB=${JVM_JOB:-}
+if [[ -n "$JVM_JOB" && -z "${DELTA_OUT:-}" ]]; then
+  echo "jvm harness: JVM_JOB runs inside a repository job and writes DELTA_OUT; it never uploads" >&2
+  exit 2
+fi
 
 if [[ -n "${DELTA_OUT:-}" ]]; then
   BASE=${2:?base sha or --full}
@@ -176,13 +191,27 @@ command -v "$SCIP_JAVA" >/dev/null || {
 
 # Every build in the pass installs into one local repository: the root build
 # publishes sibling artifacts there for module builds to resolve.
-M2="$WORK/m2"
+M2="${JVM_M2:-$WORK/m2}"
 mkdir -p "$M2"
 
+# jvm_opts <tmp>: every JVM of the next build gets a heap and <tmp> as its temporary
+# directory: JVMs read neither TMPDIR nor the job's memory; maxmem reaches the javac
+# Maven forks. It replaces an inherited MAVEN_OPTS, and jvm_env.sh adds user.home and
+# the relay after it.
+jvm_opts() {
+  local tmp=$1 heap=${JVM_HEAP_MB:-4096}
+  mkdir -p "$tmp"
+  export MAVEN_OPTS="-Xmx${heap}m -Djava.io.tmpdir=$tmp -Dmaven.repo.local=$M2 -Dmaven.compiler.maxmem=${heap}m"
+  export SCIP_JAVA_OPTS="-Xmx${heap}m -Djava.io.tmpdir=$tmp"
+}
+# the per-module builds of job mode share one directory, inside the one job
+if [[ -n "$JVM_JOB" ]]; then jvm_opts "$WORK/jtmp"; fi
+
 # run_build <cwd> <work> <command...>: one repository-controlled build step
-# (mvn, scip-java) as a repository job (jvm_build.py). No worker of this
-# deployment runs the harness inside one, so the helper honours
-# LOOM_CODE_SANDBOX_REQUIRED itself. It runs from the Loom root in this
+# (mvn, scip-java). Job mode is already a repository job, the worker's: the step
+# runs there directly, behind jvm_env.sh. Any other mode makes it a repository job
+# of its own (jvm_build.py), which honours LOOM_CODE_SANDBOX_REQUIRED itself, since
+# nothing runs the harness inside one. It runs from the Loom root in this
 # script's environment, so the deployment's settings resolve as the identity
 # read's do; the build sees only the helper's allowlist of that environment.
 # Inside the sandbox only the tree, <work> and the Maven cache are writable to
@@ -192,6 +221,10 @@ mkdir -p "$M2"
 run_build() {
   local cwd=$1 work=$2
   shift 2
+  if [[ -n "$JVM_JOB" ]]; then
+    (cd "$cwd" && bash "$HARNESS_DIR/jvm_env.sh" "$@")
+    return
+  fi
   (cd "$LOOM_ROOT" && "$PYTHON" "$HARNESS_DIR/jvm_build.py" \
     --cwd "$cwd" --checkout "$TREE" --readonly "$GIT_COMMON" --writable "$work" \
     --m2 "$M2" --timeout "${JVM_BUILD_TIMEOUT:-7200}" -- "$@")
@@ -278,19 +311,30 @@ else
   CHANGE_LIST=$WORK/tracked.txt
 fi
 
-# The pass builds a worktree of HEAD_SHA under WORK, never the checkout
-# itself. Every source compiles from scratch there, so each payload a scan
-# finds is this pass's output: a reused checkout's target/ keeps the payloads
-# of an earlier build, which a build that emits none for a file (the plugin
-# removed, an incremental compile that skipped it) would leave behind to be
-# published at this commit. The checkout keeps its tracked files, its local
-# edits and its build output: the harness deletes nothing in it.
-TREE="$WORK/tree"
-env -u LOOM_API_KEY git -C "$CHECKOUT" "${CHECKOUT_GIT[@]}" worktree add --quiet --detach "$TREE" "$HEAD_SHA"
-on_exit "git -C $(printf '%q' "$CHECKOUT") $(printf '%q ' "${CHECKOUT_GIT[@]}")worktree remove --force $(printf '%q' "$TREE") >/dev/null 2>&1"
-# The worktree's metadata lives in the checkout's repository: a build reads it
-# (a plugin that records the commit) and never writes it.
-GIT_COMMON=$(cd "$CHECKOUT" && cd "$(git rev-parse --git-common-dir)" && pwd)
+# Every source compiles from scratch, so each payload a scan finds is this pass's
+# output: a reused checkout's target/ keeps the payloads of an earlier build, which
+# a build that emits none for a file (the plugin removed, an incremental compile
+# that skipped it) would leave behind to be published at this commit. In job mode
+# the tree is the tier's own checkout, which the worker moved to HEAD_SHA and
+# cleaned before the job; the job cannot write its .git, so the harness only reads
+# git there. Any other mode builds a worktree of HEAD_SHA under WORK, never the
+# checkout itself, which keeps its tracked files, its local edits and its build
+# output: the harness deletes nothing in it.
+if [[ -n "$JVM_JOB" ]]; then
+  TREE=$CHECKOUT
+  at=$(git -C "$TREE" rev-parse HEAD)
+  if [[ "$at" != "$HEAD_SHA" ]]; then
+    echo "jvm harness: the checkout is at $at, not $HEAD_SHA" >&2
+    exit 2
+  fi
+else
+  TREE="$WORK/tree"
+  env -u LOOM_API_KEY git -C "$CHECKOUT" "${CHECKOUT_GIT[@]}" worktree add --quiet --detach "$TREE" "$HEAD_SHA"
+  on_exit "git -C $(printf '%q' "$CHECKOUT") $(printf '%q ' "${CHECKOUT_GIT[@]}")worktree remove --force $(printf '%q' "$TREE") >/dev/null 2>&1"
+  # The worktree's metadata lives in the checkout's repository: a build reads it
+  # (a plugin that records the commit) and never writes it.
+  GIT_COMMON=$(cd "$CHECKOUT" && cd "$(git rev-parse --git-common-dir)" && pwd)
+fi
 
 # Each pom.xml directory is a module. A module deleted with its last source is
 # not in this list — its files ride the window's deletions, and the pass delta
