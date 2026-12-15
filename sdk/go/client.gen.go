@@ -1391,6 +1391,12 @@ type DecisionRecordInput = wire.DecisionRecordInput
 // DecisionRecordOutput is the response from decision.record.
 type DecisionRecordOutput = wire.DecisionRecordOutput
 
+// DecisionReviewInput is the request to decision.review.
+type DecisionReviewInput = wire.DecisionReviewInput
+
+// DecisionReviewOutput is the response from decision.review.
+type DecisionReviewOutput = wire.DecisionReviewOutput
+
 // DecisionRow is a model used by Loom operations.
 type DecisionRow = wire.DecisionRow
 
@@ -7584,6 +7590,17 @@ func (s DecisionService) Record(ctx context.Context, in DecisionRecordInput) (*D
 	return callOperation[DecisionRecordOutput](s.client, ctx, "decision.record", in)
 }
 
+// Review calls decision.review.
+func (s DecisionService) Review(ctx context.Context, in DecisionReviewInput) (*DecisionReviewOutput, error) {
+	if in.Namespace == "" {
+		in.Namespace = s.client.identity.Namespace
+	}
+	if in.Org == "" {
+		in.Org = s.client.identity.Org
+	}
+	return callOperation[DecisionReviewOutput](s.client, ctx, "decision.review", in)
+}
+
 // Decide calls entity.decide.
 // Use WithInput to supply additional request fields.
 func (s EntityService) Decide(ctx context.Context, decision string, opts ...Option[EntityDecideInput]) (*EntityDecideOutput, error) {
@@ -13048,6 +13065,7 @@ var operationPolicies = map[string]operationPolicy{
 	"decision.outcome":                       {idempotent: false, readOnly: false},
 	"decision.precedents":                    {idempotent: true, readOnly: true},
 	"decision.record":                        {idempotent: true, readOnly: false},
+	"decision.review":                        {idempotent: true, readOnly: false},
 	"entity.decide":                          {idempotent: true, readOnly: false},
 	"entity.history":                         {idempotent: true, readOnly: true},
 	"erasure.export":                         {idempotent: true, readOnly: false},

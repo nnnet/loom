@@ -1,8 +1,11 @@
 """`loom review`: read a decision with the quote it was mined from, its confirmation and
-its review history.
+its review history, and confirm it or withdraw your confirmation.
 
   loom review show 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng --save d.json
   loom review show 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng --history
+  loom review confirm 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng --from d.json --apply
+  loom review confirm 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng
+  loom review withdraw 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng --apply
 
 `show` reads the decision with memory.get_by_id and prints it, its origin, the quote with
 its speaker, offset and UTC time, its check flags, its confirmation and the full
@@ -10,11 +13,23 @@ content_sha256. `--save FILE` writes {memory_id, namespace, content_sha256}.
 `--history` adds the review records, oldest first: who confirmed, corrected, marked it
 wrong or withdrew, when, and for a correction the text before and after it. A reject's
 reason and a reviewer's note are printed to writers of the namespace only. When the
-server could not read the review records, the confirmation and the history say so.
-`--json` prints the server's answer.
+server could not read the review records, the confirmation and the history say so; when
+a review is closed to you, why. `--json` prints the server's answer.
 
-Exit 0 for a decision printed, 1 when no decision with that id can be read, 2 when the
-server refused the read or could not be reached.
+`confirm` sends decision.review with the hash given by --sha256 or read from --from FILE.
+Without --apply nothing is sent: the command prints the operation's arguments. At a
+terminal you may leave the hash out: the command reads the decision, prints it with its
+full content_sha256 and asks before it sends that hash. Off a terminal a hash is
+required. A confirm of a meeting or Slack decision says the conversation decided it, as
+written; it does not say you agree. A confirm of a document or recorded decision says it
+is right, as written. `withdraw` undoes your own confirmation; the text stays as it is.
+Writers of the namespace confirm any decision; a person whose verified email is on the
+meeting's attendee list, or among the people of the Slack conversation, confirms with
+read access.
+
+Exit 0 for a decision printed or a review sent, 1 when no decision with that id can be
+read, the server refused the review or nothing was sent, 2 when the server refused the
+read, could not be reached, or a confirm off a terminal names no hash.
 """
 
 from __future__ import annotations
@@ -28,14 +43,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from loom.cli_apply import APPLY_HINT, add_apply_flags
 from loom.cli_curator import _session_options
 from loom.cli_docs import _escaped, line
 from loom.cli_output import print_notes
-from loom.cli_person import person_session, refused, require_op
+from loom.cli_person import person_session, refusal, refused, require_op
 from loom.cli_text import actor_text
 from loom.errors import LoomError
 
 OP = "memory.get_by_id"
+REVIEW = "decision.review"
+# The actions that send a review; those naming the text they review take its hash.
+REVIEWS = ("confirm", "withdraw")
+HASHED = ("confirm",)
+_YES = ("y", "yes")
+NOTHING_SENT = "Nothing was sent."
+WITHDRAWN = "Confirmation withdrawn. The decision's text stays as it is."
 # Where a decision came from, as the dashboard's origin badge words it.
 ORIGIN_WORDS: Mapping[str, str] = {
     "meeting": "From a meeting transcript",
@@ -95,10 +118,42 @@ def add_parser(sub: Any) -> None:
     show.add_argument("--history", action="store_true", help="add the review records, oldest first")
     show.add_argument("--json", action="store_true", help="print the server's answer")
     _session_options(show)
+    confirm = actions.add_parser(
+        "confirm",
+        help="confirm a decision as written, by the hash of the text you read",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    withdraw = actions.add_parser(
+        "withdraw",
+        help="withdraw your own confirmation of a decision; its text stays as it is",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    for p_action in (confirm, withdraw):
+        p_action.add_argument("memory_id", metavar="ID", help="the decision's memory_id")
+        p_action.add_argument("--namespace", required=True, help="its namespace")
+        if p_action is confirm:
+            given = p_action.add_mutually_exclusive_group()
+            given.add_argument(
+                "--sha256", help="the content_sha256 of the text you read (loom review show)"
+            )
+            given.add_argument(
+                "--from",
+                dest="from_file",
+                metavar="FILE",
+                help="read the content_sha256 from a file `loom review show --save` wrote",
+            )
+        p_action.add_argument("--note", default="", help="a note kept with the review")
+        add_apply_flags(p_action, sends="send decision.review")
+        p_action.add_argument("--json", action="store_true", help="print the server's answer")
+        _session_options(p_action)
 
 
 def run(args: argparse.Namespace, base_url: str | None) -> int:
     """Run `loom review <action>`; its exit code."""
+    if args.action in REVIEWS:
+        return _review(args, base_url)
     answer = asyncio.run(_read(args, base_url))
     return answer if isinstance(answer, int) else _show(args, answer)
 
@@ -130,15 +185,146 @@ def _show(args: argparse.Namespace, answer: dict[str, Any]) -> int:
         return 1
     print(line("\n".join(render_show(answer, history=args.history))))
     if args.save:
+        memory_id = str(answer.get("memory_id") or args.memory_id)
+        namespace = str(answer.get("namespace") or "")
         saved = {
-            "memory_id": str(answer.get("memory_id") or args.memory_id),
-            "namespace": str(answer.get("namespace") or ""),
+            "memory_id": memory_id,
+            "namespace": namespace,
             "content_sha256": str(answer.get("content_sha256") or ""),
         }
         Path(args.save).write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
-        print(line(f"Saved {args.save}."))
+        then = f"loom review confirm {memory_id} --namespace {namespace} --from {args.save} --apply"
+        print(line(f"Saved {args.save}. Confirm with: {then}"))
     print_notes(answer)
     return 0
+
+
+def _review(args: argparse.Namespace, base_url: str | None) -> int:
+    """`loom review confirm|withdraw`: without --apply the arguments it would send; a
+    confirm names the hash of the text reviewed, or at a terminal reads the decision and
+    asks before it sends that hash."""
+    body: dict[str, Any] = {"memory_id": args.memory_id, "action": args.action}
+    if args.note:
+        body["note"] = args.note
+    if args.action in HASHED:
+        given = _given_hash(args)
+        if isinstance(given, int):
+            return given
+        if not given and not sys.stdin.isatty():
+            print(
+                f"loom review: `{args.action}` needs --sha256 or --from FILE off a terminal: "
+                "read the hash with loom review show.",
+                file=sys.stderr,
+            )
+            return 2
+        if given:
+            body["if_match_sha256"] = given
+    if "if_match_sha256" not in body and args.action in HASHED:
+        return asyncio.run(_asked(args, base_url, body))
+    if args.dry_run:
+        _would_send(args, body)
+        return 0
+    return asyncio.run(_send(args, base_url, body))
+
+
+def _given_hash(args: argparse.Namespace) -> str | int:
+    """The hash --sha256 names or --from FILE holds; '' for neither; 1, with why
+    printed, for a file without one."""
+    if args.sha256:
+        return str(args.sha256)
+    if not args.from_file:
+        return ""
+    try:
+        saved = json.loads(Path(args.from_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(_escaped(f"loom review: cannot read {args.from_file}: {e}"), file=sys.stderr)
+        return 1
+    sha = saved.get("content_sha256") if isinstance(saved, dict) else None
+    if not sha:
+        print(_escaped(f"loom review: {args.from_file} holds no content_sha256"), file=sys.stderr)
+        return 1
+    return str(sha)
+
+
+def _would_send(args: argparse.Namespace, body: Mapping[str, Any]) -> None:
+    sent = {"namespace": args.namespace, **body}
+    if args.json:
+        # The hint goes to stderr, so stdout holds the JSON alone.
+        print(json.dumps(sent, indent=2))
+        print(APPLY_HINT, file=sys.stderr)
+        return
+    print(line(f"would send {REVIEW} {json.dumps(sent)}"))
+    print(APPLY_HINT)
+
+
+async def _asked(args: argparse.Namespace, base_url: str | None, body: dict[str, Any]) -> int:
+    """The terminal path: read the decision, print it with its full hash, and send the
+    review of that hash only when the person answers yes; the answer stands for --apply."""
+    try:
+        async with person_session(args, base_url) as agent:
+            if (code := await require_op(agent, "review", OP, REVIEW)) is not None:
+                return code
+            answer = dict(await agent.call(OP, {"memory_id": args.memory_id}))
+            sha = str(answer.get("content_sha256") or "")
+            if not answer.get("found") or answer.get("memory_type") != "decision" or not sha:
+                print(
+                    _escaped(f"loom review: no decision {args.memory_id} that you can read"),
+                    file=sys.stderr,
+                )
+                return 1
+            if args.json:
+                print(json.dumps(answer, indent=2, default=str))
+            else:
+                print(line("\n".join(render_show(answer))))
+            if not _yes(f"Send {args.action} for this text? [y/N] "):
+                print(NOTHING_SENT, file=sys.stderr)
+                return 1
+            return _sent(args, await agent.call(REVIEW, {**body, "if_match_sha256": sha}))
+    except LoomError as e:
+        print(refusal("review", e), file=sys.stderr)
+        return 1
+
+
+def _yes(question: str) -> bool:
+    print(question, end="", file=sys.stderr)
+    sys.stderr.flush()
+    return sys.stdin.readline().strip().lower() in _YES
+
+
+async def _send(args: argparse.Namespace, base_url: str | None, body: dict[str, Any]) -> int:
+    try:
+        async with person_session(args, base_url) as agent:
+            if (code := await require_op(agent, "review", REVIEW)) is not None:
+                return code
+            return _sent(args, await agent.call(REVIEW, body))
+    except LoomError as e:
+        print(refusal("review", e), file=sys.stderr)
+        return 1
+
+
+def _sent(args: argparse.Namespace, answer: Mapping[str, Any]) -> int:
+    if args.json:
+        print(json.dumps(dict(answer), indent=2, default=str))
+    else:
+        print(line(review_text(args.action, answer)))
+    print_notes(dict(answer))
+    return 0
+
+
+def review_text(action: str, answer: Mapping[str, Any]) -> str:
+    """What a sent review did, in words: who the confirm is recorded under and the check
+    flags it marked as checked, or that the confirmation was withdrawn."""
+    if action == "withdraw":
+        return WITHDRAWN
+    actor = str(answer.get("actor") or "")
+    if actor.startswith("process:"):
+        return f"Checked by {actor_text(actor)}."
+    who = actor_text(actor) + (" (participant)" if answer.get("participant") else "")
+    out = f"Confirmed by {who}." if actor else "Confirmed."
+    flags = int(answer.get("check_flags_reviewed") or 0)
+    if flags:
+        out += f" {flags} check flag{'s' if flags != 1 else ''} marked as checked."
+    return out
 
 
 def render_show(answer: Mapping[str, Any], *, history: bool = False) -> list[str]:
@@ -147,6 +333,10 @@ def render_show(answer: Mapping[str, Any], *, history: bool = False) -> list[str
     origin = str(answer.get("origin") or "recorded")
     confirmation = REVIEWS_UNREAD if reviews_unread(answer) else confirmation_text(answer)
     out.append(" · ".join([ORIGIN_WORDS.get(origin, origin), confirmation]))
+    # Why a review is closed to the caller, in the server's words: the CLI keeps none.
+    refusals = answer.get("review_refusal_text")
+    if isinstance(refusals, Mapping):
+        out.extend(dict.fromkeys(str(t) for t in refusals.values() if t))
     quote = answer.get("quote")
     if isinstance(quote, Mapping):
         out.extend(_quote_lines(quote))

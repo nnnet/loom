@@ -7,7 +7,9 @@ within a category. `decision.chain` walks caused / influenced / derived_from /
 depends_on edges upstream (what led here or what it rests on) and downstream (what
 this led to or what rests on it).
 `decision.outcome` records what actually happened and credits the memories
-the deciding run relied on. Handlers: server/memory/app/decision.py.
+the deciding run relied on. `decision.review` is a person's confirmation of a decision,
+or its withdrawal. Handlers: server/memory/app/decision.py, and
+server/memory/app/decision_review.py for decision.review.
 """
 
 from __future__ import annotations
@@ -20,10 +22,11 @@ from pydantic import BaseModel, Field
 from server.core.naming import SENTINEL
 from server.knowledge.api.models_knowledge import NamedNamespaces
 from server.memory.api.models_common import FileRefs, IdentityName
-from server.memory.api.models_trust import DecisionTrustOut, QuoteOut
+from server.memory.api.models_trust import Confirmation, DecisionTrustOut, QuoteOut
 from server.memory.api.models_upstream import NotLive, SettledNote
 from server.memory.domain.decision_schema import Stage
 from server.memory.domain.provenance import DeclaredSourceClass
+from server.memory.domain.review_state import MAX_NOTE_CHARS
 from server.operations.base import MCP_HIDDEN
 
 
@@ -253,3 +256,50 @@ class DecisionOutcomeOutput(BaseModel):
     updated: bool
     # memories credited through the run ledger (run.complete memories_used).
     memories_credited: int = 0
+
+
+class DecisionReviewInput(BaseModel):
+    org: str
+    # The namespace the caller works in; the decision's own namespace is found from its id.
+    namespace: str
+    # The decision row's memory_id (memory.get_by_id, decision.precedents).
+    memory_id: str = Field(min_length=1, max_length=64)
+    # confirm: you confirm the decision as written (for a meeting or Slack decision: that
+    # the conversation decided it, not that you agree); withdraw: undo your own
+    # confirmation.
+    action: Literal["confirm", "withdraw"]
+    # The content_sha256 you read (64 hex); required for confirm, ignored for withdraw.
+    if_match_sha256: str = ""
+    # A note kept with the review (at most 500 characters), shown to writers of the
+    # namespace.
+    note: str = Field(default="", max_length=MAX_NOTE_CHARS)
+
+
+class DecisionReviewOutput(BaseModel):
+    # False when no review record was written: a repeat of the same action by the same
+    # caller (a confirm at the same content, a withdraw already made), which still
+    # finishes any write an earlier attempt left undone.
+    changed: bool
+    memory_id: str
+    # The decision's namespace (the audit row is filed under it).
+    namespace: str
+    # The row's version and content hash after the action.
+    version: int
+    content_sha256: str
+    # The decision's status: active, or rejected.
+    status: str
+    # The decision's confirmation after the action.
+    confirmation: Confirmation
+    # The review record written, or for a repeat the record that stands; '' when none.
+    review_id: str = ""
+    # Who that record names: `human:<subject>` for a person, `process:<subject>` for a
+    # service account, whose confirm is recorded as a process's check.
+    actor: str = ""
+    # How many open check flags this confirm marked as checked.
+    check_flags_reviewed: int = 0
+    # The content_sha256 the action was taken on (the hash you sent; for withdraw, the
+    # row's hash when it was read).
+    sha256_before: str = ""
+    # True when one of your verified emails is among the recorded emails of the meeting's
+    # attendees or of the people in the Slack conversation.
+    participant: bool = False

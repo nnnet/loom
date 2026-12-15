@@ -409,6 +409,55 @@ describe("MemoryInspector lifecycle actions", () => {
     );
   });
 
+  it.each(["meeting", "chat", "document", "recorded"] as const)(
+    "offers a %s decision with review actions Confirm in Verify's place",
+    async (origin) => {
+      const decision: MemoryDetail = {
+        ...LIVE,
+        memory_type: "decision",
+        origin,
+        content_sha256: "abc",
+        review_actions: ["confirm"],
+        review_refusals: {},
+        review_refusal_text: {},
+      };
+      await open("writer", decision);
+      expect(screen.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+      expect(within(await menu()).queryByRole("menuitem", { name: "Verify" })).toBeNull();
+      cleanup();
+      await open("writer", { ...decision, review_actions: ["withdraw"] });
+      expect(screen.getByRole("button", { name: "Withdraw my confirmation" })).toBeInTheDocument();
+      expect(within(await menu()).queryByRole("menuitem", { name: "Verify" })).toBeNull();
+    },
+  );
+
+  it("keeps Verify on a decision a server a release behind serves without review actions", async () => {
+    await open("writer", { ...LIVE, memory_type: "decision", origin: "meeting" });
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+    expect(within(await menu()).getByRole("menuitem", { name: "Verify" })).toBeInTheDocument();
+  });
+
+  it("offers Still true on an out-of-date decision only where Confirm is not offered", async () => {
+    const outOfDate: MemoryDetail = {
+      ...LIVE,
+      memory_type: "decision",
+      origin: "meeting",
+      content_sha256: "abc",
+      events: [{ ref: "#4127", kind: "pr", state: "merged", at: "2026-12-09T15:00:00Z", cue: "waiting", marks: true }],
+      review_actions: ["confirm"],
+      review_refusals: {},
+      review_refusal_text: {},
+    };
+    await open("writer", outOfDate);
+    const events = screen.getByRole("region", { name: "Out of date" });
+    expect(within(events).queryByRole("button", { name: "Still true" })).toBeNull();
+    cleanup();
+    await open("writer", { ...outOfDate, review_actions: ["withdraw"] });
+    const again = screen.getByRole("region", { name: "Out of date" });
+    expect(within(again).getByRole("button", { name: "Still true" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Withdraw my confirmation" })).toBeInTheDocument();
+  });
+
   it("reads the memory again when a verify is refused because the content changed", async () => {
     const refused = new ApiError({ status: 409, code: "PRECONDITION_FAILED", detail: { current_sha256: "def" } });
     vi.mocked(api.verifyMemory).mockRejectedValueOnce(refused);

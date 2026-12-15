@@ -820,6 +820,19 @@ export interface DecisionTrustFields {
   /** The document the decision was mined from was removed while a person kept the
    *  decision. */
   source_gone?: boolean;
+  /** On a read of one decision: the review actions (decision.review) the caller may take,
+   *  absent from a server a release behind. */
+  review_actions?: string[];
+  /** action -> why it is closed to the caller, for the actions shown closed. */
+  review_refusals?: Record<string, string>;
+  /** action -> the sentence a person reads for that refusal; the dashboard has none of
+   *  its own. */
+  review_refusal_text?: Record<string, string>;
+  /** One of the caller's verified emails is on the meeting's or Slack conversation's
+   *  participant list. */
+  caller_participant?: boolean;
+  /** The action of the caller's standing review: "confirm", "correct" or "" for none. */
+  caller_review?: string;
 }
 
 /** Wire shape returned by /v1/memory.get. `found=false` means the row

@@ -2405,10 +2405,24 @@ fold, with no I/O: `live_reviews`, `derive_confirmation`, `projection`, `repeat_
   first whole second after the newest record, so an event that made the memory stale
   reads fresh again. A revoke decides from the records, not from the column, whether
   anything stands.
+- **A person's review.** `decision.review` confirms a decision or withdraws the caller's
+  own confirmation. It takes the same lease, reads the head, the records, the decision's
+  edge, the cited meeting's facts, the caller's verified emails and their write role on
+  the namespace side by side, and decides on the head read under the lease: a confirm
+  whose content moved while it waited answers 409 before any record. Who may confirm is
+  one function, `review_state.allowed_actions`: a writer of the namespace, or a person
+  whose verified email is on the meeting's or Slack conversation's recorded participant
+  list, with read access. The participant emails are read even from a namespace the
+  caller cannot read, and only to decide this; they are never served, and no refusal or
+  error names any email but the caller's own (`review_copy`). Every action and repeat
+  ends with `sync_projection`; a projection still behind is the leg's to finish.
 - **Reads.** `decision_trust.trust_fields` reads the records of a page in one statement
   (at most 500 per decision and 20,000 per statement; a decision past the first reads
   unconfirmed and names `review_records_over_cap` in `degraded`) and folds
-  `confirmation` beside `origin`.
+  `confirmation` beside `origin`. A read of one decision (`memory.get`,
+  `memory.get_by_id`) also serves the review actions the caller may take, from the same
+  `allowed_actions`, with the sentence of each refusal; a read that could not decide them
+  offers none.
 - **Attestations no record explains.** A build without records, or `namespace.restore`,
   can leave an attestation with no record behind it. Every read folds it as an `upgrade`
   record of its actor (`adopted`), whose id is a UUIDv5 of the decision, the content, the

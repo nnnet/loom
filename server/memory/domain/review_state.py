@@ -1,5 +1,6 @@
-"""What a decision's review records say: the confirmation every read serves and the
-attestation projection `loom.memory.verified_by` holds. Pure: no I/O. The records are
+"""What a decision's review records say: the confirmation every read serves, the
+attestation projection `loom.memory.verified_by` holds, and the review actions a caller
+may take. Pure: no I/O. The records are
 `loom.decision_reviews` rows of one decision (docs/architecture/memory-architecture.md,
 "Decision reviews").
 
@@ -28,9 +29,21 @@ REVIEW_ACTIONS = ("confirm", "correct", "reject", "withdraw")
 RECORD_ACTIONS = (*REVIEW_ACTIONS, "cleared", "process_checked", "needs_evidence")
 VIAS = ("decision.review", "memory.verify", "stewardship.review", "upgrade")
 DISCUSSION_ORIGINS = ("meeting", "chat")
-# The `detail.reason` memory.verify and stewardship.review answer for a decision past
-# the record limit.
+# The `detail.reason` values decision.review answers; their sentences are
+# review_copy.REFUSAL_COPY (by action and reason) and review_copy.ERROR_COPY.
+NOT_PARTICIPANT = "not_participant"
+NO_PARTICIPANT_EMAILS = "no_participant_emails"
+WRITER_REQUIRED = "writer_required"
+PERSON_REQUIRED = "person_required"
+MARKED_WRONG = "marked_wrong"
+NOTHING_TO_WITHDRAW = "nothing_to_withdraw"
+NOT_A_DECISION = "not_a_decision"
+HASH = "hash"
+# Also what memory.verify and stewardship.review answer for a decision past the record
+# limit.
 REVIEW_HISTORY_FULL = "review_history_full"
+# not a setting: the wire contract of decision.review's note
+MAX_NOTE_CHARS = 500
 # The fields a correction may change, the values `ReviewRecord.fields` holds for `correct`.
 CORRECTABLE_FIELDS = ("outcome", "reasoning", "alternatives")
 # The one `fields` value that is not a field name: on a `withdraw`, a namespace admin
@@ -390,12 +403,65 @@ def own_standing(records: Sequence[ReviewRecord], caller: str) -> ReviewRecord |
     return mine[-1] if mine else None
 
 
+def allowed_actions(
+    *,
+    can_write: bool,
+    caller: str,
+    caller_participant: bool,
+    item_has_emails: bool,
+    origin: str,
+    row: RowFacts,
+    records: Sequence[ReviewRecord],
+) -> tuple[list[str], dict[str, str]]:
+    """The review actions `caller` (the folded deciding actor, '' for none) may take on
+    the decision, in REVIEW_ACTIONS order, and the reason each action shown refused is
+    refused. An action in neither is not offered: a person whose confirmation stands at
+    the current content withdraws it instead. `records` are the adopted records. A writer
+    of the namespace confirms any decision; a person whose verified email is on a meeting's
+    or chat's recorded participant list confirms with read access; only a person withdraws
+    their own confirmation. Nothing is offered on a rejected decision."""
+    if row.memory_type != "decision":
+        return [], {}
+    if not caller:
+        return [], dict.fromkeys(("confirm", "withdraw"), PERSON_REQUIRED)
+    person = caller.startswith(trust.HUMAN_PREFIX)
+    actions: list[str] = []
+    refused: dict[str, str] = {}
+    mine = own_standing(records, caller)
+    if row.status != "rejected":
+        discussion = person and origin in DISCUSSION_ORIGINS
+        if mine is not None and mine.sha256_after == row.current_sha256:
+            pass  # already confirmed at this content
+        elif can_write or (discussion and caller_participant):
+            actions.append("confirm")
+        elif not discussion:
+            refused["confirm"] = WRITER_REQUIRED
+        else:
+            refused["confirm"] = NOT_PARTICIPANT if item_has_emails else NO_PARTICIPANT_EMAILS
+    if not person:
+        refused["withdraw"] = PERSON_REQUIRED
+    elif mine is not None and row.status != "rejected":
+        actions.append("withdraw")
+    return actions, refused
+
+
 __all__ = [
     "AS_ADMIN",
     "CORRECTABLE_FIELDS",
     "DECISION_REVIEW_MIGRATION",
+    "DISCUSSION_ORIGINS",
+    "HASH",
+    "MARKED_WRONG",
+    "MAX_NOTE_CHARS",
+    "NOTHING_TO_WITHDRAW",
+    "NOT_A_DECISION",
+    "NOT_PARTICIPANT",
+    "NO_PARTICIPANT_EMAILS",
+    "PERSON_REQUIRED",
     "RECORD_ACTIONS",
+    "REVIEW_ACTIONS",
     "REVIEW_HISTORY_FULL",
+    "WRITER_REQUIRED",
     "Confirmation",
     "ConfirmedBy",
     "MarkedWrong",
@@ -403,6 +469,7 @@ __all__ = [
     "ReviewRecord",
     "RowFacts",
     "adopted",
+    "allowed_actions",
     "attestation_agrees",
     "derive_confirmation",
     "kind_of",

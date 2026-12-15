@@ -260,3 +260,104 @@ def test_a_served_record_holds_no_text_outside_before_and_after() -> None:
         "note",
         "withdraws",
     }
+
+
+# ------------------------------------------------------------------ the caller's review actions
+
+
+@pytest.fixture
+def ana(monkeypatch):
+    """A person signed in as `ana`, whose verified email the directory ties to her."""
+    from server.auth.context import set_current_auth
+    from server.auth.jwt import AuthInfo
+    from server.operations.base import Role
+
+    async def subject_aliases(org, subject, **kw):
+        return [subject, "Ana@Acme.com"] if subject == "ana" else [subject]
+
+    monkeypatch.setattr(decision_trust.auth_aliases, "subject_aliases", subject_aliases)
+    set_current_auth(
+        AuthInfo(
+            subject="ana",
+            org=ORG,
+            namespaces=("team",),
+            roles=(Role.VIEWER,),
+            is_service_account=False,
+        )
+    )
+    yield
+    set_current_auth(None)
+
+
+def _meeting(reads, *emails: str, doc_ns: str = "team") -> dict[str, Any]:
+    """A decision mined from a meeting in `doc_ns` whose attendee list holds `emails`."""
+    from dataclasses import replace
+
+    from tests.unit.test_decision_trust import _edge, _facts, _key, _row
+
+    row = {**_row(ns="team", cite=f"knowledge:{doc_ns}/zoom://m#Weekly"), **_HEAD_COLUMNS}
+    reads.edges[_key(row)] = [_edge(row, doc_ns=doc_ns)]
+    reads.facts[(doc_ns, "zoom://m")] = replace(_facts(), participant_emails=frozenset(emails))
+    return row
+
+
+@pytest.mark.asyncio
+async def test_a_writer_is_offered_confirm_and_then_withdraw(reads, ana):
+    row = _decision()
+    t = await _one(row, with_actions=True)
+    assert (t.review_actions, t.review_refusals, t.review_refusal_text) == (["confirm"], {}, {})
+    assert (t.caller_participant, t.caller_review) == (False, "")
+    reads.records[row["memory_id"]] = [_record(row["memory_id"], "confirm", actor="human:ana")]
+    t = await _one(row, with_actions=True)
+    assert (t.review_actions, t.caller_review) == (["withdraw"], "confirm")
+    # A read without actions serves none of the fields.
+    assert (await _one(row)).review_actions is None
+
+
+@pytest.mark.asyncio
+async def test_a_meetings_attendee_with_read_access_is_offered_confirm(reads, ana):
+    reads.readable = False  # no writer grant on the namespace
+    t = await _one(_meeting(reads, "ana@acme.com"), with_actions=True)
+    assert (t.review_actions, t.caller_participant) == (["confirm"], True)
+
+
+@pytest.mark.asyncio
+async def test_a_reader_who_took_no_part_reads_why_naming_only_her_own_email(reads, ana):
+    reads.readable = False
+    t = await _one(_meeting(reads, "dan@acme.com"), with_actions=True)
+    assert t.review_actions == [] and t.review_refusals == {"confirm": "not_participant"}
+    assert t.review_refusal_text is not None
+    text = t.review_refusal_text["confirm"]
+    assert "as ana@acme.com." in text and "dan@" not in text
+    t = await _one(_decision(), with_actions=True)
+    assert t.review_refusals == {"confirm": "writer_required"}
+
+
+@pytest.mark.asyncio
+async def test_another_namespaces_meeting_decides_only_whether_she_took_part(reads, ana):
+    """The meeting lives in a namespace the caller cannot read: its attendee emails are
+    read to find her there, and nothing of it is served."""
+    reads.readable = False
+    t = await _one(_meeting(reads, "ana@acme.com", doc_ns="board"), with_actions=True)
+    assert ("board", ["zoom://m"]) in reads.facts_calls
+    assert (t.review_actions, t.caller_participant) == (["confirm"], True)
+    assert t.quote is not None and (t.quote.link, t.quote.permalink) == ("", "")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_offers_nothing_and_says_so(reads, ana, monkeypatch):
+    reads.facts_error = RuntimeError("documents unreachable")
+    with degradations.scoped() as noted:
+        t = await _one(_meeting(reads, "ana@acme.com"), with_actions=True)
+    assert (t.review_actions, t.review_refusals, t.caller_participant) == ([], {}, False)
+    assert any("decision_trust: item_facts_unread" in n for n in noted)
+    reads.facts_error = None
+
+    async def unread(org, ns, role):
+        return None  # the grant could not be read
+
+    monkeypatch.setattr(decision_trust, "row_reach", unread)
+    with degradations.scoped() as noted:
+        t = await _one(_decision(), with_actions=True)
+    assert (t.review_actions, t.review_refusals) == ([], {})
+    assert any("decision_trust: roles_unread" in n for n in noted)

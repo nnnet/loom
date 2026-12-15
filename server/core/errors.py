@@ -40,6 +40,14 @@ class LoomServerError(Exception):
 
 
 class ValidationError(LoomServerError):
+    """422 — the body fails the op's input model, or the handler refuses a value it was
+    sent, with `detail.reason` where the op names one. `decision.review` answers it with
+    `reason` `not_a_decision` for a memory that is no decision, `hash` for an
+    `if_match_sha256` that is not a 64-character content hash, `marked_wrong` for a review
+    of a decision marked wrong, `nothing_to_withdraw` for a withdraw with no confirmation
+    of the caller's standing, and `review_history_full` for a decision past the review
+    record limit."""
+
     code = "VALIDATION_FAILED"
     status_code = 422
 
@@ -214,7 +222,14 @@ class AuthInsufficientError(LoomServerError, PermissionError):
     HTTP (`reason: person_only`, with `refused_action`), which is also the answer to an
     agent's setting change that would close marks on protected documents in a namespace
     it cannot read; a protection is removed only by its setter or an admin of the
-    namespace (`reason: protection_owner`, with `can_remove`).
+    namespace (`reason: protection_owner`, with `can_remove`). `decision.review` answers it
+    to a caller who may read the decision but not take the action, with `reason`:
+    `writer_required` (confirming a document's or a recorded decision, or a service
+    account's confirm, needs write access), `not_participant` (none of the caller's
+    verified emails is among the meeting's or the Slack conversation's recorded emails),
+    `no_participant_emails` (the item recorded none, so only writers confirm) or
+    `person_required` (a call with no person or service account behind it, or a service
+    account's withdraw); the message names no email.
     """
 
     code = "AUTH_INSUFFICIENT"
@@ -458,7 +473,8 @@ class PreconditionFailedError(LoomServerError):
     releases holds; a later one places them. `knowledge.legal_hold.update` and `release`
     answer it with `confirm` and a `preview_sha256` that no longer matches what the change
     lets run (`reason: "preview_stale"`, a fresh `would_run`, no hash): show the new counts
-    and preview again.
+    and preview again. `decision.review` answers it to a confirm whose `if_match_sha256`
+    is not the decision's content: read the decision again and confirm what it says.
     Any other op that answers it names the precondition in its own description, and the
     message says which one failed."""
 
@@ -1085,7 +1101,11 @@ class OverloadedError(LoomServerError):
     stayed busy past `ch_pool_wait_ms` (`reason: "grep_busy"`); an agent's document change
     while its namespace's review rules cannot be read (`reason: "rules_unread"`,
     `retry_after_s` 5; nothing was written); turning protection on while a live replica runs
-    a build that does not enforce it (`reason: "rollout_incomplete"`, `retry_after_s` 30).
+    a build that does not enforce it (`reason: "rollout_incomplete"`, `retry_after_s` 30);
+    `decision.review` while a live replica lacks the review records table (`retry_after_s`
+    30), while another review of the decision is being saved (`retry_after_s` 1), or while
+    a namespace erasure runs or the erasure ledger cannot be read when an attestation no
+    record explains must be recorded first (`retry_after_s` 2; nothing was written).
     Safe to resend on an idempotent op, or when it came before the handler ran;
     `retry_after_s` is the wait."""
 

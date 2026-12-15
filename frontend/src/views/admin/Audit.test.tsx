@@ -200,6 +200,21 @@ describe("Audit rows", () => {
     expect(screen.getByText('Flagged 3 memories that restate the replaced value of "staging_deploy_day"')).toBeTruthy();
   });
 
+  it("says what a decision's review did, and when its confirmation was shown anew", async () => {
+    const reviewed = (action: string) => `{"memory_id":"m1","action":"${action}","participant":true}`;
+    vi.mocked(api.listAuditLog).mockResolvedValueOnce({
+      rows: [
+        row("human:ana", reviewed("confirm"), "decision.review"),
+        row("human:ben", reviewed("withdraw"), "decision.review"),
+        row("human:ben", '{"memory_id":"m1","cause":"withdraw"}', "decision.review.projection"),
+      ],
+    });
+    render(<Audit />);
+    expect(await screen.findByText("Decision confirmed")).toBeTruthy();
+    expect(screen.getByText("Confirmation withdrawn")).toBeTruthy();
+    expect(screen.getByText("Confirmation shown on the decision updated")).toBeTruthy();
+  });
+
   it("does not count a retirement the re-read could not confirm as done", async () => {
     const unsure = '{"memory_id":"m2","unconfirmed":"true"}';
     vi.mocked(api.listAuditLog).mockResolvedValueOnce({

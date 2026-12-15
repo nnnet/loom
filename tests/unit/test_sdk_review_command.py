@@ -1,10 +1,12 @@
-"""`loom review show`, against a server answering memory.get_by_id as the wire model
-serves it. These tests fail when the command prints other lines than the decision, its
-origin and confirmation, the quote as served (its offset text, never one made from
+"""`loom review show|confirm|withdraw`, against a server answering memory.get_by_id and
+decision.review as the wire models serve them. These tests fail when `show` prints other
+lines than the decision, its origin and confirmation, why a review is closed to the
+caller in the server's words, the quote as served (its offset text, never one made from
 milliseconds), its check flags and its full hash; when `--history` prints a record
 other than as stored (the actor's prefix, a correction's texts, a withdrawn reject);
-when it prints review records the server did not read as a decision nobody reviewed; or
-when it asks for the review records without `--history`."""
+when it prints review records the server did not read as a decision nobody reviewed;
+when it asks for the review records without `--history`; when a review is sent without
+--apply or a yes at a terminal, or with another hash than the one given or shown."""
 
 from __future__ import annotations
 
@@ -16,8 +18,10 @@ from typing import Any
 import httpx
 import pytest
 from loom import cli, cli_review
+from loom.decision import DecisionClient
 
 from server.memory.api.models_crud import MemoryGetByIdOutput
+from server.memory.api.models_decision import DecisionReviewOutput
 from server.memory.api.models_trust import (
     CheckFlagOut,
     Confirmation,
@@ -83,18 +87,54 @@ def _review(at: str, action: str, actor: str, **over: Any) -> ReviewEntry:
     )
 
 
+def _reviewed(**over: Any) -> dict[str, Any]:
+    out = DecisionReviewOutput(
+        changed=True,
+        memory_id=MID,
+        namespace="eng",
+        version=7,
+        content_sha256=SHA,
+        status="active",
+        confirmation=Confirmation(
+            state="confirmed",
+            by=[ConfirmedBy(actor="human:ana@acme.com", at=SAID, participant=True)],
+        ),
+        review_id="r1",
+        actor="human:ana@acme.com",
+        check_flags_reviewed=1,
+        sha256_before=SHA,
+        participant=True,
+    )
+    for name, value in over.items():
+        setattr(out, name, value)
+    return json.loads(out.model_dump_json())
+
+
 class _Server:
     def __init__(self) -> None:
         self.answer: dict[str, Any] = _decision()
+        self.reviewed: dict[str, Any] = _reviewed()
+        self.refusal: dict[str, Any] | None = None
         self.calls: list[dict[str, Any]] = []
+        self.reviews: list[dict[str, Any]] = []
+        self.requests: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         op = request.url.path.removeprefix("/v1/")
+        self.requests.append(op)
         if op == "ops.capabilities":
-            ops = [{"name": "memory.get_by_id", "required_role": "VIEWER"}]
+            ops = [
+                {"name": "memory.get_by_id", "required_role": "VIEWER"},
+                {"name": "decision.review", "required_role": "VIEWER"},
+            ]
             return httpx.Response(
                 200, json={"build_commit": "abc1234", "schema_version": "1", "ops": ops}
             )
+        if op == "decision.review":
+            self.reviews.append(json.loads(request.content))
+            if self.refusal is not None:
+                return httpx.Response(403, json={"detail": self.refusal})
+            return httpx.Response(200, json=self.reviewed)
         assert op == "memory.get_by_id", op
         self.calls.append(json.loads(request.content))
         return httpx.Response(200, json=self.answer)
@@ -136,7 +176,8 @@ def test_show_prints_the_decision_its_quote_flags_and_hash(
         "  so let's drop the Redis session cache and keep the in-process one at 18 MB\n"
         "Check the number 18 at 12:34 into the recording\n"
         f"content_sha256 {SHA}\n"
-        f"Saved {saved}.\n"
+        f"Saved {saved}. Confirm with: loom review confirm {MID} --namespace eng --from "
+        f"{saved} --apply\n"
     )
     assert json.loads(saved.read_text()) == {
         "memory_id": MID,
@@ -284,3 +325,163 @@ def test_a_missing_or_other_row_exits_1(
 def test_the_command_keeps_no_actor_formatter_of_its_own() -> None:
     assert not hasattr(cli_review, "_actor_text")
     assert cli_review.actor_text.__module__ == "loom.cli_text"
+
+
+def test_show_says_why_a_review_is_closed_in_the_servers_words(
+    server: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sentence = (
+        "You aren't on this meeting's attendee list as ana@acme.com. Ask someone with "
+        "write access to this namespace to confirm it."
+    )
+    server.answer = _decision(
+        check_flags=[],
+        review_actions=[],
+        review_refusals={"confirm": "not_participant", "withdraw": "not_participant"},
+        review_refusal_text={"confirm": sentence, "withdraw": sentence},
+    )
+    assert _run() == 0
+    out = capsys.readouterr().out
+    assert out.startswith(
+        f"Decided Drop the Redis session cache.\nFrom a meeting transcript · unconfirmed\n"
+        f"{sentence}\nQuote"
+    )
+
+
+# loom review confirm|withdraw
+
+
+class _Stdin:
+    """A terminal whose person answers `answer` ('' reads as end of input)."""
+
+    def __init__(self, answer: str, *, tty: bool = True) -> None:
+        self.answer, self.tty = answer, tty
+
+    def isatty(self) -> bool:
+        return self.tty
+
+    def readline(self) -> str:
+        return self.answer
+
+
+def _act(*argv: str) -> int:
+    return cli.main(["review", *argv[:1], MID, "--namespace", "eng", "--org", "acme", *argv[1:]])
+
+
+def test_nothing_is_sent_without_apply(
+    server: _Server, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin("", tty=False))
+    assert _act("confirm", "--sha256", SHA, "--note", "matches the notes") == 0
+    out = capsys.readouterr().out
+    assert server.requests == []
+    assert '"action": "confirm"' in out and SHA in out and "--apply" in out
+    assert _act("withdraw") == 0
+    assert server.requests == []
+
+
+def test_the_saved_hash_is_sent_and_the_confirm_is_said_in_words(
+    server: _Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin("", tty=False))
+    saved = tmp_path / "d.json"
+    other = "a" * 64
+    saved.write_text(json.dumps({"memory_id": MID, "namespace": "eng", "content_sha256": other}))
+    assert _act("confirm", "--from", str(saved), "--apply") == 0
+    ((sent,),) = [server.reviews]
+    assert (sent["action"], sent["if_match_sha256"], sent["namespace"]) == (
+        "confirm",
+        other,
+        "eng",
+    )
+    out = capsys.readouterr().out
+    assert out == "Confirmed by ana@acme.com (participant). 1 check flag marked as checked.\n"
+    assert "human:" not in out
+    server.reviewed = _reviewed(actor="process:ci-bot", participant=False, check_flags_reviewed=0)
+    assert _act("confirm", "--sha256", SHA, "--apply") == 0
+    assert capsys.readouterr().out == "Checked by ci-bot (process).\n"
+    assert _act("withdraw", "--apply") == 0
+    assert capsys.readouterr().out == (
+        "Confirmation withdrawn. The decision's text stays as it is.\n"
+    )
+    withdraw = server.reviews[-1]
+    assert (withdraw["namespace"], withdraw["memory_id"], withdraw["action"]) == (
+        "eng",
+        MID,
+        "withdraw",
+    )
+    assert "if_match_sha256" not in withdraw and "note" not in withdraw
+    assert server.calls == []  # no read: the hash was given
+
+
+def test_a_refusal_prints_the_servers_message_and_reason(
+    server: _Server, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server.refusal = {
+        "code": "AUTH_INSUFFICIENT",
+        "message": "Confirming needs write access to this namespace.",
+        "reason": "writer_required",
+    }
+    assert _act("confirm", "--sha256", SHA, "--apply") == 1
+    err = capsys.readouterr().err
+    assert "Confirming needs write access to this namespace. (writer_required)" in err
+
+
+@pytest.mark.parametrize("answer", ["y\n", "Yes\n"])
+def test_at_a_terminal_the_shown_hash_is_sent_after_a_yes(
+    server: _Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin(answer))
+    assert _act("confirm") == 0
+    captured = capsys.readouterr()
+    assert f"content_sha256 {SHA}\n" in captured.out
+    assert "Send confirm for this text? [y/N] " in captured.err
+    ((read,),) = [server.calls]
+    assert read["memory_id"] == MID and "include_reviews" not in read
+    ((sent,),) = [server.reviews]
+    assert (sent["action"], sent["if_match_sha256"]) == ("confirm", SHA)
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", ""])
+def test_at_a_terminal_anything_but_yes_sends_nothing(
+    server: _Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin(answer))
+    assert _act("confirm", "--apply") == 1
+    assert "Nothing was sent." in capsys.readouterr().err
+    assert server.reviews == [] and len(server.calls) == 1
+
+
+def test_a_given_hash_at_a_terminal_reads_nothing_and_asks_nothing(
+    server: _Server, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin("n\n"))
+    given = "b" * 64
+    assert _act("confirm", "--sha256", given) == 0
+    assert server.requests == [] and "[y/N]" not in capsys.readouterr().err
+    assert _act("confirm", "--sha256", given, "--apply") == 0
+    assert server.calls == [] and server.reviews[0]["if_match_sha256"] == given
+
+
+def test_off_a_terminal_a_confirm_needs_a_hash(
+    server: _Server, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin("y\n", tty=False))
+    assert _act("confirm", "--apply") == 2
+    assert "needs --sha256 or --from FILE off a terminal" in capsys.readouterr().err
+    assert server.requests == []
+
+
+async def test_the_sdk_takes_only_confirm_and_withdraw() -> None:
+    client = DecisionClient(agent=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        await client.review(MID, "correct")  # type: ignore[arg-type]

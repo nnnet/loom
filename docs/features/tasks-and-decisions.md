@@ -531,6 +531,36 @@ An agent's `context.pack` decision line names where a mined decision's outcome w
 knowledge line prints: `date=` and `at=` (the UTC day and time of the turn), `speaker=`, `offset=` (as `2/0:05` in the
 second of several recording files) and `link=`, each left out when unknown. A line with `date=` prints no other date.
 
+### Confirming a decision
+
+A person confirms a decision as written with `decision.review` (`action=confirm`, with the `content_sha256` they read),
+or withdraws their own confirmation (`action=withdraw`), which leaves the text as it is. A confirm of a meeting or
+Slack decision says the conversation decided it, not that the person agrees. Every read serves the decision's
+`confirmation` ([a decision's review records](./memory/history-and-provenance.md#a-decisions-review-records)).
+
+- A writer of the decision's namespace confirms any decision.
+- A person who took part confirms a meeting or Slack decision with read access: Loom matches the verified emails tied
+  to their account (an SSO account's email, or one linked through an invitation,
+  [Membership and grants](./namespaces-and-sharing.md#membership-and-grants)) against the attendee or Slack emails the
+  item recorded, case ignored, and never by display name. A person whose email is not on the list reads which email
+  Loom tried, so one signed in under another address knows to link it.
+- A service account's confirm is recorded as checked by a process, not as a confirmation, and only a person withdraws.
+
+`memory.get` and `memory.get_by_id` of a decision serve `review_actions`, and for each action closed to the caller its
+reason in `review_refusals` and its sentence in `review_refusal_text`. In the memory drawer the decision shows
+**Confirm**, with a tooltip saying what a confirm means there, or **Withdraw my confirmation**; a closed action shows
+its sentence. **Confirm** takes the place of **Verify** on every decision that offers review actions, recorded ones
+included. From the command line:
+
+```bash
+loom review show <memory_id> --namespace eng --save d.json
+loom review confirm <memory_id> --namespace eng --from d.json --apply
+loom review withdraw <memory_id> --namespace eng --apply
+```
+
+The [op's page](./memory/history-and-provenance.md#confirming-a-decision-decisionreview) has the rules and every
+surface.
+
 ### Decisions that rest on assumptions
 
 A decision made under an assumption names it in `depends_on`; what led to the decision goes

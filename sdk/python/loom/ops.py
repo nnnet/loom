@@ -167,6 +167,7 @@ OpName = Literal[
     "decision.outcome",
     "decision.precedents",
     "decision.record",
+    "decision.review",
     "entity.decide",
     "entity.history",
     "erasure.export",
@@ -697,6 +698,7 @@ OP_NAMES: tuple[str, ...] = (
     "decision.outcome",
     "decision.precedents",
     "decision.record",
+    "decision.review",
     "entity.decide",
     "entity.history",
     "erasure.export",
@@ -2579,6 +2581,18 @@ OPS: dict[str, OpSpec] = {
         "writer",
         "experimental",
         1500,
+        True,
+        False,
+    ),
+    "decision.review": OpSpec(
+        "decision.review",
+        "DecisionReviewInput",
+        "DecisionReviewBody",
+        "DecisionReviewOutput",
+        True,
+        "viewer",
+        "experimental",
+        2000,
         True,
         False,
     ),
@@ -14233,6 +14247,39 @@ class SettledRow(TypedDict, total=False):
     session_id: Required[str]
 
 
+class DecisionReviewInput(TypedDict, total=False):
+    org: Required[str]
+    namespace: Required[str]
+    memory_id: Required[str]
+    action: Required[Literal["confirm", "withdraw"]]
+    if_match_sha256: NotRequired[str]
+    note: NotRequired[str]
+
+
+class DecisionReviewBody(TypedDict, total=False):
+    org: NotRequired[str]
+    namespace: NotRequired[str]
+    memory_id: Required[str]
+    action: Required[Literal["confirm", "withdraw"]]
+    if_match_sha256: NotRequired[str]
+    note: NotRequired[str]
+
+
+class DecisionReviewOutput(TypedDict, total=False):
+    changed: Required[bool]
+    memory_id: Required[str]
+    namespace: Required[str]
+    version: Required[int]
+    content_sha256: Required[str]
+    status: Required[str]
+    confirmation: Required["Confirmation"]
+    review_id: NotRequired[str]
+    actor: NotRequired[str]
+    check_flags_reviewed: NotRequired[int]
+    sha256_before: NotRequired[str]
+    participant: NotRequired[bool]
+
+
 class EntityDecideInput(TypedDict, total=False):
     "Record that two names are the same entity, that they are not, or that a name is"
 
@@ -22376,6 +22423,11 @@ class MemoryGetOutput(TypedDict, total=False):
     quote: NotRequired[Optional["QuoteOut"]]
     source_gone: NotRequired[bool]
     reviews: NotRequired[Optional[list["ReviewEntry"]]]
+    review_actions: NotRequired[Optional[list[str]]]
+    review_refusals: NotRequired[Optional[dict[str, str]]]
+    review_refusal_text: NotRequired[Optional[dict[str, str]]]
+    caller_participant: NotRequired[Optional[bool]]
+    caller_review: NotRequired[Optional[Literal["", "confirm", "correct"]]]
     superseded_by: NotRequired[str]
     duplicate_of: NotRequired[str]
     conflict_verdict: NotRequired[str]
@@ -24009,6 +24061,11 @@ class MemoryGetByIdOutput(TypedDict, total=False):
     quote: NotRequired[Optional["QuoteOut"]]
     source_gone: NotRequired[bool]
     reviews: NotRequired[Optional[list["ReviewEntry"]]]
+    review_actions: NotRequired[Optional[list[str]]]
+    review_refusals: NotRequired[Optional[dict[str, str]]]
+    review_refusal_text: NotRequired[Optional[dict[str, str]]]
+    caller_participant: NotRequired[Optional[bool]]
+    caller_review: NotRequired[Optional[Literal["", "confirm", "correct"]]]
 
 
 class MemoryHealthInput(TypedDict, total=False):

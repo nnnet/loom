@@ -1202,6 +1202,14 @@ class DecisionOps:
             "_ops.DecisionRecordOutput", await self._agent.call("decision.record", body, **options)
         )
 
+    async def review(
+        self, body: _ops.DecisionReviewBody | None = None, /, **options: Any
+    ) -> _ops.DecisionReviewOutput:
+        """`decision.review`."""
+        return cast(
+            "_ops.DecisionReviewOutput", await self._agent.call("decision.review", body, **options)
+        )
+
 
 class EntityOps:
     """The `entity.*` operations."""

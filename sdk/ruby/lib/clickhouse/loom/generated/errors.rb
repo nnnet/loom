@@ -1305,7 +1305,7 @@ module ClickHouse
       CODE = "VALIDATION"
     end
 
-    # `VALIDATION_FAILED`: HTTP 422.
+    # `VALIDATION_FAILED`: HTTP 422. 422 — the body fails the op's input model, or the handler refuses a value it was sent, with `detail.reason` where the op names one.
     class ValidationFailed < Error
       CODE = "VALIDATION_FAILED"
     end

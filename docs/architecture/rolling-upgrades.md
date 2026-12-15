@@ -6198,6 +6198,19 @@ full stop covers it.
      `draft: null`. The stored draft row is one N-1 reads, and nothing new is stored.
      The mixed-version gate does not check this rule.
 
+320. **Decision review op, confirm and withdraw** (`decision.review`; no migration): N
+     serves `decision.review` and, on `memory.get` and `memory.get_by_id` of a decision,
+     `review_actions`, `review_refusals`, `review_refusal_text`, `caller_participant` and
+     `caller_review`; N-1 serves none of them and answers the op as unknown. The op
+     refuses with 503 `OVERLOADED` (`retry_after_s` 30) until every replica runs migration
+     251 (rule 318's gate), so no record is written that an N-1 replica would not fold. A
+     `withdraw` record N writes is read by N-1's fold, which knows the action: the
+     withdrawn confirmation stops standing on either build. The dashboard shows Confirm in
+     place of Verify only on an answer that carries `review_actions`, so a page an N-1
+     replica answers keeps Verify, and the CLI's `loom review confirm` against N-1 exits
+     2 naming the op the server does not serve. **Rollback** leaves the records; N-1
+     folds them as above. The mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

@@ -11,13 +11,28 @@ export interface OriginWords {
   dated: "Said" | "Decided";
   /** What an unconfirmed decision's label says of where it came from. */
   from: string;
+  /** What Confirm says: a meeting or chat confirm says the conversation decided it, as
+   *  written, not that the person agrees. */
+  confirmTip: string;
 }
 
+const CONFIRM_RIGHT = "Confirm this decision is right, as written.";
+
 export const ORIGIN_WORDS: Record<DecisionOrigin, OriginWords> = {
-  meeting: { badge: "From a meeting transcript", dated: "Said", from: "from a meeting" },
-  chat: { badge: "From Slack", dated: "Said", from: "from Slack" },
-  document: { badge: "From a document", dated: "Decided", from: "from a document" },
-  recorded: { badge: "Recorded", dated: "Decided", from: "recorded" },
+  meeting: {
+    badge: "From a meeting transcript",
+    dated: "Said",
+    from: "from a meeting",
+    confirmTip: "Confirm the meeting decided this, as written. It doesn't mean you agree.",
+  },
+  chat: {
+    badge: "From Slack",
+    dated: "Said",
+    from: "from Slack",
+    confirmTip: "Confirm the Slack conversation decided this, as written. It doesn't mean you agree.",
+  },
+  document: { badge: "From a document", dated: "Decided", from: "from a document", confirmTip: CONFIRM_RIGHT },
+  recorded: { badge: "Recorded", dated: "Decided", from: "recorded", confirmTip: CONFIRM_RIGHT },
 };
 
 /** What a review record did, as the decision's review history words it. A withdraw of a

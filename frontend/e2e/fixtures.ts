@@ -246,6 +246,62 @@ export function memoryDetail(key: string, over: Record<string, unknown> = {}): R
   };
 }
 
+/** A decision mined from a meeting, as memory.get serves it to a person who took part: its
+ *  confirmation and the review actions it offers them. */
+export function meetingDecision(key: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  return memoryDetail(key, {
+    value: "Decided Drop the Redis session cache.",
+    memory_type: "decision",
+    agent: "loom-extractor",
+    origin: "meeting",
+    confirmation: {
+      state: "unconfirmed",
+      by: [],
+      process_checked: false,
+      stale_review: false,
+      needs_evidence: false,
+      marked_wrong: null,
+    },
+    review_actions: ["confirm"],
+    review_refusals: {},
+    review_refusal_text: {},
+    caller_participant: true,
+    caller_review: "",
+    ...over,
+  });
+}
+
+/** decision.review's answer to `call` on `decision`: a confirm by a participant stands, a
+ *  withdraw leaves the decision unconfirmed. */
+export function decisionReviewed(
+  decision: Record<string, unknown>,
+  call: Record<string, unknown>,
+): Record<string, unknown> {
+  const confirmed = call.action === "confirm";
+  const actor = "human:e2e@example.com";
+  return {
+    changed: true,
+    memory_id: decision.memory_id,
+    namespace: decision.namespace ?? NAMESPACE,
+    version: 4,
+    content_sha256: decision.content_sha256,
+    status: "active",
+    confirmation: {
+      state: confirmed ? "confirmed" : "unconfirmed",
+      by: confirmed ? [{ actor, at: "2026-12-14 08:00:00", participant: true }] : [],
+      process_checked: false,
+      stale_review: false,
+      needs_evidence: false,
+      marked_wrong: null,
+    },
+    review_id: confirmed ? "r-confirm" : "r-withdraw",
+    actor,
+    check_flags_reviewed: 0,
+    sha256_before: decision.content_sha256,
+    participant: true,
+  };
+}
+
 const TAXONOMY = {
   tags: [],
   entities: [

@@ -2552,6 +2552,31 @@ fn memory_get_by_id() {
         serde_json::from_str::<serde_json::Value>("null").unwrap(),
         "memory.get_by_id:reviews"
     );
+    assert_eq!(
+        encoded["review_actions"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "memory.get_by_id:review_actions"
+    );
+    assert_eq!(
+        encoded["review_refusals"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "memory.get_by_id:review_refusals"
+    );
+    assert_eq!(
+        encoded["review_refusal_text"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "memory.get_by_id:review_refusal_text"
+    );
+    assert_eq!(
+        encoded["caller_participant"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "memory.get_by_id:caller_participant"
+    );
+    assert_eq!(
+        encoded["caller_review"],
+        serde_json::from_str::<serde_json::Value>("null").unwrap(),
+        "memory.get_by_id:caller_review"
+    );
 }
 #[test]
 fn memory_update() {
@@ -8735,6 +8760,40 @@ fn decision_outcome() {
         encoded["memories_credited"],
         serde_json::from_str::<serde_json::Value>("0").unwrap(),
         "decision.outcome:memories_credited"
+    );
+}
+#[test]
+fn decision_review() {
+    let value: clickhouse_loom::DecisionReviewInput = serde_json::from_str("{\"org\":\"sample\",\"namespace\":\"sample\",\"memory_id\":\"sample\",\"action\":\"confirm\"}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    let value: clickhouse_loom::DecisionReviewOutput = serde_json::from_str("{\"changed\":false,\"memory_id\":\"sample\",\"namespace\":\"sample\",\"version\":1,\"content_sha256\":\"sample\",\"status\":\"sample\",\"confirmation\":{}}").unwrap();
+    let encoded = serde_json::to_value(value).unwrap();
+    assert!(encoded.is_object());
+    assert_eq!(
+        encoded["review_id"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.review:review_id"
+    );
+    assert_eq!(
+        encoded["actor"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.review:actor"
+    );
+    assert_eq!(
+        encoded["check_flags_reviewed"],
+        serde_json::from_str::<serde_json::Value>("0").unwrap(),
+        "decision.review:check_flags_reviewed"
+    );
+    assert_eq!(
+        encoded["sha256_before"],
+        serde_json::from_str::<serde_json::Value>("\"\"").unwrap(),
+        "decision.review:sha256_before"
+    );
+    assert_eq!(
+        encoded["participant"],
+        serde_json::from_str::<serde_json::Value>("false").unwrap(),
+        "decision.review:participant"
     );
 }
 #[test]

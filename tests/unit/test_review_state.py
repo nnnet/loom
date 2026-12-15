@@ -1,20 +1,30 @@
 """The folds of a decision's review records (`server.memory.domain.review_state`): the
 confirmation every read serves, the attestation `loom.memory.verified_by` projects, a
-repeat, an attestation no record explains, and a standing mark."""
+repeat, an attestation no record explains, a standing mark, and the review actions a
+caller may take."""
 
 from __future__ import annotations
 
+import itertools
 from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 import pytest
 
 from server.erasure.domain.scopes import ERASED
+from server.memory.api.models_decision import DecisionReviewInput
+from server.memory.domain.review_copy import REFUSAL_COPY
 from server.memory.domain.review_state import (
     AS_ADMIN,
+    NO_PARTICIPANT_EMAILS,
+    NOT_PARTICIPANT,
+    PERSON_REQUIRED,
+    WRITER_REQUIRED,
     Projection,
     ReviewRecord,
     RowFacts,
     adopted,
+    allowed_actions,
     attestation_agrees,
     derive_confirmation,
     next_at,
@@ -329,3 +339,131 @@ def test_next_second_is_a_whole_second_after_the_newest_record() -> None:
     # A later second: that second.
     later = T0 + timedelta(seconds=4, milliseconds=10)
     assert next_second(later, newest) == T0 + timedelta(seconds=4)
+
+
+# Which review actions a caller may take (decision.review)
+
+
+def offered(
+    *,
+    caller: str = A,
+    can_write: bool = False,
+    participant: bool = False,
+    emails: bool = True,
+    origin: str = "meeting",
+    records: list[ReviewRecord] | None = None,
+    **row: object,
+) -> tuple[list[str], dict[str, str]]:
+    return allowed_actions(
+        can_write=can_write,
+        caller=caller,
+        caller_participant=participant,
+        item_has_emails=emails,
+        origin=origin,
+        row=facts(**row),
+        records=records or [],
+    )
+
+
+def test_a_writer_confirms_and_withdraws_once_confirmed() -> None:
+    assert offered(can_write=True) == (["confirm"], {})
+    mine = rec("confirm", A, 1)
+    assert offered(can_write=True, records=[mine]) == (["withdraw"], {})
+    # Confirmed at an earlier content: confirm again at this one, or withdraw.
+    assert offered(can_write=True, records=[mine], current_sha256=S2) == (
+        ["confirm", "withdraw"],
+        {},
+    )
+
+
+def test_a_viewer_who_took_part_confirms_a_discussion_decision() -> None:
+    assert offered(participant=True) == (["confirm"], {})
+    assert offered(participant=True, origin="chat") == (["confirm"], {})
+
+
+def test_a_viewer_is_told_why_they_may_not_confirm() -> None:
+    assert offered() == ([], {"confirm": NOT_PARTICIPANT})
+    assert offered(emails=False) == ([], {"confirm": NO_PARTICIPANT_EMAILS})
+    for origin in ("document", "recorded"):
+        # A participant flag a read never sets outside meetings and chat changes nothing.
+        assert offered(origin=origin, participant=True) == ([], {"confirm": WRITER_REQUIRED})
+
+
+def test_a_process_checks_as_a_writer_and_never_withdraws() -> None:
+    assert offered(caller=P, can_write=True) == (["confirm"], {"withdraw": PERSON_REQUIRED})
+    assert offered(caller=P, participant=True) == (
+        [],
+        {"confirm": WRITER_REQUIRED, "withdraw": PERSON_REQUIRED},
+    )
+    checked = rec("process_checked", P, 1)
+    # A process's repeat takes the repeat path; its check is no person's confirmation.
+    assert offered(caller=P, can_write=True, records=[checked]) == (
+        ["confirm"],
+        {"withdraw": PERSON_REQUIRED},
+    )
+
+
+def test_nothing_is_offered_on_a_rejected_decision() -> None:
+    mine = rec("confirm", A, 1)
+    assert offered(can_write=True, records=[mine], status="rejected") == ([], {})
+    assert offered(caller=P, can_write=True, status="rejected") == (
+        [],
+        {"withdraw": PERSON_REQUIRED},
+    )
+
+
+def test_a_call_with_no_actor_is_refused_every_action() -> None:
+    assert offered(caller="", can_write=True) == (
+        [],
+        {"confirm": PERSON_REQUIRED, "withdraw": PERSON_REQUIRED},
+    )
+
+
+def test_another_persons_confirmation_is_not_the_callers_to_withdraw() -> None:
+    assert offered(can_write=True, records=[rec("confirm", B, 1)]) == (["confirm"], {})
+
+
+def test_no_actions_on_a_row_that_is_no_decision() -> None:
+    assert offered(can_write=True, memory_type="semantic") == ([], {})
+
+
+def _every_offer() -> list[tuple[list[str], dict[str, str]]]:
+    """allowed_actions over every caller kind, role, participant flag, item, origin, status
+    and record set a read meets."""
+    out = []
+    for can_write, caller, participant, emails, origin, status, records in itertools.product(
+        (False, True),
+        (A, P, ""),
+        (False, True),
+        (False, True),
+        ("meeting", "chat", "document", "recorded"),
+        ("active", "rejected"),
+        ([], [rec("confirm", A, 1)], [rec("process_checked", P, 1)]),
+    ):
+        out.append(
+            offered(
+                caller=caller,
+                can_write=can_write,
+                participant=participant,
+                emails=emails,
+                origin=origin,
+                records=records,
+                status=status,
+            )
+        )
+    return out
+
+
+def test_only_actions_the_op_takes_are_offered_and_every_refusal_has_its_sentence() -> None:
+    """Fails when allowed_actions offers or refuses an action decision.review refuses at
+    request validation, when a pair it returns has no sentence, or when REFUSAL_COPY keeps
+    a sentence for a pair nothing returns (other than a refusal of a call with no person
+    behind it, which the op makes for each action)."""
+    takes = set(get_args(DecisionReviewInput.model_fields["action"].annotation))
+    assert takes == {"confirm", "withdraw"}
+    pairs = set()
+    for actions, refusals in _every_offer():
+        assert set(actions) | set(refusals) <= takes
+        assert not set(actions) & set(refusals)
+        pairs |= set(refusals.items())
+    assert set(REFUSAL_COPY) == pairs | {(a, PERSON_REQUIRED) for a in takes}

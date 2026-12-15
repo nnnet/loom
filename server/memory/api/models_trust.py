@@ -165,8 +165,16 @@ class DecisionTrustOut(BaseModel):
 # The trust fields a model serving rows of every type leaves out on a row that is no
 # decision.
 DECISION_TRUST_FIELDS = ("origin", "confirmation", "check_flags")
-# Left out when unset on any row: a decision's review records, served only when asked for.
-_ASKED_FOR = ("reviews",)
+# Left out when unset on any row: a decision's review records, served only when asked for,
+# and the review actions a read of one decision serves.
+_ASKED_FOR = (
+    "reviews",
+    "review_actions",
+    "review_refusals",
+    "review_refusal_text",
+    "caller_participant",
+    "caller_review",
+)
 # The single-row reads' extra fields, left out with them: a row with no origin served.
 DECISION_ROW_EXTRAS = ("quote", "source_gone")
 

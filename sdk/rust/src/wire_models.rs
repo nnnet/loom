@@ -1414,6 +1414,7 @@ pub(crate) const OP_POLICIES: &[OperationPolicy] = &[
         &["agent", "namespace", "org"],
         &[],
     ),
+    ("decision.review", true, false, &["namespace", "org"], &[]),
     ("memory.demonstrate", true, true, &["namespace", "org"], &[]),
     ("audit.list", true, true, &["org"], &[]),
     ("namespace.register", true, false, &["org"], &["namespace"]),
@@ -2750,6 +2751,7 @@ pub(crate) const NAMESPACE_HINT_EXCLUSIONS: &[&str] = &[
     "code.catch_up",
     "code.repos",
     "code.why",
+    "decision.review",
     "extraction_policy.clear",
     "extraction_policy.get",
     "extraction_policy.set",
@@ -6716,6 +6718,17 @@ pub struct ReviewEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
+pub enum MemoryGetOutputCallerReview {
+    #[serde(rename = "")]
+    Empty,
+    #[serde(rename = "confirm")]
+    Confirm,
+    #[serde(rename = "correct")]
+    Correct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum MemoryGetOutputSaidBy {
     #[serde(rename = "")]
     Empty,
@@ -7051,6 +7064,36 @@ pub struct MemoryGetOutput {
         deserialize_with = "present_nullable"
     )]
     pub reviews: Option<Option<Vec<ReviewEntry>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub review_actions: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub review_refusals: Option<Option<std::collections::HashMap<String, String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub review_refusal_text: Option<Option<std::collections::HashMap<String, String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub caller_participant: Option<Option<bool>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub caller_review: Option<Option<MemoryGetOutputCallerReview>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -30174,6 +30217,103 @@ impl DecisionRecordInput {
         options: crate::CallOptions,
     ) -> Result<crate::CallResult<DecisionRecordOutput>, crate::CallFailure> {
         client.call("decision.record", &self, options).await
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DecisionReviewOutput {
+    pub changed: bool,
+    pub memory_id: String,
+    pub namespace: String,
+    pub version: Integer,
+    pub content_sha256: String,
+    pub status: String,
+    pub confirmation: Confirmation,
+    #[serde(default = "default_decision_review_output_review_id")]
+    pub review_id: String,
+    #[serde(default = "default_decision_review_output_actor")]
+    pub actor: String,
+    #[serde(default = "default_decision_review_output_check_flags_reviewed")]
+    pub check_flags_reviewed: Integer,
+    #[serde(default = "default_decision_review_output_sha256_before")]
+    pub sha256_before: String,
+    #[serde(default = "default_decision_review_output_participant")]
+    pub participant: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum DecisionReviewInputAction {
+    #[serde(rename = "confirm")]
+    Confirm,
+    #[serde(rename = "withdraw")]
+    Withdraw,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DecisionReviewInput {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub org: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub namespace: Option<String>,
+    pub memory_id: String,
+    pub action: DecisionReviewInputAction,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub if_match_sha256: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub note: Option<String>,
+}
+impl DecisionReviewInput {
+    pub fn new(memory_id: impl Into<String>, action: DecisionReviewInputAction) -> Self {
+        Self {
+            org: None,
+            namespace: None,
+            memory_id: memory_id.into(),
+            action,
+            if_match_sha256: None,
+            note: None,
+        }
+    }
+    pub fn org(mut self, org: impl Into<String>) -> Self {
+        self.org = Some(org.into());
+        self
+    }
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+    pub fn if_match_sha256(mut self, if_match_sha256: impl Into<String>) -> Self {
+        self.if_match_sha256 = Some(if_match_sha256.into());
+        self
+    }
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+    pub async fn send(
+        self,
+        client: &crate::Client,
+        options: crate::CallOptions,
+    ) -> Result<crate::CallResult<DecisionReviewOutput>, crate::CallFailure> {
+        client.call("decision.review", &self, options).await
     }
 }
 
@@ -53613,6 +53753,17 @@ pub enum MemoryBulkGetOutputMemoryGetOutputWithheld {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
+pub enum MemoryBulkGetOutputMemoryGetOutputCallerReview {
+    #[serde(rename = "")]
+    Empty,
+    #[serde(rename = "confirm")]
+    Confirm,
+    #[serde(rename = "correct")]
+    Correct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum MemoryBulkGetOutputMemoryGetOutputSaidBy {
     #[serde(rename = "")]
     Empty,
@@ -53939,6 +54090,36 @@ pub struct MemoryBulkGetOutputMemoryGetOutput {
         deserialize_with = "present_nullable"
     )]
     pub reviews: Option<Option<Vec<ReviewEntry>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub review_actions: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub review_refusals: Option<Option<std::collections::HashMap<String, String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub review_refusal_text: Option<Option<std::collections::HashMap<String, String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub caller_participant: Option<Option<bool>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub caller_review: Option<Option<MemoryBulkGetOutputMemoryGetOutputCallerReview>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -58495,6 +58676,17 @@ pub enum MemoryGetByIdOutputWithheld {
     Refused,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum MemoryGetByIdOutputCallerReview {
+    #[serde(rename = "")]
+    Empty,
+    #[serde(rename = "confirm")]
+    Confirm,
+    #[serde(rename = "correct")]
+    Correct,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct MemoryGetByIdOutput {
@@ -58597,6 +58789,16 @@ pub struct MemoryGetByIdOutput {
     pub source_gone: bool,
     #[serde(default = "default_memory_get_by_id_output_reviews")]
     pub reviews: Option<Vec<ReviewEntry>>,
+    #[serde(default = "default_memory_get_by_id_output_review_actions")]
+    pub review_actions: Option<Vec<String>>,
+    #[serde(default = "default_memory_get_by_id_output_review_refusals")]
+    pub review_refusals: Option<std::collections::HashMap<String, String>>,
+    #[serde(default = "default_memory_get_by_id_output_review_refusal_text")]
+    pub review_refusal_text: Option<std::collections::HashMap<String, String>>,
+    #[serde(default = "default_memory_get_by_id_output_caller_participant")]
+    pub caller_participant: Option<bool>,
+    #[serde(default = "default_memory_get_by_id_output_caller_review")]
+    pub caller_review: Option<MemoryGetByIdOutputCallerReview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100195,6 +100397,21 @@ fn default_decision_record_output_ignored_args() -> Vec<String> {
 fn default_decision_record_output_next() -> String {
     serde_json::from_str("\"\"").expect("schema default")
 }
+fn default_decision_review_output_review_id() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_decision_review_output_actor() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_decision_review_output_check_flags_reviewed() -> Integer {
+    serde_json::from_str("0").expect("schema default")
+}
+fn default_decision_review_output_sha256_before() -> String {
+    serde_json::from_str("\"\"").expect("schema default")
+}
+fn default_decision_review_output_participant() -> bool {
+    serde_json::from_str("false").expect("schema default")
+}
 fn default_entity_decide_output_decision_id() -> Option<String> {
     serde_json::from_str("null").expect("schema default")
 }
@@ -104853,6 +105070,23 @@ fn default_memory_get_by_id_output_source_gone() -> bool {
     serde_json::from_str("false").expect("schema default")
 }
 fn default_memory_get_by_id_output_reviews() -> Option<Vec<ReviewEntry>> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_memory_get_by_id_output_review_actions() -> Option<Vec<String>> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_memory_get_by_id_output_review_refusals(
+) -> Option<std::collections::HashMap<String, String>> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_memory_get_by_id_output_review_refusal_text(
+) -> Option<std::collections::HashMap<String, String>> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_memory_get_by_id_output_caller_participant() -> Option<bool> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_memory_get_by_id_output_caller_review() -> Option<MemoryGetByIdOutputCallerReview> {
     serde_json::from_str("null").expect("schema default")
 }
 fn default_memory_health_output_harmed_ever() -> Integer {

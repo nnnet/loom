@@ -141,6 +141,7 @@ are on `agent.account` and `agent.deployment`.
 | Library: collections              | `collection.list`, `collection.create`, `collection.move`, `collection.delete`, `collection.budget_set` ([collections](../concepts/identities-and-namespaces.md#collections))                                                                    | `agent.client.collection.create(...)`, `.move(...)`, `.delete(...)`, `.budget_set(...)`                                                                  |
 | Library: index state              | `loom knowledge vector-search status --namespace <ns>`, `loom knowledge vector-search set <method>` (a dry run until `--apply`), `loom call knowledge.inspect namespace=<ns>`                                                                    | `agent.client.knowledge.vector_search_status(...)`, `.vector_search_set(...)`, `.inspect(...)`                                                           |
 | A decision's confirmation         | `loom review show <memory_id> --namespace <ns>`, `--history` for its review records; `memory.get_by_id include_reviews:=true` ([check a decision](#check-a-decisions-confirmation))                                                              | `agent.client.memory.get_by_id(memory_id=memory_id, include_reviews=True)`                                                                               |
+| Confirm a decision                | `loom review confirm <memory_id> --namespace <ns> --from d.json --apply`, `loom review withdraw`; `decision.review` ([confirm a decision](#confirm-a-decision-or-withdraw-your-confirmation))                                                    | `agent.decision.review(memory_id, "confirm", if_match_sha256=sha)`                                                                                       |
 | Load a corpus again               | `knowledge.bulk_add --data @batch.json replace:=true` ([reloading a corpus](../features/knowledge.md#reloading-a-corpus))                                                                                                                        | `agent.knowledge.bulk_add(entries, replace=True)`                                                                                                        |
 | Namespaces: create, settings      | `loom namespace list`, `loom namespace show <ns>`, `loom namespace set <ns> name=value` (a dry run until `--apply`); `namespace.register`, `namespace.get`, `namespace.list_mine`                                                                | `agent.namespaces.*`                                                                                                                                     |
 | Guardrails: extraction rules      | `loom guardrails rules show --namespace <ns>`; `extraction_policy.get` ([who reads them](../features/memory/extraction.md#operator-extraction-policy))                                                                                           | `agent.client.extraction_policy.get(...)`                                                                                                                |
@@ -834,8 +835,12 @@ Quote, Ben · 12:34 into the recording · 2026-11-03 14:12 UTC:
   so let's drop the Redis session cache and keep the in-process one at 18 MB
 Check the number 18 at 12:34 into the recording
 content_sha256 c97ace4c8fef2cee8fa0f3c9f52aab18dbd4f42438afe362ffb8f75ce4c04b84
-Saved d.json.
+Saved d.json. Confirm with: loom review confirm 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng --from d.json --apply
 ```
+
+When a review is closed to you, the lines under the confirmation say why, in the
+server's words: a person who is not on the meeting's attendee list reads which of their
+verified emails Loom looked for.
 
 `--history` adds the decision's review records, oldest first: who confirmed, corrected,
 marked it wrong or withdrew, and when; for a correction, the changed fields and the text
@@ -845,6 +850,28 @@ records, the confirmation reads `reviews could not be read` and the history `The
 history could not be read.`, never `unconfirmed` or an empty list. `--json` prints the
 server's answer
 ([review records](../features/memory/history-and-provenance.md#a-decisions-review-records)).
+
+### Confirm a decision, or withdraw your confirmation
+
+`loom review confirm` sends `decision.review` with the hash of the text you read, from
+`--sha256` or the file `--save` wrote (`--from`). Without `--apply` nothing is sent: the
+command prints the operation's arguments. At a terminal you may leave the hash out: the
+command reads the decision, prints it with its full `content_sha256`, and asks before it
+sends that hash; anything but `y` sends nothing. Off a terminal a hash is required (exit
+2). A confirm of a meeting or Slack decision says the conversation decided it, as
+written, not that you agree. `loom review withdraw` takes back your own confirmation;
+the decision's text stays as it is.
+
+```console
+$ loom review confirm 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng --from d.json --apply
+Confirmed by ana@acme.com (participant). 1 check flag marked as checked.
+$ loom review withdraw 6b47c9b7-1f0e-4c51-9d2a-0d3c2f6e8a11 --namespace eng --apply
+Confirmation withdrawn. The decision's text stays as it is.
+```
+
+A service account's confirm prints `Checked by ci-bot (process).`. A refusal prints the
+server's message and its reason, and exits 1. Who may confirm is on
+[the op's page](../features/memory/history-and-provenance.md#confirming-a-decision-decisionreview).
 
 ## Remind a team of reviews that are due
 

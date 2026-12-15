@@ -2355,6 +2355,56 @@ def test_writes_addressed_by_id_do_not_cross_the_namespace(control_plane_url, se
     )
 
 
+def test_a_decision_of_another_namespace_is_reviewed_as_a_missing_one(
+    control_plane_url, seed, tokens
+) -> None:
+    """decision.review takes (org, memory_id) only. Every role of namespace B and a
+    caller of another org confirm or withdraw A's decision and are answered as for a
+    missing row, never a 403 that confirms the id; nothing names its text, and A's
+    decision stays unconfirmed with no review recorded."""
+    n = _canary()
+    ident = {"org": seed.org, "namespace": seed.ns_a, "agent": "a"}
+    r = _post(
+        control_plane_url,
+        tokens["a_writer"],
+        "decision.record",
+        {
+            **ident,
+            "category": "canary",
+            "scenario": f"review {n}",
+            "reasoning": f"kept {n} private",
+            "outcome": "held",
+        },
+    )
+    assert r.status_code == 200, r.text
+    got = _post(
+        control_plane_url,
+        tokens["a_writer"],
+        "memory.get",
+        {**ident, "memory_key": r.json()["memory_key"]},
+    ).json()
+    mid, sha = got["memory_id"], got["content_sha256"]
+    for who in ("b_writer", "b_viewer", "b_admin", "other_org"):
+        for ns in (seed.ns_b, seed.ns_a):
+            for action in ("confirm", "withdraw"):
+                body = {"org": seed.org, "namespace": ns, "memory_id": mid, "action": action}
+                if action == "confirm":
+                    body["if_match_sha256"] = sha
+                r = _post(control_plane_url, tokens[who], "decision.review", body)
+                # Another org's token is refused on the org before any row is read.
+                expected = {403, 404} if who == "other_org" else {404}
+                assert r.status_code in expected, (who, ns, action, r.status_code, r.text[:300])
+                assert n not in r.text and sha not in r.text, (who, ns, action)
+    after = _post(
+        control_plane_url,
+        tokens["a_writer"],
+        "memory.get_by_id",
+        {"org": seed.org, "memory_id": mid, "include_reviews": True},
+    ).json()
+    assert after["confirmation"]["state"] == "unconfirmed" and after["reviews"] == [], after
+    assert after["verified_by"] == ""
+
+
 _NO_TASK = {"found": False, "task": None}
 
 

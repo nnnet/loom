@@ -9,6 +9,7 @@ d = await agent.decision.record(
 prior = await agent.decision.precedents("rollback vs hotfix on a bad image", category="deploy")
 chain = await agent.decision.chain(d["memory_key"])
 await agent.decision.outcome(d["memory_key"], "rollback took 90s; no user impact", success=True)
+await agent.decision.review(memory_id, "confirm", if_match_sha256=content_sha256)
 """
 
 from __future__ import annotations
@@ -174,3 +175,36 @@ class DecisionClient:
         if success is not None:
             payload["success"] = success
         return await self._agent.transport.post("/v1/decision.outcome", payload)
+
+    async def review(
+        self,
+        memory_id: str,
+        action: Literal["confirm", "withdraw"],
+        *,
+        if_match_sha256: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Confirm the decision `memory_id` in the agent's namespace, or withdraw your own
+        confirmation of it. Only a person confirms; a service account's confirm is
+        recorded as checked by a process. A confirm names the `content_sha256` you read
+        (`memory.get_by_id`) in `if_match_sha256` and is refused with 409 when the text
+        changed since. Writers of the namespace confirm any decision; a person whose
+        verified email is on the meeting's or Slack conversation's participant list
+        confirms with read access. `note`: up to 500 characters, kept on the record.
+
+        Returns {changed, memory_id, namespace, version, content_sha256, status,
+        confirmation, review_id, check_flags_reviewed, sha256_before, participant};
+        `changed` is false for a repeat, which writes no record."""
+        if action not in ("confirm", "withdraw"):
+            raise ValueError(f"action is 'confirm' or 'withdraw', not {action!r}")
+        payload: dict[str, Any] = {
+            "org": self._agent.org,
+            "namespace": self._agent.namespace,
+            "memory_id": memory_id,
+            "action": action,
+        }
+        if if_match_sha256:
+            payload["if_match_sha256"] = if_match_sha256
+        if note:
+            payload["note"] = note
+        return await self._agent.transport.post("/v1/decision.review", payload)

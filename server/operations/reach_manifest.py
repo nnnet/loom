@@ -412,6 +412,10 @@ STATIC_REACH: dict[str, tuple[str, ...]] = {
         "sdk_example",
         "plugin_hook",
     ),
+    "decision.review": (
+        "sdk_method",
+        "dashboard",
+    ),
     "entity.decide": (
         "sdk_method",
         "dashboard",

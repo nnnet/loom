@@ -184,6 +184,25 @@ def test_a_persons_review_act_is_refused_over_mcp_and_served_over_http(name: str
     assert op.http_path in {r.path for r in build_router().routes}
 
 
+def test_mcp_sends_a_decisions_confirmation_to_the_person() -> None:
+    """Confirming a decision is a person's act: `loom_op` and the tool name refuse
+    decision.review and name where the person confirms it, and HTTP serves it."""
+    from server.operations.registry import OPERATIONS_BY_NAME
+    from server.transport import mcp_call
+    from server.transport.http import build_router
+
+    op = OPERATIONS_BY_NAME["decision.review"]
+    res = _call(op.name, {"memory_id": "m_1", "action": "confirm"})
+    body = res["structuredContent"]
+    assert res["isError"] is True and body["code"] == "OP_NOT_ON_MCP"
+    assert body["instead"].startswith("this needs the user")
+    assert "Unconfirmed label" in body["instead"]
+    assert "`loom review show <memory_id>`" in body["instead"]
+    direct = asyncio.run(mcp_call._resolve_tool(9, op.mcp_tool_name, None, None, "all"))
+    assert direct["result"]["structuredContent"]["code"] == "OP_NOT_ON_MCP"
+    assert op.http_path in {r.path for r in build_router().routes}
+
+
 @pytest.mark.parametrize("name", sorted(mcp_op._INSTEAD))
 def test_a_readonly_refusal_says_read_only_only_for_a_write_alternative(name: str) -> None:
     """On readonly, only bulk_set, delete_version and a suite publish (whose alternative

@@ -4,11 +4,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DecisionConfirmation, DecisionOrigin, DecisionQuote, DecisionReview, MemoryById } from "../api";
 import { axeViolations } from "../test/axe";
 import {
+  ACTIONS_UNREAD_LINE,
   ConfirmationLabel,
   DecisionDate,
   OriginBadge,
   QuoteLink,
+  REVIEWS_OVER_CAP_LINE,
+  REVIEWS_UNREAD_LINE,
   ReviewHistory,
+  reviewNotice,
   SaidBy,
   SourceGoneBanner,
 } from "./DecisionTrust";
@@ -322,6 +326,30 @@ describe("ConfirmationLabel", () => {
       expect(screen.queryByText(/Unconfirmed/)).toBeNull();
     },
   );
+});
+
+describe("reviewNotice", () => {
+  it("puts the unread reviews in place of the label and the actions, and unread rights in place of the actions", () => {
+    expect(reviewNotice(["decision_trust: review_records_unread (TimeoutError)"])).toEqual({
+      line: REVIEWS_UNREAD_LINE,
+      labelKept: false,
+    });
+    expect(reviewNotice(["decision_trust: roles_unread", "decision_trust: review_records_over_cap"])).toEqual({
+      line: REVIEWS_OVER_CAP_LINE,
+      labelKept: false,
+    });
+    expect(reviewNotice(["decision_trust: item_facts_unread (TimeoutError)"])).toEqual({
+      line: ACTIONS_UNREAD_LINE,
+      labelKept: true,
+    });
+    expect(REVIEWS_UNREAD_LINE).not.toMatch(/Unconfirmed/);
+  });
+
+  it("says nothing for a whole read, or for a note of another read", () => {
+    expect(reviewNotice(undefined)).toBeNull();
+    expect(reviewNotice([])).toBeNull();
+    expect(reviewNotice(["memory.get: recall_breakdown_unread"])).toBeNull();
+  });
 });
 
 const review = (over: Partial<DecisionReview>): DecisionReview => ({

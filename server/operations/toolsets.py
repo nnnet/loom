@@ -46,6 +46,9 @@ _MCP_HIDDEN_OPS: frozenset[str] = frozenset(
         # A person lets held documents go: a release runs deferred deletions.
         "knowledge.legal_hold.update",
         "knowledge.legal_hold.release",
+        # A person confirms a decision or withdraws their confirmation: an agent on their
+        # token is them, and a confirm says the person read it.
+        "decision.review",
         # ---- Operator / admin surface ----
         # Memory housekeeping.
         "memory.dedup_list",

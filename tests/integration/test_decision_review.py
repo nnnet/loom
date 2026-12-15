@@ -3,8 +3,9 @@ decision is a record, `confirmation` is folded from the records on every read an
 `verified_by` is their projection (the earliest person other than the writer, at the
 newest confirmation's time); a repeat writes no record; a revoke clears what stands; a
 steward's review is recorded the same way; `include_reviews` serves the records in order
-with a correction's texts; and the record store's keyset pages and pair reads name each
-decision once.
+with a correction's texts; decision.review confirms and withdraws, read back with the
+review actions it offers; a service account's confirm is a process check it cannot
+withdraw; and the record store's keyset pages and pair reads name each decision once.
 
 The decisions are written and read over HTTP; the records a test needs that no op writes
 yet (a correction) and the store's statements run in-process. Skips without
@@ -82,6 +83,11 @@ class _Team:
         got = self.call("memory.get_by_id", ANA, memory_id=memory_id, **body)
         assert got["found"], got
         return got
+
+    def review(self, who: str, row: dict[str, Any], action: str, **body: Any) -> dict[str, Any]:
+        if action == "confirm":
+            body.setdefault("if_match_sha256", row["content_sha256"])
+        return self.call("decision.review", who, memory_id=row["memory_id"], action=action, **body)
 
     def verify(self, who: str, row: dict[str, Any], **body: Any) -> dict[str, Any]:
         return self.call(
@@ -220,6 +226,80 @@ def test_a_stewards_review_of_a_decision_is_recorded(control_plane_url: str) -> 
     assert got["confirmation"]["state"] == "unconfirmed"
     assert got["confirmation"]["needs_evidence"] is True
     assert got["verified_by"] == ""
+
+
+def test_people_confirm_and_withdraw_and_each_read_says_what_they_may_do(
+    control_plane_url: str,
+) -> None:
+    """Fails when a withdraw does not hand `verified_by` to the next person who stands, when
+    a read serves another set of review actions than the caller's, or when a repeat writes a
+    record."""
+    team = _Team(control_plane_url, "decision-review-op")
+    row = team.record("pin the runner image by digest")
+    offered = team.call("memory.get_by_id", ANA, memory_id=row["memory_id"])
+    assert (offered["review_actions"], offered["review_refusals"]) == (["confirm"], {})
+    assert (offered["caller_participant"], offered["caller_review"]) == (False, "")
+
+    a = team.review(ANA, row, "confirm", note="matches the runbook")
+    assert (a["changed"], a["actor"], a["participant"]) == (True, f"human:{ANA}", False)
+    assert a["confirmation"]["state"] == "confirmed"
+    b = team.review(BO, row, "confirm")
+    assert b["changed"] and team.by_id(row["memory_id"])["verified_by"] == f"human:{ANA}"
+    again = team.review(BO, row, "confirm")
+    assert (again["changed"], again["review_id"]) == (False, b["review_id"])
+
+    mine = team.call("memory.get_by_id", BO, memory_id=row["memory_id"])
+    assert (mine["review_actions"], mine["caller_review"]) == (["withdraw"], "confirm")
+
+    team.review(ANA, row, "withdraw")
+    got = team.by_id(row["memory_id"], include_reviews=True)
+    assert got["verified_by"] == f"human:{BO}"
+    assert [b["actor"] for b in got["confirmation"]["by"]] == [f"human:{BO}"]
+    assert [(r["action"], r["via"]) for r in got["reviews"]] == [
+        ("confirm", "decision.review"),
+        ("confirm", "decision.review"),
+        ("withdraw", "decision.review"),
+    ]
+    assert got["reviews"][2]["withdraws"] == a["review_id"]
+    assert got["reviews"][0]["note"] == "matches the runbook"  # Ana writes the namespace
+    assert team.review(ANA, row, "withdraw")["changed"] is False
+
+    withdrawn = team.review(BO, row, "withdraw")
+    assert withdrawn["confirmation"]["state"] == "unconfirmed"
+    assert team.by_id(row["memory_id"])["verified_by"] == ""
+    refused = team.post("decision.review", BO, memory_id=row["memory_id"], action="withdraw")
+    assert refused.status_code == 200 and refused.json()["changed"] is False
+
+
+def test_a_service_accounts_confirm_is_a_process_check_it_cannot_withdraw(
+    control_plane_url: str,
+) -> None:
+    """Fails when a service account's confirm is recorded as a person's, when its repeat
+    writes another record, or when it may withdraw."""
+    from server.auth.jwt import mint_token
+
+    team = _Team(control_plane_url, "decision-review-bot")
+    row = team.record("pin the runner image by digest")
+    team.tokens["ci-bot"] = mint_token(
+        "ci-bot", team.org, [team.ns], ["writer"], ttl_seconds=600, is_service_account=True
+    )
+    checked = team.review("ci-bot", row, "confirm")
+    assert (checked["actor"], checked["confirmation"]["process_checked"]) == (
+        "process:ci-bot",
+        True,
+    )
+    assert checked["confirmation"]["state"] == "unconfirmed"
+    assert team.review("ci-bot", row, "confirm")["changed"] is False
+    got = team.by_id(row["memory_id"], include_reviews=True)
+    assert [(r["action"], r["actor"]) for r in got["reviews"]] == [
+        ("process_checked", "process:ci-bot")
+    ]
+    seen = team.call("memory.get_by_id", "ci-bot", memory_id=row["memory_id"])
+    assert seen["review_refusals"] == {"withdraw": "person_required"}
+    refused = team.post("decision.review", "ci-bot", memory_id=row["memory_id"], action="withdraw")
+    assert refused.status_code == 403, refused.text
+    detail = refused.json()["detail"]
+    assert detail["reason"] == "person_required" and "@" not in detail["message"]
 
 
 @pytest.mark.asyncio

@@ -153,6 +153,10 @@ export function summarize(event_type: string, subject: Record<string, unknown>, 
     }
     case "memory.touch":
       return `Touched "${s("memory_key")}"`;
+    case "decision.review":
+      return s("action") === "withdraw" ? "Confirmation withdrawn" : "Decision confirmed";
+    case "decision.review.projection":
+      return "Confirmation shown on the decision updated";
     case "memory.auto_supersede": {
       // A retirement the re-read after the write could not confirm is not counted as done.
       const entries = Array.isArray(subject["retired"]) ? (subject["retired"] as unknown[]) : [];

@@ -13,13 +13,14 @@ from __future__ import annotations
 import contextlib
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from server.memory.domain.lineage import EXTRACTOR_AGENT, Quote
 
 if TYPE_CHECKING:
+    from server.knowledge.domain.discussion import Participant
     from server.memory.app.decision_extract import ExtractReport
 
 # Two sections of two sentences each: the fake model mines one decision from each.
@@ -89,9 +90,9 @@ async def add(org: str, namespace: str, uri: str, content: str = DOC) -> int:
     return int(out.revision)
 
 
-async def add_meeting(org: str, namespace: str) -> str:
+async def add_meeting(org: str, namespace: str, participants: Sequence[Participant] = ()) -> str:
     """Write the meeting's transcript as a recording source's sync pass writes it, with
-    its turn map and recording link; its address."""
+    its turn map, recording link and the `participants` its store listed; its address."""
     from server.knowledge.app import discussion_writes
     from server.knowledge.app.source_sync_recording import listing_meta
     from server.knowledge.domain.discussion import DiscussionItem
@@ -115,6 +116,7 @@ async def add_meeting(org: str, namespace: str) -> str:
         entries,
         recording_start=MEETING_START,
         item_time=MEETING_START,
+        participants=participants,
         recording_link=RECORDING_LINK,
     )
     src = KnowledgeSource(

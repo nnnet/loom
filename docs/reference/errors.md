@@ -1289,7 +1289,7 @@ Raised in `server/memory/app/apply.py`, `server/memory/app/lock.py`, `server/mem
 
 #### `VALIDATION_FAILED`
 
-HTTP 422, raised as `server.core.errors.ValidationError`. Category `input`, retryable: no. What to do: [common errors](#common-errors-and-what-to-do).
+HTTP 422, raised as `server.core.errors.ValidationError`. 422 — the body fails the op's input model, or the handler refuses a value it was sent, with `detail.reason` where the op names one. Category `input`, retryable: no. What to do: [common errors](#common-errors-and-what-to-do).
 
 #### `VECTOR_INPUT_TOO_LARGE`
 

@@ -176,6 +176,7 @@ def test_a_pinned_token_reaches_only_ops_that_honour_its_scope(op: Any) -> None:
         "memory.backlinks",
         "memory.dedup_list",
         "decision.precedents",
+        "decision.review",  # a decision's review records are the namespace's, not a user's
         "profile.activity",
         "erasure.request",
         "erasure.status",

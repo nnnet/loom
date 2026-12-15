@@ -150,6 +150,30 @@ export function reviewsUnread(degraded: readonly string[] | undefined): boolean 
   return (degraded ?? []).some((n) => REVIEWS_UNREAD.some((note) => n.startsWith(note)));
 }
 
+// What a read whose reviews, or whose caller's review rights, went unread says in place of
+// what it could not show: never "Unconfirmed" or an empty set of actions read as facts.
+export const REVIEWS_UNREAD_LINE = "Couldn't read this decision's reviews. Reload to try again.";
+export const REVIEWS_OVER_CAP_LINE =
+  "This decision has more review records than Loom reads for one decision, so its confirmation can't be shown and it takes no review. Record it again with decision.record.";
+export const ACTIONS_UNREAD_LINE = "Couldn't check which reviews you may make. Reload to try again.";
+const ACTIONS_UNREAD = ["decision_trust: item_facts_unread", "decision_trust: roles_unread"];
+
+function noted(degraded: readonly string[] | undefined, notes: readonly string[]): boolean {
+  return (degraded ?? []).some((n) => notes.some((note) => n.startsWith(note)));
+}
+
+/** The line a decision's review area shows for a read that could not decide it: its
+ *  review records unread or past the cap (in place of the label and the actions), or the
+ *  caller's review rights unread (in place of the actions); null for a whole read. */
+export function reviewNotice(degraded: readonly string[] | undefined): { line: string; labelKept: boolean } | null {
+  if (noted(degraded, ["decision_trust: review_records_over_cap"]))
+    return { line: REVIEWS_OVER_CAP_LINE, labelKept: false };
+  if (noted(degraded, ["decision_trust: review_records_unread"]))
+    return { line: REVIEWS_UNREAD_LINE, labelKept: false };
+  if (noted(degraded, ACTIONS_UNREAD)) return { line: ACTIONS_UNREAD_LINE, labelKept: true };
+  return null;
+}
+
 /** A meeting or chat decision's confirmation, beside its origin; none on a rejected row,
  *  whose lifecycle badge says it, and none from a server a release behind. A read whose
  *  review records went unread says so instead of "Unconfirmed". */
