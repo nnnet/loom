@@ -73,7 +73,8 @@ _STATUS = (
 )
 # A finished job ready again, due once complete; the runs it counts start again. A run's
 # insert that timed out on the client may still run on the server, so an erasure waits out
-# the insert bound from when the job ended (`fenced_until`), as `jobs.fail`'s retry does.
+# the insert bound from when the job ended (`fenced_until`), as `jobs.fail`'s retry does,
+# or an upload's later lease.
 _RETRY = """
 UPDATE loom.jobs j SET state = 'ready', attempts = 0, finished_at = NULL, last_error = '',
     payload = jsonb_set(j.payload, '{handed_back}', '0'),
@@ -95,7 +96,7 @@ _PARTS = (
 # A run handed back at its pass's end: ready at once and first among its org's due jobs, so
 # the next pass that serves the org takes it before the rest; `handed_back` counts it unless
 # the run had a whole pass ($5 is 0). Its sends started before now, so an erasure waits them
-# out (`fenced_until`), as `jobs.fail`'s retry does.
+# out (`fenced_until`), as `jobs.fail`'s retry does, or an upload's later lease.
 _HAND_BACK = """
 UPDATE loom.jobs j SET state = 'ready', last_error = $4, lease_until = '-infinity',
     fenced_until = GREATEST(j.fenced_until, LEAST(j.lease_until, clock_timestamp())),

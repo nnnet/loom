@@ -13,8 +13,8 @@ inserts, so an erasure that fences the job waits for its last insert. A run that
 still be writing when the pass's deadline cancels it is handed back instead and taken
 first by the next pass, which reads the org from the cursor this pass left. A run that
 Postgres or ClickHouse did not answer keeps its job, and with it its namespace's turn,
-until a longer lease passes; a batch whose runs stopped `_ATTEMPTS` times before they
-ended is failed.
+until a longer lease passes; the last run the cap allows fails the batch with the store's
+answer instead. A batch whose runs stopped `_ATTEMPTS` times before they ended is failed.
 """
 
 from __future__ import annotations
@@ -275,8 +275,8 @@ async def _apply_job(
 ) -> bool:
     """Apply a claimed job's batch and end the job under its token: done, or failed for
     good; False when the run was handed back at the pass's end. A run that loses the job
-    (an erasure fenced it, its renewals failed) or that a store did not answer leaves it to
-    its lease."""
+    (an erasure fenced it, its renewals failed), or that a store did not answer before its
+    last allowed run, leaves it to its lease."""
     from server.code.store.index import pg_scip_jobs
 
     batch_id = str(job.payload["batch_id"])
@@ -303,9 +303,9 @@ async def _apply_job(
                 text = caller_text(e)
                 result.errors.append(f"{batch_id}: {text}")
                 pass_context.note_failure(e, job.namespace)
-                if isinstance(e, _PASSING):
+                if isinstance(e, _PASSING) and _runs(held.job) < _ATTEMPTS:
                     logger.warning("code_scip_apply: batch %s runs again later: %s", batch_id, text)
-                    await _wait_for_the_store(held.job)
+                    await _back_off(held.job)
                     return True
                 logger.exception("code_scip_apply: batch %s failed", batch_id)
                 result.batches_failed += 1
@@ -328,12 +328,9 @@ def _runs(job: jobs.Job) -> int:
     return job.attempts - int(job.payload.get("handed_back") or 0)
 
 
-async def _wait_for_the_store(job: jobs.Job) -> None:
-    """Leave a job whose run a store did not answer running, so its namespace's later
-    batches still wait behind it, under a lease of `_LEASE_S` times its runs: the next
-    claim takes it again once that passes, so the runs the cap allows span a few minutes
-    of a store's restart, and an erasure that fences it meanwhile waits that lease out.
-    When Postgres does not answer this either, the lease the job has stands."""
+async def _back_off(job: jobs.Job) -> None:
+    """Keep the job running, its namespace's later batches behind it, under a lease of
+    `_LEASE_S` times its runs; when Postgres does not answer, the lease it has stands."""
     with contextlib.suppress(*_PASSING):
         await jobs.renew(job, _LEASE_S * _runs(job))
 

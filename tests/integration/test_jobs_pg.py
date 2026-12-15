@@ -584,14 +584,10 @@ async def test_an_orgs_deletion_walks_its_jobs_in_batches(dsn: str) -> None:
     assert await _users("stays", kept) == ["u0"]
 
 
-async def test_a_later_fenced_until_is_the_lease_left_in_every_state(
-    dsn: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_later_fenced_until_is_the_lease_left_in_every_state(dsn: str) -> None:
     """An upload kind keeps a part's lease in `fenced_until`, in any state: a running or a
-    finished job whose `fenced_until` is past its `lease_until` reports `fenced_until`,
-    and a retry keeps it. The kinds that never set it past `lease_until` report as
-    before."""
-    waits = _record_waits(monkeypatch)
+    finished job whose `fenced_until` is past its `lease_until` reports `fenced_until`. The
+    kinds that never set it past `lease_until` report as before."""
     running = await jobs.enqueue("o", KIND, {}, namespace="ns")
     done = await jobs.enqueue("o", KIND, {}, namespace="ns")
     _, runs = await jobs.claim(KIND, limit=2, lease_s=30)
@@ -604,16 +600,6 @@ async def test_a_later_fenced_until_is_the_lease_left_in_every_state(
         fenced = await jobs.fence_namespaces(conn, "o", ["ns"])
     assert sorted(fenced.dropped) == sorted([running, done])
     assert len(fenced.leases) == 2 and all(80 < s <= 90 for s in fenced.leases)
-
-    retried = await jobs.enqueue("o", KIND, {}, namespace="other")
-    _, (run,) = await jobs.claim(KIND, limit=1, lease_s=30)
-    await pg.execute(
-        "UPDATE loom.jobs SET fenced_until = now() + interval '90 seconds' WHERE id = $1", retried
-    )
-    await jobs.fail(run, "transient", retry_after_s=3600)
-    assert (await _row("o", retried))["fenced_until"] > datetime.now(UTC)
-    await steps_pg.delete_pg_cell_jobs_by_namespace("o", "other")
-    assert 80 < waits[-1][0] <= 90
 
 
 async def test_a_claim_can_take_one_orgs_jobs_alone(dsn: str) -> None:

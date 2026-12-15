@@ -2,9 +2,9 @@
 (LOOM_PG_DSN), with the ClickHouse side (the parts, the watermark, the apply's writes) in
 memory: an upload is a `code_scip` job that falls due with its last part, a hash row per
 part, the upload's lease reported to an erasure in every state, the byte cap, the status,
-the apply's claim, its lease per write phase, its retry when a store does not answer, its
-hand-back at the pass's end and its attempts cap, the retry, the retention sweep and the
-org deletion
+the apply's claim, its lease per write phase, its longer lease on a running job when a store
+does not answer, its hand-back at the pass's end and its attempts cap, the retry, the
+retention sweep and the org deletion
 (server/code/store/index/pg_scip_jobs.py, server/code/app/ingest.py,
 server/code/workers/scip_apply.py, server/code/workers/pg_retention_sweep.py)."""
 
@@ -578,8 +578,9 @@ async def test_a_store_that_does_not_answer_runs_the_batch_again(
 async def test_runs_a_store_does_not_answer_wait_longer_each_time_until_the_cap(
     ch: _ClickHouse, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A read past ClickHouse's statement deadline at every run: each leaves the job
-    running under a longer lease, and the claim after the third run fails the batch."""
+    """A read past ClickHouse's statement deadline at every run: each run before the last
+    leaves the job running under a longer lease, and the last fails the batch with the
+    store's answer."""
     batch = _batch()
     await _upload(batch, 0, total=1, payload=DELTA)
 
@@ -587,7 +588,7 @@ async def test_runs_a_store_does_not_answer_wait_longer_each_time_until_the_cap(
         raise BackendTimeoutError("read past its deadline", statement_class="read", timeout_s=30)
 
     monkeypatch.setattr(ch, "scip_parts_named", too_slow)
-    for run in (1, 2, 3):
+    for run in (1, 2):
         result = await _apply_pass()
         assert (result.batches_applied, result.batches_failed) == (0, 0)
         job = await _job(batch)
@@ -597,9 +598,10 @@ async def test_runs_a_store_does_not_answer_wait_longer_each_time_until_the_cap(
         assert (await _status(batch)).status == "pending"
         await _lease_passed(batch)
     result = await _apply_pass()
-    assert result.batches_failed == 1
+    assert (result.batches_applied, result.batches_failed) == (0, 1)
+    assert (await _job(batch))["state"] == "failed"
     status = await _status(batch)
-    assert status.error == "VALIDATION_FAILED: " + scip_apply._STOPPED
+    assert status.error == "BACKEND_TIMEOUT: read past its deadline"
 
 
 async def test_the_lease_is_renewed_for_each_write_phase_and_a_fence_stops_the_run(
