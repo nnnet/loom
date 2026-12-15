@@ -351,8 +351,9 @@ recovery](failure-and-recovery.md#background-workers). A graceful stop releases 
 which is how the new colour of a blue/green pair takes over.
 
 **Why the deployment's store:** the processes that may run the workers span containers and
-hosts, and its store (ClickHouse, or Postgres under that authority) is the one thing they
-all share. Several hosts can run `auto`; one runs the workers
+hosts and share nothing but the deployment's stores; the election lives in the one that
+holds its leases (ClickHouse under ClickHouse-only, Postgres under the Postgres authority).
+Several hosts can run `auto`; one runs the workers
 ([capacity](failure-and-recovery.md#background-workers)).
 
 ## Boot
