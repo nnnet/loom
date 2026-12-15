@@ -36,6 +36,7 @@ test runner.
 | Web CPU                  | What does each call cost a web process's main thread, and does capacity grow with the processes?         | `web_cpu_per_op.py`                                                                                                                  |
 | Document scale           | Does each document search leg hold its bar in one large namespace?                                       | `documents_scale.py`                                                                                                                 |
 | Graph read cost          | What do the graph reads read and take on a hub and on ten million relations?                             | `graph_read_cost.py`                                                                                                                 |
+| Upstream note cost       | What do upstream notes add to get, search, health and the worklist beside a million edges?               | `upstream_note_cost.py`                                                                                                              |
 | Consumer acceptance      | Does one kind of deployment get precise answers at an acceptable cost?                                   | `acceptance/{code_agent,memory_app,plugin,harness}.py`                                                                               |
 
 `documents_scale.py` loads a synthetic document corpus straight into ClickHouse in one

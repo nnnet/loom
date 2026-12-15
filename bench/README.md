@@ -494,6 +494,21 @@ Latency, throughput and storage at scale.
   providers, and `--build` refuses a ClickHouse that holds another organization's
   memory
   ([results](../docs/benchmarks/results.md#graph-read-cost)).
+- **`upstream_note_cost.py`** — what upstream notes add to the reads that carry them:
+  writes three namespaces of the same memories, 1,000 of them resting on one memory
+  that is then revised. In `notes` they have their `depends_on` edges, in `uncounted`
+  none, and in both `precedes` edges keyed among those memories bring the namespace to
+  1,000,000 edges; `baseline` holds no edge. The edges go straight into ClickHouse over
+  twelve month partitions. Sends `memory.get`, `memory.search`, `memory.health` and
+  `namespace.worklist` to each, alone and beside a writer, and reports the p50, p95 and
+  p99 with the round trip, the p99 a page of dependents and a page without counted
+  edges add, and what each request's statements read (`system.query_log`). Exits 1
+  when a read's p99 in `notes` passes its bound (get 25 ms, search 200 ms, health
+  400 ms, worklist 3,000 ms) or a read there answered without its notes.
+  `python -m bench.upstream_note_cost --base-url <url> --org <org>` with `--build`,
+  `--run` or `--erase`; `--other-edges` writes more edges in namespaces beside them.
+  Free: the server runs the fake providers, and `--build` refuses a ClickHouse that
+  holds another organization's memory.
 - **`entity_identity_cost.py`** — what identity on read and the resolver's blocking
   index cost at 10^6 stored names and 10^4 person decisions in one namespace: writes
   the alias map, its blocking index and the decision table straight into ClickHouse
