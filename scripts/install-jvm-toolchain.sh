@@ -6,13 +6,13 @@
 #
 #   install-jvm-toolchain.sh [--prefix DIR] [--arch amd64|arm64] [--pins FILE]
 #
-# --prefix  where the toolchain goes (default /opt/loom-jvm): never under HOME or the Loom
-#           checkout, which the repository sandbox mounts no toolchain from
+# --prefix  where the toolchain goes (default /opt/loom-jvm): never under HOME, where the
+#           repository sandbox mounts no toolchain, or under the Loom checkout
 # --arch    the JDK build to install (default: this machine's)
 # --pins    another pins file, for assets mirrored elsewhere; its checksums still apply
 #
 # Exit 0 installed, 1 a download or checksum failed, 2 an argument, the OS, the arch or
-# the prefix refused. A run that fails leaves an existing prefix as it was.
+# the prefix refused. A failed download or checksum leaves an existing prefix as it was.
 set -euo pipefail
 
 usage() {
@@ -69,14 +69,14 @@ case $arch in
   *) refuse "no pinned JDK for $arch" ;;
 esac
 
-# Compared resolved, so neither a link nor `..` puts the prefix where the sandbox mounts
-# nothing from. The checkout is this script's parent's parent.
+# Compared resolved, so neither a link nor `..` puts the prefix under HOME or the
+# checkout, which is this script's parent's parent.
 prefix=$(realpath -m -- "$prefix")
 checkout=$(realpath -m -- "$here/..")
 for root in ${HOME:+"$(realpath -m -- "$HOME")"} "$checkout"; do
   if [[ $prefix == "$root" || $prefix == "${root%/}"/* ]]; then
-    refuse "$prefix is under HOME or the Loom checkout, where the repository sandbox" \
-      "mounts no toolchain; choose a prefix such as /opt/loom-jvm"
+    refuse "$prefix is under HOME, where the repository sandbox mounts no toolchain, or" \
+      "under the Loom checkout; choose a prefix such as /opt/loom-jvm"
   fi
 done
 # The install replaces the prefix whole, so it takes only a directory it made before (the

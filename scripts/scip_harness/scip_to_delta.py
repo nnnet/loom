@@ -1322,14 +1322,14 @@ def _document(payload: bytes, scip_pb2):
 
 
 def _read_typed_ranges(doc) -> None:
-    """Each occurrence's typed range (`single_line_range`, `multi_line_range`) put in
-    the `repeated int32` range every reader here takes, the typed form winning as SCIP
-    says. scip-java writes only the typed form. A producer writes one form for a whole
-    document, so one whose first occurrence has an untyped range is read as it is, at
-    no cost per occurrence. A typed enclosing range is not read: spans bind a call by
-    line alone, so between two one-line methods they would bind it to the wrong one,
-    and the JVM fallback, which bounds a body by column, stays the regime of
-    scip-java's documents (`_jvm_fallback`)."""
+    """In a document whose first occurrence has no untyped range, each occurrence's
+    typed range (`single_line_range`, `multi_line_range`) put in the `repeated int32`
+    range every reader here takes. scip-java writes only the typed form. A producer
+    writes one form for a whole document, so one whose first occurrence has an untyped
+    range is read as it is, at no cost per occurrence. A typed enclosing range is not
+    read: spans bind a call by line alone, so between two one-line methods they would
+    bind it to the wrong one, and the JVM fallback, which bounds a body by column,
+    stays the regime of scip-java's documents (`_jvm_fallback`)."""
     occurrences = doc.occurrences
     if not occurrences or occurrences[0].range:
         return

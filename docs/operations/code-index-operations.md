@@ -982,8 +982,8 @@ It downloads the pinned JDK for the machine's architecture (amd64 or arm64; `--a
 overrides the detected one), Maven and the scip-java jar, checks each against its pinned checksum and
 installs them into a staging directory beside the prefix, which then replaces the
 prefix. A download or checksum failure exits 1 and leaves the prefix as it was. The
-prefix must be outside `HOME` and outside the Loom checkout, where the repository-job
-sandbox mounts no toolchain, and must be empty, absent or an earlier install by this
+prefix must be outside `HOME`, where the repository-job sandbox mounts no toolchain, and
+outside the Loom checkout, and must be empty, absent or an earlier install by this
 script (its `.loom-jvm-toolchain` file); anything else exits 2 and nothing is removed.
 Put the prefix's `bin` first on `PATH` where the JVM harness runs. The script runs on
 Linux only, as the pinned JDK builds are: on macOS, for an upload run, install JDK 21

@@ -325,7 +325,7 @@ symbol and `.` for one outside any artifact) and the Scala converter's
 `scip maven <group>:<artifact> <version>` spelling, one branch for all of them.
 scip-java writes each occurrence's range in SCIP's typed form
 (`single_line_range` or `multi_line_range`), which the converter reads as the
-range when an occurrence has no untyped one:
+range in a document whose first occurrence has no untyped range:
 
 - the qualified name is the fast tier's Java lane spelling: the document's
   path dotted with the extension dropped, then the type/member chain

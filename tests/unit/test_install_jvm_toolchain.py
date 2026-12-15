@@ -1,7 +1,8 @@
 """scripts/install-jvm-toolchain.sh installs the pinned JDK, Maven and scip-java into one
 prefix, each download checked against its pinned checksum, and refuses what it cannot
-install safely: a bad argument, another OS or arch, a prefix where the repository
-sandbox mounts no toolchain, or one holding files it did not install.
+install safely: a bad argument, another OS or arch, a prefix under HOME (where the
+repository sandbox mounts no toolchain) or under the Loom checkout, or one holding files
+it did not install.
 
 Each run reads a pins file of its own: a fake `curl` copies the asset its URL names
 from a local directory, and a fake `uname` prints the OS the test sets."""
@@ -24,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "install-jvm-toolchain.sh"
 SHIPPED_PINS = ROOT / "scripts" / "code-toolchains" / "jvm-toolchain.env"
 USAGE = "usage: install-jvm-toolchain.sh [--prefix DIR] [--arch amd64|arm64] [--pins FILE]\n"
+REFUSED_PREFIX = (
+    "is under HOME, where the repository sandbox mounts no toolchain, or under the Loom checkout;"
+)
 
 # GNU tar and coreutils, as on every host the script installs on.
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the script runs on Linux only")
@@ -151,7 +155,7 @@ def test_refuses_prefix_under_home(installer: Installer) -> None:
     installer.prefix = installer.home / "jvm"
     done = installer.run()
     assert done.returncode == 2
-    assert "is under HOME or the Loom checkout" in done.stderr
+    assert REFUSED_PREFIX in done.stderr
     assert "choose a prefix such as /opt/loom-jvm" in done.stderr
     assert not installer.prefix.exists() and not installer.log.exists()
 
@@ -159,7 +163,7 @@ def test_refuses_prefix_under_home(installer: Installer) -> None:
 def test_refuses_prefix_in_checkout(installer: Installer) -> None:
     installer.prefix = ROOT / "var" / "jvm"
     done = installer.run()
-    assert done.returncode == 2 and "is under HOME or the Loom checkout" in done.stderr
+    assert done.returncode == 2 and REFUSED_PREFIX in done.stderr
     assert not installer.prefix.exists() and not installer.log.exists()
 
 
