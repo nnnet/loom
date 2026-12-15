@@ -9712,7 +9712,7 @@ async def test_a_refusal_step_does_not_wait_for_a_digest_send_and_the_next_captu
             )
             == 1
         )
-        # A user's erasure page reads the user's rows, a namespace's its namespaces' rows.
+        # A user's page reads by user, a namespace's page by namespace.
         for names, user_id in (([], user), ([ns], None)):
             [left_s] = await steps_pg._summary_sends(pg_conn, org, names, user_id)
             assert 0 < left_s <= settings.pg_request_lease_seconds
