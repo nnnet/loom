@@ -1,9 +1,9 @@
 """The Postgres retention workers (`pg_retention_sweep`, `knowledge_pg_retention_sweep`,
-`auth_pg_retention_sweep`, `identity_pg_retention_sweep`) and their loop (`server.workers.pg_sweep`): keyset batches
-round-robin across the sweeps, each from the cursor the last pass left in the worker's
-status row; a rescan from the head every LOOM_PG_SWEEP_RESCAN_SECONDS whose failure does
-not fail the pass; the sweep statements, their backlog ages and the vacuum statistics
-gauges."""
+`auth_pg_retention_sweep`, `identity_pg_retention_sweep`) and their loop
+(`server.workers.pg_sweep`): keyset batches round-robin across the sweeps, each from the
+cursor the last pass left in the worker's status row; a rescan from the head every
+LOOM_PG_SWEEP_RESCAN_SECONDS whose failure does not fail the pass; the sweep statements,
+their backlog ages and the vacuum statistics gauges."""
 
 from __future__ import annotations
 

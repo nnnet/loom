@@ -1,15 +1,17 @@
 """Invitations under the Postgres authority (`server/identity/store/invites.py` over
-`server/identity/store/pg_invites.py`): a write, the reads by key, a namespace's open
-ones and a person's are Postgres statements and send ClickHouse none, a user erasure takes
-the user off theirs there, the upgrade's boot copies the rows the ClickHouse TTL keeps,
-and the identity retention worker sweeps them a week past expiry. Under ClickHouse-only
-the statements are main's and no Postgres statement is sent. The Postgres statements run
-on a real Postgres in tests/integration/test_namespace_invites_pg.py; here the Postgres
-module is faked."""
+`server/identity/store/pg_invites.py`): a write, the reads by key, a namespace's open ones
+and a person's are Postgres statements and send ClickHouse none, a user erasure takes the
+user off theirs there, each refuses while the copy is pending, the upgrade's boot copies
+the rows the ClickHouse TTL keeps, and the identity retention worker sweeps them a week
+past expiry. Under ClickHouse-only the statements are main's and no Postgres statement is
+sent. The Postgres statements run on a real Postgres in
+tests/integration/test_namespace_invites_pg.py; here the Postgres module is faked."""
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import inspect
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -17,7 +19,7 @@ from typing import Any
 import pytest
 
 from server import boot
-from server.core import pg
+from server.core import pg, pg_copy
 from server.core.errors import ValidationError
 from server.identity.app import invites as invites_app
 from server.identity.domain.invites import Invite
@@ -116,6 +118,12 @@ class _Invites:
 
 
 @pytest.fixture
+def copied(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The invitations' copy done, as the boot of this build leaves it."""
+    monkeypatch.setattr(pg_copy, "_done", {pg_invites.COPY_NAME})
+
+
+@pytest.fixture
 def postgres(monkeypatch: pytest.MonkeyPatch) -> tuple[_Invites, _Recorder]:
     """The Postgres authority over the in-memory store, with a ClickHouse client that
     fails on any statement."""
@@ -142,8 +150,17 @@ def test_a_row_is_kept_past_its_expiry_as_long_as_the_clickhouse_ttl_keeps_it() 
     )
 
 
-def test_the_boot_copies_the_invitations() -> None:
-    assert invites.COPY in boot.table_copies()
+async def test_the_boot_copies_the_invitations(monkeypatch: pytest.MonkeyPatch) -> None:
+    passed: list[pg_copy.Copy] = []
+
+    async def copy_at_boot(ch: object, copies: list[pg_copy.Copy]) -> int:
+        passed.extend(copies)
+        return 0
+
+    monkeypatch.setattr(pg_copy, "copy_at_boot", copy_at_boot)
+    await boot.copy_tables(object())
+    assert invites.COPY in passed
+    assert invites.COPY.name == pg_invites.COPY_NAME
 
 
 async def test_the_copy_pages_by_key_over_the_rows_the_ttl_keeps() -> None:
@@ -163,13 +180,14 @@ async def test_the_copy_stores_the_times_and_skips_a_row_postgres_cannot_store()
     class _Conn:
         rows: list[dict[str, Any]] = []
 
-        async def execute(self, sql: str, rows: list[dict[str, Any]]) -> None:
+        async def execute(self, sql: str, rows: list[dict[str, Any]]) -> str:
             assert "ON CONFLICT DO NOTHING" in sql
             self.rows.extend(rows)
+            return f"INSERT 0 {len(rows)}"
 
     conn = _Conn()
     stored = {**_invite().row(), "created_at": datetime(2026, 1, 1, 0, 0, 0, 123000)}
-    await pg_invites.copy_rows(
+    inserted = await pg_invites.copy_rows(
         conn,
         [
             stored,
@@ -177,9 +195,12 @@ async def test_the_copy_stores_the_times_and_skips_a_row_postgres_cannot_store()
             {**_invite("c" * 64).row(), "accepted_by": "\ud800"},
         ],
     )
+    assert inserted == 1
     assert [r["invite_id"] for r in conn.rows] == ["a" * 64]
     assert conn.rows[0]["created_at"] == "2026-01-01T00:00:00.123000+00:00"
     assert conn.rows[0]["expires_at"] == datetime.fromtimestamp(LATER, UTC).isoformat()
+    # A page left whole out sends no statement.
+    assert await pg_invites.copy_rows(_Conn(), [{**_invite().row(), "role": "\x00"}]) == 0
 
 
 # -- ClickHouse-only keeps its statements --------------------------------------------------
@@ -258,7 +279,7 @@ async def test_a_user_erasure_takes_the_user_off_their_invitations_in_postgres(
 
 
 async def test_a_write_postgres_cannot_store_is_refused_and_such_a_read_finds_nothing(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, copied: None
 ) -> None:
     def refuse(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("a statement for text Postgres cannot store")
@@ -272,7 +293,9 @@ async def test_a_write_postgres_cannot_store_is_refused_and_such_a_read_finds_no
     assert await pg_invites.made_by("acme", "user:\x00") == []
 
 
-async def test_the_postgres_statements_bind_every_value(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_the_postgres_statements_bind_every_value(
+    monkeypatch: pytest.MonkeyPatch, copied: None
+) -> None:
     sent: list[tuple[str, tuple[Any, ...]]] = []
 
     async def fetch(sql: str, *args: Any) -> list[Any]:
@@ -290,7 +313,18 @@ async def test_the_postgres_statements_bind_every_value(monkeypatch: pytest.Monk
     await pg_invites.made_by("acme", "user:ann")
     (upsert, put_args), (page, page_args), (made, made_args) = sent
     assert "ON CONFLICT (org, namespace, invite_id) DO UPDATE SET email = EXCLUDED.email" in upsert
-    assert put_args[6:8] == (MADE, datetime.fromtimestamp(LATER, UTC))
+    assert put_args == (
+        "acme",
+        "team",
+        "a" * 64,
+        "m@example.com",
+        "writer",
+        "user:ann",
+        MADE,
+        datetime.fromtimestamp(LATER, UTC),
+        "open",
+        "",
+    )
     assert "state = 'open' AND expires_at > $3 AND (created_at, invite_id) < ($5, $6) " in page
     assert "ORDER BY created_at DESC, invite_id DESC LIMIT $4" in page
     assert page_args == (
@@ -302,6 +336,57 @@ async def test_the_postgres_statements_bind_every_value(monkeypatch: pytest.Monk
         "a" * 64,
     )
     assert "WHERE org = $1 AND created_by = $2" in made and made_args == ("acme", "user:ann")
+
+
+# -- the copy pending ----------------------------------------------------------------------
+
+
+def test_every_read_and_write_first_checks_the_copy() -> None:
+    """Each public function but the copy's insert and the sweep's two first awaits
+    `pg_copy.ready` (after its docstring)."""
+    tree = ast.parse(inspect.getsource(pg_invites))
+    guarded = {}
+    for node in tree.body:
+        if not isinstance(node, ast.AsyncFunctionDef) or node.name.startswith("_"):
+            continue
+        body = node.body[1:] if ast.get_docstring(node) else node.body
+        guarded[node.name] = ast.unparse(body[0]).startswith("await pg_copy.ready(")
+    assert guarded == {
+        "put": True,
+        "get": True,
+        "open_on": True,
+        "made_by": True,
+        "copy_rows": False,
+        "expire": False,
+        "expired_age": False,
+    }
+
+
+async def test_a_user_erasure_refuses_while_the_copy_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`loom erasure-re-verify --resume` beside a booting server: the grant step fails
+    and runs again, rather than taking the user off only the invitations copied so far."""
+    monkeypatch.setattr(settings, "storage_authority", "postgres")
+    monkeypatch.setattr(pg_copy, "_done", set())
+    asked: list[str] = []
+
+    async def require_copied(name: str) -> None:
+        asked.append(name)
+        raise pg_copy.CopyPending(name)
+
+    def refuse(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("a Postgres statement while the copy is pending")
+
+    monkeypatch.setattr(pg_copy, "require_copied", require_copied)
+    for name in ("fetch", "fetchrow", "fetchval", "execute", "transaction"):
+        monkeypatch.setattr(pg, name, refuse)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: _Recorder(strict=True))
+    with pytest.raises(pg_copy.CopyPending):
+        await invites_app.forget_maker("acme", "user:ann")
+    with pytest.raises(pg_copy.CopyPending):
+        await invites.put(_invite())
+    assert asked == [pg_invites.COPY_NAME, pg_invites.COPY_NAME]
 
 
 # -- the identity retention worker ---------------------------------------------------------

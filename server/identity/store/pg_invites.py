@@ -3,7 +3,8 @@
 namespace, invite_id), rewritten in place by an accept, a cancel or a user's erasure under
 the invitation's claim. Read by key when a link is opened, a namespace's open ones newest
 first, and the ones a person made by their erasure; copied from ClickHouse at the
-upgrade's boot and deleted a week past expiry by the identity retention worker."""
+upgrade's boot and deleted a week past expiry by the identity retention worker. Every read
+and write refuses while the copy is pending (`pg_copy.ready`)."""
 
 from __future__ import annotations
 
@@ -12,12 +13,14 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from server.core import pg
+from server.core import pg, pg_copy
 from server.core.errors import ValidationError
 from server.identity.domain.invites import Invite
 
 log = logging.getLogger(__name__)
 
+# The copy that fills the table at the upgrade's boot (`invites.COPY`).
+COPY_NAME = "namespace_invites"
 # How long a row is kept past its expiry, as the ClickHouse table's TTL keeps it.
 KEPT_DAYS = 7
 
@@ -47,19 +50,6 @@ _UPSERT = (
 )
 
 
-def _texts(invite: Invite) -> list[str]:
-    return [
-        invite.org,
-        invite.namespace,
-        invite.invite_id,
-        invite.email,
-        invite.role,
-        invite.created_by,
-        invite.state,
-        invite.accepted_by,
-    ]
-
-
 def _expiry(invite: Invite) -> datetime:
     return datetime.fromtimestamp(invite.expires_at, UTC)
 
@@ -67,24 +57,16 @@ def _expiry(invite: Invite) -> datetime:
 async def put(invite: Invite) -> None:
     """Write the invitation's state in place of the one its key held. Called under the
     invitation's claim."""
-    if pg.unstorable(_texts(invite)):
+    await pg_copy.ready(COPY_NAME)
+    row = {**invite.row(), "expires_at": _expiry(invite)}
+    values = [row[c] for c in COLUMNS]
+    if pg.unstorable(values):
         raise ValidationError("the invitation holds a NUL character or a lone surrogate")
-    await pg.execute(
-        _UPSERT,
-        invite.org,
-        invite.namespace,
-        invite.invite_id,
-        invite.email,
-        invite.role,
-        invite.created_by,
-        invite.created_at,
-        _expiry(invite),
-        invite.state,
-        invite.accepted_by,
-    )
+    await pg.execute(_UPSERT, *values)
 
 
 async def get(org: str, namespace: str, invite_id: str) -> Invite | None:
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, namespace, invite_id]):
         return None
     row = await pg.fetchrow(
@@ -101,6 +83,7 @@ async def open_on(
 ) -> list[Invite]:
     """The namespace's invitations still open at `now` (Unix seconds), newest first, from
     just past `after`, on the open invitations' index."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, namespace, after[1] if after else ""]):
         return []
     args: list[Any] = [org, namespace, datetime.fromtimestamp(now, UTC), limit]
@@ -118,6 +101,7 @@ async def open_on(
 
 async def made_by(org: str, maker: str) -> list[Invite]:
     """Every invitation in `org` that `maker` made."""
+    await pg_copy.ready(COPY_NAME)
     if pg.unstorable([org, maker]):
         return []
     rows = await pg.fetch(f"{_SELECT} WHERE org = $1 AND created_by = $2", org, maker)
@@ -127,14 +111,15 @@ async def made_by(org: str, maker: str) -> list[Invite]:
 # -- the copy at the upgrade's boot (`server.core.pg_copy`) --------------------------------
 
 
-async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
+async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> int:
     """Insert a page of ClickHouse's rows; a key Postgres holds already was written by the
     new build, so it is newer. A row holding text Postgres cannot store is left out and
-    logged: a missing invitation admits nobody."""
+    logged: a missing invitation admits nobody. The rows inserted."""
     kept = []
     for r in page:
         invite = Invite.from_row(r)
-        if pg.unstorable(_texts(invite)):
+        row = invite.row()
+        if pg.unstorable(row):
             log.warning(
                 "invitation %r to %r of org %r holds text Postgres cannot store; not copied",
                 invite.invite_id,
@@ -142,17 +127,18 @@ async def copy_rows(conn: Any, page: Sequence[dict[str, Any]]) -> None:
                 invite.org,
             )
             continue
-        row = invite.row()
         row["created_at"] = invite.created_at.isoformat()
         row["expires_at"] = _expiry(invite).isoformat()
         kept.append(row)
-    if kept:
-        await conn.execute(
-            f"INSERT INTO loom.namespace_invites ({', '.join(COLUMNS)}) "
-            f"SELECT {', '.join(COLUMNS)} FROM jsonb_populate_recordset("
-            "NULL::loom.namespace_invites, $1::jsonb) ON CONFLICT DO NOTHING",
-            kept,
-        )
+    if not kept:
+        return 0
+    status = await conn.execute(
+        f"INSERT INTO loom.namespace_invites ({', '.join(COLUMNS)}) "
+        f"SELECT {', '.join(COLUMNS)} FROM jsonb_populate_recordset("
+        "NULL::loom.namespace_invites, $1::jsonb) ON CONFLICT DO NOTHING",
+        kept,
+    )
+    return int(status.split()[-1])
 
 
 # -- the retention sweep (`server.identity.workers.pg_retention_sweep`) --------------------

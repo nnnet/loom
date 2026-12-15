@@ -1,10 +1,10 @@
-"""Invitations under the Postgres authority, on a real Postgres (LOOM_PG_DSN) and ClickHouse
-(LOOM_CH_HOST), each test in a Postgres database of its own: the upgrade's copy moves the
-invitations the ClickHouse TTL keeps and no more; a write, the reads and a user erasure's
-grant step are Postgres statements and send ClickHouse none on the table; the identity
-retention worker deletes an invitation a week past its expiry on its index; and a
-namespace's open invitations and a person's are read on theirs
-(`server/identity/store/invites.py`, `server/identity/store/pg_invites.py`)."""
+"""Invitations under the Postgres authority, on a real Postgres (LOOM_PG_DSN) and
+ClickHouse (LOOM_CH_HOST), each test in a Postgres database of its own: the upgrade's copy
+moves the invitations the ClickHouse TTL keeps and no more, and a read before it refuses;
+a write, the reads and a user erasure's grant step are Postgres statements and send
+ClickHouse none on the table; the identity retention worker deletes an invitation a week
+past its expiry on its index; and a namespace's open invitations and a person's are read
+on theirs (`server/identity/store/invites.py`, `server/identity/store/pg_invites.py`)."""
 
 from __future__ import annotations
 
@@ -51,12 +51,22 @@ async def admin(monkeypatch: pytest.MonkeyPatch, ch: Any) -> AsyncIterator[Any]:
         monkeypatch.setattr(settings, "storage_authority", "postgres")
         monkeypatch.setattr(settings, "pg_dsn", dsn)
         monkeypatch.setattr(pg, "_expected", None)
+        monkeypatch.setattr(pg_copy, "_done", set())
         conn = await asyncpg.connect(dsn)
         try:
             yield conn
         finally:
             await conn.close()
             await pg.close_pool()
+
+
+@pytest.fixture
+async def copied(admin: Any) -> None:
+    """The invitations' copy done, as the boot of this build leaves it."""
+    await admin.execute(
+        "INSERT INTO loom.pg_copies (name, walked, done_at) VALUES ($1, true, now())",
+        pg_invites.COPY_NAME,
+    )
 
 
 def _invite(org: str, invite_id: str, *, expires_in: int = 30 * DAY, **fields: Any) -> Invite:
@@ -118,6 +128,8 @@ async def test_the_copy_moves_the_invitations_the_ttl_keeps_and_no_more(
         [{**i.row(), "version": time.time_ns()} for i in (*kept, gone)],
         settings={"async_insert": 0},
     )
+    with pytest.raises(pg_copy.CopyPending):
+        await invites.made_by(orgs[0], "user:ann")
     assert await pg_copy.copy_at_boot(ch, [invites.COPY]) >= len(kept)
 
     for invite in kept:
@@ -130,7 +142,7 @@ async def test_the_copy_moves_the_invitations_the_ttl_keeps_and_no_more(
 
 
 async def test_a_write_and_every_read_are_postgres_and_clickhouse_is_sent_none(
-    admin: Any, ch: Any
+    copied: None, ch: Any
 ) -> None:
     org = unique_org("inv-pg")
     first = _invite(org, "1" * 64)
@@ -153,11 +165,13 @@ async def test_a_write_and_every_read_are_postgres_and_clickhouse_is_sent_none(
         assert await invites.open_on(org, "team", now, 5, after=after) == [first]
         made = await invites.made_by(org, "user:ann")
         assert sorted(i.invite_id for i in made) == ["1" * 64, "2" * 64, "3" * 64, "4" * 64]
-    assert not [q for q in await _logged(tag) if "namespace_invites" in q]
+    logged = await _logged(tag)
+    assert logged
+    assert not [q for q in logged if "namespace_invites" in q]
 
 
 async def test_a_user_erasures_grant_step_takes_the_user_off_their_invitations(
-    admin: Any, ch: Any
+    copied: None, ch: Any
 ) -> None:
     org = unique_org("inv-erase")
     user = f"u-{uuid.uuid4().hex[:6]}"
@@ -168,17 +182,20 @@ async def test_a_user_erasures_grant_step_takes_the_user_off_their_invitations(
         await invites.put(invite)
     tag = f"test.invites_erase.{uuid.uuid4().hex[:8]}"
     with query_tag(tag):
+        assert await ch.query_one("SELECT 1 AS one")  # the tag reaches the log
         await saga_steps._step_revoke_grants_by_user(org, user)
     assert await invites.get(org, "team", opened.invite_id) == opened.forgotten()
     assert await invites.get(org, "team", accepted.invite_id) == accepted.forgotten()
     assert await invites.get(org, "team", other.invite_id) == other
-    assert not [q for q in await _logged(tag) if "namespace_invites" in q]
+    logged = await _logged(tag)
+    assert logged
+    assert not [q for q in logged if "namespace_invites" in q]
 
 
 # -- the identity retention worker and the indexes -----------------------------------------
 
 
-async def test_an_invitation_is_swept_a_week_past_its_expiry(admin: Any) -> None:
+async def test_an_invitation_is_swept_a_week_past_its_expiry(admin: Any, copied: None) -> None:
     org = unique_org("inv-sweep")
     week_past = _invite(org, "a" * 64, expires_in=-8 * DAY)
     days_past = _invite(org, "b" * 64, expires_in=-6 * DAY)
@@ -198,7 +215,7 @@ async def test_an_invitation_is_swept_a_week_past_its_expiry(admin: Any) -> None
 
 
 async def test_the_open_page_and_the_makers_read_use_their_indexes(
-    admin: Any, monkeypatch: pytest.MonkeyPatch
+    admin: Any, copied: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """20,000 invitations over 200 namespaces and 2,000 makers: a namespace's open page,
     with and without a bound, and a maker's read each read their index."""
@@ -215,7 +232,8 @@ async def test_the_open_page_and_the_makers_read_use_their_indexes(
     real_fetch = pg.fetch
 
     async def fetch(sql: str, *args: Any) -> list[Any]:
-        sent.append((sql, args))
+        if "FROM loom.namespace_invites" in sql:  # not the copy's marker read
+            sent.append((sql, args))
         return await real_fetch(sql, *args)
 
     monkeypatch.setattr(pg, "fetch", fetch)

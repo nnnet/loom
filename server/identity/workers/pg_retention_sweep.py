@@ -1,8 +1,8 @@
 """Postgres retention worker for the identity plane: deletes each `loom.namespace_invites`
 row a week past its expiry, as the ClickHouse table's TTL drops it there, in keyset
-batches from the cursor its last pass left, until caught up or half the pass deadline
-has gone (`server.workers.pg_sweep`). Each pass first reads the table's vacuum statistics
-for the gauges. Runs only under the Postgres authority.
+batches from the cursor its last pass left, until caught up or half the pass deadline has
+gone (`server.workers.pg_sweep`). Each pass first reads the table's vacuum statistics for
+the gauges. Runs only under the Postgres authority.
 """
 
 from __future__ import annotations
