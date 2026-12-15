@@ -851,6 +851,42 @@ async def scrub_pg_document_people(
     return rewritten
 
 
+async def _erase_run_claims(org: str, namespaces: list[str] | None, user_id: str | None) -> int:
+    """The scope's run-id claims out of `loom.run_claims` (`server/tasks/store/pg_run_claims.py`),
+    in one transaction that marks the step. A claim lives only while its begin writes the
+    run row, so a scope holds few."""
+    async with pg.transaction() as conn:
+        if user_id is None:
+            status = await conn.execute(
+                "DELETE FROM loom.run_claims WHERE org = $1 AND namespace = ANY($2::text[])",
+                org,
+                namespaces,
+            )
+        else:
+            status = await conn.execute(
+                "DELETE FROM loom.run_claims WHERE org = $1 AND user_id = $2", org, user_id
+            )
+        await _mark_step(conn, org)
+    return int(str(status).split()[-1])
+
+
+async def delete_pg_run_claims_by_namespace(org: str, namespace: str | Sequence[str]) -> int:
+    names = [
+        n
+        for n in ([namespace] if isinstance(namespace, str) else namespace)
+        if not pg.unstorable(n)
+    ]
+    if pg.unstorable(org) or not names:
+        return 0
+    return await _erase_run_claims(org, sorted(set(names)), None)
+
+
+async def delete_pg_run_claims_by_user(org: str, user_id: str) -> int:
+    if pg.unstorable((org, user_id)):
+        return 0
+    return await _erase_run_claims(org, None, user_id)
+
+
 async def delete_pg_idempotency(org: str) -> int:
     """The org's replay answers: as loom.idempotency's step, the scope is the org (no
     column names the namespace or the end user). A claim a request in flight holds is
@@ -1061,6 +1097,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
         "the users whose content a job's payload carries, by id; no content; deleted with "
         "its job (ON DELETE CASCADE) or by the erasure that scrubs the user's part "
         "(`pg_cell_jobs.delete`)."
+    ),
+    "loom.run_claims": (
+        "the run ids a `run.begin` claimed and the user and session of each, until its run "
+        "row is written; no run text. Deleted by the namespace's or the user's erasure "
+        "(`pg_run_claims.delete`) and with the org."
     ),
     "loom.job_memories": (
         "the memories whose content a job's payload carries, by namespace, id and user; no "

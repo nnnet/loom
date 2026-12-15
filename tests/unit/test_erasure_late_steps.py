@@ -8,16 +8,19 @@ test_erasure_learnings_step.py."""
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from server.core import pg
 from server.erasure.app import saga_steps
 from server.erasure.store import census as erasure_census
 from server.erasure.store import mutations as erasure_mutations
-from server.erasure.store import predicates
+from server.erasure.store import predicates, steps_pg
 from server.erasure.store import steps_ledgers as ledger_steps
 from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
 from tests.unit.definition_queue_fake import install
@@ -174,6 +177,61 @@ def test_the_agent_runs_step_drops_the_runs_claims_too() -> None:
     asyncio.run(ledger_steps.delete_agent_runs_by_user("o", "alice", ch=ch))
     assert _tables(ch) == ["loom.agent_run_claims", "loom.agent_runs"]
     assert all("user_id = {uid:String}" in sql for sql, _ in ch.commands)
+
+
+def test_under_postgres_the_agent_runs_step_sends_keeper_no_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The first boot emptied the KeeperMap before its step passed; the claims are
+    # Postgres rows, which `pg_run_claims.delete` deletes.
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    ch = _StubCH(count=3)
+    assert asyncio.run(ledger_steps.delete_agent_runs_by_namespace("o", ["a", "b"], ch=ch)) == 3
+    asyncio.run(ledger_steps.delete_agent_runs_by_user("o", "alice", ch=ch))
+    assert _tables(ch) == ["loom.agent_runs", "loom.agent_runs"]
+
+
+def test_the_postgres_run_claims_step_deletes_the_scopes_claims_and_marks_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[Any] = []
+
+    class _Conn:
+        async def execute(self, sql: str, *args: Any) -> str:
+            sent.append((sql, args))
+            return "DELETE 2"
+
+    @asynccontextmanager
+    async def transaction() -> AsyncIterator[_Conn]:
+        sent.append("begin")
+        yield _Conn()
+        sent.append("commit")
+
+    async def mark(conn: Any, org: str) -> None:
+        sent.append(("mark", org))
+
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(steps_pg, "_mark_step", mark)
+    assert asyncio.run(steps_pg.delete_pg_run_claims_by_namespace("o", ["b", "a", "b"])) == 2
+    assert asyncio.run(steps_pg.delete_pg_run_claims_by_user("o", "alice")) == 2
+    assert sent == [
+        "begin",
+        (
+            "DELETE FROM loom.run_claims WHERE org = $1 AND namespace = ANY($2::text[])",
+            ("o", ["a", "b"]),
+        ),
+        ("mark", "o"),
+        "commit",
+        "begin",
+        ("DELETE FROM loom.run_claims WHERE org = $1 AND user_id = $2", ("o", "alice")),
+        ("mark", "o"),
+        "commit",
+    ]
+    # No row holds what Postgres cannot store.
+    sent.clear()
+    assert asyncio.run(steps_pg.delete_pg_run_claims_by_namespace("o", ["a\x00"])) == 0
+    assert asyncio.run(steps_pg.delete_pg_run_claims_by_user("o", "u\x00")) == 0
+    assert sent == []
 
 
 def test_curation_step_deletes_three_tables() -> None:

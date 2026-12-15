@@ -598,15 +598,16 @@ async def _complete_session_run(
 
 
 async def handle_run_begin(input: RunBeginInput) -> RunBeginOutput:
-    """Open a run. A caller-supplied run_id is claimed in Keeper, then checked
-    against its row, then written, then released. A begin that finds the claim
-    held by another user goes to a fresh id. A begin that takes the claim after
-    the holder released it reads the holder's row, so it goes to a fresh id too:
-    that is why the row read comes after the claim. The claim is released only
-    once the row is written; a begin that fails first keeps it, so no other
-    user's begin can take the id before a row holds it. Without a claim (no
-    Keeper, or Keeper failed) a narrowed caller keeps a supplied id only for a
-    run of its own that already exists; a new one gets a server-made id."""
+    """Open a run. A caller-supplied run_id is claimed (a Keeper key in ClickHouse-only,
+    a `loom.run_claims` row under the Postgres authority), then checked against its
+    row, then written, then released. A begin that finds the claim held by another user
+    goes to a fresh id. A begin that takes the claim after the holder released it reads
+    the holder's row, so it goes to a fresh id too: that is why the row read comes after
+    the claim. The claim is released only once the row is written; a begin that fails
+    first keeps it, so no other user's begin can take the id before a row holds it.
+    Without a claim (ClickHouse-only with no Keeper, or Keeper failed) a narrowed caller
+    keeps a supplied id only for a run of its own that already exists; a new one gets a
+    server-made id. Under the Postgres authority a claim that fails answers 503."""
     if repeated := _repeated_requirement(input.requirements):
         raise ValidationError(f"requirement ids must be unique: {repeated}")
     ch = get_client()

@@ -443,11 +443,20 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
     await carry_moved_queues(ch)
 
 
+def _run_claims_copied(ch: Any, unfinished: Unfinished) -> Step:
+    from server.tasks.app import run_claims_boot
+
+    return run_claims_boot.mode_step(ch, unfinished)
+
+
 # The one-time steps of the first boot under the Postgres authority, in the order they run:
 # each step's name and the function that makes its `mode_steps.Step` from the ClickHouse
 # client and the scopes it leaves out, importing its plane's module itself. The CLI refuses
 # to run a saga until each has passed (`server.cli._ch.check_mode_steps`).
-MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {}
+MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {
+    # The run-id claims Keeper holds, then the KeeperMap emptied.
+    "run_claims_copied": _run_claims_copied,
+}
 
 
 async def carry_moved_queues(ch: Any) -> None:
