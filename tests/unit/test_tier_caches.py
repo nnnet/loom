@@ -7,6 +7,7 @@ tree before it removes it again, naming the full path of what it still cannot re
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -158,7 +159,11 @@ def test_ensure_entry_refuses_a_link(tmp_path: Path, outside: Path) -> None:
     (root / "o").symlink_to(outside)
     with pytest.raises(ToolOutputError) as error:
         tier_caches.ensure_entry(str(root), CFG, "jvm")
-    _refused(error, root / "o")
+    assert error.value.kind == "permission"
+    assert str(error.value) == (
+        f"'{root / 'o'}': permission denied (a link or not a directory where the tier "
+        "keeps its cache)"
+    )
 
 
 def test_ensure_entry_refuses_a_planted_marker_link(tmp_path: Path, outside: Path) -> None:
@@ -351,6 +356,23 @@ def test_chmod_dir_opens_mode_0000(tmp_path: Path) -> None:
     d.chmod(0o000)
     tier_caches._chmod_dir(d, 0o700)
     assert _mode(d) == 0o700
+
+
+def test_chmod_dir_names_the_directory_it_cannot_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another user's directory: the error names it, not the descriptor's /proc entry."""
+    d = tmp_path / "d"
+    d.mkdir()
+
+    def refuse(target: Any, *_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM), str(target))
+
+    with monkeypatch.context() as patched, pytest.raises(PermissionError) as error:
+        patched.setattr(os, "chmod", refuse)  # undone before the fixtures reopen tmp_path
+        tier_caches._chmod_dir(d, 0o700)
+    assert error.value.filename == str(d)
+    assert error.value.errno == errno.EPERM
 
 
 def test_chmod_dir_refuses_a_link(tmp_path: Path, outside: Path) -> None:

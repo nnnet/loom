@@ -185,9 +185,10 @@ def test_permission_fix_for_a_cache_directory(tmp_path: Path) -> None:
     (entry / "file").write_text("theirs")
     (tmp_path / "linked").mkdir()
     (tmp_path / "linked" / "o").symlink_to(tmp_path / "unmarked" / "o")
-    for root in ("unmarked", "linked"):
+    for root, words in (("unmarked", "did not create"), ("linked", "a link or not")):
         with pytest.raises(recorder.ToolOutputError) as error:
             tier_caches.ensure_entry(str(tmp_path / root), cfg, "jvm")
+        assert words in str(error.value)
         fix = _permission_fix(error.value)
         assert "LOOM_CODE_SCIP_JVM_CACHE" in fix and "LOOM_CODE_SCIP_GO_MODCACHE" in fix
         assert "LOOM_CODE_REPOS_SHARED_GID" not in fix

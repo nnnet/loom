@@ -132,10 +132,14 @@ def ensure_entry(root: str, cfg: Any, tier: str) -> Path:
     did not make, and leaves the mode of one it refuses as it was."""
     entry = entry_dir(root, cfg)
     os.makedirs(entry.parent.parent, exist_ok=True)
-    _new_dir(entry.parent, tier)
+    _new_dir(entry.parent)
     _chmod_dir(entry.parent, 0o700)  # before the entry below it can be reached
-    if not _new_dir(entry, tier) and marker_tier(entry) != tier and not _empty(entry):
-        raise _cache_refused(entry, tier)
+    if not _new_dir(entry) and marker_tier(entry) != tier and not _empty(entry):
+        raise ToolOutputError(
+            f"'{entry}': permission denied (a directory the {tier} tier did not create, "
+            "where it keeps its cache)",
+            kind="permission",
+        )
     restore_marker(entry, tier, cfg)
     return entry
 
@@ -247,6 +251,8 @@ def _chmod_dir(path: Path, mode: int) -> None:
     fd = _open_dir(path)
     try:
         os.chmod(f"/proc/self/fd/{fd}", mode)
+    except OSError as e:  # named by the directory, not the descriptor's /proc entry
+        raise OSError(e.errno, e.strerror, str(path)) from None
     finally:
         os.close(fd)
 
@@ -270,7 +276,7 @@ def _open_up(root: Path, skip_top: tuple[str, ...] = ()) -> None:
                     _chmod_dir(path, stat.S_IMODE(mode) | 0o700)
 
 
-def _new_dir(path: Path, tier: str) -> bool:
+def _new_dir(path: Path) -> bool:
     """True when `path` was missing and is now a new directory (0700); False for an
     existing real directory. A link or anything else there is refused."""
     try:
@@ -279,7 +285,11 @@ def _new_dir(path: Path, tier: str) -> bool:
         os.mkdir(path, 0o700)  # fails when anything appeared at the path in between
         return True
     if not stat.S_ISDIR(mode):
-        raise _cache_refused(path, tier)
+        raise ToolOutputError(
+            f"'{path}': permission denied (a link or not a directory where the tier keeps "
+            "its cache)",
+            kind="permission",
+        )
     return False
 
 
@@ -290,11 +300,3 @@ def _empty(entry: Path) -> bool:
             return next(found, None) is None
     except OSError:
         return False
-
-
-def _cache_refused(path: Path, tier: str) -> ToolOutputError:
-    return ToolOutputError(
-        f"'{path}': permission denied (a directory the {tier} tier did not create, "
-        "where it keeps its cache)",
-        kind="permission",
-    )

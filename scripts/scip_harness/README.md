@@ -417,7 +417,8 @@ mirror or a repository that needs credentials fails, and nothing uploads. A
 host without the sandbox, where `LOOM_CODE_SANDBOX_REQUIRED` is not set, runs
 the build as a plain child process of the harness's user, which sees only that
 allowlist. `JVM_BUILD_TIMEOUT` is the seconds each Maven or scip-java
-job may run (default 7200).
+job may run (default 7200). Every build installs into `JVM_M2` when it is set
+(default: a directory under the pass's temporary directory).
 
 Job mode (`JVM_JOB=1`, which needs `DELTA_OUT`; without it the harness exits 2)
 is for a caller that runs the whole harness as one repository job: every build
@@ -426,9 +427,9 @@ nested sandbox and no worktree. The
 tree is the tier's own checkout, which the caller moves to `<head>` with a forced
 checkout and `git clean -ffdxq` before the job; the harness exits 2 when the
 checkout is at another commit, and only reads git there, since the job cannot
-write its `.git`. Maven installs into `JVM_M2` when it is set, and every JVM gets
-`-Xmx<JVM_HEAP_MB>m` (default 4096) and a `java.io.tmpdir` inside the pass's
-work directory: JVMs read neither `TMPDIR` nor the job's memory limit. Maven gets
+write its `.git`. Every JVM gets `-Xmx<JVM_HEAP_MB>m` (default 4096) and a
+`java.io.tmpdir` inside the pass's work directory: JVMs read neither `TMPDIR`
+nor the job's memory limit. Maven gets
 both through `MAVEN_OPTS`, with `-Dmaven.compiler.maxmem` for the javac it
 forks, and scip-java through `SCIP_JAVA_OPTS`; an inherited `MAVEN_OPTS` is
 replaced. The builds see the job's environment, so `JVM_OWN_HOME=1` belongs
