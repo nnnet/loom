@@ -343,9 +343,10 @@ async def test_the_boot_runs_an_open_step_with_the_ledgers_unfinished_scopes(
 
 
 @pytest.mark.asyncio
-async def test_the_boot_carries_the_suites_then_the_steps(
+async def test_the_boot_carries_the_suites_and_transfers_then_the_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from server.identity.app import transfers_boot
     from server.knowledge.app import suites_boot
 
     ran: list[str] = []
@@ -353,13 +354,17 @@ async def test_the_boot_carries_the_suites_then_the_steps(
     async def suites(ch: Any) -> None:
         ran.append("suites")
 
+    async def transfers(ch: Any) -> None:
+        ran.append("transfers")
+
     async def steps(ch: Any) -> None:
         ran.append("steps")
 
     monkeypatch.setattr(suites_boot, "copy_at_boot", suites)
+    monkeypatch.setattr(transfers_boot, "carry_at_boot", transfers)
     monkeypatch.setattr(boot, "carry_moved_queues", steps)
     await boot.carry_clickhouse_only_rows(object())
-    assert ran == ["suites", "steps"]
+    assert ran == ["suites", "transfers", "steps"]
 
 
 def test_the_lifespan_runs_the_steps_before_it_serves_or_starts_workers() -> None:
@@ -526,8 +531,9 @@ SAGA_ENTRIES = {
 # The commands that reach a saga and run without the check, and why.
 UNGATED = {
     "restore.py:_cmd_reconcile": (
-        "it refuses unless the deployment is stopped, and with --allow-live its serving "
-        "processes have passed their steps"
+        "an erasure it runs again was completed by a build that already deleted the rows "
+        "in the ClickHouse tables, and a step that runs again after a Postgres-only "
+        "restore copies nothing, since its clear emptied the live ClickHouse tables"
     ),
 }
 
