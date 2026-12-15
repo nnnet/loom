@@ -9,10 +9,10 @@ the namespace's last clear by that much. The publication lanes read the newest s
 outcome started (the evidence rule, `pg_delivery`). No search reads a stamp: the barrier
 decides from the deliveries still owed and the unconfirmed markers.
 
-On a replicated ClickHouse a direct write (a ClickHouse insert no delivery publishes)
-leaves its unconfirmed markers (`server.core.unconfirmed`) in the `pg.transaction()`
-block it runs in, before that block commits, or else in a transaction of its own before
-it returns (`mark_direct`). It raises no stamp.
+On a replicated ClickHouse a direct write (a ClickHouse insert no memory delivery
+publishes) leaves its unconfirmed markers (`server.core.unconfirmed`) in the
+`pg.transaction()` block it runs in, before that block commits, or else in a transaction
+of its own before it returns (`mark_direct`). It raises no stamp.
 """
 
 from __future__ import annotations

@@ -221,6 +221,7 @@ async def _erase_page(
             await refusals.lock_namespaces(conn, org, names)
         # Read before this page deletes anything; a user's scope reads the org's evidence.
         earlier = await _earlier_run(conn, org, names if user_id is None else None)
+        sends = await _summary_sends(conn, org, names if user_id is None else None)
         candidates, read_all = await _candidates(conn, org, names, user_id, limit)
         cut = _within(candidates, limit)
         dependents: list[tuple[str, UUID]] = []
@@ -326,8 +327,30 @@ async def _erase_page(
             await _mark_step(conn, org)
         # Last, so the counter row is the last lock taken and held only to the commit.
         await usage_counts.apply(conn, org, org_quota.MEMORIES, -int(heads["live"]), key=org)
-    leases = [float(x) for x in [*removed["left_s"], *earlier]]
+    leases = [float(x) for x in [*removed["left_s"], *earlier, *sends]]
     return int(removed["n"] or 0) + int(heads["n"]) + int(follow), leases, last
+
+
+# The latest lease of a verified digest's send in flight in the org (`summary_sources`).
+_SUMMARY_SENDS = (
+    "SELECT extract(epoch FROM max(lease_until) - now()) FROM loom.summary_deliveries "
+    "WHERE org = $1"
+)
+
+
+async def _summary_sends(conn: Any, org: str, namespaces: list[str] | None) -> list[float]:
+    """The lease left on the digest sends in flight in the page's scope, as one lease: the
+    namespaces' rows, or for a user's scope the org's, as the rows name no user. Read under
+    the page's locks, which a digest's checking transaction shares, so a delivery committed
+    before them is found and none commits after (the open ledger row refuses it). Read, not
+    deleted: a send has one lease, and a run of the step after a crash reads it again."""
+    if namespaces is None:
+        left_s = await conn.fetchval(_SUMMARY_SENDS, org)
+    else:
+        left_s = await conn.fetchval(
+            _SUMMARY_SENDS + " AND namespace = ANY($2::text[])", org, namespaces
+        )
+    return [] if left_s is None else [float(left_s)]
 
 
 def _page_where(alias: str) -> str:
@@ -1012,6 +1035,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
     ),
     "loom.suite_sends": (
         "a random token and a deadline per row; no content, and no build writes it."
+    ),
+    "loom.summary_deliveries": (
+        "a random token and a lease end per verified digest send in flight; no content. "
+        "Deleted by its sender once the insert landed, or past its lease and the insert "
+        "bound by the namespace's next send; an erasure waits its lease out."
     ),
     "loom.memory_usage_counters": (
         "the usage fold's counts and last recall time per (org, namespace, memory_id); no "

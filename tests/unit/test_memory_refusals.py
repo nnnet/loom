@@ -94,7 +94,11 @@ async def test_the_delivered_capture_reads_only_the_delivered_tables_under_its_o
     assert await refusals.capture_delivered_by_user("o", "alice") == 0
     assert await refusals.capture_delivered_by_namespace("o", "n") == 0
     assert fences == []
-    assert set(_paged(read)) == {"loom.memory_versions", "loom.memory_embeddings"}
+    assert set(_paged(read)) == {
+        "loom.memory_versions",
+        "loom.memory_embeddings",
+        "loom.session_summaries",
+    }
     assert {tag for *_, tag in read} == {"erasure.memory_refusals_delivered"}
 
 

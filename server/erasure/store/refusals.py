@@ -167,10 +167,11 @@ async def _predicates(
     return [(UID, {})]
 
 
-# The tables a delivery's send writes: memory rows (through `memory_versions_mv`) and
-# search documents. Under Postgres the two captures split the tables: the second reads
-# these once nothing a removed delivery sent can still land, the first reads the rest.
-_DELIVERED = ("loom.memory_versions", "loom.memory_embeddings")
+# The tables a delivery's send writes: memory rows (through `memory_versions_mv`), search
+# documents and verified session digests (`summary_sources`). Under Postgres the two
+# captures split the tables: the second reads these once nothing a removed delivery sent can
+# still land, the first reads the rest.
+_DELIVERED = ("loom.memory_versions", "loom.memory_embeddings", "loom.session_summaries")
 
 
 async def _drain(org: str, kind: str, value: str) -> None:
@@ -375,7 +376,7 @@ async def capture_namespace(org: str, namespace: str | Sequence[str]) -> int:
 
 
 async def capture_delivered_by_user(org: str, user_id: str) -> int:
-    """Refusals from the user's memory rows and search documents, read once
+    """Refusals from the user's memory rows, search documents and session digests, read once
     `pg_memory.delete` has waited out the publishers of the deliveries it removed."""
     return await _capture_delivered(org, "user_id", user_id)
 

@@ -6198,6 +6198,25 @@ full stop covers it.
      `draft: null`. The stored draft row is one N-1 reads, and nothing new is stored.
      The mixed-version gate does not check this rule.
 
+295. **A verified digest's send takes no refusal fence** (Postgres authority; migration
+     `051_summary_deliveries.sql`, no setting and no gate): the transaction that checks a
+     verified session digest's sources, refusals and open erasures commits a row of
+     `loom.summary_deliveries`, and the insert follows under that row's lease with no
+     `memory_refusal/` stripe. `pg_memory.delete` waits out the leases of its scope's rows,
+     and `memory.refusals.delivered` (rule 153) is the one capture of
+     `loom.session_summaries`, which `memory.refusals` no longer reads. A 1.4 process fences
+     its digests, and its refusal step reads `loom.session_summaries` before any wait, so
+     its saga would miss a digest N sends after that read. N is the first release after 1.4,
+     whose upgrade is a full stop, so no N-1 process serves beside it. Shared promotion and
+     retirement keep their fence until `shared` has a Postgres head, and `memory.refusals`
+     keeps its drain for them and the other fenced senders. Under the ClickHouse authority a
+     digest keeps its fence and the first capture reads `loom.session_summaries`. A rollback
+     is the full stop's restore: N-1 never reads the new table.
+     `tests/unit/test_summary_deliveries.py` checks the digest's send, the erasure page's
+     wait and the ClickHouse-only fence, `tests/unit/test_memory_refusals.py` the captures,
+     and `tests/integration/test_pg_authority.py` a digest send held inside its insert while
+     the refusal step runs; the mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

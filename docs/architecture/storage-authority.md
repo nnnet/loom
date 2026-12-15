@@ -95,8 +95,10 @@ The ClickHouse fences use `server/core/lease_writes.py`: uncertain inserts retai
 holders until every admitted send has finished or expired. Batches admit keys in bounded
 waves and keep the earliest send deadline. Under the Postgres authority a delivery's sends
 take none: a flush's memory rows, search documents and old vectors' retirement, and the
-publication lanes', hold only the refusal locks and checks in Postgres
-([publication](#publication)). Every other sender keeps its fence there, and so does every
+publication lanes', hold only the refusal locks and checks in Postgres, and a verified
+session digest's send goes through a delivery row of its own ([publication](#publication)).
+Every other sender keeps its fence there, shared promotion and retirement among them until
+`shared` has a Postgres head ([storage layout](storage-layout.md#waves)), and so does every
 sender under the ClickHouse authority. Memory rows commit before their embedding rows are
 inserted, so a refused value write publishes no searchable text.
 The timeout and send guard use absolute deadlines sampled before the remaining
@@ -854,6 +856,16 @@ and after them only when one of its commits has a stub document, which the embed
 fills by the head ClickHouse holds. Each commit a flush leaves to the publication lanes is
 logged with the stage and the cause that left it. The runs are in
 [results](../benchmarks/results.md#memory-at-scale).
+
+A verified session digest (`server/memory/store/summary_sources.py`) is no revision, so no
+memory delivery owes it. Its writer's transaction takes the refusal locks, rereads the
+digest's sources, checks the refusals and the open erasures, and commits a row of
+`loom.summary_deliveries` whose lease is `pg_request_lease_seconds`. The insert follows
+under that lease, in a block whose commit raises the namespace's write stamp and deletes the
+row. It takes no fence. A send that fails leaves its row, and the namespace's next digest
+deletes it once its lease and the insert bound have passed. An erasure's `pg_memory.delete`
+waits out the leases of its scope's rows before `memory.refusals.delivered` reads the
+digests ([erasure](#erasure)).
 
 The server logs one warning for each memory write or deletion that these fences refused,
 `lease_writes: admission refused: kind=<kind> fence=<id> waited_s=<s> side=publish` for a
@@ -1668,34 +1680,35 @@ has stopped: a publisher sends nothing past its lease, every insert it sent star
 the server within a transit allowance of the lease's end (a later one is refused,
 carried table or not), and it runs for at most the write limit (the ClickHouse write
 timeout, or 60 s when it is 0). What the wait covers is what the authority publishes:
-the memory rows, search documents, audit rows, decision records and old vectors'
-retirements its deliveries owe. A write's own
-ClickHouse copies of search rows after its publish (a delete's or expiry's vector
-retirement, a fence, a lift, a status or expiry mirror) and
-what is derived from it (the graph projection, conflict judging, the background
-workers) are writes like any other: one racing an erasure of its scope is the race it
-is under the ClickHouse authority, and the erasure's ClickHouse steps and residue census
-cover what lands before the census. A delivery another holder took over and finished is
-kept settled until that bound has passed after both its lease and its `fenced_until`,
+the memory rows, search documents, audit rows, decision records and old vectors' retirements
+its deliveries owe, and the session digests sent through `loom.summary_deliveries`, whose
+latest lease in the scope each page reads under its locks (a user page reads the
+organization's, as those rows name no user). A write's own ClickHouse copies of search rows
+after its publish (a delete's or expiry's vector retirement, a fence, a lift, a status or
+expiry mirror) and what is derived from it (the graph projection, conflict judging, the
+background workers) are writes like any other: one racing an erasure of its scope is the
+race it is under the ClickHouse authority, and the erasure's ClickHouse steps and residue
+census cover what lands before the census. A delivery another holder took over and finished
+is kept settled until that bound has passed after both its lease and its `fenced_until`,
 since the publisher it replaced may still be sending, so the erasure waits for it too;
 a parked delivery is waited for by its `fenced_until`, the last moment a holder that no
 longer holds it may send (the lease of its last holder when a claim parks it, or the
 time of a failed publish). The ClickHouse steps run after that wait, which is part of
 `erasure.request`'s answer when it runs the saga: about 80 s past the latest such lease
 with the default settings. Between the wait and those steps, `memory.refusals.delivered`
-records refusals from the scope's memory rows and search documents in ClickHouse, the one
-capture of those two tables: `memory.refusals` reads neither under this authority, since a
-delivery's send takes no fence for its drain to wait out. A replay after a restore does not
-run it; a resumed saga that runs `pg_memory.delete` again runs it again too, and an erasure
-requeued after a Postgres restore runs both captures again, which record only what
-ClickHouse still holds. So each capture page's refusal rows also go to ClickHouse's
-`loom.memory_refusals`, the refusal twin: a page of `memory.refusals` or
-`memory.refusals.delivered` once its transaction has committed and before the step's
-checkpoint, and a page of `pg_memory.delete`, whose commit removes the history its refusals
-come from, before it commits, so a twin insert that fails rolls the page back.
-`loom reconcile` copies an erasure's rows from there back into Postgres before any of its
-steps runs again: a refusal the restore undid whose source rows the saga already removed
-comes back too ([backup and
+records refusals from the scope's memory rows, search documents and session digests in
+ClickHouse, the one capture of those three tables: `memory.refusals` reads none of them
+under this authority, since neither a delivery's send nor a digest's takes a fence for its
+drain to wait out. A replay after a restore does not run it; a resumed saga that runs
+`pg_memory.delete` again runs it again too, and an erasure requeued after a Postgres restore
+runs both captures again, which record only what ClickHouse still holds. So each capture
+page's refusal rows also go to ClickHouse's `loom.memory_refusals`, the refusal twin: a page
+of `memory.refusals` or `memory.refusals.delivered` once its transaction has committed and
+before the step's checkpoint, and a page of `pg_memory.delete`, whose commit removes the
+history its refusals come from, before it commits, so a twin insert that fails rolls the
+page back. `loom reconcile` copies an erasure's rows from there back into Postgres before
+any of its steps runs again: a refusal the restore undid whose source rows the saga already
+removed comes back too ([backup and
 recovery](../operations/backup-and-recovery.md#restoring-one-store)). The twin holds
 every row Postgres committed and is read only by that copy; a ClickHouse restore loses
 those written after its point ([rolling-upgrade rule 265](rolling-upgrades.md#the-rules)
