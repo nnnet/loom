@@ -112,10 +112,11 @@ def _supporter(
 async def _file(org: str, cid: UUID, supporter: dict[str, Any]) -> bool:
     """A filing's transaction, as `assistant_learnings` runs it: whether its supporter row
     is new."""
-    async with pg_learnings.writing(org) as conn:
+    async with pg_learnings.locked(org) as conn:
         found = await pg_learnings.find_candidate(org, NS, str(cid), conn=conn)
-        candidate = {**_rule(org, cid), "found": found is not None}
-        return await pg_learnings.file_rule(conn, candidate, supporter)
+        return await pg_learnings.file_rule(
+            conn, _rule(org, cid), supporter, found=found is not None
+        )
 
 
 async def _counters(conn: Any, org: str, cid: UUID) -> tuple[int, int, int, float]:
@@ -230,10 +231,10 @@ async def test_two_first_filings_of_a_rule_by_two_users_through_one_writer_count
     """The second filing reads no candidate, waits for the first's row and sets the
     counters from every supporter row once the first has committed."""
     org, cid = unique_org("pg-learn"), uuid.uuid4()
-    async with pg_learnings.writing(org) as conn:
+    async with pg_learnings.locked(org) as conn:
         assert await pg_learnings.find_candidate(org, NS, str(cid), conn=conn) is None
-        candidate = {**_rule(org, cid), "found": False}
-        assert await pg_learnings.file_rule(conn, candidate, _supporter(org, cid, "u1", "s1", T0))
+        first = _supporter(org, cid, "u1", "s1", T0)
+        assert await pg_learnings.file_rule(conn, _rule(org, cid), first, found=False)
         second = asyncio.create_task(_file(org, cid, _supporter(org, cid, "u2", "s2", T0)))
         await asyncio.sleep(0.5)  # it read no candidate, and waits for the first one's row
         assert not second.done()
@@ -291,13 +292,13 @@ async def test_a_decision_is_a_compare_and_set_on_the_version_its_review_read(
     await learnings_repo.insert_row(_rule(org, cid, version=3))
     decide = {"status": "rejected", "decided_at": T0, "decided_by": "alice", "reason": "no"}
 
-    assert await learnings_repo.decide(org, NS, str(cid), 3, version=4, **decide) == "decided"
+    assert await pg_learnings.decide(org, NS, str(cid), 3, version=4, **decide) == "decided"
     # A review that read version 3 meets a row another write moved past it.
-    assert await learnings_repo.decide(org, NS, str(cid), 3, version=5, **decide) == "changed"
+    assert await pg_learnings.decide(org, NS, str(cid), 3, version=5, **decide) == "changed"
     row = await learnings_repo.find_candidate(org, NS, str(cid))
     assert row is not None and (row["status"], row["version"]) == ("rejected", 4)
     await admin.execute("DELETE FROM loom.learning_candidates WHERE org = $1", org)
-    assert await learnings_repo.decide(org, NS, str(cid), 4, version=5, **decide) == "gone"
+    assert await pg_learnings.decide(org, NS, str(cid), 4, version=5, **decide) == "gone"
 
 
 def _draft(org: str, cid: UUID, **cols: Any) -> dict[str, Any]:
@@ -351,7 +352,7 @@ async def test_every_draft_statement_runs_on_the_queue(admin: Any) -> None:
     reason = f"{REWRITTEN_PREFIX}{uuid.uuid4()}"
     await definition_queue.persist(_draft(org, rewritten))
     for cid, status, why in ((first, "promoted", ""), (rewritten, "rejected", reason)):
-        outcome = await learnings_repo.decide(
+        outcome = await pg_learnings.decide(
             org,
             NS,
             str(cid),
@@ -384,7 +385,7 @@ async def test_every_draft_statement_runs_on_the_queue(admin: Any) -> None:
         "",
         3,
     )
-    drafts = await learnings_repo.quality_counts(org, [NS], private_drafts=True)
+    drafts = await pg_learnings.quality_counts(org, [NS], private_drafts=True)
     assert [(g["pending"], g["promoted"], g["rejected"]) for g in drafts] == [(1, 1, 1)]
 
     await learnings_repo.delete_candidate_through(org, NS, str(second), 2)
@@ -722,13 +723,13 @@ async def test_each_rollup_and_support_read_reaches_its_rows_through_an_index(
     reads = (
         (
             "learning_candidates_by_kind",
-            lambda: learnings_repo.quality_counts(org, ["n00001", "n00002"]),
+            lambda: pg_learnings.quality_counts(org, ["n00001", "n00002"]),
         ),
         (
             "learning_candidates_org_kind",
-            lambda: learnings_repo.quality_counts(org, None, source_kind="conversation_seeder"),
+            lambda: pg_learnings.quality_counts(org, None, source_kind="conversation_seeder"),
         ),
-        ("learning_candidates_by_kind", lambda: learnings_repo.quality_counts(org, None)),
+        ("learning_candidates_by_kind", lambda: pg_learnings.quality_counts(org, None)),
     )
     for index, call in reads:
         sql, args = await _sent(monkeypatch, call)
@@ -812,8 +813,10 @@ async def test_the_request_reads_stay_within_their_budgets_at_the_target_scale(
     """10,000 namespaces, 1,000,000 candidates and a namespace of 500 assistant rules, one
     backed by 100,000 sessions. The median of 20 warm calls of each read is within its
     op's budget: learnings.list of the 500, the review and the lineage reads of the
-    popular rule, a namespace's rollup and the org's (the `org_wide` shape), the org's
-    again after 10,000 counter updates and decisions with the table's autovacuum off."""
+    popular rule, a named namespace's rollup and the org's (the `org_wide` shape), the
+    org's again after 10,000 counter updates and decisions with the table's autovacuum
+    off. A member of one namespace sends the named namespace's Postgres statement over
+    the one name its scope lists, after the scope's own read of its grants."""
     org = unique_org("pg-learn")
     await _seed(admin, org, 1_000_000, 10_000, 0)
     popular = await _popular(admin, org, "popular", 500, 100_000)
@@ -853,7 +856,7 @@ async def test_the_request_reads_stay_within_their_budgets_at_the_target_scale(
         ),
         ("learnings.review", "the popular rule", None, review, pending),
         ("memory.lineage", "its reads", None, lineage, None),
-        ("learnings.quality", "a namespace", None, quality("n00042", None), None),
+        ("learnings.quality", "a named namespace", None, quality("n00042", None), None),
         (
             "learnings.quality",
             "the org, one kind",

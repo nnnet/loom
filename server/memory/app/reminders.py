@@ -46,8 +46,7 @@ from server.memory.app import curator_gates, finding_counts, stewardship
 from server.memory.domain import reminders as rules
 from server.memory.domain.definitions import PRIVATE_CANDIDATE_KINDS
 from server.memory.store import curator as curator_store
-from server.memory.store import learnings
-from server.memory.store import pg_learnings
+from server.memory.store import learnings, pg_learnings
 from server.memory.store import reminders as store
 from server.settings import settings
 from server.tasks.app import reminders as tasks

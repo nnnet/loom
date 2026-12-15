@@ -3,7 +3,7 @@
 `loom.learning_supporters`, one row per (candidate, user, session) that backed an
 assistant rule (schemas/pg_migrations/050_learnings.sql).
 
-Every write is one transaction that holds the org's definition lock shared (`writing`):
+Every write is one transaction that holds the org's definition lock shared (`locked`):
 writers never wait for each other, only for one batch of the erasure step
 `pg_learnings.delete`, which holds it alone. A partial index's kinds are spelled as
 literals in the statements that read it, so a generic plan matches it.
@@ -107,7 +107,8 @@ _SUPPORTER_COLUMNS = (
 
 class LearningsBusy(OverloadedError):
     """A write of the learnings queue waited past `pg_commit_lock_timeout_ms` for the
-    org's definition lock, which a batch of an erasure holds, or for a candidate's row."""
+    org's definition lock, which a batch of an erasure holds, or for a candidate's row,
+    which another filing or a decision holds."""
 
 
 def require_storable(row: Mapping[str, Any]) -> None:
@@ -121,7 +122,7 @@ def require_storable(row: Mapping[str, Any]) -> None:
 
 
 @asynccontextmanager
-async def writing(org: str) -> AsyncIterator[Any]:
+async def locked(org: str) -> AsyncIterator[Any]:
     """One transaction holding the org's definition lock shared from its first statement
     to its commit. A lock waited for past `pg_commit_lock_timeout_ms` answers
     `LearningsBusy`, a retryable 503."""
@@ -134,8 +135,7 @@ async def writing(org: str) -> AsyncIterator[Any]:
             yield conn
         except asyncpg.exceptions.LockNotAvailableError:
             raise LearningsBusy(
-                "an erasure of this org's learnings queue holds its writes; retry shortly",
-                retry_after_s=1,
+                "the learnings queue is busy; retry shortly", retry_after_s=1
             ) from None
 
 
@@ -155,9 +155,14 @@ def _out(record: Any) -> dict[str, Any]:
     return row
 
 
+def candidate_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """`row`'s candidate columns, defaults filled in: what a write stores and checks."""
+    return {**_COLUMN_DEFAULTS, **{c: row[c] for c in _COLUMNS if c in row}}
+
+
 def _values(row: Mapping[str, Any]) -> list[Any]:
     """`row`'s candidate columns in table order, defaults filled in, times aware UTC."""
-    full = {**_COLUMN_DEFAULTS, **{c: row[c] for c in _COLUMNS if c in row}}
+    full = candidate_row(row)
     if full["proposed_at"] is None:
         full["proposed_at"] = naive_utc_now()  # ClickHouse's column default
     for column in ("proposed_at", "decided_at"):
@@ -167,16 +172,11 @@ def _values(row: Mapping[str, Any]) -> list[Any]:
     return [full[c] for c in _COLUMNS]
 
 
-def candidate_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """`row`'s candidate columns, defaults filled in: what a write stores and checks."""
-    return {**_COLUMN_DEFAULTS, **{c: row[c] for c in _COLUMNS if c in row}}
-
-
 # --- writes -----------------------------------------------------------------------------
 
 
 async def upsert(conn: Any, row: Mapping[str, Any]) -> None:
-    """The candidate `row` over its row of an older version, in `writing`'s transaction."""
+    """The candidate `row` over its row of an older version, in `locked`'s transaction."""
     await conn.execute(UPSERT, *_values(row))
 
 
@@ -214,7 +214,7 @@ async def rewrite_null_draft(conn: Any, row: Mapping[str, Any], read_version: in
 async def insert_row(row: Mapping[str, Any]) -> None:
     """`learnings.insert_row`: the upsert in a transaction of its own."""
     require_storable(candidate_row(row))
-    async with writing(str(row["org"])) as conn:
+    async with locked(str(row["org"])) as conn:
         await upsert(conn, row)
 
 
@@ -235,7 +235,7 @@ async def decide(
     past that version (an erasure blanked it, a redaction scrubbed it, another review
     decided it)."""
     require_storable({"decided_by": decided_by, "decision_reason": reason})
-    async with writing(org) as conn:
+    async with locked(org) as conn:
         done = await conn.fetchval(
             "UPDATE loom.learning_candidates SET status = $5, decided_at = $6, decided_by = $7, "
             "decision_reason = $8, version = $9 "
@@ -266,7 +266,7 @@ async def decide(
 async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -> None:
     """Blank a private candidate's text at the next version, so a review that read it
     before answers that it changed."""
-    async with writing(org) as conn:
+    async with locked(org) as conn:
         await conn.execute(
             "UPDATE loom.learning_candidates SET proposed_value = '', rationale = '', "
             "decision_reason = '', evidence = '', version = version + 1 "
@@ -279,7 +279,7 @@ async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -
 
 
 async def delete_candidate_through(org: str, namespace: str, cid: str, version: int) -> None:
-    async with writing(org) as conn:
+    async with locked(org) as conn:
         await conn.execute(
             "DELETE FROM loom.learning_candidates "
             "WHERE org = $1 AND namespace = $2 AND candidate_id = $3 AND version <= $4",
@@ -326,17 +326,19 @@ WHERE c.org = $1 AND c.namespace = $2 AND c.candidate_id = $3
 """
 
 
-async def file_rule(conn: Any, candidate: Mapping[str, Any], supporter: Mapping[str, Any]) -> bool:
+async def file_rule(
+    conn: Any, candidate: Mapping[str, Any], supporter: Mapping[str, Any], *, found: bool
+) -> bool:
     """An assistant rule's candidate, its supporter row and the candidate's counters, in
-    `writing`'s transaction: whether the supporter row is new. `candidate["found"]` says
-    whether the caller's `find_candidate` in this transaction found the row. The upsert
-    runs first and locks the candidate's row, so a second filing of it waits and its
-    counters see the first one's supporter."""
+    `locked`'s transaction: whether the supporter row is new. `found` says whether the
+    caller's `find_candidate` in this transaction found the row. The upsert runs first
+    and locks the candidate's row, so a second filing of it waits and its counters see
+    the first one's supporter."""
     org, namespace, cid = candidate["org"], candidate["namespace"], str(candidate["candidate_id"])
     await upsert(conn, candidate)
     values = {**supporter, "candidate_id": cid, "created_at": as_aware_utc(supporter["created_at"])}
     inserted = await conn.fetchval(_INSERT_SUPPORTER, *[values[c] for c in _SUPPORTER_COLUMNS])
-    if not candidate["found"]:
+    if not found:
         await conn.execute(_SUPPORT_SET, org, namespace, cid)
     elif inserted is not None:
         await conn.execute(

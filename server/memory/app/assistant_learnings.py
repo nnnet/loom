@@ -158,10 +158,12 @@ async def _file_postgres(
     cited: list[int],
 ) -> bool:
     """`_file_one` under the Postgres authority. A name Postgres cannot store drops the
-    rule, and a quote it cannot store is stored blank. The quotes are checked first; then
-    one transaction under the org's definition lock reads the candidate, writes it, the
-    supporter row and the candidate's support counters, tried again after a wait for the
-    lock (an erasure's batch) or the candidate's row (another filing of it)."""
+    rule, and a quote it cannot store is stored blank. The candidate, the promoted rule
+    and the session's supporter row are read as a ClickHouse-only filing reads them, and
+    the quotes are checked only for a new supporter. Then one transaction under the org's
+    definition lock reads the candidate again and writes it, the supporter row and the
+    candidate's support counters, tried again after a wait for the lock (an erasure's
+    batch) or the candidate's row (another filing of it)."""
     agent = state.rule_agent
     actor = writer_actor()  # the request's token, or in a replay the enqueuer stamped on it
     if pg.unstorable(
@@ -169,7 +171,21 @@ async def _file_postgres(
     ):
         record_drop(state.org, state.namespace, "learnings.file", "unstorable", item=key)
         return False
-    asked, said = await _quotes(state, key, fact, context, cited)
+    found = await learnings_repo.find_candidate(state.org, state.namespace, cid)
+    if found is not None and found["status"] != "pending":
+        record_drop(state.org, state.namespace, "learnings.file", "decided", item=key)
+        return False
+    # Read before the transaction: its fallback for a document with no head reads
+    # ClickHouse, which no transaction holding the lock waits on.
+    if found is None and await learnings_repo.rule_promoted(state.org, state.namespace, agent, key):
+        record_drop(state.org, state.namespace, "learnings.file", "already_promoted", item=key)
+        return False
+    backed = await learnings_repo.supporter_exists(
+        state.org, state.namespace, cid, state.user_id, state.session_id
+    )
+    if found is not None and backed:
+        return False  # a session restating a rule it already backs writes nothing
+    asked, said = ("", "") if backed else await _quotes(state, key, fact, context, cited)
     supporter = {
         "org": state.org,
         "namespace": state.namespace,
@@ -183,25 +199,20 @@ async def _file_postgres(
         "said": "" if pg.unstorable(said) else said,
         "created_at": naive_utc_now(),
     }
-    # Read before the transaction, as a ClickHouse-only filing reads it before its writes:
-    # its fallback for a document with no head reads ClickHouse.
-    promoted = await learnings_repo.rule_promoted(state.org, state.namespace, agent, key)
 
     async def attempt() -> str:
-        async with pg_learnings.writing(state.org) as conn:
+        async with pg_learnings.locked(state.org) as conn:
             row = await pg_learnings.find_candidate(state.org, state.namespace, cid, conn=conn)
             if row is not None and row["status"] != "pending":
                 return "decided"
-            if row is None and promoted:
-                return "already_promoted"
-            candidate = {**_candidate(state, key, value, cid, row), "found": row is not None}
-            new = await pg_learnings.file_rule(conn, candidate, supporter)
+            candidate = _candidate(state, key, value, cid, row)
+            new = await pg_learnings.file_rule(conn, candidate, supporter, found=row is not None)
             return "filed" if row is None or new else ""
 
     outcome = await pg.retry_lock_waits(
         "an assistant rule's filing", attempt, busy=(pg_learnings.LearningsBusy,)
     )
-    if outcome in ("decided", "already_promoted"):
+    if outcome == "decided":
         record_drop(state.org, state.namespace, "learnings.file", outcome, item=key)
     return outcome == "filed"
 

@@ -484,7 +484,7 @@ async def test_a_namespace_erasure_waits_at_its_barrier_until_the_review_lets_th
     async def dedicated(**_: Any) -> AsyncIterator[_Conn]:
         yield _Conn(review)
 
-    monkeypatch.setattr(learnings_repo, "decide", decide)
+    monkeypatch.setattr(pg_learnings, "decide", decide)
     monkeypatch.setattr(pg, "dedicated", dedicated)
     monkeypatch.setattr(steps_pg, "_mark_step", AsyncMock())
     task = asyncio.create_task(_reject())
@@ -529,14 +529,30 @@ async def test_a_decision_over_a_row_erased_or_changed_is_refused_and_lets_the_f
     assert ("LET GO", (f"definition.writer/{ORG}/{NS}", "uncertain=False")) in _leases(review)
 
 
-@pytest.mark.parametrize("field", ["reason", "approver"])
-async def test_an_unstorable_reason_is_refused_before_anything_is_read(
-    review: _DB, field: str
+async def test_a_decision_that_waited_past_the_lock_bound_lets_the_fence_go(
+    review: _DB,
 ) -> None:
-    with pytest.raises(ValidationError):
+    """The lock wait aborted the transaction before its write: the outcome is known."""
+    review.lock_waits = 1
+    with pytest.raises(pg_learnings.LearningsBusy):
+        await _reject()
+    assert not any(s.startswith(_DECIDE) for s in review.statements())
+    assert ("LET GO", (f"definition.writer/{ORG}/{NS}", "uncertain=False")) in _leases(review)
+
+
+@pytest.mark.parametrize("field", ["reason", "approver", "decided_by"])
+async def test_an_unstorable_reason_or_name_is_refused_before_anything_is_read(
+    monkeypatch: pytest.MonkeyPatch, review: _DB, field: str
+) -> None:
+    """`decided_by`: the deciding person's name, which a private draft's decided row
+    records."""
+    if field == "decided_by":
+        monkeypatch.setattr(learnings, "deciding_actor", lambda: "human:a\x00")
+    named = {} if field == "decided_by" else {field: "a\x00"}
+    with pytest.raises(ValidationError, match=f"`{field}`"):
         await learnings.handle_learnings_review(
             LearningsReviewInput(
-                org=ORG, namespace=NS, candidate_id=CID, decision="reject", **{field: "a\x00"}
+                org=ORG, namespace=NS, candidate_id=CID, decision="reject", **named
             )
         )
     assert review.sent == []
@@ -585,6 +601,8 @@ _FACT = {
     "source_message_indices": [1],
 }
 _SUPPORTER_INSERT = "INSERT INTO loom.learning_supporters"
+_SUPPORTER_EXISTS = "SELECT 1 FROM loom.learning_supporters"
+_PENDING_RULE = _draft(source_kind="assistant_turn", version=1, proposed_value='"rule"')
 
 
 def _state(user_id: str = "alice", session_id: str = "s1", **extra: Any) -> WorkflowState:
@@ -634,8 +652,12 @@ async def test_a_first_filing_writes_candidate_supporter_and_counters_from_the_a
     assert lock == LOCK and _FIND in find and upsert == pg_learnings.UPSERT
     assert supporter.startswith(_SUPPORTER_INSERT) and "DO NOTHING RETURNING 1" in supporter
     assert counters == pg_learnings._SUPPORT_SET
-    # The rule_promoted read before it, and no ClickHouse statement.
-    assert filing.sent[0][0] == pg_learnings.RULE_PROMOTED and filing.sent[0][2] is None
+    # Read before it, on no transaction, as a ClickHouse-only filing reads them; no
+    # ClickHouse statement.
+    candidate, promoted, backed = filing.sent[:3]
+    assert FIND in candidate[0] and promoted[0] == pg_learnings.RULE_PROMOTED
+    assert backed[0].startswith(_SUPPORTER_EXISTS)
+    assert {candidate[2], promoted[2], backed[2]} == {None}
     assert ch.sent == []
 
 
@@ -643,15 +665,60 @@ async def test_a_first_filing_writes_candidate_supporter_and_counters_from_the_a
 async def test_a_filing_of_a_candidate_found_moves_its_counters_only_for_a_new_supporter_row(
     filing: _DB, new: bool
 ) -> None:
-    filing.answers[FIND] = [
-        {**_draft(source_kind="assistant_turn", version=1, proposed_value='"rule"')}
-    ]
+    """A supporter row a racing filing of the same session wrote between the read and the
+    insert: the insert writes nothing and the counters stay."""
+    filing.answers[FIND] = [_PENDING_RULE]
     filing.answers[_SUPPORTER_INSERT] = 1 if new else None
     assert await _file() == int(new)
     sent = _filing_tx(filing)
     assert sent[3] == pg_learnings.UPSERT
     assert (pg_learnings._SUPPORT_UP in sent) is new
     assert pg_learnings._SUPPORT_SET not in sent
+    # The rule is filed, so whether it was promoted is not read.
+    assert pg_learnings.RULE_PROMOTED not in filing.statements()
+
+
+async def test_a_session_restating_a_rule_it_backs_writes_nothing_and_opens_no_transaction(
+    filing: _DB,
+) -> None:
+    filing.answers[FIND] = [_PENDING_RULE]
+    filing.answers[_SUPPORTER_EXISTS] = 1
+    assert await _file() == 0
+    assert {t for _, _, t in filing.sent} == {None}
+    assert pg_learnings.RULE_PROMOTED not in filing.statements()
+
+
+@pytest.mark.parametrize("case", ["decided", "already_promoted", "backed"])
+async def test_a_filing_that_writes_no_supporter_checks_no_quote(
+    monkeypatch: pytest.MonkeyPatch, filing: _DB, case: str
+) -> None:
+    """The user's quote matches a pattern, but no quote is stored: no hit is counted."""
+    from types import SimpleNamespace
+
+    async def find_match(*, value: str, **_: Any) -> Any:
+        return SimpleNamespace(pattern_id="p", scope="global") if "refund my" in value else None
+
+    note_hit = AsyncMock()
+    monkeypatch.setattr(blacklist_guard, "find_match", find_match)
+    monkeypatch.setattr(blacklist_guard, "note_hit", note_hit)
+    if case == "decided":
+        filing.answers[FIND] = [{**_PENDING_RULE, "status": "rejected"}]
+    elif case == "already_promoted":
+        filing.answers[pg_learnings.RULE_PROMOTED] = {"live": True, "headless": []}
+    else:
+        filing.answers[FIND] = [_PENDING_RULE]
+        filing.answers[_SUPPORTER_EXISTS] = 1
+    assert await _file() == 0
+    note_hit.assert_not_awaited()
+    assert filing.drops == ([] if case == "backed" else [("learnings.file", case)])
+    # A new supporter's quote is checked, counted and stored blank.
+    filing.answers[_SUPPORTER_EXISTS] = None
+    filing.answers[FIND] = [_PENDING_RULE]
+    filing.answers[_SUPPORTER_INSERT] = 1
+    assert await _file() == 1
+    note_hit.assert_awaited_once_with("p")
+    ((_, args, _),) = [s for s in filing.sent if s[0].startswith(_SUPPORTER_INSERT)]
+    assert args[8] == "" and args[9].startswith(_RULE)
 
 
 async def test_a_filing_set_its_counters_even_when_its_supporter_row_was_there(
@@ -659,6 +726,7 @@ async def test_a_filing_set_its_counters_even_when_its_supporter_row_was_there(
 ) -> None:
     """A supporter the boot's copy moved with no candidate: the filing that creates the
     candidate counts it."""
+    filing.answers[_SUPPORTER_EXISTS] = 1
     filing.answers[_SUPPORTER_INSERT] = None
     assert await _file() == 1
     assert _filing_tx(filing)[-1] == pg_learnings._SUPPORT_SET
@@ -751,9 +819,10 @@ def rollup(monkeypatch: pytest.MonkeyPatch, db: _DB, ch: _CH) -> dict[str, Any]:
     return state
 
 
-async def test_a_members_rollup_reads_its_admitted_namespaces_alone(
+async def test_a_members_rollup_reads_its_listed_namespaces_alone_with_no_clickhouse_statement(
     monkeypatch: pytest.MonkeyPatch, rollup: dict[str, Any], db: _DB, ch: _CH
 ) -> None:
+    """A member's filter admits exactly the names it lists, so they are read as they are."""
     scope = context.OrgScopeFilter(
         accessible=True,
         where=" AND namespace IN {ns_list:Array(String)}",
@@ -765,7 +834,7 @@ async def test_a_members_rollup_reads_its_admitted_namespaces_alone(
     out = await learnings.handle_learnings_quality(LearningsQualityInput(org=ORG))
     ((sql, args, _),) = db.sent
     assert "namespace = ANY($2::text[])" in sql and args[1] == ["a", "b"]
-    assert ch.sent[0][1]["admit_names"] == ["a", "b"]  # resolved before the statement
+    assert ch.sent == []
     assert [(r.namespace, r.approve_ratio) for r in out.rows] == [("a", 0.5)]
     assert rollup["shape"] == []
 
@@ -816,7 +885,7 @@ async def test_admitted_cuts_the_names_to_one_parameters_bound(
 async def test_the_reminders_drafts_count_reads_the_private_drafts_that_hold_their_text(
     db: _DB,
 ) -> None:
-    await learnings_repo.quality_counts(ORG, [NS], private_drafts=True)
+    await pg_learnings.quality_counts(ORG, [NS], private_drafts=True)
     ((sql, args, _),) = db.sent
     assert "proposed_value <> ''" in sql and pg_learnings.PRIVATE_KINDS_SQL in sql
     assert args == (ORG, [NS])

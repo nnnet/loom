@@ -327,8 +327,8 @@ class OrgScopeFilter:
     (none in scope, or classification unreadable); return empty.
     Otherwise append ``where`` + ``params``; every filter `resolve_org_scope`
     returns, the widest included, leaves out the mirrors. ``names`` are the
-    namespaces a member's scope lists, None for a scope that admits the org but
-    for its exclusions.
+    namespaces a member's scope lists, exactly those its filter admits, None for a
+    scope that admits the org but for its exclusions.
     """
 
     accessible: bool

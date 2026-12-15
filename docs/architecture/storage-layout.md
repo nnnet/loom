@@ -224,7 +224,8 @@ The learnings queue binds parameters both ways. An org's rollup (`learnings.qual
 groups its candidates in Postgres and keeps the namespaces the caller's scope admits
 through `context.admitted` (`server/auth/context.py`), which applies the scope's
 ClickHouse filter to the names bound as an array, one statement per parameter's worth of
-names, reading no table; a member's names go through it before the Postgres read. A user
+names, reading no table. A member's scope admits exactly the names it lists, so a
+member's rollup reads those names in Postgres with no ClickHouse statement. A user
 erasure's `pg_learnings.delete` step reads `loom.knowledge_reports` with the (namespace,
 report) pairs of each page of curator drafts. Whether an assistant rule is served
 (`rule_promoted`) no longer crosses the stores: it joins the candidates with

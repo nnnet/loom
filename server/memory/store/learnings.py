@@ -5,9 +5,14 @@ collapsed on (org, namespace, candidate_id); a review writes a newer
 version. learnings_supporters holds one append-only row per (candidate,
 user, session) behind an `assistant_turn` rule, with that user's quotes.
 
-Under the Postgres authority the queue lives in Postgres alone (`pg_learnings`): each
-function here answers from there, and the ClickHouse tables keep only what a
-ClickHouse-only build left.
+Under the Postgres authority the queue lives in Postgres alone (`pg_learnings`), and the
+ClickHouse tables keep only what a ClickHouse-only build left. Every function here is
+mode-safe on purpose: under that authority it answers from Postgres whoever calls it, a
+seeding test or tool as well as a request, so none writes ClickHouse's queue there. The
+three with no Postgres arm say they are ClickHouse-only: `insert_supporter`, whose row
+Postgres writes only with its candidate's counters, and the two rollup helpers
+`pg_learnings.quality_counts` replaces. An operation only the Postgres authority has
+(a decision's compare-and-set, the rollup's counts) is called in `pg_learnings`.
 """
 
 from __future__ import annotations
@@ -610,47 +615,6 @@ async def scrub_private_candidate(org: str, namespace: str, candidate_id: str) -
             "cid": candidate_id,
             "kinds": list(PRIVATE_CANDIDATE_KINDS),
         },
-    )
-
-
-async def decide(
-    org: str,
-    namespace: str,
-    candidate_id: str,
-    read_version: int,
-    *,
-    status: str,
-    decided_at: datetime,
-    decided_by: str,
-    reason: str,
-    version: int,
-) -> str:
-    """Under the Postgres authority, a review's decided row (`pg_learnings.decide`):
-    'decided', 'gone' or 'changed'."""
-    return await pg_learnings.decide(
-        org,
-        namespace,
-        candidate_id,
-        read_version,
-        status=status,
-        decided_at=decided_at,
-        decided_by=decided_by,
-        reason=reason,
-        version=version,
-    )
-
-
-async def quality_counts(
-    org: str,
-    namespaces: Sequence[str] | None,
-    *,
-    source_kind: str | None = None,
-    private_drafts: bool = False,
-) -> list[dict[str, Any]]:
-    """Under the Postgres authority, the rollup's counts by namespace and by whether the
-    kind is private (`pg_learnings.quality_counts`)."""
-    return await pg_learnings.quality_counts(
-        org, namespaces, source_kind=source_kind, private_drafts=private_drafts
     )
 
 

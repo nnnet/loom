@@ -188,26 +188,25 @@ async def handle_learnings_quality(
 
 async def _quality_postgres(input: LearningsQualityInput) -> LearningsQualityOutput:
     """`handle_learnings_quality` under the Postgres authority: the counts by namespace
-    and by private kind (`learnings_repo.quality_counts`), kept for the namespaces the
-    caller's scope admits (`context.admitted`). A member's names are resolved first and
-    read alone; an every-namespace scope admits nearly the whole org, so the org is
-    grouped first and the names it holds are filtered, an `org_wide` request. A private
-    group is kept only in a namespace the caller administers."""
+    and by private kind (`pg_learnings.quality_counts`) of the namespaces the caller's
+    scope admits. A member's scope admits exactly the names it lists, which are read
+    alone; an every-namespace scope admits nearly the whole org, so the org is grouped
+    first and the names it holds are filtered (`context.admitted`), an `org_wide`
+    request. A private group is kept only in a namespace the caller administers."""
     from server.auth import context
 
     kind = input.source_kind
     if input.namespace:
-        groups = await learnings_repo.quality_counts(input.org, [input.namespace], source_kind=kind)
+        groups = await pg_learnings.quality_counts(input.org, [input.namespace], source_kind=kind)
     else:
         scope = await context.resolve_org_scope(input.org)
         if not scope.accessible:
             return LearningsQualityOutput(rows=[])
         if scope.names is not None:
-            names = await context.admitted(scope, scope.names)
-            groups = await learnings_repo.quality_counts(input.org, names, source_kind=kind)
+            groups = await pg_learnings.quality_counts(input.org, scope.names, source_kind=kind)
         else:
             note_budget_shape("org_wide")
-            groups = await learnings_repo.quality_counts(input.org, None, source_kind=kind)
+            groups = await pg_learnings.quality_counts(input.org, None, source_kind=kind)
             kept = set(await context.admitted(scope, [str(g["namespace"]) for g in groups]))
             groups = [g for g in groups if g["namespace"] in kept]
     private = sorted({str(g["namespace"]) for g in groups if g["private"]})
@@ -291,8 +290,11 @@ async def handle_learnings_review(
     from fastapi import HTTPException
 
     if pg.enabled():
-        # Before anything is published: the decided row stores both.
-        pg_learnings.require_storable({"reason": input.reason, "approver": input.approver})
+        # Before anything is published: the decided row stores the reason and one of the
+        # two names (`_decided_by`).
+        pg_learnings.require_storable(
+            {"reason": input.reason, "approver": input.approver, "decided_by": deciding_actor()}
+        )
     if input.reason.startswith(curator.REWRITTEN_PREFIX):
         # The prefix marks a rewritten draft: only a rewrite's own record begins with it.
         raise ValidationError(
@@ -345,8 +347,6 @@ async def _review(
     *,
     uncertain: Callable[[bool], None] | None = None,
 ) -> LearningsReviewOutput:
-    from fastapi import HTTPException
-
     if row is not None and row.get("source_kind") in PRIVATE_CANDIDATE_KINDS:
         if not row.get("proposed_value"):
             row = None
@@ -363,13 +363,7 @@ async def _review(
         if not row.get("proposed_value") or not support:
             row = None
     if row is None:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "code": "RESOURCE_NOT_FOUND",
-                "message": f"candidate not found: {input.candidate_id}",
-            },
-        )
+        raise _not_found(input)
 
     now = naive_utc_now()
     target_status: Literal["promoted", "rejected"] = (
@@ -435,10 +429,10 @@ async def _record(
     column is carried from the candidate — `seeded_from_*` keeps its conversation
     back-pointer (read by memory.lineage), and the support counts and proposal time
     stay what learnings.list and the lineage's candidate report."""
-    private = row.get("source_kind") in PRIVATE_CANDIDATE_KINDS
     if pg.enabled():
         await _decide(input, row, status, reason, now, uncertain)
         return
+    private = row.get("source_kind") in PRIVATE_CANDIDATE_KINDS
     if uncertain is not None:
         uncertain(True)
     await learnings_repo.insert_row(
@@ -463,7 +457,7 @@ async def _record(
             "status": status,
             "proposed_at": row.get("proposed_at") if private else row.get("proposed_at") or now,
             "decided_at": now,
-            "decided_by": (deciding_actor() or "learnings-reviewer") if private else input.approver,
+            "decided_by": _decided_by(input, row),
             "decision_reason": reason,
             "version": version_over(int(row.get("version") or 0)),
         }
@@ -483,48 +477,64 @@ async def _decide(
     """`_record` under the Postgres authority: the decision columns over the version the
     review read, never the text. A row an erasure deleted since answers 404, one that
     changed (blanked, scrubbed, decided by another review) is refused; neither wrote
-    anything, so the writer fence is let go at once. Only the commit, whose answer can be
-    lost, leaves it to expire."""
-    from fastapi import HTTPException
-
-    private = row.get("source_kind") in PRIVATE_CANDIDATE_KINDS
-    decided_by = (deciding_actor() or "learnings-reviewer") if private else input.approver
-    pg_learnings.require_storable({"decided_by": decided_by})
+    anything, nor did a wait for the lock past its bound, so the writer fence is let go
+    at once. Only the commit, whose answer can be lost, leaves it to expire."""
     read = int(row.get("version") or 0)
     if uncertain is not None:
         uncertain(True)
-    outcome = await learnings_repo.decide(
-        input.org,
-        input.namespace,
-        str(row["candidate_id"]),
-        read,
-        status=status,
-        decided_at=now,
-        decided_by=decided_by,
-        reason=reason,
-        version=version_over(read),
-    )
+    try:
+        outcome = await pg_learnings.decide(
+            input.org,
+            input.namespace,
+            str(row["candidate_id"]),
+            read,
+            status=status,
+            decided_at=now,
+            decided_by=_decided_by(input, row),
+            reason=reason,
+            version=version_over(read),
+        )
+    except pg_learnings.LearningsBusy:
+        # The lock wait aborted the transaction before its write.
+        if uncertain is not None:
+            uncertain(False)
+        raise
     if uncertain is not None:
         uncertain(False)
     if outcome == "gone":
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "code": "RESOURCE_NOT_FOUND",
-                "message": f"candidate not found: {input.candidate_id}",
-            },
-        )
+        raise _not_found(input)
     if outcome == "changed":
         raise PreconditionFailedError(
             "the candidate changed while it was reviewed; list the queue again and review it"
         )
 
 
+def _decided_by(input: LearningsReviewInput, row: dict[str, Any]) -> str:
+    """The name a decided row records: the deciding person's for a private draft, the
+    caller's `approver` otherwise."""
+    if row.get("source_kind") in PRIVATE_CANDIDATE_KINDS:
+        return deciding_actor() or "learnings-reviewer"
+    return input.approver
+
+
+def _not_found(input: LearningsReviewInput) -> Exception:
+    from fastapi import HTTPException
+
+    return HTTPException(
+        status_code=404,
+        detail={
+            "code": "RESOURCE_NOT_FOUND",
+            "message": f"candidate not found: {input.candidate_id}",
+        },
+    )
+
+
 @contextlib.contextmanager
 def _fenced(uncertain: Callable[[bool], None] | None) -> Iterator[None]:
-    """Mark the org's writer fence uncertain around a draft's write to memory. A refusal
-    raised before any insert releases the fence, and a write of unknown outcome leaves
-    it to expire. `uncertain` is None for a candidate reviewed outside the fence."""
+    """Mark the writer fence (the org's, or under the Postgres authority the namespace's)
+    uncertain around a draft's write to memory. A refusal raised before any insert
+    releases the fence, and a write of unknown outcome leaves it to expire. `uncertain`
+    is None for a candidate reviewed outside the fence."""
     from fastapi import HTTPException
 
     if uncertain is None:
@@ -539,8 +549,8 @@ def _fenced(uncertain: Callable[[bool], None] | None) -> Iterator[None]:
         ValidationError,
         ChecksRequiredError,
     ) as refusal:
-        # No insert is on its way: the org's writer fence is released now. Only a
-        # write of unknown outcome leaves it to expire.
+        # No insert is on its way: the writer fence is released now. Only a write of
+        # unknown outcome leaves it to expire.
         if curator_draft_review.outcome_known(refusal):
             uncertain(False)
         raise

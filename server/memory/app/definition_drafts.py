@@ -147,15 +147,20 @@ async def draft(
                 ),
                 "version": version_over(int(current["version"])),
             }
-            if not pg.enabled():
-                await definition_queue.persist(drafted)
-                row = drafted
-            # Over the placeholder the read found, or nothing once a review decided it.
-            elif await definition_queue.rewrite_null_draft(drafted, int(current["version"])):
+            if await _write_text(drafted, int(current["version"])):
                 row = drafted
     if not await still_valid():
         await learnings.delete_candidate_through(org, namespace, cid, int(row["version"]))
     return cid
+
+
+async def _write_text(drafted: dict[str, Any], read_version: int) -> bool:
+    """The model's text over the placeholder read at `read_version`: under the Postgres
+    authority over that version alone, False once a review decided it or it moved."""
+    if pg.enabled():
+        return await definition_queue.rewrite_null_draft(drafted, read_version)
+    await definition_queue.persist(drafted)
+    return True
 
 
 @asynccontextmanager

@@ -3,7 +3,7 @@
 Under ClickHouse-only a private candidate's write holds the org's writer fence from its
 erasure ledger check through its insert, and the erasure takes the same fence. Under the
 Postgres authority the write, the ledger check and the erasure's deletes each commit in
-one Postgres transaction, ordered by the org's definition lock (`pg_learnings.writing`),
+one Postgres transaction, ordered by the org's definition lock (`pg_learnings.locked`),
 and no fence is taken. A private review's publication commits outside that transaction,
 so it keeps a writer fence, the namespace's (`writing`), which the erasure waits out."""
 
@@ -38,7 +38,9 @@ def _proposed_s(row: dict[str, Any]) -> int:
 async def persist(row: dict[str, Any], *, wait_s: float = 0.0) -> None:
     """Insert a queue row; a private candidate's under the writer fence, waited for up
     to `wait_s` (`lease_writes.FenceUnavailableError` past it), or under the Postgres
-    authority in one transaction with its ledger check (`_checked`)."""
+    authority in one transaction with its ledger check (`_checked`). Mode-safe, as the
+    store's functions are: the drafts' writers call it under ClickHouse-only, and
+    `insert_first` or `rewrite_null_draft` under the Postgres authority."""
     if row.get("source_kind") not in PRIVATE_CANDIDATE_KINDS:
         await learnings.insert_row(row)
         return
@@ -75,7 +77,7 @@ async def _checked[T](
     since_s = _proposed_s(row)
     org, namespace = str(row["org"]), str(row["namespace"])
     pg_learnings.require_storable(pg_learnings.candidate_row(row))
-    async with pg_learnings.writing(org) as conn:
+    async with pg_learnings.locked(org) as conn:
         if await ledger_reads.evidence_erased_on(conn, org, namespace, since_s):
             raise EvidenceErased("the candidate evidence may have been erased")
         return await write(conn, row)
