@@ -111,7 +111,7 @@ async def run_pass() -> dict[str, Any]:
     with record_pass(WORKER) as rec:
         cursor = _cursor()
         now = int(time.time())
-        interval = settings.erasure_compaction_interval_hours * 3600
+        interval = _interval_s()
         if cursor is not None:
             last, clean = cursor
             _publish(clean + interval)
@@ -169,6 +169,11 @@ async def run_pass() -> dict[str, Any]:
         )
         rec.outcome = {"tables": applied, "left": len(left_tables), "stamped": stamped}
     return rec.outcome
+
+
+def _interval_s() -> int:
+    """Seconds between the starts of two passes, read at each look: a live setting."""
+    return settings.erasure_compaction_interval_hours * 3600
 
 
 def _cursor() -> tuple[int, int] | None:
