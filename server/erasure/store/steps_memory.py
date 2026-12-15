@@ -1603,7 +1603,7 @@ async def delete_documents_by_user(
 # named one may since have been replaced and merged away) and from their
 # documents, originals and extraction artifacts alike, so bytes whose catalog
 # row never landed are found too.
-_USERS_OWN_ORIGINALS = (
+_USERS_ORIGINALS = (
     "SELECT DISTINCT namespace, sha FROM ("
     " SELECT namespace, toString(sha256) AS sha FROM loom.blob_uploads"
     " WHERE org = {org:String} AND user_id = {uid:String}"
@@ -1620,12 +1620,28 @@ _USERS_OWN_ORIGINALS = (
     " UNION ALL SELECT namespace, artifact_sha256 FROM loom.documents FINAL"
     " WHERE org = {org:String} AND user_id != {uid:String} AND artifact_sha256 != ''"
     " AND superseded_at IS NULL"
+)
+_OTHERS_UPLOADS_HOLD = (
     " UNION ALL SELECT namespace, toString(sha256) FROM loom.knowledge_uploads"
     " WHERE org = {org:String} AND user_id != {uid:String} AND expires_at > now64(3)"
+)
+_OTHERS_INGESTIONS_HOLD = (
     " UNION ALL SELECT namespace, toString(sha256) FROM loom.knowledge_ingestions FINAL"
     " WHERE org = {org:String} AND user_id != {uid:String}"
     " AND state IN ('pending', 'processing'))"
 )
+_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + _OTHERS_UPLOADS_HOLD + _OTHERS_INGESTIONS_HOLD
+# Under the Postgres authority the uploads are Postgres's: `_others_owed_originals` reads
+# other users' for the pairs of a batch, so none of theirs is bound into ClickHouse.
+_PG_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + _OTHERS_INGESTIONS_HOLD
+
+
+def _users_own_originals() -> str:
+    from server.core import pg
+
+    return _PG_USERS_OWN_ORIGINALS if pg.enabled() else _USERS_OWN_ORIGINALS
+
+
 # The catalog rows of those originals, by the pairs bound: reading the subquery
 # again could name rows whose objects the step did not delete.
 _USERS_OWN_BLOBS = (
@@ -1906,7 +1922,7 @@ async def _still_own(
     between is read there."""
     owed = await _others_owed_originals(org, user_id, pairs)
     rows = await ch.query_all(
-        f"SELECT namespace, sha FROM ({_USERS_OWN_ORIGINALS})"
+        f"SELECT namespace, sha FROM ({_users_own_originals()})"
         " WHERE (namespace, sha) IN {pairs:Array(Tuple(String, String))}",
         params={"org": org, "uid": user_id, "pairs": pairs},
     )
@@ -1916,8 +1932,8 @@ async def _still_own(
 async def _others_owed_originals(org: str, user_id: str, pairs: list[_Original]) -> set[_Original]:
     """Under the Postgres authority, which of `pairs` (namespace, sha) the originals and
     extraction artifacts of other writers' unpublished commits in the org are, or the
-    originals their open ingestion jobs read: one batch's worth at most, however many
-    deliveries or jobs are open."""
+    originals their open ingestion jobs read or their unexpired uploads hold: one batch's
+    worth at most, however many deliveries, jobs or uploads are open."""
     from server.core import pg
 
     # No delivery or job holds an org, or a namespace, Postgres cannot store.
@@ -1935,7 +1951,10 @@ async def _others_owed_originals(org: str, user_id: str, pairs: list[_Original])
         f"WHERE org = $1 AND {NEEDS_ORIGINAL} AND {in_pairs}{others} "
         "UNION SELECT namespace, sha FROM (SELECT namespace, row->>'sha256' AS sha "
         f"FROM loom.knowledge_jobs WHERE org = $1 AND {OPEN_JOB}{others}) AS j "
-        f"WHERE {in_pairs}",
+        f"WHERE {in_pairs} "
+        "UNION SELECT namespace, sha256 FROM loom.knowledge_uploads "
+        "WHERE org = $1 AND expires_at > now() AND (namespace, sha256) IN "
+        f"(SELECT * FROM unnest($2::text[], $3::text[])){others}",
         *args,
     )
     return {(str(r["namespace"]), str(r["sha"])) for r in rows}
@@ -1947,7 +1966,7 @@ async def _erase_user_originals_by_batch(org: str, user_id: str, ch: _CHClient) 
     With a bucket, its objects go before and after its rows, but for the writes other
     users' upload records locate, which keep their objects and rows; a row left naming
     a deleted object goes last."""
-    rows = await ch.query_all(_USERS_OWN_ORIGINALS, params={"org": org, "uid": user_id})
+    rows = await ch.query_all(_users_own_originals(), params={"org": org, "uid": user_id})
     pairs = sorted((str(r["namespace"]), str(r["sha"])) for r in rows)
     n = 0
     # As many originals per statement as one bound parameter carries.

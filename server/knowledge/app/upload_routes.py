@@ -162,9 +162,10 @@ async def _store(
     sha256: str,
 ) -> JSONResponse:
     """Read, check and store the file; answers the upload."""
+    from server.core import pg
     from server.knowledge.app import document_rules
     from server.knowledge.app.writes import authorship_of
-    from server.knowledge.store import blobs, ingestions
+    from server.knowledge.store import blobs, ingestions, pg_uploads
 
     data = await _read_body(request, settings.knowledge_upload_max_bytes)
     if not data:
@@ -187,7 +188,10 @@ async def _store(
         author=author,
         ttl_s=settings.knowledge_upload_ttl_seconds,
     )
-    await ingestions.insert_upload(row)
+    if pg.enabled():
+        await pg_uploads.insert(row)
+    else:
+        await ingestions.insert_upload(row)
     return JSONResponse(
         {
             "upload_id": row["upload_id"],

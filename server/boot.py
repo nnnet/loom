@@ -452,7 +452,15 @@ async def carry_clickhouse_only_rows(ch: Any) -> None:
 # each step's name and the function that makes its `mode_steps.Step` from the ClickHouse
 # client and the scopes it leaves out, importing its plane's module itself. The CLI refuses
 # to run a saga until each has passed (`server.cli._ch.check_mode_steps`).
-MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {}
+def _knowledge_uploads(ch: Any, unfinished: Unfinished) -> Step:
+    from server.knowledge.app import uploads_boot
+
+    return uploads_boot.mode_step(ch, unfinished)
+
+
+MODE_STEPS: dict[str, Callable[[Any, Unfinished], Step]] = {
+    "queue_carried:knowledge_uploads": _knowledge_uploads,
+}
 
 
 async def carry_moved_queues(ch: Any) -> None:

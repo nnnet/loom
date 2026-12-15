@@ -59,6 +59,7 @@ TABLE_CLASSES: Mapping[str, str] = {
     "knowledge_deliveries": "empty by design",
     "erased_documents": "empty by design",
     "knowledge_jobs": "drained first",
+    "knowledge_uploads": "empty by design",
     "jobs": "empty by design",
     "job_users": "empty by design",
     "job_memories": "empty by design",

@@ -39,7 +39,7 @@ from server.knowledge.api.models_knowledge import (
     KnowledgeIngestStatusInput,
 )
 from server.knowledge.app import ingest, ingest_run
-from server.knowledge.store import ingestions, pg_jobs
+from server.knowledge.store import ingestions, pg_jobs, pg_uploads
 from server.knowledge.store.documents import DocumentRow
 from tests.unit.source_claims_fake import heads_from_reads
 
@@ -399,6 +399,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(ingestions, "insert_ingestion", insert_ingestion)
     monkeypatch.setattr(ingestions, "get_ingestion", get_ingestion)
     monkeypatch.setattr(ingestions, "get_upload", get_upload)
+    monkeypatch.setattr(pg_uploads, "get", get_upload)  # the uploads under either authority
     monkeypatch.setattr(blobs, "read", read)
     monkeypatch.setattr(blobs, "put", put)
     monkeypatch.setattr(blobs, "locate", locate)
@@ -2509,6 +2510,39 @@ def _status(job_id: str) -> Any:
             KnowledgeIngestStatusInput(org="o", namespace="ns", ingestion_id=job_id)
         )
     )
+
+
+def test_under_postgres_an_upload_is_stored_and_ingested_from_postgres_alone(
+    world: World, client: Any, on_pg: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The upload's row goes to Postgres and knowledge.ingest reads it there; neither sends
+    a statement to ClickHouse's loom.knowledge_uploads."""
+
+    async def clickhouse(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("a statement on ClickHouse's loom.knowledge_uploads")
+
+    held: dict[str, dict[str, Any]] = {}
+
+    async def insert(row: dict[str, Any]) -> None:
+        held[row["upload_id"]] = dict(row)
+
+    async def get(org: str, ns: str, upload_id: str) -> dict[str, Any] | None:
+        row = held.get(upload_id)
+        return dict(row) if row and (row["org"], row["namespace"]) == (org, ns) else None
+
+    monkeypatch.setattr(ingestions, "insert_upload", clickhouse)
+    monkeypatch.setattr(ingestions, "get_upload", clickhouse)
+    monkeypatch.setattr(pg_uploads, "insert", insert)
+    monkeypatch.setattr(pg_uploads, "get", get)
+    r = _post(client, SQL, content_type="application/sql")
+    assert r.status_code == 201, r.text
+    upload_id = r.json()["upload_id"]
+    assert held[upload_id]["sha256"] == hashlib.sha256(SQL).hexdigest()
+    job_id = _ingest(world, upload_id)
+    job = world.held[job_id]["row"]
+    assert (job["upload_id"], job["sha256"]) == (upload_id, held[upload_id]["sha256"])
+    with pytest.raises(NotFoundError):
+        _ingest(world, upload_id, namespace="other")
 
 
 def test_under_postgres_a_job_is_committed_run_and_projected(world: World, on_pg: None) -> None:

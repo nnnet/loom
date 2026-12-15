@@ -29,11 +29,11 @@ sent before then starts within the transit allowance of the lease's end
 within that bound.
 
 `pg_knowledge.delete` does the same for knowledge documents: it removes the scope's
-heads, deliveries, ingestion jobs and dataset catalog rows, and a namespace's source
-worker metadata (`_PG_WORKER_METADATA`), under the namespaces' document lock, keeps the
-document ids of every version of the scope's documents as evidence that refuses a
-write built from them (`loom.erased_documents`), and waits out the removed deliveries'
-publishers.
+heads, deliveries, ingestion jobs, uploads and dataset catalog rows, and a namespace's
+source worker metadata (`_PG_WORKER_METADATA`), under the namespaces' document lock,
+keeps the document ids of every version of the scope's documents as evidence that
+refuses a write built from them (`loom.erased_documents`), and waits out the removed
+deliveries' publishers.
 """
 
 from __future__ import annotations
@@ -480,12 +480,13 @@ async def delete_pg_memory_by_user(org: str, user_id: str) -> int:
 
 
 async def _erase_knowledge(org: str, namespaces: list[str] | None, user_id: str | None) -> int:
-    """The scope's knowledge heads, deliveries, ingestion jobs and dataset catalog rows
-    (`loom.knowledge_heads`, `loom.knowledge_deliveries`, `loom.knowledge_jobs`,
-    `loom.knowledge_datasets`) and a namespace's source worker enrollment, account,
-    approval and reader rows (`_PG_WORKER_METADATA`) out of Postgres, their documents'
-    ids kept as deletion evidence, then the wait for the publishers of those deliveries,
-    so the documents step below finds every copy they could land."""
+    """The scope's knowledge heads, deliveries, ingestion jobs, uploads and dataset catalog
+    rows (`loom.knowledge_heads`, `loom.knowledge_deliveries`, `loom.knowledge_jobs`,
+    `loom.knowledge_uploads`, `loom.knowledge_datasets`) and a namespace's source worker
+    enrollment, account, approval and reader rows (`_PG_WORKER_METADATA`) out of
+    Postgres, their documents' ids kept as deletion evidence, then the wait for the
+    publishers of those deliveries, so the documents step below finds every copy they
+    could land."""
     import asyncpg
 
     # A user's scope can grow by a namespace that sorts before one it holds, against a
@@ -561,6 +562,12 @@ async def _erase_knowledge_once(
             org,
             arg,
         )
+        uploads = await conn.fetchval(
+            f"WITH gone AS (DELETE FROM loom.knowledge_uploads WHERE {where} RETURNING 1)"
+            " SELECT count(*) FROM gone",
+            org,
+            arg,
+        )
         catalog = await conn.fetchval(
             f"WITH gone AS (DELETE FROM loom.knowledge_datasets WHERE {where} RETURNING 1)"
             " SELECT count(*) FROM gone",
@@ -571,7 +578,7 @@ async def _erase_knowledge_once(
         # Last: the counter row is held only to the commit, never across the reads above.
         live = sum(1 for r in heads if r["live"])
         await usage_counts.apply(conn, org, org_quota.DOCUMENTS, -live, key=org)
-    count = len(heads) + len(leases) + int(jobs) + int(catalog) + worker_metadata
+    count = len(heads) + len(leases) + int(jobs) + int(uploads) + int(catalog) + worker_metadata
     return count, [*left, *earlier]
 
 
@@ -899,6 +906,7 @@ PG_CENSUS: dict[str, str] = {
     "pg:loom.knowledge_heads": "pg_knowledge.delete",
     "pg:loom.knowledge_deliveries": "pg_knowledge.delete",
     "pg:loom.knowledge_jobs": "pg_knowledge.delete",
+    "pg:loom.knowledge_uploads": "pg_knowledge.delete",
     "pg:loom.mcp_worker_enrollment_challenges": "pg_knowledge.delete",
     "pg:loom.mcp_worker_accounts": "pg_knowledge.delete",
     "pg:loom.mcp_worker_approvals": "pg_knowledge.delete",
@@ -1069,11 +1077,11 @@ PG_NO_MEMORY_CONTENT: dict[str, str] = {
 }
 
 
-# The Postgres tables a namespace's memory, knowledge documents, ingestion jobs, datasets,
-# source worker metadata or jobs live in, which the in-use check reads. A redaction's row is
-# not among them: it would hold the namespace in use for the journal's horizon after its
-# last memory went. Nor is the journal: each of its rows has its revision, and a statement
-# on it plans and locks every hourly partition.
+# The Postgres tables a namespace's memory, knowledge documents, ingestion jobs, uploads,
+# datasets, source worker metadata or jobs live in, which the in-use check reads. A
+# redaction's row is not among them: it would hold the namespace in use for the journal's
+# horizon after its last memory went. Nor is the journal: each of its rows has its
+# revision, and a statement on it plans and locks every hourly partition.
 PG_IN_USE_TABLES = (
     "loom.memory_current",
     "loom.memory_revisions",
@@ -1081,6 +1089,7 @@ PG_IN_USE_TABLES = (
     "loom.knowledge_heads",
     "loom.knowledge_deliveries",
     "loom.knowledge_jobs",
+    "loom.knowledge_uploads",
     *_PG_WORKER_METADATA,
     "loom.knowledge_datasets",
     *_PG_SUITES,
@@ -1090,10 +1099,10 @@ PG_IN_USE_TABLES = (
 
 async def pg_holds_namespace(org: str, namespace: str) -> bool:
     """Whether the Postgres authority holds a memory head, revision or staged vectors, a
-    knowledge document head or delivery, an ingestion job, a dataset catalog row, a
-    source worker enrollment challenge, approval, account or reader row, or a job of (org,
-    namespace): one committed but not yet delivered to ClickHouse is in no census table
-    there."""
+    knowledge document head or delivery, an ingestion job, an upload, a dataset catalog
+    row, a source worker enrollment challenge, approval, account or reader row, or a job
+    of (org, namespace): one committed but not yet delivered to ClickHouse is in no
+    census table there."""
     if not pg.enabled() or pg.unstorable(org) or pg.unstorable(namespace):
         return False
     branches = [f"SELECT 1 FROM {t} WHERE org = $1 AND namespace = $2" for t in PG_IN_USE_TABLES]

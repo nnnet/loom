@@ -6131,6 +6131,24 @@ full stop covers it.
      `tests/integration/test_mode_steps_pg.py` check the steps and the gate; the
      mixed-version gate does not check this rule.
 
+290. **Knowledge uploads live in Postgres under the Postgres authority**
+     (`loom.knowledge_uploads`, Postgres migration `051_knowledge_uploads.sql`): N's
+     `knowledge.upload` writes the upload row to Postgres and `knowledge.ingest` reads
+     it there, so a replica reads the upload another replica just wrote. Blob garbage
+     collection keeps a blob an unexpired Postgres upload names, user erasure deletes
+     the user's Postgres uploads and keeps an original another user's upload holds, and
+     the retention sweep deletes an upload 7 days past its expiry. N's first boot runs
+     the step `queue_carried:knowledge_uploads`, which copies the unexpired ClickHouse
+     uploads into Postgres and then deletes every row of the ClickHouse table. N-1
+     writes uploads to ClickHouse alone, where N neither reads nor collects them: N is
+     the first release after 1.4, whose upgrade is a full stop, so no N-1 process runs
+     beside N. Under the ClickHouse authority N writes and reads `loom.knowledge_uploads`
+     in ClickHouse with the statements N-1 runs. A rollback is the full stop's restore;
+     N-1 ignores the Postgres table, and an upload made on N is not found by N-1's
+     ingest. `tests/unit/test_knowledge_uploads_pg.py` and
+     `tests/integration/test_knowledge_uploads_pg.py` check the paths; the
+     mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)

@@ -2,7 +2,9 @@
 jobs that extract (through the extractor service), chunk, embed and publish them.
 
 An upload is one row, written once after its bytes are stored and checked; it
-holds the original from the sweep until `expires_at`. An ingestion is a
+holds the original from the sweep until `expires_at`. Under the Postgres authority the
+uploads are Postgres's (`pg_uploads`): its first boot copies the unexpired rows of this
+table and then empties it (`unexpired_uploads`, `clear_uploads`). An ingestion is a
 ReplacingMergeTree(version) row per state change, read with FINAL; every new
 version carries every column forward (`ingestion_row`).
 """
@@ -180,6 +182,43 @@ async def get_upload(
         params={"org": org, "ns": namespace, "id": upload_id},
     )
     return {**row, "upload_id": str(row["upload_id"])} if row else None
+
+
+async def unexpired_uploads(
+    after: Sequence[str] | None, limit: int, *, ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """Up to `limit` unexpired uploads past the key `after` (org, namespace, upload_id) in
+    the table's key order, every column: a page of the copy the first boot under the
+    Postgres authority makes (`server/knowledge/app/uploads_boot.py`). The expiry is read
+    first (PREWHERE), so the other columns are read only in granules holding a page row."""
+    ch = ch or _default_client()
+    where = ""
+    params: dict[str, Any] = {"lim": int(limit)}
+    if after is not None:
+        # The plain bound is what the key analysis uses; the tuple orders within it.
+        where = (
+            " WHERE org >= {org:String}"
+            " AND (org, namespace, upload_id) > ({org:String}, {ns:String}, {id:UUID})"
+        )
+        params.update(org=after[0], ns=after[1], id=after[2])
+    rows = await ch.query_all(
+        "SELECT org, namespace, upload_id, toString(sha256) AS sha256, size, filename,"
+        " toString(content_type) AS content_type, toString(format) AS format, agent, user_id,"
+        " session_id, actor, toString(source_class) AS source_class, created_at, expires_at"
+        f" FROM {UPLOADS} PREWHERE expires_at > now64(3){where}"
+        " ORDER BY org, namespace, upload_id LIMIT {lim:UInt32}",
+        params=params,
+    )
+    return [{**r, "upload_id": str(r["upload_id"])} for r in rows]
+
+
+async def clear_uploads(*, ch: _CHClient | None = None) -> None:
+    """Submit the delete of every upload, not waited for: under the Postgres authority no
+    path reads the table once the first boot copied the unexpired ones."""
+    ch = ch or _default_client()
+    await ch.execute(
+        "ALTER TABLE loom.knowledge_uploads DELETE WHERE 1 SETTINGS mutations_sync = 0"
+    )
 
 
 async def insert_cancel(
@@ -363,11 +402,23 @@ async def versions(
     return out
 
 
+# The originals the namespace's open ingestions need.
+INGESTIONS_HELD_SQL = (
+    f"SELECT toString(sha256) AS sha FROM {INGESTIONS} FINAL"
+    " WHERE org = {org:String} AND namespace = {ns:String} AND state IN ('pending', 'processing')"
+)
 # The originals the namespace's unexpired uploads and open ingestions need.
 HELD_SQL = (
     f"SELECT toString(sha256) AS sha FROM {UPLOADS}"
     " WHERE org = {org:String} AND namespace = {ns:String} AND expires_at > now64(3)"
-    " UNION DISTINCT"
-    f" SELECT toString(sha256) AS sha FROM {INGESTIONS} FINAL"
-    " WHERE org = {org:String} AND namespace = {ns:String} AND state IN ('pending', 'processing')"
+    f" UNION DISTINCT {INGESTIONS_HELD_SQL}"
 )
+
+
+def held_sql() -> str:
+    """The ClickHouse read of the originals a namespace's uploads and ingestions hold. Under
+    the Postgres authority the uploads are Postgres's (`pg_uploads.held_among`), so it
+    reads the ingestions alone, and no upload's sha is bound into a ClickHouse statement."""
+    from server.core import pg
+
+    return INGESTIONS_HELD_SQL if pg.enabled() else HELD_SQL

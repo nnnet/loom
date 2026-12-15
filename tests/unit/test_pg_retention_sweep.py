@@ -20,7 +20,7 @@ import pytest
 from pydantic import ValidationError
 
 from server.core import idempotency, pg
-from server.knowledge.store import pg_documents, pg_jobs
+from server.knowledge.store import pg_documents, pg_jobs, pg_uploads
 from server.memory.store import pg_memory
 from server.observability import pg_pipeline
 from server.settings import Settings, settings
@@ -525,6 +525,7 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         (pg_documents, "sweep_erasure_evidence", "erasure_evidence_age"),
         (pg_documents, "sweep_settled", "settled_age"),
         (pg_jobs, "expire", "expired_age"),
+        (pg_uploads, "expire", "expired_age"),
     ):
         d, a = fake(f"{module.__name__}.{delete}", rows)
         monkeypatch.setattr(module, delete, d)
@@ -548,7 +549,7 @@ def _fake_worker_stores(monkeypatch: pytest.MonkeyPatch, rows: int) -> dict[str,
         ),
         (
             "server.knowledge.workers.pg_retention_sweep",
-            ["expired_evidence", "swept_settled", "expired_jobs"],
+            ["expired_evidence", "swept_settled", "expired_jobs", "expired_uploads"],
         ),
     ],
 )
@@ -643,6 +644,7 @@ def _fetchrow(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[tuple[str, t
         (lambda after: pg_documents.sweep_erasure_evidence(50, after), "erased_at"),
         (lambda after: pg_documents.sweep_settled(50, after), "lease_until"),
         (lambda after: pg_jobs.expire(50, after), "updated_at"),
+        (lambda after: pg_uploads.expire(50, after), "expires_at"),
     ],
 )
 async def test_each_sweep_returns_its_count_and_largest_key_and_binds_after(
@@ -697,6 +699,7 @@ def _fetchval(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[tuple[str, t
         pg_documents.erasure_evidence_age,
         pg_documents.settled_age,
         pg_jobs.expired_age,
+        pg_uploads.expired_age,
     ],
 )
 async def test_a_due_age_is_zero_for_none_and_binds_the_cursor(

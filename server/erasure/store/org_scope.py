@@ -159,6 +159,7 @@ PG_ORG_BATCHES: tuple[Batch, ...] = (
     ),
     Batch("loom.knowledge_heads", (("namespace", "text"), ("source_uri", "text"))),
     Batch("loom.knowledge_jobs", (("namespace", "text"), ("ingestion_id", "text"))),
+    Batch("loom.knowledge_uploads", (("namespace", "text"), ("upload_id", "uuid"))),
     Batch(
         "loom.knowledge_datasets",
         (
