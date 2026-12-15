@@ -354,6 +354,35 @@ def test_a_pending_job_with_a_cancel_reads_cancelled() -> None:
     assert (q["latest_state"], int(q["open_jobs"])) == ("pending", 1)
 
 
+def test_under_postgres_the_cancels_postgres_holds_are_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under the Postgres authority a cancel is the job's in Postgres: the bound ids say
+    which pending job reads cancelled, and loom.knowledge_ingest_cancels is not read."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    uris = ["files/cancelled.md", "docs/queued.md"]
+
+    def states(cancels: list[str]) -> dict[str, str]:
+        rows = _go(
+            store.source_jobs("o", "ns", uris, lease_s=LEASE_S, cancels=cancels, ch=_Local())
+        )
+        return {r["source_uri"]: r["latest_state"] for r in rows}
+
+    # The cancels table holds job 17's row; Postgres says job 1 is cancelled.
+    assert states([_id(1)]) == {"files/cancelled.md": "pending", "docs/queued.md": "cancelled"}
+    assert states([]) == {"files/cancelled.md": "pending", "docs/queued.md": "pending"}
+    h = _go(store.ingestion_health("o", "ns", lease_s=LEASE_S, cancels=[_id(17)], ch=_Local()))
+    assert (int(h["pending"]), int(h["cancelled"])) == (4, 2)
+    listed = _go(
+        store.sources_without_document(
+            "o", "ns", limit=50, lease_s=LEASE_S, cancels=[_id(1)], ch=_Local()
+        )
+    )
+    assert {r["source_uri"]: r["latest_state"] for r in listed}["docs/queued.md"] == "cancelled"
+
+
 def test_sources_without_a_document_are_listed_newest_first() -> None:
     rows = _go(store.sources_without_document("o", "ns", limit=3, lease_s=LEASE_S, ch=_Local()))
     assert [r["source_uri"] for r in rows] == [

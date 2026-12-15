@@ -1655,20 +1655,20 @@ async def test_inspect_counts_a_job_whose_latest_version_clickhouse_does_not_hol
     async def lost(*_: object, **__: object) -> None:
         raise TimeoutError("the projection did not land")
 
-    taken = await pg_jobs.take(org, ns, row["ingestion_id"])
+    taken = await pg_jobs.take(org, ns, row["ingestion_id"], ttl_s=60)
     assert taken is not None
     with monkeypatch.context() as m:
         m.setattr(ingestions, "insert_ingestion", lost)
         saved = ingestions.ingestion_row(row, state="failed", stage="parse")
-        assert await pg_jobs.save(saved, taken[0]) == "saved"
+        assert await pg_jobs.save(saved, taken.token) == "saved"
 
     after = await call("knowledge.inspect", {"sample_limit": 10})
     assert (
         "ingestions.projection: 1 ingestion job(s) whose latest state ClickHouse does not "
-        "hold yet; the ingestion sections and the listed jobs may miss them or show an "
-        "older state"
+        "hold (an ended one's until it expires); the ingestion sections and the listed jobs "
+        "may miss them or show an older state"
     ) in after["skipped"]
-    assert after["ingestions"]["pending"] == 1  # ClickHouse's older copy
+    assert after["ingestions"]["pending"] == 1  # ClickHouse's older copy, until it expires
 
 
 async def _live_versions(org: str, ns: str, uri: str) -> set[int]:

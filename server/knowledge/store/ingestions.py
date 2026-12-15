@@ -339,29 +339,6 @@ async def due(
     return [_job(r) for r in rows]
 
 
-async def older_open(job: dict[str, Any], *, limit: int, ch: _CHClient | None = None) -> list[str]:
-    """The ids of the `limit` oldest open jobs of `job`'s source created before it: the
-    queue runs a source's jobs one at a time, oldest first. Ties of one millisecond go
-    by the id's text, as `due` and `pg_jobs`' queue order them."""
-    ch = ch or _default_client()
-    rows = await ch.query_all(
-        f"SELECT toString(ingestion_id) AS id FROM {INGESTIONS} FINAL WHERE org = {{org:String}}"
-        " AND namespace = {ns:String} AND source_uri = {uri:String}"
-        f" AND state IN ('pending', 'processing') AND {UNEXPIRED}"
-        " AND (created_at, toString(ingestion_id)) < ({at:DateTime64(3)}, {id:String})"
-        " ORDER BY created_at, toString(ingestion_id) LIMIT {lim:UInt32}",
-        params={
-            "org": job["org"],
-            "ns": job["namespace"],
-            "uri": job["source_uri"],
-            "at": job["created_at"],
-            "id": job["ingestion_id"],
-            "lim": int(limit),
-        },
-    )
-    return [str(r["id"]) for r in rows]
-
-
 async def open_for_source(
     org: str, namespace: str, source_uri: str, *, limit: int, ch: _CHClient | None = None
 ) -> list[str]:
@@ -402,23 +379,13 @@ async def versions(
     return out
 
 
-# The originals the namespace's open ingestions need.
-INGESTIONS_HELD_SQL = (
-    f"SELECT toString(sha256) AS sha FROM {INGESTIONS} FINAL"
-    " WHERE org = {org:String} AND namespace = {ns:String} AND state IN ('pending', 'processing')"
-)
-# The originals the namespace's unexpired uploads and open ingestions need.
+# The originals the namespace's unexpired uploads and open ingestions need. Under the
+# Postgres authority both are Postgres's (`pg_uploads.held_among`,
+# `pg_documents.owed_originals`), and no ClickHouse read takes them.
 HELD_SQL = (
     f"SELECT toString(sha256) AS sha FROM {UPLOADS}"
     " WHERE org = {org:String} AND namespace = {ns:String} AND expires_at > now64(3)"
-    f" UNION DISTINCT {INGESTIONS_HELD_SQL}"
+    " UNION DISTINCT"
+    f" SELECT toString(sha256) AS sha FROM {INGESTIONS} FINAL"
+    " WHERE org = {org:String} AND namespace = {ns:String} AND state IN ('pending', 'processing')"
 )
-
-
-def held_sql() -> str:
-    """The ClickHouse read of the originals a namespace's uploads and ingestions hold. Under
-    the Postgres authority the uploads are Postgres's (`pg_uploads.held_among`), so it
-    reads the ingestions alone, and no upload's sha is bound into a ClickHouse statement."""
-    from server.core import pg
-
-    return INGESTIONS_HELD_SQL if pg.enabled() else HELD_SQL

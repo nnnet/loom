@@ -1357,9 +1357,6 @@ its own wait covers every row its transaction read.
   before `conflicts.resolve` writes the pair again. The vector check also runs inside
   requests, `memory.touch` and a proposal decision among them, and the pair check inside the
   resolve; each then holds a pooled connection through one standby round trip.
-- A knowledge job version ClickHouse lacks is projected again by the ingest run only when
-  `pg_jobs.get(..., durable=True)` returns the same version: one only the primary holds
-  would come back through `pg_jobs.adopt` after a failover lost it.
 - A graph fence (`graph_holders`) reads the heads of the values it names with a plain
   read: a durable one would add a transaction and a standby wait to every fence. What it
   sends is built from rows the caller committed or ClickHouse holds; the head only
@@ -2267,44 +2264,45 @@ stored at.
 ## Ingestion jobs
 
 `loom.knowledge_jobs` holds each `knowledge.ingest` job under this authority, keyed by
-`(org, namespace, ingestion_id)`: its complete `loom.knowledge_ingestions` row, revised
-in place, and beside it the columns the queue reads
+`(org, namespace, ingestion_id)`: its complete `loom.knowledge_ingestions` row, revised in
+place, and beside it the columns the queue reads
 (`schemas/pg_migrations/005_knowledge_jobs.sql`, `server/knowledge/store/pg_jobs.py`).
-`knowledge.ingest` commits the job, `knowledge.ingest_status` and
-`knowledge.ingest_cancel` read it, and the ingest worker's queue reads the table with
-the rules `ingestions.due` describes, one org a statement and the orgs in turn: each pass
-reads the first org with a job to offer past the one the process read last, wrapping to the
-first. A pass reads the open jobs of every org from the cursor to the org it picks, in org
-order, and probes `knowledge_jobs_open` for each due job, for an earlier open job of its
-source, and again for each of the picked org's due jobs. When one org has a job to offer, or
-none does, that is every open job of the cell, and each probe of a due job waiting behind
-its source's oldest open job (leased or waiting out a retry) also reads the oldest job's
-row. The due jobs ClickHouse's queue reads that Postgres holds open come after this queue's
-org, so a worker that loses a take to another process still has other orgs' jobs to try.
+`knowledge.ingest` commits the job, refusing (422) one whose org, namespace, source URI or
+writer's id Postgres cannot store (a NUL character or a lone surrogate),
+`knowledge.ingest_status` and `knowledge.ingest_cancel` read it, and the ingest worker's
+queue reads the table with the rules `ingestions.due` describes, one org a statement and the
+orgs in turn: each pass reads the first org with a job to offer past the one the process
+read last, wrapping to the first. A pass reads the open jobs of every org from the cursor to
+the org it picks, in org order, and probes `knowledge_jobs_open` for each due job, for an
+earlier open job of its source, and again for each of the picked org's due jobs. When one
+org has a job to offer, or none does, that is every open job of the cell, and each probe of
+a due job waiting behind its source's oldest open job (leased or waiting out a retry) also
+reads the oldest job's row. Every job is Postgres's: no status, cancel, queue or run reads a
+job from ClickHouse, except that `knowledge.ingest_status` reads `loom.knowledge_ingestions`
+for an id Postgres does not hold, a job that ended before the deployment moved to this
+authority.
 
 - **Projection.** Once a version commits it is also inserted into
   `loom.knowledge_ingestions`, which reports and `knowledge.inspect` read. The insert is
-  best effort: every version carries the whole row, so the next save repairs a version
-  that did not land, and a run that finds ClickHouse behind a job's last version (an
-  ended job has no next save) projects it again, from a durable read
-  ([only durable revisions are published](#only-durable-revisions-are-published)): a
-  version only the primary holds would otherwise come back through ClickHouse after a
-  failover lost it. `knowledge.inspect` compares the versions of up to 1,000 of the
-  namespace's open jobs and its 1,000 most recently saved non-pending ones with
-  ClickHouse's, each read in its partial index's order, and counts in `skipped` the
-  jobs ClickHouse holds at an older version or not at all
-  (`ingestions.projection: <n> ingestion job(s) …`): the ingestion sections and the
-  listed jobs may miss those or show them at an older state. When either read finds
-  more than its page, `ingestions.projection: at most … were compared …` says the
-  comparison stopped short; otherwise every live job was compared. ClickHouse is read
-  at the default consistency, as the job sections read it: on one server or a
-  replicated cluster (one replica per Loom process) a lag can only overcount, while
-  where reads may reach another replica a section can show a job older than the
-  comparison found. When the comparison failed, `ingestions.projection: <reason>: …`
-  says nothing was compared (`POSTGRES_UNAVAILABLE` when Postgres did not answer). The
-  originals sweep and a user erasure's shared-originals check also read the open jobs'
-  originals from Postgres (`owed_originals`), so a job whose projection has not landed
-  keeps its original.
+  best effort: every version carries the whole row, so the next save repairs a version that
+  did not land, and an ended job's last version that did not land stays behind until the job
+  expires. `knowledge.inspect` compares the versions of up to 1,000 of the namespace's open
+  jobs and its 1,000 most recently saved non-pending ones with ClickHouse's, each read in
+  its partial index's order, and counts in `skipped` the jobs ClickHouse holds at an older
+  version or not at all (`ingestions.projection: <n> ingestion job(s) …`): the ingestion
+  sections and the listed jobs may miss those or show them at an older state. When either
+  read finds more than its page, `ingestions.projection: at most … were compared …` says the
+  comparison stopped short; otherwise every live job was compared. ClickHouse is read at the
+  default consistency, as the job sections read it: on one server or a replicated cluster
+  (one replica per Loom process) a lag can only overcount, while where reads may reach
+  another replica a section can show a job older than the comparison found. When the
+  comparison failed, `ingestions.projection: <reason>: …` says nothing was compared
+  (`POSTGRES_UNAVAILABLE` when Postgres did not answer). The job sections take the cancels
+  from Postgres too, binding the ids of up to 1,000 of the namespace's open jobs with a
+  cancel; past that, `ingestions.cancels: more than …` says the others show as pending. The
+  originals sweep and a user erasure's shared-originals check read the open jobs' originals
+  from Postgres alone (`owed_originals`), so a job whose projection has not landed keeps its
+  original, and a projection left open after its job ended keeps none.
 - **Fencing.** A run holds its job by the row alone, with no KeeperMap lease on its id
   (`pg_jobs.JobLease`): the take claims the job only once its `lease_until` has passed,
   raises its `lease_token` and sets `lease_until` a lease's TTL ahead on the Postgres
@@ -2314,28 +2312,23 @@ org, so a worker that loses a take to another process still has other orgs' jobs
   no row stops it as erased (`JobGone`). A run whose lease lapsed while it ran therefore
   saves nothing more and retires no chunk version of a later taker; between those reads,
   its chunk and document inserts are guarded by the lease (`lease.held`), as under
-  ClickHouse. A job only ClickHouse holds runs under a lease row on its id
-  (`loom.leases`).
-- **Cancel.** A cancel sets `cancel_requested_at` on the job, and is also written to
-  `loom.knowledge_ingest_cancels` with who asked; a run reads both.
-- **Erasure.** `pg_knowledge.delete` deletes the scope's jobs with its heads and
-  deliveries; a run's next read, save or lease renewal finds no row and stops. Until
-  `documents.tombstone` deletes the ingestion rows, a run finds the job in ClickHouse
-  alone and runs it there, as under the ClickHouse authority; Postgres never holds a job
-  again once it is deleted. Nothing then holds a job whose run the erasure overtook, so
-  until that run's next renewal or save stops it, a run of ClickHouse's copy can run beside
-  it. A projection that lands after `documents.tombstone` (an insert that timed out and
-  landed late) is found by the residue census, and the saga runs again.
-- **Expiry.** The knowledge delivery pass deletes a job no run has saved for 30 days,
-  as `loom.knowledge_ingestions`' TTL drops it, whether or not the ingest worker runs.
-  Until the pass reaches it, no read of either store offers or waits on such a job
-  (ClickHouse's TTL drops its rows only at a later merge), and a take leaves it alone
-  rather than projecting it back.
+  ClickHouse. A job Postgres does not hold is not run, whatever ClickHouse holds of it.
+- **Cancel.** A cancel sets `cancel_requested_at` on the job, which a run and
+  `knowledge.ingest_status` read; nothing writes or reads `loom.knowledge_ingest_cancels`,
+  and a user erasure copies none of its rows.
+- **Erasure.** `pg_knowledge.delete` deletes the scope's jobs with its heads and deliveries;
+  a run's next read, save or lease renewal finds no row and stops, and no run takes the copy
+  ClickHouse holds until `documents.tombstone` deletes the ingestion rows. A projection that
+  lands after `documents.tombstone` (an insert that timed out and landed late) is found by
+  the residue census, and the saga runs again.
+- **Expiry.** The knowledge delivery pass deletes a job no run has saved for 30 days, as
+  `loom.knowledge_ingestions`' TTL drops it, whether or not the ingest worker runs. Until
+  the pass reaches it, the queue neither offers nor waits on such a job, and a take leaves
+  it alone.
 
-A build that predates the table keeps its jobs in ClickHouse alone, so a read takes the
-newer version of the two stores, a run of a job Postgres holds first takes ClickHouse's
-version when it is the newer, and a job only ClickHouse holds runs there
-([rolling upgrades](rolling-upgrades.md#the-rules), rule 40).
+Under the ClickHouse authority `loom.knowledge_ingestions` and
+`loom.knowledge_ingest_cancels` keep the jobs and their cancels ([rolling
+upgrades](rolling-upgrades.md#the-rules), rule 291).
 
 ## Datasets
 
@@ -2373,10 +2366,9 @@ source at a document version, and its schema and approval
   deliveries and jobs, the catalog rows last. A publish's catalog write reads its job's
   row in the same transaction (`pg_datasets.upsert`), so it writes nothing once the
   erasure deleted the job, and an erasure that comes after waits for it and deletes what
-  it wrote. A metadata edit's carry, a publish of a job only ClickHouse holds and an
-  approval of a dataset only ClickHouse held have no Postgres row to read: one that
-  lands between the erasure's Postgres step and its end is found by the residue census,
-  and the saga runs again.
+  it wrote. A metadata edit's carry and an approval of a dataset only ClickHouse held have
+  no Postgres row to read: one that lands between the erasure's Postgres step and its end is
+  found by the residue census, and the saga runs again.
 
 A build that predates the table keeps its catalog rows in ClickHouse alone, so a read
 also takes those, the newer version of a dataset winning, and an approval of a dataset

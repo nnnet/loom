@@ -44,7 +44,7 @@ _NOT_READS = {
     },
     # Writes, each in its own transaction, and the ClickHouse projection; `take` commits
     # the token it returns; `expire` is one autocommit delete.
-    "pg_jobs": {"project", "insert", "adopt", "take", "save", "request_cancel", "expire"},
+    "pg_jobs": {"project", "insert", "take", "save", "request_cancel", "expire"},
     # Writes, each in its own transaction (an upsert returns the rows it wrote, a delete
     # what it removed, `forget_published` also the snapshots later rows serve, which only
     # keep rows from a ClickHouse delete), and the check of what Postgres can store.
@@ -73,10 +73,11 @@ _CALLERS = {
     "server/memory/workers/pg_retention_sweep.py": "reads a sweep's backlog age for a gauge; "
     "sends nothing",
     "server/knowledge/app/ingest_jobs.py": "a job's status to the caller and the worker's "
-    "queue, and the versions knowledge.inspect compares (sends nothing); a job reaches "
-    "ClickHouse from `ingest_run._take`'s durable read or a save",
-    "server/knowledge/app/ingest_run.py": "a job is projected from a durable read or its own "
-    "save; a run's read under its token decides a save, which commits",
+    "queue, and the versions and cancels knowledge.inspect reads (sends nothing); a job "
+    "reaches ClickHouse only from its own save",
+    "server/knowledge/app/ingest_run.py": "a job is projected from its own save; a take's "
+    "read decides which job to take, and a run's read under its token decides a save, "
+    "which commits",
     "server/knowledge/app/grep.py": "filters what a knowledge.grep page serves; sends nothing",
     "server/knowledge/app/covering.py": "drops documents deleted at the head from what a "
     "knowledge.covering page serves; sends nothing",
@@ -710,41 +711,3 @@ def test_a_retirement_stops_at_a_postgres_outage(monkeypatch: pytest.MonkeyPatch
     error = asyncio.run(pg_publish.retire_decision_records(owing, deadline=_a_lease(), ch=None))  # type: ignore[arg-type]
     assert isinstance(error, pg.PostgresUnavailableError)
     assert reads == ["a"]
-
-
-@pytest.mark.parametrize("durable_version, projected", [(3, [3]), (2, [])])
-def test_a_job_is_projected_again_only_from_a_durable_read(
-    monkeypatch: pytest.MonkeyPatch, durable_version: int, projected: list[int]
-) -> None:
-    """A job version ClickHouse lacks is read again durably first: one only the primary
-    holds (a save whose commit wait was cut off) is not sent, or a failover that lost it
-    would bring it back through `adopt`."""
-    from datetime import UTC, datetime
-
-    from server.knowledge.app import ingest_jobs, ingest_run
-    from server.knowledge.store import pg_jobs
-
-    now = datetime.now(UTC).replace(tzinfo=None)
-    job = {"org": "o", "namespace": "n", "ingestion_id": "i"}
-
-    def row(version: int) -> dict[str, Any]:
-        return {**job, "version": version, "state": "done", "updated_at": now}
-
-    sent: list[int] = []
-
-    async def both(*key: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        return row(3), row(2)
-
-    async def get(*key: Any, durable: bool = False) -> dict[str, Any]:
-        assert durable
-        return row(durable_version)
-
-    async def project(r: dict[str, Any]) -> None:
-        sent.append(int(r["version"]))
-
-    monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(ingest_jobs, "both", both)
-    monkeypatch.setattr(pg_jobs, "get", get)
-    monkeypatch.setattr(pg_jobs, "project", project)
-    asyncio.run(ingest_run._take(job))
-    assert sent == projected

@@ -2450,7 +2450,8 @@ user's rows of `loom.knowledge_ingest_cancels` go, a cancel the user asked for o
 writer's pending or processing job is copied with no identity (`agent`, `user_id` and
 `session_id` `'-'`; `actor` empty, as the copy names no principal; the table has no
 `source_class` column) and no content, under sequential reads, so the job a writer still
-owns stays cancelled.
+owns stays cancelled. Under the Postgres authority nothing is copied: a cancel is the job's
+`cancel_requested_at` in `loom.knowledge_jobs`, which names no one.
 
 The terminal row carries `residue_count`, `residue` (per table, and the object count),
 `verified_at` and `census` (every count, zeros included, when the census counted every

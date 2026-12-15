@@ -172,9 +172,11 @@ def test_unreferenced_is_one_namespace_after_a_cursor(
     sql = seen["sql"]
     assert "HAVING max(created_at) < now64(3) - INTERVAL {age:UInt32} SECOND" in sql
     # the originals, the documents naming them, and the uploads and jobs holding them;
-    # under the Postgres authority the uploads are Postgres's (`uploads_holding`)
-    assert sql.count("org = {org:String} AND namespace = {ns:String}") == (3 if postgres else 4)
+    # under the Postgres authority the uploads and the jobs are Postgres's
+    # (`uploads_holding`, `owed_originals`)
+    assert sql.count("org = {org:String} AND namespace = {ns:String}") == (2 if postgres else 4)
     assert ("loom.knowledge_uploads" in sql) is not postgres
+    assert ("loom.knowledge_ingestions" in sql) is not postgres
     assert "sha256 > {after:String}" in sql and "FROM loom.documents FINAL" in sql
     from server.knowledge.store.documents import LIVE_ORIGINAL_SQL
 

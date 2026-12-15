@@ -1647,6 +1647,7 @@ class _Authority:
         self.unpublished: Any = (0, 0)
         self.jobs: Any = (0, False)
         self.jobs_reads = 0
+        self.cancels: Any = ([], False)
         self.served: Any = {"docs/b.md": (9, False), "docs/b.md#v2": (4, False)}
 
         async def unpublished(org: str, ns: str) -> tuple[int, int]:
@@ -1665,6 +1666,9 @@ class _Authority:
             self.jobs_reads += 1
             return Stubs._answer(self.jobs)
 
+        async def pending_cancels(org: str, ns: str) -> tuple[list[str], bool]:
+            return Stubs._answer(self.cancels)
+
         async def nothing_behind(*_: object) -> bool:
             return False  # the memory rows are all in ClickHouse
 
@@ -1672,6 +1676,7 @@ class _Authority:
         monkeypatch.setattr(pg_documents, "unpublished", unpublished)
         monkeypatch.setattr(documents, "get_many_by_uris", get_many)
         monkeypatch.setattr(ingest_jobs, "unprojected", unprojected)
+        monkeypatch.setattr(ingest_jobs, "pending_cancels", pending_cancels)
         monkeypatch.setattr(pg_validation, "admit", nothing_behind)
 
 
@@ -1837,7 +1842,8 @@ async def test_under_postgres_jobs_clickhouse_holds_at_an_older_version_are_coun
     lines = [s for s in out.skipped if s.startswith("ingestions.projection: ")]
     assert lines == [
         "ingestions.projection: 2 ingestion job(s) whose latest state ClickHouse does not "
-        "hold yet; the ingestion sections and the listed jobs may miss them or show an older state"
+        "hold (an ended one's until it expires); the ingestion sections and the listed jobs "
+        "may miss them or show an older state"
     ]
     assert out.ingestions.sources is not None and stubs.calls["source_jobs"]
     assert out.listed_complete
@@ -1860,6 +1866,37 @@ async def test_under_postgres_a_full_job_page_says_the_comparison_was_bounded(
     )
     # The dashboard's one exception (DocumentInspection.tsx `jobsMayBeOlder`).
     assert line.startswith(ki.JOBS_BOUNDED)
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_the_job_sections_bind_the_cancels_postgres_holds(
+    stubs: Stubs, authority: _Authority
+) -> None:
+    """The open jobs with a cancel are read once from Postgres and bound into every job
+    read of the report; a page that holds more is said."""
+    _whole(stubs)
+    authority.cancels = (["job-2"], True)
+    out = await ki.handle_knowledge_inspect(_inp())
+    for read in ("ingestion_health", "sources_without_document", "source_jobs"):
+        ((*_, kw),) = stubs.calls[read]
+        assert kw["cancels"] == ["job-2"], read
+    page = ki.ingest_jobs.UNPROJECTED_PAGE
+    assert [s for s in out.skipped if s.startswith("ingestions.cancels")] == [
+        f"ingestions.cancels: more than {page} open jobs carry a cancel; the ingestion "
+        "sections and the listed jobs show the others' pending jobs as pending"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_cancels_that_cannot_be_read_bind_none_and_are_said(
+    stubs: Stubs, authority: _Authority
+) -> None:
+    _whole(stubs)
+    authority.cancels = ValueError("bad row")
+    out = await ki.handle_knowledge_inspect(_inp())
+    ((*_, kw),) = stubs.calls["ingestion_health"]
+    assert kw["cancels"] == []
+    assert "ingestions.cancels: ValueError" in out.skipped
 
 
 @pytest.mark.asyncio

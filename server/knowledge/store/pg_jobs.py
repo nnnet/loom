@@ -2,11 +2,11 @@
 
 A job is one row, revised in place: `row` holds every column of
 loom.knowledge_ingestions, and the queue's columns sit beside it. Once a version is
-committed here it is also inserted into loom.knowledge_ingestions, which reports,
-`knowledge.inspect` and a build that predates this table read. That projection is best
-effort: each version carries the whole row, so the next save repairs a version that did
-not land (and `ingest_run._take` projects an ended job's last one again), and a reader
-that must not miss a job (the originals sweep, `ingest_jobs`) reads this table.
+committed here it is also inserted into loom.knowledge_ingestions, which reports and
+`knowledge.inspect` read. That projection is best effort: each version carries the whole
+row, so the next save repairs a version that did not land, and an ended job's last version
+that did not land stays behind until the job expires. A reader that must not miss a job
+(the originals sweep, a user erasure, `ingest_jobs`) reads this table.
 
 A run holds the job by its row alone (`JobLease`): a take claims it only once its
 `lease_until` has passed, raises its `lease_token` and leases it, on the Postgres clock, and
@@ -44,12 +44,6 @@ _COLUMNS = (
 )
 _VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb"
 _INSERT = f"INSERT INTO loom.knowledge_jobs ({_COLUMNS}) VALUES ({_VALUES})"
-# A version ClickHouse holds past the one held here: a build that predates this table
-# ran the job.
-_ADOPT = (
-    "UPDATE loom.knowledge_jobs SET state = $4, next_attempt_at = $5, updated_at = $6,"
-    f" version = $7, row = $8::jsonb WHERE {_KEY} AND version < $7"
-)
 _SAVE = (
     "UPDATE loom.knowledge_jobs SET state = $4, next_attempt_at = $5, updated_at = $6,"
     f" version = $7, row = $8::jsonb WHERE {_KEY} AND lease_token = $9 RETURNING 1"
@@ -193,36 +187,13 @@ async def insert(row: dict[str, Any]) -> None:
     await project(row)
 
 
-async def adopt(row: dict[str, Any]) -> None:
-    """ClickHouse's version of a job held here at an older one. A job not held here is
-    never inserted: one an erasure or the expiry deleted stays deleted."""
-    await _write(
-        _ADOPT,
-        row["org"],
-        row["namespace"],
-        row["ingestion_id"],
-        row["state"],
-        _at(row, "next_attempt_at"),
-        _at(row, "updated_at"),
-        int(row["version"]),
-        _encode(row),
-    )
-
-
-async def get(
-    org: str, namespace: str, ingestion_id: str, *, durable: bool = False
-) -> dict[str, Any] | None:
-    """The job as Postgres holds it. `durable`: read in `pg.durable_transaction()`, so a
-    version a cut-off commit left on the primary alone is not returned until the
-    standbys hold it (what a projection to ClickHouse sends)."""
+async def get(org: str, namespace: str, ingestion_id: str) -> dict[str, Any] | None:
+    """The job as Postgres holds it."""
     if not _storable(org, namespace):
         return None
-    sql = f"SELECT row FROM loom.knowledge_jobs WHERE {_KEY}"
-    if durable:
-        async with pg.durable_transaction() as conn:
-            raw = await conn.fetchval(sql, org, namespace, ingestion_id)
-    else:
-        raw = await pg.fetchval(sql, org, namespace, ingestion_id)
+    raw = await pg.fetchval(
+        f"SELECT row FROM loom.knowledge_jobs WHERE {_KEY}", org, namespace, ingestion_id
+    )
     return None if raw is None else _decode(raw)
 
 
@@ -302,7 +273,7 @@ async def save(row: dict[str, Any], token: int) -> Literal["saved", "taken", "go
 
 async def earlier_open(row: dict[str, Any]) -> bool:
     """Whether an open job of `row`'s source held here was created before it. A key
-    Postgres cannot store holds no job here (an older build queued it)."""
+    Postgres cannot store holds no job here."""
     if pg.unstorable([row["org"], row["namespace"], row["source_uri"]]):
         return False
     hit = await pg.fetchval(
@@ -330,36 +301,6 @@ async def open_for_source(org: str, namespace: str, source_uri: str) -> bool:
         source_uri,
     )
     return hit is not None
-
-
-async def held_ids(org: str, namespace: str, ids: list[str]) -> set[str]:
-    """Which of `ids` are jobs held here."""
-    if not ids or not _storable(org, namespace):
-        return set()
-    rows = await pg.fetch(
-        "SELECT ingestion_id FROM loom.knowledge_jobs WHERE org = $1 AND namespace = $2"
-        " AND ingestion_id = ANY($3::text[])",
-        org,
-        namespace,
-        ids,
-    )
-    return {str(r["ingestion_id"]) for r in rows}
-
-
-async def open_among(jobs: Sequence[dict[str, Any]]) -> set[tuple[str, str, str]]:
-    """The (org, namespace, ingestion_id) of each of `jobs` held here open."""
-    storable = [j for j in jobs if _storable(j["org"], j["namespace"])]
-    if not storable:
-        return set()
-    rows = await pg.fetch(
-        "SELECT org, namespace, ingestion_id FROM loom.knowledge_jobs"
-        " WHERE (org, namespace, ingestion_id) IN"
-        f" (SELECT * FROM unnest($1::text[], $2::text[], $3::text[])) AND {OPEN_JOB}",
-        [j["org"] for j in storable],
-        [j["namespace"] for j in storable],
-        [j["ingestion_id"] for j in storable],
-    )
-    return {(str(r["org"]), str(r["namespace"]), str(r["ingestion_id"])) for r in rows}
 
 
 async def versions(org: str, namespace: str, limit: int) -> tuple[dict[str, int], bool]:
@@ -397,6 +338,22 @@ async def request_cancel(org: str, namespace: str, ingestion_id: str) -> None:
             namespace,
             ingestion_id,
         )
+
+
+async def cancelled_open(org: str, namespace: str, limit: int) -> tuple[list[str], bool]:
+    """The ids of up to `limit` of the namespace's live open jobs with a cancel, and
+    whether it holds more. The read takes `knowledge_jobs_open`'s predicate and order."""
+    if not _storable(org, namespace):
+        return [], False
+    rows = await pg.fetch(
+        "SELECT ingestion_id FROM loom.knowledge_jobs WHERE org = $1 AND namespace = $2"
+        f" AND {OPEN_JOB} AND {_LIVE} AND cancel_requested_at IS NOT NULL"
+        " ORDER BY source_uri, created_at, ingestion_id LIMIT $3",
+        org,
+        namespace,
+        limit + 1,
+    )
+    return [str(r["ingestion_id"]) for r in rows[:limit]], len(rows) > limit
 
 
 async def cancel_requested(org: str, namespace: str, ingestion_id: str) -> bool:

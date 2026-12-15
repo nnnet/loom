@@ -124,6 +124,8 @@ LISTED_HEADS = "listed.heads"
 INGESTIONS_PROJECTION = "ingestions.projection"
 # The one `ingestions.projection` line the dashboard does not note: the comparison's bound.
 JOBS_BOUNDED = f"{INGESTIONS_PROJECTION}: at most "
+# Under Postgres, the read of the open jobs with a cancel (`_Inspect.job_cancels`).
+CANCELS_SECTION = "ingestions.cancels"
 
 # The Postgres errors a report reads past, and what it says of each: a full pool of this
 # process says no more about the namespace than an outage does.
@@ -605,6 +607,8 @@ class _Inspect:
         # listing that could not be checked.
         self.documents_whole = True
         self.pg_not_answered = ""
+        # Under Postgres, the open jobs with a cancel the job sections bind (`job_cancels`).
+        self.cancels: list[str] = []
         self._withheld: copy_freshness.Withheld | None = None
         # repository id -> its flag precision, once the document check judged it
         self.precision: dict[str, RepoPrecision] = {}
@@ -708,14 +712,35 @@ class _Inspect:
         if behind:
             self.skipped.append(
                 f"{INGESTIONS_PROJECTION}: {behind} ingestion job(s) whose latest state "
-                "ClickHouse does not hold yet; the ingestion sections and the listed jobs "
-                "may miss them or show an older state"
+                "ClickHouse does not hold (an ended one's until it expires); the ingestion "
+                "sections and the listed jobs may miss them or show an older state"
             )
         if more:
             self.skipped.append(
                 f"{JOBS_BOUNDED}{ingest_jobs.UNPROJECTED_PAGE} open jobs and at most "
                 f"{ingest_jobs.UNPROJECTED_PAGE} of the most recently saved non-pending ones "
                 "were compared with ClickHouse"
+            )
+
+    async def job_cancels(self) -> None:
+        """Under Postgres, the namespace's open jobs with a cancel, which the job sections
+        bind where the ClickHouse authority reads its cancels table: at most
+        `UNPROJECTED_PAGE`, and `skipped` says when more carry one. Unread (Postgres down,
+        or the read failed), a pending job with a cancel reads pending."""
+        if not pg.enabled() or self.pg_not_answered:
+            return  # Down already: said once, not asked again.
+        i = self.inp
+        got = await self.guarded(
+            CANCELS_SECTION, lambda: ingest_jobs.pending_cancels(i.org, i.namespace), None
+        )
+        if got is None:
+            return
+        self.cancels, more = got
+        if more:
+            self.skipped.append(
+                f"{CANCELS_SECTION}: more than {ingest_jobs.UNPROJECTED_PAGE} open jobs carry "
+                "a cancel; the ingestion sections and the listed jobs show the others' pending "
+                "jobs as pending"
             )
 
     def jobs_not_compared(self, reason: str) -> None:
@@ -974,7 +999,9 @@ class _Inspect:
         )
         health = await self.guarded(
             "ingestions",
-            lambda: store.ingestion_health(i.org, i.namespace, lease_s=JOB_LEASE_S),
+            lambda: store.ingestion_health(
+                i.org, i.namespace, lease_s=JOB_LEASE_S, cancels=self.cancels
+            ),
             None,
         )
         findings: list[IngestFinding] = []
@@ -1011,7 +1038,11 @@ class _Inspect:
             rows = await self.guarded(
                 "ingestions.without_document",
                 lambda: store.sources_without_document(
-                    i.org, i.namespace, limit=i.sample_limit, lease_s=JOB_LEASE_S
+                    i.org,
+                    i.namespace,
+                    limit=i.sample_limit,
+                    lease_s=JOB_LEASE_S,
+                    cancels=self.cancels,
                 ),
                 None,
             )
@@ -1114,7 +1145,9 @@ class _Inspect:
         )
         jobs = await self.guarded(
             "listed.jobs",
-            lambda: store.source_jobs(i.org, i.namespace, uris, lease_s=JOB_LEASE_S),
+            lambda: store.source_jobs(
+                i.org, i.namespace, uris, lease_s=JOB_LEASE_S, cancels=self.cancels
+            ),
             None,
         )
         jobs_by_uri = {str(j["source_uri"]): _source_jobs(j) for j in jobs or []}
@@ -1672,6 +1705,7 @@ async def _ordinary_inspect(
             run.skipped.append("postings: not read without the server's embedding model")
         findings += await run.document_checks() if checks else run.copies(check_rules.CODES)
         await run.unprojected_jobs()
+        await run.job_cancels()
         ingestions, ingest_findings = await run.ingestions()
         extraction, incomplete = await run.extraction()
         if incomplete is not None:

@@ -1603,19 +1603,17 @@ _USERS_ORIGINALS = (
     " WHERE org = {org:String} AND user_id != {uid:String} AND artifact_sha256 != ''"
     " AND superseded_at IS NULL"
 )
-_OTHERS_UPLOADS_HOLD = (
+_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + (
     " UNION ALL SELECT namespace, toString(sha256) FROM loom.knowledge_uploads"
     " WHERE org = {org:String} AND user_id != {uid:String} AND expires_at > now64(3)"
-)
-_OTHERS_INGESTIONS_HOLD = (
     " UNION ALL SELECT namespace, toString(sha256) FROM loom.knowledge_ingestions FINAL"
     " WHERE org = {org:String} AND user_id != {uid:String}"
     " AND state IN ('pending', 'processing'))"
 )
-_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + _OTHERS_UPLOADS_HOLD + _OTHERS_INGESTIONS_HOLD
-# Under the Postgres authority the uploads are Postgres's: `_others_owed_originals` reads
-# other users' for the pairs of a batch, so none of theirs is bound into ClickHouse.
-_PG_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + _OTHERS_INGESTIONS_HOLD
+# Under the Postgres authority the uploads and the jobs are Postgres's:
+# `_others_owed_originals` reads other users' for the pairs of a batch, so none of theirs is
+# bound into ClickHouse, and a job's projection left open after it ended holds nothing.
+_PG_USERS_OWN_ORIGINALS = _USERS_ORIGINALS + ")"
 
 
 def _users_own_originals() -> str:
@@ -2050,8 +2048,10 @@ async def delete_ingestions_by_namespace(
     return n
 
 
-# A cancel the user asked for on another writer's open job still cancels it: the
-# row is copied without the user's identity before the user's rows go.
+# A cancel the user asked for on another writer's open job still cancels it: the row is
+# copied without the user's identity before the user's rows go. Under the Postgres authority
+# a cancel is the job's `cancel_requested_at` in loom.knowledge_jobs, which names no one,
+# and nothing reads this table, so nothing is copied.
 _KEEP_OTHERS_CANCELS = (
     "INSERT INTO loom.knowledge_ingest_cancels (org, namespace, ingestion_id, requested_at)"
     " SELECT org, namespace, ingestion_id, requested_at FROM loom.knowledge_ingest_cancels"
@@ -2064,13 +2064,17 @@ _KEEP_OTHERS_CANCELS = (
 
 
 async def delete_ingestions_by_user(org: str, user_id: str, *, ch: _CHClient | None = None) -> int:
+    from server.core import pg
+
     ch = ch or _default_client()
     # Sequential: a replica behind the cancel or the job would copy nothing, and the
     # delete below still takes the cancel.
-    with sequential_reads():
-        await ch.execute(
-            _KEEP_OTHERS_CANCELS, params={"org": org, "uid": user_id, "open": list(OPEN_STATES)}
-        )
+    if not pg.enabled():
+        with sequential_reads():
+            await ch.execute(
+                _KEEP_OTHERS_CANCELS,
+                params={"org": org, "uid": user_id, "open": list(OPEN_STATES)},
+            )
     n = 0
     for table in _INGESTION_TABLES:
         n += await count_then_mutate(

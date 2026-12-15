@@ -39,12 +39,10 @@ def _sha(i: int) -> str:
 
 def test_the_clickhouse_authority_keeps_its_upload_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pg, "enabled", lambda: False)
-    assert ingestions.held_sql() == ingestions.HELD_SQL
     assert "loom.knowledge_uploads" in ingestions.HELD_SQL
     assert steps_memory._users_own_originals() == steps_memory._USERS_OWN_ORIGINALS
     assert "loom.knowledge_uploads" in steps_memory._USERS_OWN_ORIGINALS
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    assert "loom.knowledge_uploads" not in ingestions.held_sql()
     assert "loom.knowledge_uploads" not in steps_memory._users_own_originals()
 
 
