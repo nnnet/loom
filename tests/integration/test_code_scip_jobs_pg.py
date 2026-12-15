@@ -30,6 +30,7 @@ from server.code.store.index import pg_scip_jobs
 from server.code.workers import scip_apply
 from server.core import jobs, org_registry, pg, rmt_carry
 from server.core.errors import (
+    BackendTimeoutError,
     ErasureRunningError,
     LoomServerError,
     NotFoundError,
@@ -151,7 +152,13 @@ def _batch() -> str:
 
 
 async def _upload(
-    batch: str, seq: int, total: int = 2, payload: str | None = None, ns: str = NS, org: str = ORG
+    batch: str,
+    seq: int,
+    total: int = 2,
+    payload: str | None = None,
+    ns: str = NS,
+    org: str = ORG,
+    commit: str = SHA,
 ) -> Any:
     if payload is None:
         payload = _parts(total)[seq]
@@ -162,7 +169,7 @@ async def _upload(
             batch_id=batch,
             seq=seq,
             total_parts=total,
-            commit_sha=SHA,
+            commit_sha=commit,
             payload=payload,
         )
     )
@@ -512,34 +519,87 @@ async def test_a_missing_part_fails_the_batch_naming_it(ch: _ClickHouse) -> None
     assert status.status == "failed" and "part 0" in status.error
 
 
+async def _lease_s(batch: str) -> float:
+    """Seconds left on the job's `lease_until`."""
+    return float(
+        await pg.fetchval(
+            "SELECT extract(epoch FROM lease_until - now()) FROM loom.jobs "
+            "WHERE org = $1 AND id = $2",
+            ORG,
+            job_id(KIND, batch, NS),
+        )
+    )
+
+
+async def _lease_passed(batch: str) -> None:
+    await pg.execute(
+        "UPDATE loom.jobs SET lease_until = now() WHERE org = $1 AND id = $2",
+        ORG,
+        job_id(KIND, batch, NS),
+    )
+
+
 async def test_a_store_that_does_not_answer_runs_the_batch_again(
     ch: _ClickHouse, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A renewal that finds the pool busy before the second write phase is not the batch's
-    fault: the job is ready again a while on, still pending, and the next run applies it."""
-    batch = _batch()
-    await _upload(batch, 0, total=1, payload=DELTA)
-    ch.phases = 2
-    renew, calls = jobs.renew, []
+    """A renewal that finds the pool busy is not the batch's fault: the job stays running
+    under a lease of its own, so the namespace's newer batch, though due, waits for it, and
+    once that lease passes the two apply in the order they were uploaded."""
+    older, newer = _batch(), _batch()
+    await _upload(older, 0, total=1, payload=DELTA, commit="1" * 40)
+    await _upload(newer, 0, total=1, payload=DELTA, commit="2" * 40)
+    renew, leases = jobs.renew, []
 
     async def busy_once(job: jobs.Job, lease_s: float, **kw: Any) -> jobs.Job:
-        calls.append(1)
-        if len(calls) == 2:
+        leases.append(lease_s)
+        if len(leases) == 1:  # the older batch's first write phase
             raise pg.PgPoolBusyError("every pooled Postgres connection is in use")
         return await renew(job, lease_s, **kw)
 
     monkeypatch.setattr(jobs, "renew", busy_once)
     result = await _apply_pass()
     assert (result.batches_applied, result.batches_failed) == (0, 0)
-    job = await _job(batch)
-    assert job["state"] == "ready" and job["last_error"].startswith("OVERLOADED")
-    assert job["fenced_until"] is not None
-    status = await _status(batch)
+    assert ch.states == []  # the newer batch did not go ahead of it
+    job = await _job(older)
+    assert job["state"] == "running" and job["attempts"] == 1
+    assert leases[1:] == [scip_apply._LEASE_S]  # one run: one lease
+    assert scip_apply._LEASE_S - 10 < await _lease_s(older) <= scip_apply._LEASE_S
+    assert max(await _leases()) > scip_apply._LEASE_S - 10  # an erasure waits it out
+    status = await _status(older)
     assert (status.status, status.error) == ("pending", "")
-    assert await _claim() == []  # not due yet
-    await pg.execute("UPDATE loom.jobs SET lease_until = now() WHERE id = $1", job["id"])
-    assert (await _apply_pass()).batches_applied == 1
-    assert (await _status(batch)).status == "applied"
+    assert await _claim() == []  # the older is not due, and the newer waits for it
+
+    await _lease_passed(older)
+    assert (await _apply_pass()).batches_applied == 2
+    assert [commit for _, _, commit in ch.states] == ["1" * 40, "2" * 40]
+    assert (await _status(older)).status == (await _status(newer)).status == "applied"
+
+
+async def test_runs_a_store_does_not_answer_wait_longer_each_time_until_the_cap(
+    ch: _ClickHouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read past ClickHouse's statement deadline at every run: each leaves the job
+    running under a longer lease, and the claim after the third run fails the batch."""
+    batch = _batch()
+    await _upload(batch, 0, total=1, payload=DELTA)
+
+    async def too_slow(*args: Any) -> list[dict[str, Any]]:
+        raise BackendTimeoutError("read past its deadline", statement_class="read", timeout_s=30)
+
+    monkeypatch.setattr(ch, "scip_parts_named", too_slow)
+    for run in (1, 2, 3):
+        result = await _apply_pass()
+        assert (result.batches_applied, result.batches_failed) == (0, 0)
+        job = await _job(batch)
+        assert job["state"] == "running" and job["attempts"] == run
+        lease = scip_apply._LEASE_S * run
+        assert lease - 10 < await _lease_s(batch) <= lease
+        assert (await _status(batch)).status == "pending"
+        await _lease_passed(batch)
+    result = await _apply_pass()
+    assert result.batches_failed == 1
+    status = await _status(batch)
+    assert status.error == "VALIDATION_FAILED: " + scip_apply._STOPPED
 
 
 async def test_the_lease_is_renewed_for_each_write_phase_and_a_fence_stops_the_run(
